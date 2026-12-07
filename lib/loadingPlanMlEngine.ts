@@ -24,6 +24,7 @@ import {
   resolveWarehouseGroup,
 } from '@/lib/customsRulesEngine';
 import { parseSalesHeadRemarkSignals } from '@/lib/salesClearanceRemarkEngine';
+import { resolveRowCostTag } from '@/lib/costTagLookup';
 
 export interface IPredictLoadingPlanOptions {
   warehouseGroup?: 'ALL' | 'YIWU_GROUP' | 'GUANGZHOU_GROUP' | string;
@@ -118,6 +119,8 @@ interface IEnrichedBalanceCandidate {
   gnnNodeKey: string;
   customerVelocityScore: number;
   salesStatus: string;
+  costTag?: string;
+  costTagDetails?: any;
 }
 
 function parseSafeReceiptDateMs(rawDate?: string, fallbackDate?: Date | string): { ms: number; anomaly: boolean; displayDate: string } {
@@ -1012,7 +1015,7 @@ export async function buildEnrichedUnloadedStock(modelState: any): Promise<{
       ],
     })
       .select(
-        'receipt warehouse warehouseEntry date uploadedAt createdAt quantity loadedQuantity remainingQuantity volume loadedVolume remainingVolume weight loadedWeight remainingWeight party mainMarka subMarka packaging commodity english chinese notes remarks salesRemarks salesRemarksUpdatedBy salesRemarksLockedBySalesHead clearanceRiskPct bisRequired clearanceMovementStatus aiClearanceSummary salesStatus isLabblerGoods type items goodsItems hasMismatch salesDiscrepancy status stockstatus isDelivered chinaStockState'
+        'receipt warehouse warehouseEntry date uploadedAt createdAt quantity loadedQuantity remainingQuantity volume loadedVolume remainingVolume weight loadedWeight remainingWeight party mainMarka subMarka packaging commodity english chinese notes remarks salesRemarks salesRemarksUpdatedBy salesRemarksLockedBySalesHead clearanceRiskPct bisRequired clearanceMovementStatus aiClearanceSummary salesStatus isLabblerGoods type items goodsItems hasMismatch salesDiscrepancy status stockstatus isDelivered chinaStockState costTag costTagDetails'
       )
       .lean(),
     Container.find({}).sort({ loadingDate: -1, createdAt: -1 }).limit(8).select('container warehouse loadingDate startDate shipmentCount totalQuantity').lean(),
@@ -1463,6 +1466,13 @@ export async function buildEnrichedUnloadedStock(modelState: any): Promise<{
       tfRiskAdjustedSplit: mlSplitRatio,
       tfRuleRiskIndex: customs.riskScore,
       gnnNodeKey: `${customs.itemCategory}|${customs.cargoType}|${clusterRes.stackingZone}`,
+      ...resolveRowCostTag({
+        receipt: r.receipt,
+        commodity: r.english || r.commodity || '',
+        existingCostTag: r.costTag,
+        existingCostTagDetails: r.costTagDetails,
+        hsnCode: customs.hsnCode,
+      }),
       customerVelocityScore,
       salesStatus: salesStatusStr,
     });
@@ -1533,8 +1543,10 @@ export async function buildEnrichedUnloadedStock(modelState: any): Promise<{
     items.forEach((it, idx) => {
       it.fifoRank = idx + 1;
       const rankNorm = 1 - idx / Math.max(1, items.length);
+      const costRatio = Number(it.costTagDetails?.todayVsAvgRatio ?? 1.0);
+      const costAdj = costRatio > 1.2 ? -0.02 : costRatio < 0.92 ? 0.02 : 0;
       it.mlSelectionScore =
-        Math.round((it.mlPredictedLoadProb * wEns + it.tfLoadScore * wTf + rankNorm * wFifo) * 1000) / 1000;
+        Math.round((it.mlPredictedLoadProb * wEns + it.tfLoadScore * wTf + rankNorm * wFifo + costAdj) * 1000) / 1000;
     });
   }
 

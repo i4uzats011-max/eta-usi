@@ -2304,8 +2304,35 @@ export default function SalesPortalPage() {
                                     🔒 Sales Head
                                   </span>
                                 )}
+                                {row.costTagDetails && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
+                                    title={row.costTag || 'View ML Duty & Historical Touch Metrics'}
+                                    className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
+                                      row.costTagDetails.mode === 'ACTUAL_BOE'
+                                        ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                                        : 'bg-cyan-100 text-cyan-900 border-cyan-300'
+                                    }`}
+                                  >
+                                    {row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'} ₹{row.costTagDetails.displayCostPerKg}/kg
+                                  </button>
+                                )}
                               </div>
                             </div>
+                            {row.costTagDetails && (
+                              <div className="mb-1.5 px-2 py-1 rounded bg-slate-100 border border-slate-200 text-[10px] text-slate-700 leading-tight">
+                                <span className="font-bold">AVG ₹{row.costTagDetails.pastAvgPerKg}</span> ({row.costTagDetails.avgSampleCount}x) ·{' '}
+                                <span className="font-bold text-emerald-700">MIN ₹{row.costTagDetails.pastMinPerKg}</span> ({row.costTagDetails.minTouchCount}x) ·{' '}
+                                <span className="font-bold text-rose-700">MAX ₹{row.costTagDetails.pastMaxPerKg}</span> ({row.costTagDetails.maxTouchCount}x) ·{' '}
+                                <span className="font-bold text-indigo-700">Today {row.costTagDetails.todayVsAvgRatio}x</span>
+                                {Array.isArray(row.costTagDetails.whyChangedReasons) && row.costTagDetails.whyChangedReasons.length > 0 && (
+                                  <div className="text-[9.5px] text-slate-600 truncate mt-0.5">
+                                    Why: {row.costTagDetails.whyChangedReasons.slice(0, 2).join(' | ')}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                             {isSalesHeadOrDev ? (
                               <div className="flex items-start space-x-1">
                                 <textarea
@@ -3122,6 +3149,29 @@ export default function SalesPortalPage() {
                           {tg}
                         </span>
                       ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeFlagInfo.row.costTagDetails && (
+                <div className="p-3 rounded-xl border bg-cyan-50/70 border-cyan-200 space-y-1.5">
+                  <div className="font-black text-cyan-950 flex items-center justify-between">
+                    <span>
+                      ML Duty Cost Tag ({activeFlagInfo.row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'})
+                    </span>
+                    <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-cyan-200">
+                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x ({activeFlagInfo.row.costTagDetails.deltaVsAvgPct >= 0 ? '+' : ''}{activeFlagInfo.row.costTagDetails.deltaVsAvgPct}%)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
+                    <div><strong>Past AVG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg <span className="text-slate-500">({activeFlagInfo.row.costTagDetails.avgSampleCount} records)</span></div>
+                    <div><strong>Past MIN:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg <span className="text-emerald-700">({activeFlagInfo.row.costTagDetails.minTouchCount} touches)</span></div>
+                    <div><strong>Past MAX:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg <span className="text-rose-700">({activeFlagInfo.row.costTagDetails.maxTouchCount} touches)</span></div>
+                  </div>
+                  {Array.isArray(activeFlagInfo.row.costTagDetails.whyChangedReasons) && activeFlagInfo.row.costTagDetails.whyChangedReasons.length > 0 && (
+                    <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100">
+                      <strong>Why Estimated / Duty Breakdown:</strong> {activeFlagInfo.row.costTagDetails.whyChangedReasons.join(' | ')}
                     </div>
                   )}
                 </div>

@@ -224,7 +224,26 @@ export default function OperationsPortalPage() {
               ?
             </button>
           )}
+          {row.costTagDetails && (
+            <button
+              type="button"
+              onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
+              title={row.costTag || 'View Cost Tag & Historical Touch Metrics'}
+              className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
+                row.costTagDetails.mode === 'ACTUAL_BOE'
+                  ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                  : 'bg-cyan-100 text-cyan-900 border-cyan-300'
+              }`}
+            >
+              {row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'} ₹{row.costTagDetails.displayCostPerKg}/kg
+            </button>
+          )}
         </div>
+        {row.costTagDetails && (
+          <div className="text-[10px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5">
+            AVG ₹{row.costTagDetails.pastAvgPerKg} ({row.costTagDetails.avgSampleCount}x) · MIN ₹{row.costTagDetails.pastMinPerKg} ({row.costTagDetails.minTouchCount}x) · MAX ₹{row.costTagDetails.pastMaxPerKg} ({row.costTagDetails.maxTouchCount}x) · Today {row.costTagDetails.todayVsAvgRatio}x
+          </div>
+        )}
         <div className="text-[11px] text-slate-700 leading-snug">
           {row.salesRemarks || row.remarks || '—'}
         </div>
@@ -3942,6 +3961,29 @@ export default function OperationsPortalPage() {
                   )}
                   {Array.isArray(activeFlagInfo.row.aiClearanceDetails.riskReasons) && activeFlagInfo.row.aiClearanceDetails.riskReasons.length > 0 && (
                     <div><strong>Risk Reasons:</strong> {activeFlagInfo.row.aiClearanceDetails.riskReasons.join(' | ')}</div>
+                  )}
+                </div>
+              )}
+
+              {activeFlagInfo.row.costTagDetails && (
+                <div className="p-3 rounded-xl bg-cyan-50/70 border border-cyan-200 space-y-1.5">
+                  <div className="font-black text-cyan-950 flex items-center justify-between">
+                    <span>
+                      Cost Tag ({activeFlagInfo.row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'})
+                    </span>
+                    <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-cyan-200">
+                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
+                    <div><strong>Past AVG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg ({activeFlagInfo.row.costTagDetails.avgSampleCount}x)</div>
+                    <div><strong>Past MIN:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg ({activeFlagInfo.row.costTagDetails.minTouchCount}x)</div>
+                    <div><strong>Past MAX:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg ({activeFlagInfo.row.costTagDetails.maxTouchCount}x)</div>
+                  </div>
+                  {Array.isArray(activeFlagInfo.row.costTagDetails.whyChangedReasons) && activeFlagInfo.row.costTagDetails.whyChangedReasons.length > 0 && (
+                    <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100">
+                      <strong>Why Estimated / Reasons:</strong> {activeFlagInfo.row.costTagDetails.whyChangedReasons.join(' | ')}
+                    </div>
                   )}
                 </div>
               )}

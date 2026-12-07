@@ -1,3 +1,6 @@
-/ml/
-.env.local
-tsconfig.tsbuildinfo
+data for lerning/
+ml_customs/data/zip_uploads/
+ml_customs/data/*.joblib
+ml_customs/data/*.db
+ml_customs/__pycache__/
+scratch/

@@ -7,6 +7,7 @@ import { isOperationsHeadAuthenticated, isStaffOrAdminAuthenticated } from '@/li
 import { parseReceiptDate, getEtaBucket, formatGlobalDate } from '@/lib/dateUtils';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import { evaluateItemCustomsRisk, FORTY_FT_SPECS } from '@/lib/customsRulesEngine';
+import { resolveRowCostTag } from '@/lib/costTagLookup';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -61,7 +62,7 @@ export async function GET(req: NextRequest) {
           Shipment.find({
             $or: [{ container: { $in: regexes } }, { containerNumber: { $in: regexes } }],
           })
-            .select('receipt container containerNumber date warehouse mainMarka subMarka party english commodity chinese quantity weight volume status salesRemarks salesRemarksLockedBySalesHead clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails')
+            .select('receipt container containerNumber date warehouse mainMarka subMarka party english commodity chinese quantity weight volume status salesRemarks salesRemarksLockedBySalesHead clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails costTag costTagDetails')
             .sort({ date: -1 })
             .lean(),
         ]);
@@ -71,7 +72,7 @@ export async function GET(req: NextRequest) {
         const whReceipts: any[] =
           receiptNos.length > 0
             ? await WarehouseReceipt.find({ receipt: { $in: receiptNos } })
-                .select('receipt date warehouse mainMarka subMarka party english commodity chinese quantity weight volume loadedQuantity remainingQuantity rate salesPerson salesRemarks salesRemarksLockedBySalesHead remarks status clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails')
+                .select('receipt date warehouse mainMarka subMarka party english commodity chinese quantity weight volume loadedQuantity remainingQuantity rate salesPerson salesRemarks salesRemarksLockedBySalesHead remarks status clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails costTag costTagDetails')
                 .lean()
             : [];
 
@@ -108,6 +109,13 @@ export async function GET(req: NextRequest) {
             cargoLocationStatus: s.cargoLocationStatus || wh?.cargoLocationStatus || '',
             aiClearanceSummary: s.aiClearanceSummary || wh?.aiClearanceSummary || '',
             aiClearanceDetails: s.aiClearanceDetails || wh?.aiClearanceDetails || null,
+            ...resolveRowCostTag({
+              receipt: s.receipt || wh?.receipt,
+              commodity: s.english || s.commodity || wh?.english || wh?.commodity || '',
+              existingCostTag: s.costTag || wh?.costTag,
+              existingCostTagDetails: s.costTagDetails || wh?.costTagDetails,
+              hsnCode: (s.aiClearanceDetails || wh?.aiClearanceDetails)?.hsnCode,
+            }),
             status: s.status || wh?.status || 'In Transit',
           };
         });

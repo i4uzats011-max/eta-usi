@@ -1,0 +1,51 @@
+{
+  "trainedAt": "2026-12-07T13:32:37.653796+00:00",
+  "triggerSource": "regularized_4pillar_audit",
+  "dataset": {
+    "shipments": 157,
+    "shipmentsWithBoe": 131,
+    "loadingItems": 4038,
+    "boeItems": 2731,
+    "distinctHsn8": 282,
+    "complianceDocs": 569,
+    "stockCatalog": 240
+  },
+  "metrics": {
+    "cbm_per_ctn_cv_mae": 0.1405,
+    "cbm_per_ctn_train_mae": 0.1226,
+    "tare_per_ctn_cv_mae_kg": 0.225,
+    "tare_per_ctn_train_mae_kg": 0.1352,
+    "hsn_8digit_cv_accuracy": 0.7455,
+    "hsn_8digit_train_accuracy": 0.8892,
+    "hsn_overfit_gap": 0.1438,
+    "uqc_cv_accuracy": 0.7426,
+    "bcd_rate_cv_accuracy": 0.8169,
+    "bcd_overfit_gap": 0.0245,
+    "sws_vs_caidc_cv_accuracy": 0.9795,
+    "igst_rate_cv_accuracy": 0.9876,
+    "bis_required_cv_roc_auc": 0.9734,
+    "bis_overfit_gap": 0.0133,
+    "test_report_cv_roc_auc": 0.993,
+    "valuation_uplift_cv_mae": 0.0718,
+    "valuation_uplift_train_mae": 0.0646,
+    "fine_risk_cv_roc_auc": 0.6481,
+    "fined_shipments_pct": 20.6
+  },
+  "modelsTrained": [
+    "cbm_per_ctn_model",
+    "tare_per_ctn_model",
+    "container_size_model",
+    "hsn_8digit_model",
+    "uqc_model",
+    "bcd_rate_model",
+    "sws_active_model",
+    "igst_rate_model",
+    "bis_required_model",
+    "test_report_model",
+    "valuation_uplift_model",
+    "fine_risk_clf",
+    "fine_amount_reg",
+    "hsn_stats_map",
+    "bis_r_map"
+  ]
+}

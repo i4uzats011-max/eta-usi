@@ -15,6 +15,7 @@ import {
 } from '@/lib/salesClearanceRemarkEngine';
 import { fetchAndStoreTradeNews } from '@/lib/tradeNewsService';
 import { syncRecentChinaUpdatesIfStale } from '@/lib/chinaSyncEngine';
+import { resolveRowCostTag } from '@/lib/costTagLookup';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -249,6 +250,13 @@ export async function GET(req: NextRequest) {
           holdReason: s.holdReason || wh.holdReason || '',
           salesDiscrepancy: s.salesDiscrepancy || wh.salesDiscrepancy || null,
           party: s.party || wh.party || '',
+          ...resolveRowCostTag({
+            receipt: s.receipt || wh.receipt,
+            commodity: s.english || s.commodity || wh.english || wh.commodity || '',
+            existingCostTag: s.costTag || wh.costTag,
+            existingCostTagDetails: s.costTagDetails || wh.costTagDetails,
+            hsnCode: finalAiDetails?.hsnCode,
+          }),
         };
       });
     } else {
@@ -417,6 +425,13 @@ export async function GET(req: NextRequest) {
           holdReason: r.holdReason || '',
           salesDiscrepancy: r.salesDiscrepancy || null,
           party: r.party || '',
+          ...resolveRowCostTag({
+            receipt: r.receipt,
+            commodity: r.english || r.commodity || '',
+            existingCostTag: r.costTag,
+            existingCostTagDetails: r.costTagDetails,
+            hsnCode: comp.details?.hsnCode,
+          }),
         };
       });
     }
