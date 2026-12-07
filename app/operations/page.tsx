@@ -45,6 +45,7 @@ import SearchableContainerSelect from '@/components/SearchableContainerSelect';
 import CustomerQueriesManager from '@/components/CustomerQueriesManager';
 import OperationsEtaChatBot from '@/components/OperationsEtaChatBot';
 import PartyProfilePanel from '@/components/PartyProfilePanel';
+import RemarkTagsStrip from '@/components/RemarkTagsStrip';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 
@@ -225,54 +226,8 @@ export default function OperationsPortalPage() {
               ?
             </button>
           )}
-          {row.costTagDetails && (
-            <button
-              type="button"
-              onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
-              title={row.costTag || 'View Cost Tag & Historical Touch Metrics'}
-              className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
-                row.costTagDetails.mode === 'ACTUAL_BOE'
-                  ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                  : 'bg-cyan-100 text-cyan-900 border-cyan-300'
-              }`}
-            >
-              {row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'} ₹{row.costTagDetails.displayCostPerKg}/kg
-            </button>
-          )}
-          {row.partyProfileDetails && (() => {
-            const otherActive = (row.partyProfileDetails.activeNonDeliveredItems || []).filter((x: any) => x.receipt !== row.receipt).length;
-            const histDone = (row.partyProfileDetails.deliveredHistoryItems || []).filter((x: any) => x.receipt !== row.receipt).length;
-            return (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setActiveFlagInfo({ row, tab: 'present' })}
-                  title={row.partyProfileTag || 'Present Active Goods (Container / WH)'}
-                  className="px-1.5 py-0.5 rounded font-black border cursor-pointer bg-rose-100 text-rose-900 border-rose-300 hover:bg-rose-200"
-                >
-                  Present: {otherActive > 0 ? `${otherActive} Active` : 'No Record Found'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveFlagInfo({ row, tab: 'history' })}
-                  title="Click to see Delivered History for this Party"
-                  className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
-                    histDone > 0
-                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
-                      : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
-                  }`}
-                >
-                  History: {histDone > 0 ? `${histDone} Done` : 'No Record Found'}
-                </button>
-              </>
-            );
-          })()}
         </div>
-        {row.costTagDetails && (
-          <div className="text-[10px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5">
-            AVG ₹{row.costTagDetails.pastAvgPerKg} ({row.costTagDetails.avgSampleCount}x) · MIN ₹{row.costTagDetails.pastMinPerKg} ({row.costTagDetails.minTouchCount}x) · MAX ₹{row.costTagDetails.pastMaxPerKg} ({row.costTagDetails.maxTouchCount}x) · Today {row.costTagDetails.todayVsAvgRatio}x
-          </div>
-        )}
+        <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
         <div className="text-[11px] text-slate-700 leading-snug">
           {row.salesRemarks || row.remarks || '—'}
         </div>
@@ -1266,14 +1221,28 @@ export default function OperationsPortalPage() {
               <span>Exception Report</span>
             </Link>
 
-            {/* Developer link back to Admin if applicable */}
+            {/* Developer links back to Clearance, ML & Admin if applicable */}
             {currentUser?.role === 'developer' && (
-              <Link
-                href="/admin"
-                className="text-xs text-slate-300 hover:text-white px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition shrink-0"
-              >
-                Admin Panel
-              </Link>
+              <>
+                <Link
+                  href="/clearance"
+                  className="text-xs text-sky-300 hover:text-white px-2.5 py-1.5 bg-sky-950/70 hover:bg-sky-800 rounded-lg border border-sky-700/60 transition shrink-0"
+                >
+                  Clearance Desk
+                </Link>
+                <Link
+                  href="/customs-ml"
+                  className="text-xs text-cyan-300 hover:text-white px-2.5 py-1.5 bg-cyan-950/70 hover:bg-cyan-800 rounded-lg border border-cyan-700/60 transition shrink-0"
+                >
+                  Customs ML
+                </Link>
+                <Link
+                  href="/admin"
+                  className="text-xs text-slate-300 hover:text-white px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition shrink-0"
+                >
+                  Admin Panel
+                </Link>
+              </>
             )}
 
             {/* User Profile Pill */}
@@ -3996,19 +3965,45 @@ export default function OperationsPortalPage() {
 
               {activeFlagInfo.row.costTagDetails && (
                 <div className="p-3 rounded-xl bg-cyan-50/70 border border-cyan-200 space-y-1.5">
-                  <div className="font-black text-cyan-950 flex items-center justify-between">
+                  <div className="font-black text-cyan-950 flex flex-wrap items-center justify-between gap-2">
                     <span>
                       Cost Tag ({activeFlagInfo.row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'})
                     </span>
                     <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-cyan-200">
-                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x
+                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg
+                      {activeFlagInfo.row.costTagDetails.displayCostPerCbm ? ` · ₹${Number(activeFlagInfo.row.costTagDetails.displayCostPerCbm).toLocaleString()}/CBM` : ''} · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x
                     </span>
                   </div>
                   <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
-                    <div><strong>Past AVG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg ({activeFlagInfo.row.costTagDetails.avgSampleCount}x)</div>
-                    <div><strong>Past MIN:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg ({activeFlagInfo.row.costTagDetails.minTouchCount}x)</div>
-                    <div><strong>Past MAX:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg ({activeFlagInfo.row.costTagDetails.maxTouchCount}x)</div>
+                    <div>
+                      <strong>AVG / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg ({activeFlagInfo.row.costTagDetails.avgSampleCount}x)
+                      {activeFlagInfo.row.costTagDetails.avgTotalKgInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalKgInr).toLocaleString()}</div> : null}
+                    </div>
+                    <div>
+                      <strong>MIN / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg ({activeFlagInfo.row.costTagDetails.minTouchCount}x)
+                      {activeFlagInfo.row.costTagDetails.minTotalKgInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalKgInr).toLocaleString()}</div> : null}
+                    </div>
+                    <div>
+                      <strong>MAX / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg ({activeFlagInfo.row.costTagDetails.maxTouchCount}x)
+                      {activeFlagInfo.row.costTagDetails.maxTotalKgInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalKgInr).toLocaleString()}</div> : null}
+                    </div>
                   </div>
+                  {activeFlagInfo.row.costTagDetails.displayCostPerCbm && (
+                    <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
+                      <div>
+                        <strong>AVG / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastAvgPerCbm || 0).toLocaleString()}
+                        {activeFlagInfo.row.costTagDetails.avgTotalCbmInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalCbmInr).toLocaleString()}</div> : null}
+                      </div>
+                      <div>
+                        <strong>MIN / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMinPerCbm || 0).toLocaleString()}
+                        {activeFlagInfo.row.costTagDetails.minTotalCbmInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalCbmInr).toLocaleString()}</div> : null}
+                      </div>
+                      <div>
+                        <strong>MAX / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMaxPerCbm || 0).toLocaleString()}
+                        {activeFlagInfo.row.costTagDetails.maxTotalCbmInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalCbmInr).toLocaleString()}</div> : null}
+                      </div>
+                    </div>
+                  )}
                   {Array.isArray(activeFlagInfo.row.costTagDetails.whyChangedReasons) && activeFlagInfo.row.costTagDetails.whyChangedReasons.length > 0 && (
                     <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100">
                       <strong>Why Estimated / Reasons:</strong> {activeFlagInfo.row.costTagDetails.whyChangedReasons.join(' | ')}

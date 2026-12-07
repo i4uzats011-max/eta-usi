@@ -227,7 +227,12 @@ export default function AdminLoginPage() {
           </button>
 
           <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-xs">
-            <span className="text-slate-400">Sales Head or Executive?</span>
+            <Link
+              href="/clearance/login"
+              className="text-sky-400 hover:text-sky-300 font-semibold transition"
+            >
+              Clearance Desk Login →
+            </Link>
             <Link
               href="/sales/login"
               className="text-emerald-400 hover:text-emerald-300 font-semibold transition"

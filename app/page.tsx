@@ -84,6 +84,8 @@ export default function PublicTrackerPage() {
           router.replace('/sales');
         } else if (sess.role === 'operations_head') {
           router.replace('/operations');
+        } else if (sess.role === 'clearance_user') {
+          router.replace('/clearance');
         } else if (sess.role === 'dispatcher') {
           router.replace('/dispatcher');
         } else if (sess.role === 'biller') {
@@ -805,6 +807,10 @@ export default function PublicTrackerPage() {
               <Globe className="w-3 h-3 text-red-400" />
               <span>China to India Trade</span>
             </span>
+            <Link href="/clearance/login" className="flex items-center space-x-1 hover:text-white transition font-bold text-sky-300 bg-slate-900 border border-sky-800/60 px-2.5 py-0.5 rounded">
+              <FileText className="w-3.5 h-3.5 text-sky-400" />
+              <span>Clearance Desk</span>
+            </Link>
             <Link href="/admin/login" className="flex items-center space-x-1 hover:text-white transition font-bold text-slate-300 bg-slate-900 border border-slate-800 px-2.5 py-0.5 rounded">
               <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
               <span>Admin Portal</span>

@@ -115,6 +115,8 @@ export async function GET(req: NextRequest) {
               mainMarka: s.mainMarka || wh?.mainMarka || '',
               warehouse: s.warehouse || wh?.warehouse || '',
               date: s.date || wh?.date || '',
+              weight: s.weight || wh?.weight || '',
+              volume: s.volume || wh?.volume || '',
               existingCostTag: s.costTag || wh?.costTag,
               existingCostTagDetails: s.costTagDetails || wh?.costTagDetails,
               existingPartyProfileTag: s.partyProfileTag || wh?.partyProfileTag,

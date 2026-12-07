@@ -166,6 +166,7 @@ export default function UserManager() {
       sales_head: 0,
       sales_person: 0,
       operations_head: 0,
+      clearance_user: 0,
       biller: 0,
       dispatcher: 0,
       staff: 0,
@@ -236,6 +237,13 @@ export default function UserManager() {
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-orange-500/10 text-orange-400 border border-orange-500/30">
             <Boxes className="w-3.5 h-3.5" />
             Operations Head
+          </span>
+        );
+      case 'clearance_user':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-sky-500/10 text-sky-400 border border-sky-500/30">
+            <FileText className="w-3.5 h-3.5" />
+            Clearance User
           </span>
         );
       case 'biller':
@@ -673,6 +681,7 @@ export default function UserManager() {
             <option value="sales_head">Sales Head</option>
             <option value="sales_person">Sales Person</option>
             <option value="operations_head">Operations Head</option>
+            <option value="clearance_user">Clearance User (PL/CI)</option>
             <option value="biller">Biller</option>
             <option value="dispatcher">Dispatcher</option>
             <option value="staff">Staff / Employee</option>
@@ -989,6 +998,13 @@ export default function UserManager() {
                       icon: <Boxes className="w-4 h-4 text-orange-400" />,
                     },
                     {
+                      role: 'clearance_user' as UserRole,
+                      title: 'Clearance User (PL/CI & ML)',
+                      desc: 'Packing List, Commercial Invoice, Auto-Stamping & Loading Plans',
+                      color: 'border-sky-800/80 bg-sky-950/20 text-sky-300',
+                      icon: <FileText className="w-4 h-4 text-sky-400" />,
+                    },
+                    {
                       role: 'biller' as UserRole,
                       title: 'Biller',
                       desc: 'HSN, IGST, Pcs, KG & Bill generation',
@@ -1126,6 +1142,7 @@ export default function UserManager() {
                     { role: 'sales_head' as UserRole, title: 'Sales Head', icon: <Briefcase className="w-4 h-4 text-purple-400" /> },
                     { role: 'sales_person' as UserRole, title: 'Sales Person', icon: <TrendingUp className="w-4 h-4 text-teal-400" /> },
                     { role: 'operations_head' as UserRole, title: 'Operations Head', icon: <Boxes className="w-4 h-4 text-orange-400" /> },
+                    { role: 'clearance_user' as UserRole, title: 'Clearance User (PL/CI)', icon: <FileText className="w-4 h-4 text-sky-400" /> },
                     { role: 'biller' as UserRole, title: 'Biller', icon: <FileText className="w-4 h-4 text-amber-400" /> },
                     { role: 'dispatcher' as UserRole, title: 'Dispatcher', icon: <Truck className="w-4 h-4 text-emerald-400" /> },
                     { role: 'staff' as UserRole, title: 'Staff / Employee', icon: <Users className="w-4 h-4 text-blue-400" /> },

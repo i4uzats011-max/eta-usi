@@ -85,14 +85,24 @@ class CustomsDecisionEngine:
         for c in self.vmeta.get("catalog_items", []):
             self.stock_lookup[str(c["item_name"]).strip().upper()] = c
         self.hsn_costs_kg: Dict[str, List[float]] = {}
+        self.hsn_costs_cbm: Dict[str, List[float]] = {}
         try:
             conn = get_conn(DB_PATH)
-            for row in conn.execute("SELECT hsn_code, qty_kgs, qty_pcs, total_duty FROM boe_items"):
+            ship_dens: Dict[str, float] = {}
+            for sr in conn.execute("SELECT shipment_id, total_loading_cbm, total_loading_gw, bl_gw FROM shipments"):
+                scbm = float(sr["total_loading_cbm"] or 0)
+                sgw = float(sr["total_loading_gw"] or sr["bl_gw"] or 0)
+                if scbm > 0 and sgw > 10:
+                    ship_dens[sr["shipment_id"]] = max(60.0, min(950.0, sgw / scbm))
+            for row in conn.execute("SELECT shipment_id, hsn_code, qty_kgs, qty_pcs, total_duty FROM boe_items"):
                 h = str(row["hsn_code"] or "").strip()
                 kg = float(row["qty_kgs"] or 0) or float(row["qty_pcs"] or 0)
                 td = float(row["total_duty"] or 0)
                 if h and kg > 0 and td > 0:
-                    self.hsn_costs_kg.setdefault(h, []).append(td / kg)
+                    ckg = td / kg
+                    self.hsn_costs_kg.setdefault(h, []).append(ckg)
+                    dens = ship_dens.get(row["shipment_id"], 245.0)
+                    self.hsn_costs_cbm.setdefault(h, []).append(ckg * dens)
             conn.close()
         except Exception:
             pass
@@ -360,12 +370,17 @@ class CustomsDecisionEngine:
                 "TOP-FRAGILE" if pack_grp in ("LIGHTING_LED", "LIGHTING_POWER_BIS", "ELECTRONICS_BIS", "APPAREL_TEXTILE") else "MID"
             )
 
-            # Historical cost/kg touch metrics + Today's Estimated comparison + Remarks Tag
+            # Historical cost/kg & cost/CBM touch metrics + Today's Estimated comparison + Remarks Tag
             hist_vals = list(self.hsn_costs_kg.get(hsn, []))
+            hist_cbm_vals = list(self.hsn_costs_cbm.get(hsn, []))
             today_per_kg = round(item_duty / max(gw_arr[i], 1.0), 2)
+            today_per_cbm = round(item_duty / max(cbm_arr[i], 0.01), 2)
             touch_stats = _compute_touch_stats(hist_vals or [today_per_kg])
+            touch_cbm_stats = _compute_touch_stats(hist_cbm_vals or [today_per_cbm])
             past_avg = touch_stats["avg"] if touch_stats["avg"] > 0 else today_per_kg
+            past_avg_cbm = touch_cbm_stats["avg"] if touch_cbm_stats["avg"] > 0 else today_per_cbm
             today_ratio = round(today_per_kg / past_avg, 2) if past_avg > 0 else 1.0
+            today_ratio_cbm = round(today_per_cbm / past_avg_cbm, 2) if past_avg_cbm > 0 else 1.0
             delta_pct = round((today_ratio - 1.0) * 100.0, 1)
             why_reasons = [
                 f"BCD {bcd_r:g}% + SWS {sws_r:g}%{' + CAIDC 5%' if caidc_r > 0 else ''} + IGST {igst_r:g}% (HSN {hsn})",
@@ -381,13 +396,10 @@ class CustomsDecisionEngine:
             if abs(delta_pct) >= 5.0:
                 why_reasons.append(f"Today Est {'+' if delta_pct > 0 else ''}{delta_pct:.1f}% vs {touch_stats['avgSampleCount']}x Past AVG")
             remarks_tag = (
-                f"[ESTIMATED_ML] Cost ₹{today_per_kg}/kg | "
+                f"[ESTIMATED_ML] ₹{today_per_kg}/kg · ₹{today_per_cbm}/CBM | "
                 f"BCD {bcd_r:g}%{'+CAIDC5%' if caidc_r > 0 else ''} IGST {igst_r:g}% | "
-                f"AVG ₹{past_avg} ({touch_stats['avgSampleCount']}x) · "
-                f"MIN ₹{touch_stats['min']} ({touch_stats['minTouchCount']}x) · "
-                f"MAX ₹{touch_stats['max']} ({touch_stats['maxTouchCount']}x) | "
-                f"Today {today_ratio}x ({'+' if delta_pct >= 0 else ''}{delta_pct}%) | "
-                f"Why: {'; '.join(why_reasons[:3])}"
+                f"KG AVG ₹{past_avg} ({touch_stats['avgSampleCount']}x) MIN ₹{touch_stats['min']} ({touch_stats['minTouchCount']}x) MAX ₹{touch_stats['max']} ({touch_stats['maxTouchCount']}x) | "
+                f"CBM AVG ₹{past_avg_cbm} | Today {today_ratio}x | Why: {'; '.join(why_reasons[:3])}"
             )
 
             item_outputs.append({
@@ -435,13 +447,22 @@ class CustomsDecisionEngine:
                 "cost_tag": {
                     "mode": "ESTIMATED_ML",
                     "todayEstimatedPerKg": today_per_kg,
+                    "displayCostPerCbm": today_per_cbm,
+                    "todayEstimatedPerCbm": today_per_cbm,
                     "pastAvgPerKg": past_avg,
                     "avgSampleCount": touch_stats["avgSampleCount"],
                     "pastMinPerKg": touch_stats["min"],
                     "minTouchCount": touch_stats["minTouchCount"],
                     "pastMaxPerKg": touch_stats["max"],
                     "maxTouchCount": touch_stats["maxTouchCount"],
+                    "pastAvgPerCbm": past_avg_cbm,
+                    "avgCbmSampleCount": touch_cbm_stats["avgSampleCount"],
+                    "pastMinPerCbm": touch_cbm_stats["min"],
+                    "minCbmTouchCount": touch_cbm_stats["minTouchCount"],
+                    "pastMaxPerCbm": touch_cbm_stats["max"],
+                    "maxCbmTouchCount": touch_cbm_stats["maxTouchCount"],
                     "todayVsAvgRatio": today_ratio,
+                    "todayVsAvgCbmRatio": today_ratio_cbm,
                     "deltaVsAvgPct": delta_pct,
                     "whyChangedReasons": why_reasons,
                     "remarksTag": remarks_tag,

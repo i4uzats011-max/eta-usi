@@ -45,6 +45,7 @@ import SearchableContainerSelect from '@/components/SearchableContainerSelect';
 import SalesExceptionReport from '@/components/SalesExceptionReport';
 import CustomerQueriesManager from '@/components/CustomerQueriesManager';
 import PartyProfilePanel from '@/components/PartyProfilePanel';
+import RemarkTagsStrip from '@/components/RemarkTagsStrip';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 
@@ -1001,14 +1002,28 @@ export default function SalesPortalPage() {
               </button>
             )}
 
-            {/* Quick link back to Admin if Developer */}
+            {/* Quick link back to Clearance & Admin if Developer */}
             {currentUser?.role === 'developer' && (
-              <Link
-                href="/admin"
-                className="hidden md:inline-flex text-xs text-slate-300 hover:text-white px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded border border-slate-700 transition shrink-0"
-              >
-                Admin Dashboard
-              </Link>
+              <>
+                <Link
+                  href="/clearance"
+                  className="hidden md:inline-flex text-xs text-sky-300 hover:text-white px-2 py-1 bg-sky-950/70 hover:bg-sky-800 rounded border border-sky-700/60 transition shrink-0"
+                >
+                  Clearance Desk
+                </Link>
+                <Link
+                  href="/customs-ml"
+                  className="hidden md:inline-flex text-xs text-cyan-300 hover:text-white px-2 py-1 bg-cyan-950/70 hover:bg-cyan-800 rounded border border-cyan-700/60 transition shrink-0"
+                >
+                  Customs ML
+                </Link>
+                <Link
+                  href="/admin"
+                  className="hidden md:inline-flex text-xs text-slate-300 hover:text-white px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded border border-slate-700 transition shrink-0"
+                >
+                  Admin Dashboard
+                </Link>
+              </>
             )}
 
             {/* User Profile Pill */}
@@ -2305,63 +2320,9 @@ export default function SalesPortalPage() {
                                     🔒 Sales Head
                                   </span>
                                 )}
-                                {row.costTagDetails && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
-                                    title={row.costTag || 'View ML Duty & Historical Touch Metrics'}
-                                    className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
-                                      row.costTagDetails.mode === 'ACTUAL_BOE'
-                                        ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                                        : 'bg-cyan-100 text-cyan-900 border-cyan-300'
-                                    }`}
-                                  >
-                                    {row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'} ₹{row.costTagDetails.displayCostPerKg}/kg
-                                  </button>
-                                )}
-                                {row.partyProfileDetails && (() => {
-                                  const otherActive = (row.partyProfileDetails.activeNonDeliveredItems || []).filter((x: any) => x.receipt !== row.receipt).length;
-                                  const histDone = (row.partyProfileDetails.deliveredHistoryItems || []).filter((x: any) => x.receipt !== row.receipt).length;
-                                  return (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => setActiveFlagInfo({ row, tab: 'present' })}
-                                        title={row.partyProfileTag || 'Present Active Goods (Container / WH)'}
-                                        className="px-1.5 py-0.5 rounded font-black border cursor-pointer bg-rose-100 text-rose-900 border-rose-300 hover:bg-rose-200"
-                                      >
-                                        Present: {otherActive > 0 ? `${otherActive} Active` : 'No Record Found'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setActiveFlagInfo({ row, tab: 'history' })}
-                                        title="Click to see Delivered History for this Party"
-                                        className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
-                                          histDone > 0
-                                            ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
-                                            : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
-                                        }`}
-                                      >
-                                        History: {histDone > 0 ? `${histDone} Done` : 'No Record Found'}
-                                      </button>
-                                    </>
-                                  );
-                                })()}
                               </div>
                             </div>
-                            {row.costTagDetails && (
-                              <div className="mb-1.5 px-2 py-1 rounded bg-slate-100 border border-slate-200 text-[10px] text-slate-700 leading-tight">
-                                <span className="font-bold">AVG ₹{row.costTagDetails.pastAvgPerKg}</span> ({row.costTagDetails.avgSampleCount}x) ·{' '}
-                                <span className="font-bold text-emerald-700">MIN ₹{row.costTagDetails.pastMinPerKg}</span> ({row.costTagDetails.minTouchCount}x) ·{' '}
-                                <span className="font-bold text-rose-700">MAX ₹{row.costTagDetails.pastMaxPerKg}</span> ({row.costTagDetails.maxTouchCount}x) ·{' '}
-                                <span className="font-bold text-indigo-700">Today {row.costTagDetails.todayVsAvgRatio}x</span>
-                                {Array.isArray(row.costTagDetails.whyChangedReasons) && row.costTagDetails.whyChangedReasons.length > 0 && (
-                                  <div className="text-[9.5px] text-slate-600 truncate mt-0.5">
-                                    Why: {row.costTagDetails.whyChangedReasons.slice(0, 2).join(' | ')}
-                                  </div>
-                                )}
-                              </div>
-                            )}
+                            <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
                             {isSalesHeadOrDev ? (
                               <div className="flex items-start space-x-1">
                                 <textarea
@@ -2817,6 +2778,7 @@ export default function SalesPortalPage() {
                                       </span>
                                     )}
                                   </div>
+                                  <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
                                   <div className="flex items-start space-x-1">
                                     <textarea
                                       rows={2}
@@ -2843,7 +2805,8 @@ export default function SalesPortalPage() {
                                   </div>
                                 </div>
                               ) : (
-                                <div className="space-y-0.5">
+                                <div className="space-y-1">
+                                  <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
                                   {row.salesRemarksLockedBySalesHead && (
                                     <span className="inline-block px-1.5 py-0.5 rounded bg-slate-800 text-white text-[9px] font-bold">
                                       🔒 Sales Head Note
@@ -3185,19 +3148,45 @@ export default function SalesPortalPage() {
 
               {activeFlagInfo.row.costTagDetails && (
                 <div className="p-3 rounded-xl border bg-cyan-50/70 border-cyan-200 space-y-1.5">
-                  <div className="font-black text-cyan-950 flex items-center justify-between">
+                  <div className="font-black text-cyan-950 flex flex-wrap items-center justify-between gap-2">
                     <span>
                       ML Duty Cost Tag ({activeFlagInfo.row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'})
                     </span>
                     <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-cyan-200">
-                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x ({activeFlagInfo.row.costTagDetails.deltaVsAvgPct >= 0 ? '+' : ''}{activeFlagInfo.row.costTagDetails.deltaVsAvgPct}%)
+                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg
+                      {activeFlagInfo.row.costTagDetails.displayCostPerCbm ? ` · ₹${Number(activeFlagInfo.row.costTagDetails.displayCostPerCbm).toLocaleString()}/CBM` : ''} · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x
                     </span>
                   </div>
                   <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
-                    <div><strong>Past AVG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg <span className="text-slate-500">({activeFlagInfo.row.costTagDetails.avgSampleCount} records)</span></div>
-                    <div><strong>Past MIN:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg <span className="text-emerald-700">({activeFlagInfo.row.costTagDetails.minTouchCount} touches)</span></div>
-                    <div><strong>Past MAX:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg <span className="text-rose-700">({activeFlagInfo.row.costTagDetails.maxTouchCount} touches)</span></div>
+                    <div>
+                      <strong>AVG / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg ({activeFlagInfo.row.costTagDetails.avgSampleCount}x)
+                      {activeFlagInfo.row.costTagDetails.avgTotalKgInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalKgInr).toLocaleString()}</div> : null}
+                    </div>
+                    <div>
+                      <strong>MIN / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg <span className="text-emerald-700">({activeFlagInfo.row.costTagDetails.minTouchCount}x)</span>
+                      {activeFlagInfo.row.costTagDetails.minTotalKgInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalKgInr).toLocaleString()}</div> : null}
+                    </div>
+                    <div>
+                      <strong>MAX / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg <span className="text-rose-700">({activeFlagInfo.row.costTagDetails.maxTouchCount}x)</span>
+                      {activeFlagInfo.row.costTagDetails.maxTotalKgInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalKgInr).toLocaleString()}</div> : null}
+                    </div>
                   </div>
+                  {activeFlagInfo.row.costTagDetails.displayCostPerCbm && (
+                    <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
+                      <div>
+                        <strong>AVG / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastAvgPerCbm || 0).toLocaleString()} ({activeFlagInfo.row.costTagDetails.avgCbmSampleCount || activeFlagInfo.row.costTagDetails.avgSampleCount}x)
+                        {activeFlagInfo.row.costTagDetails.avgTotalCbmInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalCbmInr).toLocaleString()}</div> : null}
+                      </div>
+                      <div>
+                        <strong>MIN / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMinPerCbm || 0).toLocaleString()} <span className="text-emerald-700">({activeFlagInfo.row.costTagDetails.minCbmTouchCount || activeFlagInfo.row.costTagDetails.minTouchCount}x)</span>
+                        {activeFlagInfo.row.costTagDetails.minTotalCbmInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalCbmInr).toLocaleString()}</div> : null}
+                      </div>
+                      <div>
+                        <strong>MAX / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMaxPerCbm || 0).toLocaleString()} <span className="text-rose-700">({activeFlagInfo.row.costTagDetails.maxCbmTouchCount || activeFlagInfo.row.costTagDetails.maxTouchCount}x)</span>
+                        {activeFlagInfo.row.costTagDetails.maxTotalCbmInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalCbmInr).toLocaleString()}</div> : null}
+                      </div>
+                    </div>
+                  )}
                   {Array.isArray(activeFlagInfo.row.costTagDetails.whyChangedReasons) && activeFlagInfo.row.costTagDetails.whyChangedReasons.length > 0 && (
                     <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100">
                       <strong>Why Estimated / Duty Breakdown:</strong> {activeFlagInfo.row.costTagDetails.whyChangedReasons.join(' | ')}

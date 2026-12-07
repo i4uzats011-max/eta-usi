@@ -232,6 +232,13 @@ export default function BillerLoginPage() {
             </Link>
             <span className="text-slate-600">•</span>
             <Link
+              href="/clearance/login"
+              className="text-[11px] font-bold text-sky-400 hover:underline mx-1"
+            >
+              Clearance Desk
+            </Link>
+            <span className="text-slate-600">•</span>
+            <Link
               href="/admin/login"
               className="text-[11px] font-bold text-amber-400 hover:underline mx-1"
             >
