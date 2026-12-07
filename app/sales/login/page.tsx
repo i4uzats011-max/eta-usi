@@ -207,9 +207,14 @@ export default function SalesLoginPage() {
             )}
           </button>
 
-          {/* Quick Switch to Unified Admin Login */}
+          {/* Quick Switch to Clearance or Unified Admin Login */}
           <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
-            <span>Super Admin or other Staff?</span>
+            <Link
+              href="/clearance/login"
+              className="text-sky-400 hover:text-sky-300 font-semibold transition flex items-center space-x-1"
+            >
+              <span>Clearance Login →</span>
+            </Link>
             <Link
               href="/admin/login"
               className="text-emerald-400 hover:text-emerald-300 font-semibold transition flex items-center space-x-1"

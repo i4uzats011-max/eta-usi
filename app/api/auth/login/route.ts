@@ -77,8 +77,15 @@ export async function POST(req: NextRequest) {
         );
       }
     } else {
-      // Bootstrap / fallback check for role names entered as username
-      const matchedRole = ALL_ROLES.find((r) => r === cleanUsername);
+      // Bootstrap / fallback check for role names or default aliases entered as username
+      const aliasRoleMap: Record<string, UserRole> = {
+        clearance: 'clearance_user',
+        clear: 'clearance_user',
+        saleshead: 'sales_head',
+        operationshead: 'operations_head',
+      };
+      const matchedRole =
+        aliasRoleMap[cleanUsername] || ALL_ROLES.find((r) => r === cleanUsername);
       if (matchedRole && (await verifyRolePassword(matchedRole, password))) {
         authenticatedRole = matchedRole;
         authenticatedUser = {

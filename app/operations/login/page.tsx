@@ -172,12 +172,18 @@ export default function OperationsLoginPage() {
           </button>
         </form>
 
-        <div className="text-center pt-2 border-t border-slate-800">
+        <div className="text-center pt-2 border-t border-slate-800 flex items-center justify-between text-xs">
           <Link
             href="/admin/login"
-            className="text-xs text-slate-400 hover:text-white transition"
+            className="text-slate-400 hover:text-white transition"
           >
-            ← Switch to Admin / Staff Login
+            ← Admin / Staff Login
+          </Link>
+          <Link
+            href="/clearance/login"
+            className="text-sky-400 hover:text-sky-300 font-semibold transition"
+          >
+            Clearance Login →
           </Link>
         </div>
       </div>
