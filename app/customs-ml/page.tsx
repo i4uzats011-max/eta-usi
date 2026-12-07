@@ -188,6 +188,9 @@ export default function CustomsMlPage() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <Link href="/clearance" className="px-3 py-2 text-xs rounded-lg bg-sky-900/70 hover:bg-sky-800 text-sky-200 border border-sky-700/70">
+              Clearance Desk
+            </Link>
             <Link href="/operations" className="px-3 py-2 text-xs rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">
               Operations Hub
             </Link>

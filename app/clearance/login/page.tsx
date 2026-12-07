@@ -102,6 +102,9 @@ export default function ClearanceLoginPage() {
           <p className="mt-1 text-xs text-slate-400">
             Separate Clearance Portal — Auto Packing List, Commercial Invoice, Stamping &amp; ML Loading Plans
           </p>
+          <span className="mt-2 inline-block px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-[10.5px] font-semibold text-sky-300">
+            Access: Clearance User &amp; Developer Admin
+          </span>
         </div>
 
         {loggedOutNotice && (

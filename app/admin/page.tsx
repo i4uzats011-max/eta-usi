@@ -1444,6 +1444,17 @@ export default function AdminDashboardPage() {
               <span>Operations Portal</span>
             </Link>
 
+            {(currentUserRole === 'developer' || currentUserRole === 'admin') && (
+              <Link
+                href="/clearance"
+                className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-bold border border-sky-300 transition flex items-center space-x-1"
+                title="Clearance Desk: Automated Packing List, Commercial Invoice, Stamping & Loading Plans"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-sky-600" />
+                <span>Clearance Desk</span>
+              </Link>
+            )}
+
             <Link
               href="/admin/tracking-links"
               className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-bold border border-blue-300 transition flex items-center space-x-1"

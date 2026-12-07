@@ -553,6 +553,21 @@ export default function VisitorLogsPage() {
               <Briefcase className="w-3 h-3 text-purple-400" />
               <span>Sales Head</span>
             </Link>
+            <Link
+              href="/clearance"
+              className="px-2.5 py-1 rounded-lg bg-sky-950/80 border border-sky-700/60 hover:bg-sky-900/60 text-sky-300 font-semibold transition flex items-center space-x-1"
+              title="Clearance Desk (Developer & Clearance User)"
+            >
+              <FileText className="w-3 h-3 text-sky-400" />
+              <span>Clearance Desk</span>
+            </Link>
+            <Link
+              href="/clearance/login"
+              className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700 text-sky-300 font-semibold transition flex items-center space-x-1"
+              title="Clearance Login Page"
+            >
+              <span>Clearance Login</span>
+            </Link>
           </div>
         </div>
 

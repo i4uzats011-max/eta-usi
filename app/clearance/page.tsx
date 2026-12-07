@@ -28,6 +28,7 @@ export default function ClearanceDashboardPage() {
   const router = useRouter();
   const [authReady, setAuthReady] = useState(false);
   const [userName, setUserName] = useState('');
+  const [userRole, setUserRole] = useState('');
   const [activeTab, setActiveTab] = useState<'docs' | 'loading' | 'ml'>('docs');
 
   // Presets & Containers
@@ -97,6 +98,7 @@ export default function ClearanceDashboardPage() {
         return;
       }
       setUserName(sess.name || sess.username || 'Clearance User');
+      setUserRole(sess.role || 'clearance_user');
       setAuthReady(true);
       loadWorkspaceData();
     });
@@ -335,7 +337,23 @@ export default function ClearanceDashboardPage() {
               Signed in as <strong className="text-cyan-300">{userName}</strong> · Pre-filled Shipper/Consignee Presets, Switchable Excel Formats &amp; Automated Seal Stamping
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {userRole === 'developer' && (
+              <>
+                <Link href="/admin/visitors" className="px-3 py-1.5 rounded-lg bg-cyan-950/70 border border-cyan-700/60 hover:bg-cyan-900 text-cyan-200 text-xs font-medium">
+                  Developer Console
+                </Link>
+                <Link href="/admin" className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">
+                  Admin Panel
+                </Link>
+                <Link href="/sales" className="px-3 py-1.5 rounded-lg bg-purple-950/70 border border-purple-700/60 hover:bg-purple-900 text-purple-200 text-xs font-medium">
+                  Sales
+                </Link>
+                <Link href="/operations" className="px-3 py-1.5 rounded-lg bg-orange-950/70 border border-orange-700/60 hover:bg-orange-900 text-orange-200 text-xs font-medium">
+                  Operations
+                </Link>
+              </>
+            )}
             <Link href="/customs-ml" className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">
               ZIP Upload &amp; Full ML Lab
             </Link>
