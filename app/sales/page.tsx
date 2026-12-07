@@ -44,6 +44,7 @@ import SalesDatePickerCalendar from '@/components/SalesDatePickerCalendar';
 import SearchableContainerSelect from '@/components/SearchableContainerSelect';
 import SalesExceptionReport from '@/components/SalesExceptionReport';
 import CustomerQueriesManager from '@/components/CustomerQueriesManager';
+import PartyProfilePanel from '@/components/PartyProfilePanel';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 
@@ -117,7 +118,7 @@ export default function SalesPortalPage() {
   const [holdTarget, setHoldTarget] = useState<any | null>(null);
   const [activeFlagInfo, setActiveFlagInfo] = useState<{
     row: any;
-    tab: 'location' | 'risk' | 'bis' | 'movement' | 'all';
+    tab: 'location' | 'risk' | 'bis' | 'movement' | 'all' | 'present' | 'history';
   } | null>(null);
 
   // Exclusive Sales Head Customs, China Export Tax & Rate/Buffer AI Chat Drawer
@@ -2318,6 +2319,34 @@ export default function SalesPortalPage() {
                                     {row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'} ₹{row.costTagDetails.displayCostPerKg}/kg
                                   </button>
                                 )}
+                                {row.partyProfileDetails && (() => {
+                                  const otherActive = (row.partyProfileDetails.activeNonDeliveredItems || []).filter((x: any) => x.receipt !== row.receipt).length;
+                                  const histDone = (row.partyProfileDetails.deliveredHistoryItems || []).filter((x: any) => x.receipt !== row.receipt).length;
+                                  return (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveFlagInfo({ row, tab: 'present' })}
+                                        title={row.partyProfileTag || 'Present Active Goods (Container / WH)'}
+                                        className="px-1.5 py-0.5 rounded font-black border cursor-pointer bg-rose-100 text-rose-900 border-rose-300 hover:bg-rose-200"
+                                      >
+                                        Present: {otherActive > 0 ? `${otherActive} Active` : 'No Record Found'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveFlagInfo({ row, tab: 'history' })}
+                                        title="Click to see Delivered History for this Party"
+                                        className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
+                                          histDone > 0
+                                            ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
+                                            : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                                        }`}
+                                      >
+                                        History: {histDone > 0 ? `${histDone} Done` : 'No Record Found'}
+                                      </button>
+                                    </>
+                                  );
+                                })()}
                               </div>
                             </div>
                             {row.costTagDetails && (
@@ -3175,6 +3204,14 @@ export default function SalesPortalPage() {
                     </div>
                   )}
                 </div>
+              )}
+
+              {activeFlagInfo.row.partyProfileDetails && (
+                <PartyProfilePanel
+                  profile={activeFlagInfo.row.partyProfileDetails}
+                  currentReceipt={activeFlagInfo.row.receipt}
+                  initialMode={activeFlagInfo.tab === 'history' ? 'history' : 'present'}
+                />
               )}
 
               {(activeFlagInfo.tab === 'location' || activeFlagInfo.tab === 'all') && (

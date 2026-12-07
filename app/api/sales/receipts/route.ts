@@ -253,8 +253,13 @@ export async function GET(req: NextRequest) {
           ...resolveRowCostTag({
             receipt: s.receipt || wh.receipt,
             commodity: s.english || s.commodity || wh.english || wh.commodity || '',
+            mainMarka: s.mainMarka || wh.mainMarka || '',
+            warehouse: s.warehouse || wh.warehouse || '',
+            date: s.date || wh.date || '',
             existingCostTag: s.costTag || wh.costTag,
             existingCostTagDetails: s.costTagDetails || wh.costTagDetails,
+            existingPartyProfileTag: s.partyProfileTag || wh.partyProfileTag,
+            existingPartyProfileDetails: s.partyProfileDetails || wh.partyProfileDetails,
             hsnCode: finalAiDetails?.hsnCode,
           }),
         };
@@ -428,8 +433,13 @@ export async function GET(req: NextRequest) {
           ...resolveRowCostTag({
             receipt: r.receipt,
             commodity: r.english || r.commodity || '',
+            mainMarka: r.mainMarka || '',
+            warehouse: r.warehouse || '',
+            date: r.date || '',
             existingCostTag: r.costTag,
             existingCostTagDetails: r.costTagDetails,
+            existingPartyProfileTag: r.partyProfileTag,
+            existingPartyProfileDetails: r.partyProfileDetails,
             hsnCode: comp.details?.hsnCode,
           }),
         };

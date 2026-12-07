@@ -90,6 +90,8 @@ export interface IWarehouseReceipt extends Document {
   aiRemarksEvaluatedOnce?: boolean;
   costTag?: string;
   costTagDetails?: Record<string, any> | null;
+  partyProfileTag?: string;
+  partyProfileDetails?: Record<string, any> | null;
   salesStatus?: 'Normal' | 'Available to Deliver' | 'Hold'; // Three statuses: Normal, Available to Deliver, Hold
   holdReason?: string;          // Reason if put on Hold
   holdUpdatedAt?: Date;         // Timestamp when hold status changed
@@ -234,6 +236,8 @@ const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
     aiRemarksEvaluatedOnce: { type: Boolean, default: false },
     costTag: { type: String, default: '', trim: true },
     costTagDetails: { type: Schema.Types.Mixed, default: null },
+    partyProfileTag: { type: String, default: '', trim: true },
+    partyProfileDetails: { type: Schema.Types.Mixed, default: null },
     salesStatus: {
       type: String,
       enum: ['Normal', 'Available to Deliver', 'Hold'],

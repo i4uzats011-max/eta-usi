@@ -147,6 +147,9 @@ export async function POST(req: NextRequest) {
     } else if (authenticatedRole === 'operations_head') {
       redirectTo = '/operations';
       roleName = 'Operations Head';
+    } else if (authenticatedRole === 'clearance_user') {
+      redirectTo = '/clearance';
+      roleName = 'Clearance User';
     }
 
     const response = NextResponse.json({

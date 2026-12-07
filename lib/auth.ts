@@ -4,7 +4,7 @@ import { NextRequest } from 'next/server';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_jwt_secret_key_12345';
 const COOKIE_NAME = 'admin_token';
 
-export type UserRole = 'admin' | 'staff' | 'biller' | 'dispatcher' | 'developer' | 'sales_head' | 'sales_person' | 'operations_head';
+export type UserRole = 'admin' | 'staff' | 'biller' | 'dispatcher' | 'developer' | 'sales_head' | 'sales_person' | 'operations_head' | 'clearance_user';
 
 export interface AdminPayload {
   role: UserRole;
@@ -206,6 +206,23 @@ export function isOperationsHeadAuthenticated(req: NextRequest): boolean {
   return (
     payload.role === 'developer' ||
     payload.role === 'operations_head'
+  );
+}
+
+/**
+ * Clearance User Authentication:
+ * Accessible by Developer, Clearance User, and Admin (with access).
+ */
+export function isClearanceUserAuthenticated(req: NextRequest): boolean {
+  const token = getAdminTokenFromRequest(req);
+  if (!token) return false;
+  const payload = verifyAdminToken(token);
+  if (!payload) return false;
+
+  return (
+    payload.role === 'developer' ||
+    payload.role === 'clearance_user' ||
+    (payload.role === 'admin' && payload.adminAccessGranted === true)
   );
 }
 

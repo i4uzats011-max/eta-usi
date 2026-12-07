@@ -21,6 +21,7 @@ from .database import (
     upsert_parsed_shipment,
 )
 from .parsers import parse_shipment_folder
+from .party_profiler import compute_and_sync_party_profiles
 from .tag_shipments_db import compute_and_sync_cost_tags
 from .train_models import train_all_models
 
@@ -84,6 +85,7 @@ def ingest_zip_and_retrain(
         sync_mongo=sync_mongo,
     )
     cost_tags_res = compute_and_sync_cost_tags(sync_mongo=sync_mongo)
+    party_prof_res = compute_and_sync_party_profiles(sync_mongo=sync_mongo)
 
     return {
         "status": "ok",
@@ -94,6 +96,7 @@ def ingest_zip_and_retrain(
         "vector_index": vec_res,
         "training_summary": train_summary,
         "cost_tags": cost_tags_res,
+        "party_profiles": party_prof_res,
     }
 
 
@@ -112,10 +115,12 @@ def scan_folder_and_retrain(
         sync_mongo=sync_mongo,
     )
     cost_tags_res = compute_and_sync_cost_tags(sync_mongo=sync_mongo)
+    party_prof_res = compute_and_sync_party_profiles(sync_mongo=sync_mongo)
     return {
         "status": "ok",
         "sync": sync_res,
         "vector_index": vec_res,
         "training_summary": train_summary,
         "cost_tags": cost_tags_res,
+        "party_profiles": party_prof_res,
     }

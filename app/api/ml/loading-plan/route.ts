@@ -3,7 +3,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import path from 'path';
 import { connectToDatabase } from '@/lib/mongodb';
-import { getAuthenticatedUser, isStaffOrAdminAuthenticated, isSuperAdminAuthenticated } from '@/lib/auth';
+import { getAuthenticatedUser, isClearanceUserAuthenticated, isStaffOrAdminAuthenticated, isSuperAdminAuthenticated } from '@/lib/auth';
 import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
@@ -128,7 +128,7 @@ ${itemLines}`;
 }
 
 export async function GET(req: NextRequest) {
-  if (!isStaffOrAdminAuthenticated(req)) {
+  if (!isStaffOrAdminAuthenticated(req) && !isClearanceUserAuthenticated(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -470,7 +470,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isStaffOrAdminAuthenticated(req)) {
+  if (!isStaffOrAdminAuthenticated(req) && !isClearanceUserAuthenticated(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

@@ -44,6 +44,7 @@ import SalesDatePickerCalendar from '@/components/SalesDatePickerCalendar';
 import SearchableContainerSelect from '@/components/SearchableContainerSelect';
 import CustomerQueriesManager from '@/components/CustomerQueriesManager';
 import OperationsEtaChatBot from '@/components/OperationsEtaChatBot';
+import PartyProfilePanel from '@/components/PartyProfilePanel';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 
@@ -238,6 +239,34 @@ export default function OperationsPortalPage() {
               {row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'} ₹{row.costTagDetails.displayCostPerKg}/kg
             </button>
           )}
+          {row.partyProfileDetails && (() => {
+            const otherActive = (row.partyProfileDetails.activeNonDeliveredItems || []).filter((x: any) => x.receipt !== row.receipt).length;
+            const histDone = (row.partyProfileDetails.deliveredHistoryItems || []).filter((x: any) => x.receipt !== row.receipt).length;
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setActiveFlagInfo({ row, tab: 'present' })}
+                  title={row.partyProfileTag || 'Present Active Goods (Container / WH)'}
+                  className="px-1.5 py-0.5 rounded font-black border cursor-pointer bg-rose-100 text-rose-900 border-rose-300 hover:bg-rose-200"
+                >
+                  Present: {otherActive > 0 ? `${otherActive} Active` : 'No Record Found'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveFlagInfo({ row, tab: 'history' })}
+                  title="Click to see Delivered History for this Party"
+                  className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
+                    histDone > 0
+                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
+                      : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                  }`}
+                >
+                  History: {histDone > 0 ? `${histDone} Done` : 'No Record Found'}
+                </button>
+              </>
+            );
+          })()}
         </div>
         {row.costTagDetails && (
           <div className="text-[10px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5">
@@ -3986,6 +4015,14 @@ export default function OperationsPortalPage() {
                     </div>
                   )}
                 </div>
+              )}
+
+              {activeFlagInfo.row.partyProfileDetails && (
+                <PartyProfilePanel
+                  profile={activeFlagInfo.row.partyProfileDetails}
+                  currentReceipt={activeFlagInfo.row.receipt}
+                  initialMode={activeFlagInfo.tab === 'history' ? 'history' : 'present'}
+                />
               )}
 
               {activeFlagInfo.row.aiClearanceSummary && (

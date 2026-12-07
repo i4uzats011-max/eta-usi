@@ -1,0 +1,451 @@
+import ExcelJS from 'exceljs';
+import zlib from 'zlib';
+import { ClearanceTemplateFormatId, IClearancePartyPreset } from '@/models/ClearanceTemplate';
+
+export interface IClearanceLineItem {
+  sno?: number;
+  mark: string;
+  description: string;
+  hsnCode?: string;
+  uqc: string; // PCS | KGS | DOZ
+  ctn: number;
+  qty: number;
+  netWtKg: number;
+  grossWtKg: number;
+  cbm: number;
+  unitPriceUsd: number;
+  bisRNumber?: string;
+}
+
+export interface IClearanceDocInput {
+  formatId: ClearanceTemplateFormatId;
+  invoiceNo: string;
+  invoiceDate: string;
+  containerNo: string;
+  blNo: string;
+  vessel: string;
+  exporterText: string;
+  consigneeText: string;
+  portOfDischarge: string;
+  finalDestination: string;
+  paymentTerms: string;
+  preCarriageBy: string;
+  currencyLabel: string;
+  exchangeRate: number;
+  autoStamp: boolean;
+  stampTitle: string;
+  stampSubtitle: string;
+  stampColorHex?: string;
+  items: IClearanceLineItem[];
+}
+
+export const BUILTIN_CLEARANCE_PRESETS: Array<{ templateKey: string; label: string; formatId: ClearanceTemplateFormatId } & IClearancePartyPreset> = [
+  {
+    templateKey: 'PRECISE_INFINITY_3SHEET',
+    label: 'Precise Solutions (HK) -> Infinity Lines (Standard 3-Sheet PL & CI)',
+    formatId: 'STANDARD_3SHEET_PL_CI',
+    name: 'PRECISE SOLUTIONS (HK) LIMITED',
+    exporterText:
+      'EXPORTER: 精密解决方案（香港）有限公司\nPRECISE SOLUTIONS (HK) LIMITED\nUNIT 1603, 16/F THE L PLAZA 367-375 QUEEN ROAD CENTRAL, HONG KONG',
+    consigneeText:
+      'CONSIGNEE: INFINITY LINES OVERSEAS\nSHOP NO 31 FIRST FLOOR PLOT NO 7/8 MUNDRA, KUTCH, GUJARAT, INDIA',
+    portOfDischarge: 'MUNDRA, INDIA',
+    finalDestination: 'KATHUWAS, RJ (CIF)',
+    paymentTerms: 'AT SIGHT',
+    preCarriageBy: 'BY SEA',
+    currencyLabel: 'IN $ (USD)',
+    stampTitle: 'PRECISE SOLUTIONS (HK) LIMITED',
+    stampSubtitle: 'AUTHORIZED CHOP & SIGNATURE',
+    stampColorHex: '#C81E1E',
+  },
+  {
+    templateKey: 'EAST_WEST_COMPACT',
+    label: 'East West Trading Co. -> Compact Single-Sheet Customs',
+    formatId: 'COMPACT_SINGLE_SHEET',
+    name: 'EAST WEST TRADING COMPANY',
+    exporterText:
+      'EXPORTER: EAST WEST TRADING COMPANY\nRM 1204, YIWU INTERNATIONAL TRADE MART, ZHEJIANG, CHINA',
+    consigneeText:
+      'CONSIGNEE: STARLINE IMPEX PVT LTD\nNEW DELHI / ICD TUGHLAKABAD, INDIA',
+    portOfDischarge: 'NHAVA SHEVA, INDIA',
+    finalDestination: 'ICD TKD / NEW DELHI (CIF)',
+    paymentTerms: 'T/T AT SIGHT',
+    preCarriageBy: 'BY SEA',
+    currencyLabel: 'IN $ (USD)',
+    stampTitle: 'EAST WEST TRADING CO.',
+    stampSubtitle: 'FOR & ON BEHALF OF SELLER',
+    stampColorHex: '#1E3A8A',
+  },
+  {
+    templateKey: 'MULTI_MARKA_SPLIT',
+    label: 'Multi-Marka Consolidated Party Split (PL + CI + ML Summary)',
+    formatId: 'MULTI_MARKA_CUSTOMS_SPLIT',
+    name: 'YIWU / GUANGZHOU CONSOLIDATED EXPORT',
+    exporterText:
+      'EXPORTER: YIWU YOUWANG INTERNATIONAL TRADE CO., LTD\nYIWU, ZHEJIANG PROVINCE, P.R. CHINA',
+    consigneeText:
+      'CONSIGNEE: TO ORDER / INDIA IMPORTS\nICD GARHI HARSARU / KATHUWAS, INDIA',
+    portOfDischarge: 'MUNDRA / NHAVA SHEVA, INDIA',
+    finalDestination: 'ICD KATHUWAS / GARHI, INDIA',
+    paymentTerms: 'AT SIGHT',
+    preCarriageBy: 'BY SEA',
+    currencyLabel: 'IN $ (USD)',
+    stampTitle: 'AUTHORIZED EXPORT SEAL',
+    stampSubtitle: 'VERIFIED PACKING & INVOICE',
+    stampColorHex: '#0F766E',
+  },
+];
+
+// Minimal 5x7 bitmap glyphs for crisp dependency-free PNG Stamp rendering (Node + Vercel safe)
+const FONT_5X7: Record<string, string[]> = {
+  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
+  B: ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
+  C: ['01111', '10000', '10000', '10000', '10000', '10000', '01111'],
+  D: ['11110', '10001', '10001', '10001', '10001', '10001', '11110'],
+  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
+  F: ['11111', '10000', '10000', '11110', '10000', '10000', '10000'],
+  G: ['01111', '10000', '10000', '10111', '10001', '10001', '01111'],
+  H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
+  I: ['11111', '00100', '00100', '00100', '00100', '00100', '11111'],
+  J: ['00111', '00010', '00010', '00010', '10010', '10010', '01100'],
+  K: ['10001', '10010', '10100', '11000', '10100', '10010', '10001'],
+  L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
+  M: ['10001', '11011', '10101', '10101', '10001', '10001', '10001'],
+  N: ['10001', '11001', '10101', '10011', '10001', '10001', '10001'],
+  O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
+  Q: ['01110', '10001', '10001', '10001', '10101', '10010', '01101'],
+  R: ['11110', '10001', '10001', '11110', '10100', '10010', '10001'],
+  S: ['01111', '10000', '10000', '01110', '00001', '00001', '11110'],
+  T: ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
+  U: ['10001', '10001', '10001', '10001', '10001', '10001', '01110'],
+  V: ['10001', '10001', '10001', '10001', '10001', '01010', '00100'],
+  W: ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
+  X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
+  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
+  Z: ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
+  '0': ['01110', '10011', '10101', '10101', '11001', '10001', '01110'],
+  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
+  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
+  '4': ['10010', '10010', '10010', '11111', '00010', '00010', '00010'],
+  '5': ['11111', '10000', '10000', '11110', '00001', '00001', '11110'],
+  '6': ['01110', '10000', '10000', '11110', '10001', '10001', '01110'],
+  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+  '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
+  '-': ['00000', '00000', '00000', '11111', '00000', '00000', '00000'],
+  '.': ['00000', '00000', '00000', '00000', '00000', '00100', '00100'],
+  '(': ['00010', '00100', '01000', '01000', '01000', '00100', '00010'],
+  ')': ['01000', '00100', '00010', '00010', '00010', '00100', '01000'],
+  '&': ['01100', '10010', '10100', '01000', '10101', '10010', '01101'],
+  '/': ['00001', '00010', '00010', '00100', '01000', '01000', '10000'],
+  ':': ['00000', '00100', '00100', '00000', '00100', '00100', '00000'],
+  ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000'],
+};
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const tb = Buffer.from(type, 'ascii');
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([tb, data])), 0);
+  return Buffer.concat([len, tb, data, crc]);
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const h = hex.replace('#', '');
+  if (h.length !== 6) return [200, 30, 30];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+export function generateCompanyStampPng(lines: string[], colorHex = '#C81E1E'): Buffer {
+  const width = 360;
+  const height = 115;
+  const rgba = Buffer.alloc(width * height * 4, 0);
+  const [R, G, B] = hexToRgb(colorHex);
+
+  const setPx = (x: number, y: number, alpha = 220) => {
+    if (x < 0 || x >= width || y < 0 || y >= height) return;
+    const off = (y * width + x) * 4;
+    rgba[off] = R;
+    rgba[off + 1] = G;
+    rgba[off + 2] = B;
+    rgba[off + 3] = alpha;
+  };
+
+  // Double rectangular stamp border
+  for (let x = 4; x < width - 4; x++) {
+    for (let t = 0; t < 3; t++) {
+      setPx(x, 4 + t);
+      setPx(x, height - 5 - t);
+    }
+    setPx(x, 10);
+    setPx(x, height - 11);
+  }
+  for (let y = 4; y < height - 4; y++) {
+    for (let t = 0; t < 3; t++) {
+      setPx(4 + t, y);
+      setPx(width - 5 - t, y);
+    }
+    setPx(10, y);
+    setPx(width - 11, y);
+  }
+
+  // Render up to 3 lines of bitmap text centered inside stamp
+  const drawLine = (txt: string, centerY: number, scale: number) => {
+    const clean = txt.toUpperCase().replace(/[^A-Z0-9 .()/&:-]/g, ' ').slice(0, 36);
+    const charW = 6 * scale;
+    const totalW = clean.length * charW;
+    let startX = Math.max(16, Math.floor((width - totalW) / 2));
+    for (const ch of clean) {
+      const glyph = FONT_5X7[ch] || FONT_5X7[' '];
+      for (let gy = 0; gy < 7; gy++) {
+        for (let gx = 0; gx < 5; gx++) {
+          if (glyph[gy][gx] === '1') {
+            for (let sy = 0; sy < scale; sy++) {
+              for (let sx = 0; sx < scale; sx++) {
+                setPx(startX + gx * scale + sx, centerY + gy * scale + sy, 235);
+              }
+            }
+          }
+        }
+      }
+      startX += charW;
+    }
+  };
+
+  const l0 = (lines[0] || 'AUTHORIZED STAMP').slice(0, 28);
+  const l1 = (lines[1] || 'PACKING LIST & INVOICE').slice(0, 34);
+  const l2 = (lines[2] || '').slice(0, 34);
+  drawLine(l0, 22, 2);
+  drawLine(l1, 52, 2);
+  if (l2) drawLine(l2, 82, 1);
+
+  // Encode raw RGBA to PNG scanlines
+  const stride = width * 4 + 1;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * stride] = 0;
+    rgba.copy(raw, y * stride + 1, y * width * 4, (y + 1) * width * 4);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const compressed = zlib.deflateSync(raw);
+
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', compressed),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function applyHeaderBlock(ws: ExcelJS.Worksheet, title: string, input: IClearanceDocInput, totCtns: number, totGw: number) {
+  ws.mergeCells('A2:I2');
+  const titleCell = ws.getCell('A2');
+  titleCell.value = title;
+  titleCell.font = { bold: true, size: 15, color: { argb: 'FF1E293B' } };
+  titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+
+  ws.mergeCells('A3:E6');
+  const expCell = ws.getCell('A3');
+  expCell.value = input.exporterText;
+  expCell.alignment = { wrapText: true, vertical: 'top' };
+  expCell.font = { size: 10, bold: true };
+
+  const metaRows: Array<[string, string, string]> = [
+    ['F3', 'Invoice No', input.invoiceNo],
+    ['F4', 'Date', input.invoiceDate],
+    ['F5', 'Container No.', input.containerNo],
+    ['F6', 'BL No.', input.blNo],
+  ];
+  for (const [cellRef, lbl, val] of metaRows) {
+    const colNum = cellRef.charCodeAt(0) - 64;
+    const rowNum = Number(cellRef.slice(1));
+    ws.getCell(rowNum, colNum).value = lbl;
+    ws.getCell(rowNum, colNum).font = { bold: true, size: 10 };
+    ws.mergeCells(rowNum, colNum + 1, rowNum, colNum + 3);
+    ws.getCell(rowNum, colNum + 1).value = val;
+  }
+
+  ws.mergeCells('A7:E10');
+  const conCell = ws.getCell('A7');
+  conCell.value = input.consigneeText;
+  conCell.alignment = { wrapText: true, vertical: 'top' };
+  conCell.font = { size: 10, bold: true };
+
+  ws.getCell('F7').value = 'Vessel';
+  ws.getCell('G7').value = input.vessel;
+  ws.getCell('F8').value = 'Port of Discharged';
+  ws.getCell('G8').value = input.portOfDischarge;
+  ws.getCell('F9').value = 'Payment Terms';
+  ws.getCell('G9').value = input.paymentTerms;
+  ws.getCell('H9').value = 'Number of Cartons:';
+  ws.getCell('I9').value = totCtns;
+  ws.getCell('A11').value = 'Country of Origin';
+  ws.getCell('B11').value = 'CHINA';
+  ws.getCell('F10').value = 'Pre Carriage By:';
+  ws.getCell('G10').value = input.preCarriageBy;
+  ws.getCell('A12').value = 'Country of Final Destination';
+  ws.getCell('B12').value = 'INDIA';
+  ws.getCell('F11').value = 'Price';
+  ws.getCell('G11').value = input.currencyLabel;
+  ws.getCell('A13').value = 'Final Destination';
+  ws.getCell('B13').value = input.finalDestination;
+  ws.getCell('F12').value = 'GROSS WEIGHT (KG)';
+  ws.getCell('G12').value = Number(totGw.toFixed(2));
+}
+
+function attachStampToSheet(wb: ExcelJS.Workbook, ws: ExcelJS.Worksheet, input: IClearanceDocInput, startRow: number) {
+  if (!input.autoStamp) return;
+  const pngBuf = generateCompanyStampPng(
+    [input.stampTitle || 'AUTHORIZED STAMP', `${input.stampSubtitle || 'SIGNED & SEALED'}`, `INV ${input.invoiceNo} | ${input.invoiceDate}`],
+    input.stampColorHex || '#C81E1E'
+  );
+  const imgId = wb.addImage({
+    buffer: pngBuf as any,
+    extension: 'png',
+  });
+  ws.addImage(imgId, {
+    tl: { col: 5.2, row: startRow },
+    ext: { width: 250, height: 80 },
+  });
+  ws.getCell(startRow + 5, 6).value = 'Authorized Signatory & Company Seal';
+  ws.getCell(startRow + 5, 6).font = { bold: true, italic: true, size: 9, color: { argb: 'FF475569' } };
+}
+
+export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'CargoLogisticsPro Clearance Automation';
+  wb.created = new Date();
+
+  const items = input.items.map((it, i) => ({ ...it, sno: it.sno || i + 1 }));
+  const totCtns = items.reduce((s, x) => s + Number(x.ctn || 0), 0);
+  const totNet = items.reduce((s, x) => s + Number(x.netWtKg || 0), 0);
+  const totGw = items.reduce((s, x) => s + Number(x.grossWtKg || 0), 0);
+  const totCbm = items.reduce((s, x) => s + Number(x.cbm || 0), 0);
+  const totUsd = items.reduce((s, x) => {
+    const billQty = x.uqc === 'KGS' ? x.netWtKg : x.qty;
+    return s + Number(billQty || 0) * Number(x.unitPriceUsd || 0);
+  }, 0);
+
+  if (input.formatId === 'COMPACT_SINGLE_SHEET') {
+    const ws = wb.addWorksheet('Invoice_PL_Compact');
+    ws.columns = [
+      { header: 'Date', width: 13 },
+      { header: 'Invoice No.', width: 16 },
+      { header: 'Party Name', width: 28 },
+      { header: 'Sr.No.', width: 8 },
+      { header: 'Item Name', width: 34 },
+      { header: 'HSN Code', width: 12 },
+      { header: 'UOM', width: 8 },
+      { header: 'Qty & Net Wt', width: 22 },
+      { header: 'Rate ($ / INR)', width: 22 },
+      { header: 'Total USD', width: 14 },
+    ];
+    ws.getRow(1).font = { bold: true };
+    const sellerShort = input.exporterText.split('\n')[1] || input.exporterText.split('\n')[0] || 'EXPORTER';
+    items.forEach((it) => {
+      const billQty = it.uqc === 'KGS' ? it.netWtKg : it.qty;
+      const amtUsd = Number((billQty * it.unitPriceUsd).toFixed(2));
+      const inrRate = Number((it.unitPriceUsd * (input.exchangeRate || 95.9)).toFixed(2));
+      ws.addRow([
+        input.invoiceDate,
+        input.invoiceNo,
+        sellerShort,
+        it.sno,
+        it.description,
+        it.hsnCode || '',
+        it.uqc,
+        `${it.qty} ${it.uqc} = ${it.netWtKg} kgs`,
+        `${it.unitPriceUsd.toFixed(2)}$ = ₹${inrRate}/${it.uqc}`,
+        amtUsd,
+      ]);
+    });
+    const totRow = ws.addRow(['TOTAL', '', '', '', `${items.length} Items`, '', '', `${totCtns} CTN / ${totNet.toFixed(1)} kg`, '', Number(totUsd.toFixed(2))]);
+    totRow.font = { bold: true };
+    attachStampToSheet(wb, ws, input, items.length + 4);
+  } else {
+    // 1. DETAILED PACKING LIST
+    const wsPl = wb.addWorksheet('DETAILED PACKING LIST');
+    applyHeaderBlock(wsPl, 'DETAILED PACKING LIST', input, totCtns, totGw);
+    const plHeaderRow = wsPl.getRow(14);
+    plHeaderRow.values = ['SR.NO', 'MARK', 'DESCRIPTION', 'HSN CODE', 'UNIT', 'QTY', 'NET WT (KG)', 'GROSS WT (KG)', 'TOTAL CTN', 'CBM'];
+    plHeaderRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    plHeaderRow.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    });
+
+    items.forEach((it, idx) => {
+      const r = wsPl.getRow(15 + idx);
+      r.values = [it.sno, it.mark, it.description, it.hsnCode || '', it.uqc, it.qty, it.netWtKg, it.grossWtKg, it.ctn, it.cbm];
+    });
+    const plTot = wsPl.getRow(15 + items.length);
+    plTot.values = ['', '', 'TOTAL', '', '', '', Number(totNet.toFixed(2)), Number(totGw.toFixed(2)), totCtns, Number(totCbm.toFixed(3))];
+    plTot.font = { bold: true };
+    attachStampToSheet(wb, wsPl, input, 17 + items.length);
+    wsPl.columns.forEach((c) => { c.width = 16; });
+    wsPl.getColumn(3).width = 36;
+
+    // 2. COMMERCIAL INVOICE
+    const wsCi = wb.addWorksheet('COMMERCIAL INVOICE');
+    applyHeaderBlock(wsCi, 'COMMERCIAL INVOICE', input, totCtns, totGw);
+    const ciHeaderRow = wsCi.getRow(14);
+    ciHeaderRow.values = ['S.NO.', 'MARK', 'PRODUCT NAME', 'HSN CODE', 'NET WT (KG)', 'UNIT', 'BILLING QTY', 'PER UNIT ($ USD)', 'TOTAL AMOUNT ($ USD)', 'BIS REG NO.'];
+    ciHeaderRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    ciHeaderRow.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+    });
+
+    items.forEach((it, idx) => {
+      const billQty = it.uqc === 'KGS' ? it.netWtKg : it.qty;
+      const amt = Number((billQty * it.unitPriceUsd).toFixed(2));
+      const r = wsCi.getRow(15 + idx);
+      r.values = [it.sno, it.mark, it.description, it.hsnCode || '', it.netWtKg, it.uqc, billQty, it.unitPriceUsd, amt, it.bisRNumber || ''];
+    });
+    const ciTot = wsCi.getRow(15 + items.length);
+    ciTot.values = ['', '', 'TOTAL INVOICE VALUE (USD)', '', Number(totNet.toFixed(2)), '', '', '', Number(totUsd.toFixed(2)), ''];
+    ciTot.font = { bold: true };
+    attachStampToSheet(wb, wsCi, input, 17 + items.length);
+    wsCi.columns.forEach((c) => { c.width = 16; });
+    wsCi.getColumn(3).width = 36;
+
+    // 3. OPTIONAL MULTI-MARKA GROUPING & LOADING SUMMARY SHEET
+    const wsGrp = wb.addWorksheet(input.formatId === 'MULTI_MARKA_CUSTOMS_SPLIT' ? 'MARKA_PARTY_SPLIT' : 'LOADING_SUMMARY');
+    wsGrp.getRow(1).values = ['MARKA / PARTY CODE', 'LINE ITEMS', 'TOTAL CTN', 'TOTAL CBM', 'GROSS WT (KG)', 'NET WT (KG)', 'INVOICE USD'];
+    wsGrp.getRow(1).font = { bold: true };
+    const byMark = new Map<string, IClearanceLineItem[]>();
+    for (const it of items) {
+      const mk = it.mark || 'UNMARKED';
+      if (!byMark.has(mk)) byMark.set(mk, []);
+      byMark.get(mk)!.push(it);
+    }
+    let gr = 2;
+    for (const [mk, list] of byMark.entries()) {
+      const mCtn = list.reduce((s, x) => s + x.ctn, 0);
+      const mCbm = list.reduce((s, x) => s + x.cbm, 0);
+      const mGw = list.reduce((s, x) => s + x.grossWtKg, 0);
+      const mNw = list.reduce((s, x) => s + x.netWtKg, 0);
+      const mUsd = list.reduce((s, x) => s + (x.uqc === 'KGS' ? x.netWtKg : x.qty) * x.unitPriceUsd, 0);
+      wsGrp.getRow(gr++).values = [mk, list.length, mCtn, Number(mCbm.toFixed(3)), Number(mGw.toFixed(2)), Number(mNw.toFixed(2)), Number(mUsd.toFixed(2))];
+    }
+    wsGrp.columns.forEach((c) => { c.width = 18; });
+  }
+
+  const arr = await wb.xlsx.writeBuffer();
+  return Buffer.from(arr);
+}

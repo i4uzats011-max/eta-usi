@@ -62,7 +62,7 @@ export async function GET(req: NextRequest) {
           Shipment.find({
             $or: [{ container: { $in: regexes } }, { containerNumber: { $in: regexes } }],
           })
-            .select('receipt container containerNumber date warehouse mainMarka subMarka party english commodity chinese quantity weight volume status salesRemarks salesRemarksLockedBySalesHead clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails costTag costTagDetails')
+            .select('receipt container containerNumber date warehouse mainMarka subMarka party english commodity chinese quantity weight volume status salesRemarks salesRemarksLockedBySalesHead clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails costTag costTagDetails partyProfileTag partyProfileDetails')
             .sort({ date: -1 })
             .lean(),
         ]);
@@ -72,7 +72,7 @@ export async function GET(req: NextRequest) {
         const whReceipts: any[] =
           receiptNos.length > 0
             ? await WarehouseReceipt.find({ receipt: { $in: receiptNos } })
-                .select('receipt date warehouse mainMarka subMarka party english commodity chinese quantity weight volume loadedQuantity remainingQuantity rate salesPerson salesRemarks salesRemarksLockedBySalesHead remarks status clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails costTag costTagDetails')
+                .select('receipt date warehouse mainMarka subMarka party english commodity chinese quantity weight volume loadedQuantity remainingQuantity rate salesPerson salesRemarks salesRemarksLockedBySalesHead remarks status clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails costTag costTagDetails partyProfileTag partyProfileDetails')
                 .lean()
             : [];
 
@@ -112,8 +112,13 @@ export async function GET(req: NextRequest) {
             ...resolveRowCostTag({
               receipt: s.receipt || wh?.receipt,
               commodity: s.english || s.commodity || wh?.english || wh?.commodity || '',
+              mainMarka: s.mainMarka || wh?.mainMarka || '',
+              warehouse: s.warehouse || wh?.warehouse || '',
+              date: s.date || wh?.date || '',
               existingCostTag: s.costTag || wh?.costTag,
               existingCostTagDetails: s.costTagDetails || wh?.costTagDetails,
+              existingPartyProfileTag: s.partyProfileTag || wh?.partyProfileTag,
+              existingPartyProfileDetails: s.partyProfileDetails || wh?.partyProfileDetails,
               hsnCode: (s.aiClearanceDetails || wh?.aiClearanceDetails)?.hsnCode,
             }),
             status: s.status || wh?.status || 'In Transit',
