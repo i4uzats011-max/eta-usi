@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "node scripts/build-safe.js",
     "start": "next start",
     "cron:7am": "node scripts/cron-7am-sync.js",
     "ml:train-loading": "py ml/train_loading_plan_model.py",
