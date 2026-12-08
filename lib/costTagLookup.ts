@@ -33,6 +33,25 @@ export interface ICostTagDetails {
   otherMinPerCbm?: number;
   otherAvgPerCbm?: number;
   otherMaxPerCbm?: number;
+  chaPerKg?: number;
+  chaPerCbm?: number;
+  linePerKg?: number;
+  linePerCbm?: number;
+  riskPerKg?: number;
+  riskMinPerKg?: number;
+  riskAvgPerKg?: number;
+  riskMaxPerKg?: number;
+  riskPerCbm?: number;
+  riskMinPerCbm?: number;
+  riskAvgPerCbm?: number;
+  riskMaxPerCbm?: number;
+  riskPolicyReservePct?: number;
+  estRangeLowCbm?: number;
+  estRangeHighCbm?: number;
+  estRangeLowKg?: number;
+  estRangeHighKg?: number;
+  stdDevPerCbm?: number;
+  stdDevPerKg?: number;
   otherContainerBreakdown?: {
     shippingLine?: string;
     routeMode?: string;
@@ -232,7 +251,31 @@ export function resolveRowCostTag(input: {
     } else if (itemKey && cache.itemTags[itemKey]) {
       costTag = cache.itemTags[itemKey].costTag;
       costTagDetails = cache.itemTags[itemKey].costTagDetails;
-    } else if (!costTag || !costTagDetails || isStaleOutlier) {
+    } else if (itemKey) {
+      // Fuzzy token-overlap lookup against trained item_cost_tags so any item-name query hits real ML costings
+      const tokens = itemKey.replace(/[^A-Z0-9\s]/g, ' ').split(/\s+/).filter((t) => t.length >= 3);
+      if (tokens.length > 0) {
+        let bestScore = 0;
+        let bestEntry: any = null;
+        for (const [k, v] of Object.entries(cache.itemTags)) {
+          let hits = 0;
+          for (const t of tokens) {
+            if (k.includes(t)) hits++;
+          }
+          const score = hits / tokens.length;
+          if (score > bestScore && hits >= 1 && score >= 0.5) {
+            bestScore = score;
+            bestEntry = v;
+            if (score === 1) break;
+          }
+        }
+        if (bestEntry) {
+          costTag = bestEntry.costTag;
+          costTagDetails = bestEntry.costTagDetails;
+        }
+      }
+    }
+    if (!costTag || !costTagDetails || isStaleOutlier) {
       const hb =
         (hsnKey && cache.hsnBenchmarks[hsnKey]) ||
         (hsnKey.length >= 4 && cache.ch4Benchmarks[hsnKey.slice(0, 4)]) ||
@@ -337,8 +380,40 @@ export function resolveRowCostTag(input: {
     const hasExplicitDuty = Number(costTagDetails.dutyPerCbm || 0) > 0;
     const dutyCbm = hasExplicitDuty ? Number(costTagDetails.dutyPerCbm) : estCbm;
     const dutyKg = Number(costTagDetails.dutyPerKg || 0) > 0 ? Number(costTagDetails.dutyPerKg) : estKg;
-    const totEstCbm = Number(costTagDetails.totalEstPerCbm || (hasExplicitDuty ? dutyCbm + otherAvgCbm : estCbm));
-    const totEstKg = Number(costTagDetails.totalEstPerKg || (Number(costTagDetails.dutyPerKg || 0) > 0 ? dutyKg + otherAvgKg : estKg));
+
+    // Split CHA (₹50k–80k/ctr -> avg ~₹985/CBM) & Shipping Line (×1.2) + Risk/BIS/Policy Component
+    const chaCbm = Number(costTagDetails.chaPerCbm ?? Math.round(otherAvgCbm * 0.52));
+    const lineCbm = Number(costTagDetails.linePerCbm ?? Math.max(0, Math.round(otherAvgCbm - chaCbm)));
+    const chaKg = Number(costTagDetails.chaPerKg ?? Number((otherAvgKg * 0.52).toFixed(2)));
+    const lineKg = Number(costTagDetails.linePerKg ?? Number((otherAvgKg - chaKg).toFixed(2)));
+
+    const riskPct = Number(costTagDetails.riskPolicyReservePct ?? 4.5);
+    const riskCbm = Number(costTagDetails.riskPerCbm ?? Math.round((dutyCbm + otherAvgCbm) * (riskPct / 100)));
+    const riskKg = Number(costTagDetails.riskPerKg ?? Number(((dutyKg + otherAvgKg) * (riskPct / 100)).toFixed(2)));
+    const riskMinCbm = Number(costTagDetails.riskMinPerCbm ?? Math.round(riskCbm * 0.65));
+    const riskMaxCbm = Number(costTagDetails.riskMaxPerCbm ?? Math.round(riskCbm * 1.45));
+    const riskMinKg = Number(costTagDetails.riskMinPerKg ?? Number((riskKg * 0.65).toFixed(2)));
+    const riskMaxKg = Number(costTagDetails.riskMaxPerKg ?? Number((riskKg * 1.45).toFixed(2)));
+
+    const baseTotCbm = Number(costTagDetails.totalEstPerCbm || (hasExplicitDuty ? dutyCbm + otherAvgCbm : estCbm));
+    const baseTotKg = Number(costTagDetails.totalEstPerKg || (Number(costTagDetails.dutyPerKg || 0) > 0 ? dutyKg + otherAvgKg : estKg));
+    const totEstCbm = Number(costTagDetails.riskPerCbm !== undefined ? baseTotCbm : Math.round(baseTotCbm + riskCbm));
+    const totEstKg = Number(costTagDetails.riskPerKg !== undefined ? baseTotKg : Number((baseTotKg + riskKg).toFixed(2)));
+
+    const totalMinCbmVal = Number(costTagDetails.totalMinPerCbm ?? Number(((costTagDetails.dutyMinPerCbm ?? dutyCbm) + otherMinCbm + riskMinCbm).toFixed(2)));
+    const totalAvgCbmVal = Number(costTagDetails.totalAvgPerCbm ?? Number(((costTagDetails.dutyAvgPerCbm ?? dutyCbm) + otherAvgCbm + riskCbm).toFixed(2)));
+    const totalMaxCbmVal = Number(costTagDetails.totalMaxPerCbm ?? Number(((costTagDetails.dutyMaxPerCbm ?? dutyCbm) + otherMaxCbm + riskMaxCbm).toFixed(2)));
+    const totalMinKgVal = Number(costTagDetails.totalMinPerKg ?? Number(((costTagDetails.dutyMinPerKg ?? dutyKg) + otherMinKg + riskMinKg).toFixed(2)));
+    const totalAvgKgVal = Number(costTagDetails.totalAvgPerKg ?? Number(((costTagDetails.dutyAvgPerKg ?? dutyKg) + otherAvgKg + riskKg).toFixed(2)));
+    const totalMaxKgVal = Number(costTagDetails.totalMaxPerKg ?? Number(((costTagDetails.dutyMaxPerKg ?? dutyKg) + otherMaxKg + riskMaxKg).toFixed(2)));
+
+    // Tight Regression / Std-Dev Estimated Range (±σ bounded between ±6% and ±14% so sales quotes stay crisp)
+    const rawStdCbm = Math.max(totEstCbm * 0.06, Math.min(totEstCbm * 0.14, (totalMaxCbmVal - totalMinCbmVal) / 4));
+    const rawStdKg = Math.max(totEstKg * 0.06, Math.min(totEstKg * 0.14, (totalMaxKgVal - totalMinKgVal) / 4));
+    const estRangeLowCbm = Number(costTagDetails.estRangeLowCbm ?? Math.max(1000, Math.round(totEstCbm - rawStdCbm * 0.7)));
+    const estRangeHighCbm = Number(costTagDetails.estRangeHighCbm ?? Math.round(totEstCbm + rawStdCbm * 0.9));
+    const estRangeLowKg = Number(costTagDetails.estRangeLowKg ?? Number(Math.max(10, totEstKg - rawStdKg * 0.7).toFixed(1)));
+    const estRangeHighKg = Number(costTagDetails.estRangeHighKg ?? Number((totEstKg + rawStdKg * 0.9).toFixed(1)));
 
     costTagDetails = {
       ...costTagDetails,
@@ -366,14 +441,33 @@ export function resolveRowCostTag(input: {
       otherMinPerCbm: otherMinCbm,
       otherAvgPerCbm: otherAvgCbm,
       otherMaxPerCbm: otherMaxCbm,
+      chaPerKg: chaKg,
+      chaPerCbm: chaCbm,
+      linePerKg: lineKg,
+      linePerCbm: lineCbm,
+      riskPolicyReservePct: riskPct,
+      riskPerKg: riskKg,
+      riskMinPerKg: riskMinKg,
+      riskAvgPerKg: Number(costTagDetails.riskAvgPerKg ?? riskKg),
+      riskMaxPerKg: riskMaxKg,
+      riskPerCbm: riskCbm,
+      riskMinPerCbm: riskMinCbm,
+      riskAvgPerCbm: Number(costTagDetails.riskAvgPerCbm ?? riskCbm),
+      riskMaxPerCbm: riskMaxCbm,
+      estRangeLowCbm,
+      estRangeHighCbm,
+      estRangeLowKg,
+      estRangeHighKg,
+      stdDevPerCbm: Number(rawStdCbm.toFixed(0)),
+      stdDevPerKg: Number(rawStdKg.toFixed(1)),
       totalEstPerKg: totEstKg,
-      totalMinPerKg: Number(costTagDetails.totalMinPerKg ?? Number(((costTagDetails.dutyMinPerKg ?? dutyKg) + otherMinKg).toFixed(2))),
-      totalAvgPerKg: Number(costTagDetails.totalAvgPerKg ?? Number(((costTagDetails.dutyAvgPerKg ?? dutyKg) + otherAvgKg).toFixed(2))),
-      totalMaxPerKg: Number(costTagDetails.totalMaxPerKg ?? Number(((costTagDetails.dutyMaxPerKg ?? dutyKg) + otherMaxKg).toFixed(2))),
+      totalMinPerKg: totalMinKgVal,
+      totalAvgPerKg: totalAvgKgVal,
+      totalMaxPerKg: totalMaxKgVal,
       totalEstPerCbm: totEstCbm,
-      totalMinPerCbm: Number(costTagDetails.totalMinPerCbm ?? Number(((costTagDetails.dutyMinPerCbm ?? dutyCbm) + otherMinCbm).toFixed(2))),
-      totalAvgPerCbm: Number(costTagDetails.totalAvgPerCbm ?? Number(((costTagDetails.dutyAvgPerCbm ?? dutyCbm) + otherAvgCbm).toFixed(2))),
-      totalMaxPerCbm: Number(costTagDetails.totalMaxPerCbm ?? Number(((costTagDetails.dutyMaxPerCbm ?? dutyCbm) + otherMaxCbm).toFixed(2))),
+      totalMinPerCbm: totalMinCbmVal,
+      totalAvgPerCbm: totalAvgCbmVal,
+      totalMaxPerCbm: totalMaxCbmVal,
       aboveStd15kCbm: Boolean(totEstCbm > 15000),
       stdBenchmarkBand: '12000-15000',
     };

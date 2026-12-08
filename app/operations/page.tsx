@@ -3964,73 +3964,84 @@ export default function OperationsPortalPage() {
               )}
 
               {activeFlagInfo.row.costTagDetails && (
-                <div className="p-3 rounded-xl bg-cyan-50/70 border border-cyan-200 space-y-1.5">
+                <div className="p-3 rounded-xl bg-cyan-50/70 border border-cyan-200 space-y-2">
                   <div className="font-black text-cyan-950 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      ML Estimated Cost Tag ({activeFlagInfo.row.costTagDetails.deliveryStatus === 'DELIVERED' ? 'DELIVERED • ESTIMATED ML' : 'ESTIMATED ML'})
+                      Est. Cost Today (Duty + Other CHA/Line + Risk/BIS) &amp; Historical Stats
                     </span>
                     <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-cyan-200">
-                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg
-                      {activeFlagInfo.row.costTagDetails.displayCostPerCbm ? ` · ₹${Number(activeFlagInfo.row.costTagDetails.displayCostPerCbm).toLocaleString()}/CBM` : ''} · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x
+                      Est: ₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeLowCbm ?? activeFlagInfo.row.costTagDetails.totalEstPerCbm ?? activeFlagInfo.row.costTagDetails.displayCostPerCbm ?? 0).toLocaleString()}–₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeHighCbm ?? activeFlagInfo.row.costTagDetails.totalEstPerCbm ?? activeFlagInfo.row.costTagDetails.displayCostPerCbm ?? 0).toLocaleString()}/CBM
+                      {' · '}₹{activeFlagInfo.row.costTagDetails.estRangeLowKg ?? activeFlagInfo.row.costTagDetails.displayCostPerKg}–₹{activeFlagInfo.row.costTagDetails.estRangeHighKg ?? activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg
                     </span>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
-                    <div>
-                      <strong>AVG / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg ({activeFlagInfo.row.costTagDetails.avgSampleCount}x)
-                      {activeFlagInfo.row.costTagDetails.avgTotalKgInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalKgInr).toLocaleString()}</div> : null}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
+                    <div className="bg-cyan-50/70 p-1.5 rounded border border-cyan-200">
+                      <strong className="text-cyan-900">1. Est. Range (Today):</strong>
+                      <div className="font-mono font-black text-cyan-950">
+                        ₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeLowCbm ?? activeFlagInfo.row.costTagDetails.displayCostPerCbm ?? 0).toLocaleString()}–₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeHighCbm ?? activeFlagInfo.row.costTagDetails.displayCostPerCbm ?? 0).toLocaleString()}/CBM
+                      </div>
+                      <div className="text-[10px] font-bold text-cyan-800">
+                        ₹{activeFlagInfo.row.costTagDetails.estRangeLowKg ?? activeFlagInfo.row.costTagDetails.displayCostPerKg}–₹{activeFlagInfo.row.costTagDetails.estRangeHighKg ?? activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg (±σ ₹{Math.round(activeFlagInfo.row.costTagDetails.stdDevPerCbm || 0).toLocaleString()})
+                      </div>
                     </div>
-                    <div>
-                      <strong>MIN / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg ({activeFlagInfo.row.costTagDetails.minTouchCount}x)
-                      {activeFlagInfo.row.costTagDetails.minTotalKgInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalKgInr).toLocaleString()}</div> : null}
+                    <div className="p-1.5">
+                      <strong>2. Actual Avg:</strong>
+                      <div className="font-mono font-bold text-slate-900">
+                        ₹{Number(activeFlagInfo.row.costTagDetails.pastAvgPerCbm || 0).toLocaleString()}/CBM
+                      </div>
+                      <div className="text-[10px] font-bold text-slate-600">
+                        ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg ({activeFlagInfo.row.costTagDetails.avgSampleCount}x)
+                      </div>
                     </div>
-                    <div>
-                      <strong>MAX / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg ({activeFlagInfo.row.costTagDetails.maxTouchCount}x)
-                      {activeFlagInfo.row.costTagDetails.maxTotalKgInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalKgInr).toLocaleString()}</div> : null}
+                    <div className="p-1.5">
+                      <strong className="text-rose-700">3. Actual Max:</strong>
+                      <div className="font-mono font-bold text-rose-700">
+                        ₹{Number(activeFlagInfo.row.costTagDetails.pastMaxPerCbm || 0).toLocaleString()}/CBM
+                      </div>
+                      <div className="text-[10px] font-bold text-rose-700">
+                        ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg ({activeFlagInfo.row.costTagDetails.maxTouchCount}x)
+                      </div>
+                    </div>
+                    <div className="p-1.5">
+                      <strong className="text-emerald-700">4. Actual Min:</strong>
+                      <div className="font-mono font-bold text-emerald-700">
+                        ₹{Number(activeFlagInfo.row.costTagDetails.pastMinPerCbm || 0).toLocaleString()}/CBM
+                      </div>
+                      <div className="text-[10px] font-bold text-emerald-700">
+                        ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg ({activeFlagInfo.row.costTagDetails.minTouchCount}x)
+                      </div>
                     </div>
                   </div>
-                  {activeFlagInfo.row.costTagDetails.displayCostPerCbm && (
-                    <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
-                      <div>
-                        <strong>AVG / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastAvgPerCbm || 0).toLocaleString()}
-                        {activeFlagInfo.row.costTagDetails.avgTotalCbmInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalCbmInr).toLocaleString()}</div> : null}
-                      </div>
-                      <div>
-                        <strong>MIN / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMinPerCbm || 0).toLocaleString()}
-                        {activeFlagInfo.row.costTagDetails.minTotalCbmInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalCbmInr).toLocaleString()}</div> : null}
-                      </div>
-                      <div>
-                        <strong>MAX / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMaxPerCbm || 0).toLocaleString()}
-                        {activeFlagInfo.row.costTagDetails.maxTotalCbmInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalCbmInr).toLocaleString()}</div> : null}
-                      </div>
-                    </div>
-                  )}
                   {activeFlagInfo.row.costTagDetails.dutyPerCbm !== undefined && (
                     <div className="bg-white p-2 rounded border border-cyan-100 text-[11px] space-y-1">
                       <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-800">
-                        <span>Structured Cost Matrix (Duty + CHA &amp; Shipping Line×1.2 = Total)</span>
+                        <span>Estimated Cost Components (Duty + Other CHA/Line×1.2 + Risk/BIS/Policy)</span>
                         <span className={`px-2 py-0.5 rounded text-[10px] font-black ${activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'}`}>
                           {activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? '⚠️ Above ₹12k–₹15k/CBM Std' : '✓ Within ₹12k–₹15k/CBM Std'}
                         </span>
                       </div>
-                      <div className="grid grid-cols-4 gap-1.5 text-[10px] font-mono border-t border-slate-100 pt-1">
+                      <div className="grid grid-cols-5 gap-1.5 text-[10px] font-mono border-t border-slate-100 pt-1">
                         <div className="font-bold text-slate-500">Unit</div>
-                        <div className="font-bold text-indigo-700">Duty (Min/Est/Max)</div>
-                        <div className="font-bold text-amber-700">Other CHA+Line×1.2</div>
-                        <div className="font-bold text-slate-900">Total (Min/Est/Max)</div>
+                        <div className="font-bold text-indigo-700">1. Customs Duty</div>
+                        <div className="font-bold text-amber-700">2. CHA + Line×1.2</div>
+                        <div className="font-bold text-rose-700">3. Risk &amp; Policy</div>
+                        <div className="font-bold text-slate-900">Est. Total Range</div>
                         <div className="font-bold">Per CBM</div>
-                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.dutyPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMaxPerCbm || 0).toLocaleString()}</div>
-                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.otherMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.otherPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.otherMaxPerCbm || 0).toLocaleString()}</div>
-                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.totalMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.totalEstPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.totalMaxPerCbm || 0).toLocaleString()}</div>
+                        <div><strong>₹{Math.round(activeFlagInfo.row.costTagDetails.dutyPerCbm || 0).toLocaleString()}</strong></div>
+                        <div><strong>₹{Math.round(activeFlagInfo.row.costTagDetails.otherPerCbm || 0).toLocaleString()}</strong></div>
+                        <div><strong>₹{Math.round(activeFlagInfo.row.costTagDetails.riskPerCbm || 0).toLocaleString()}</strong> <span className="text-slate-400">({activeFlagInfo.row.costTagDetails.riskPolicyReservePct || 0}%)</span></div>
+                        <div><strong>₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeLowCbm ?? activeFlagInfo.row.costTagDetails.totalEstPerCbm ?? 0).toLocaleString()}–₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeHighCbm ?? activeFlagInfo.row.costTagDetails.totalEstPerCbm ?? 0).toLocaleString()}</strong></div>
                         <div className="font-bold">Per KG</div>
-                        <div>₹{activeFlagInfo.row.costTagDetails.dutyMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.dutyPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.dutyMaxPerKg}</div>
-                        <div>₹{activeFlagInfo.row.costTagDetails.otherMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.otherPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.otherMaxPerKg}</div>
-                        <div>₹{activeFlagInfo.row.costTagDetails.totalMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.totalEstPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.totalMaxPerKg}</div>
+                        <div><strong>₹{activeFlagInfo.row.costTagDetails.dutyPerKg}</strong></div>
+                        <div><strong>₹{activeFlagInfo.row.costTagDetails.otherPerKg}</strong></div>
+                        <div><strong>₹{activeFlagInfo.row.costTagDetails.riskPerKg ?? 0}</strong></div>
+                        <div><strong>₹{activeFlagInfo.row.costTagDetails.estRangeLowKg ?? activeFlagInfo.row.costTagDetails.totalEstPerKg}–₹{activeFlagInfo.row.costTagDetails.estRangeHighKg ?? activeFlagInfo.row.costTagDetails.totalEstPerKg}</strong></div>
                       </div>
                     </div>
                   )}
                   {Array.isArray(activeFlagInfo.row.costTagDetails.whyChangedReasons) && activeFlagInfo.row.costTagDetails.whyChangedReasons.length > 0 && (
                     <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100 space-y-0.5">
-                      <strong>Calculation Base &amp; Reasons:</strong>
+                      <strong>Plain Summary &amp; Drivers:</strong>
                       {activeFlagInfo.row.costTagDetails.whyChangedReasons.map((r: string, ri: number) => (
                         <div key={ri}>• {r}</div>
                       ))}

@@ -127,11 +127,13 @@ export default function PublicCargoChatBot({
   // Initialize welcome message
   useEffect(() => {
     const timeNow = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    let greeting = 'Hello! Ask me anything about your cargo status, packages, or delivery schedule.';
+    let greeting = isPublicSite
+      ? 'Hello! Enter any **Item Name** (e.g. LED Charger, Solar Panel, Kids Toys) to get an instant estimated freight rate — or ask about your shipment status.'
+      : 'Hello! Ask me anything about your cargo status, packages, delivery schedule, or type any item name for an estimated freight rate.';
 
     if (receipts.length > 0) {
       const first = receipts[0];
-      greeting = `Hello! Marka: **${trackingName || first.marka || first.party || 'Client'}** (${receipts.length} shipment record${receipts.length > 1 ? 's' : ''}). How can I assist you with your cargo status or ETA?`;
+      greeting = `Hello! Marka: **${trackingName || first.marka || first.party || 'Client'}** (${receipts.length} shipment record${receipts.length > 1 ? 's' : ''}). How can I assist you with your cargo status, ETA, or item rate estimate?`;
     }
 
     setMessages([
@@ -243,12 +245,19 @@ export default function PublicCargoChatBot({
     } catch (_) {}
   };
 
-  // Quick Action Buttons (Smart, clean questions only)
-  const quickActions = [
-    { label: '📦 Cargo Status', prompt: 'What is the status of my cargo?' },
-    { label: '📋 Goods Description', prompt: 'Can you show me the description of goods on my receipt?' },
-    { label: '📦 Carton Count (CTN)', prompt: 'How many packages or cartons are on my receipt?' },
-  ];
+  // Quick Action Buttons (Smart, clean questions only — never exposes history or costing)
+  const quickActions = isPublicSite && receipts.length === 0
+    ? [
+        { label: '💰 Rate: LED Charger', prompt: 'Estimated rate for LED Charger' },
+        { label: '💰 Rate: Kids Toys', prompt: 'Estimated rate for Kids Plastic Toys' },
+        { label: '💰 Rate: Solar Panel', prompt: 'Estimated rate for Solar Panel' },
+      ]
+    : [
+        { label: '📦 Cargo Status', prompt: 'What is the status of my cargo?' },
+        { label: '💰 Estimate Item Rate', prompt: 'Estimated freight rate for LED Charger' },
+        { label: '📋 Goods Description', prompt: 'Can you show me the description of goods on my receipt?' },
+        { label: '📦 Carton Count (CTN)', prompt: 'How many packages or cartons are on my receipt?' },
+      ];
 
   // If user removed the chatbot, render a tiny unobtrusive restore pill or nothing
   if (isRemoved) {

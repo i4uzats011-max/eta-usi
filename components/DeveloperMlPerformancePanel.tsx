@@ -122,6 +122,20 @@ const ALL_MODELS_AND_AGENTS: ModelCardDef[] = [
     defaultIters: 5,
   },
   {
+    id: 'sales_rate_cost_ml',
+    name: 'Sales Rate vs As-On-Today Cost ML',
+    subtitle: 'Classifies <₹1000=KG vs ≥₹1000=CBM & validates DB rates Green/Normal/Red vs Duty+CHA+Line+Risk',
+    schedule: 'On DB Save + Nightly 12AM–8AM IST (50x)',
+    defaultIters: 50,
+  },
+  {
+    id: 'ml_access_control_firewall',
+    name: 'ML Access Control & Anti-Leak Policy Firewall',
+    subtitle: 'Self-updating RBAC ML policy: blocks calculation math, margin %, actual containers & rate history from Public; restricts history to Sales Head & Operations Head',
+    schedule: 'Real-time Chatbot Guard + Nightly 50x Policy Tuning',
+    defaultIters: 50,
+  },
+  {
     id: 'eta_tracking_agent',
     name: 'ETA & Live Container Tracking Agent',
     subtitle: 'Permanent MongoDB snapshot + LDB Railway & Carrier ETA reconciliation',

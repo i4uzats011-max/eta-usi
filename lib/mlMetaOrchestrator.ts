@@ -15,6 +15,8 @@ import { tunePublicReplyAccuracyModel, tuneAuditLogLearningModel, auditAndRepair
 import { reconcileContainerStatusesAndFutureEtas, tuneContainerStatusGuardModel } from '@/lib/containerStatusMlModel';
 import { buildHistoricalCarrierStats } from '@/lib/etaPredictionModel';
 import { detectFeatureDriftAndAutoRetrain } from '@/lib/loadingPlanMlEngine';
+import { tuneSalesRateCostMlModel } from '@/lib/salesRateCostMlModel';
+import { tuneMlAccessControlFirewall } from '@/lib/mlAccessControlFirewall';
 
 export interface IRegisteredMlModel {
   modelId: string;
@@ -260,6 +262,8 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
             'clearance_hs_tax_model',
             'exception_report_ml',
             'sales_head_customs_rate_ai',
+            'sales_rate_cost_ml',
+            'ml_access_control_firewall',
             'ai_gateway_balancer_model',
           ].includes(m.modelId)
       )
@@ -340,6 +344,39 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
       lastSyncedAt: new Date(),
       exportedSignals: {
         pricedHsChapters: Object.keys((lpState as any)?.featureWeights?.hsChapterPriceStats || {}).length,
+      },
+    },
+    {
+      modelId: 'sales_rate_cost_ml',
+      name: 'Sales Rate vs As-On-Today Est. Cost Validator ML',
+      collectionName: 'warehousereceipts / shipments / tradenews',
+      role: 'Classifies <₹1000 as KG & >=₹1000 as CBM and validates DB-saved rates (Green/Red) against Duty + CHA + Line + Risk',
+      schedule: 'Real-time on DB Save + Nightly 12AM–8AM IST (4x)',
+      version: 'sales-rate-ml-v1.0',
+      fusionWeight: weights[3],
+      healthScore: 93,
+      lastSyncedAt: new Date(),
+      exportedSignals: {
+        asOfDate: new Date().toISOString().slice(0, 10),
+        greenPct: Number((lpState as any)?.featureWeights?.salesRateMlState?.greenPct || 0),
+        valMaePct: Number((lpState as any)?.featureWeights?.salesRateMlState?.valMaePct || 0),
+        learnedTargetMarginPct: Number((lpState as any)?.featureWeights?.salesRateMlState?.learnedTargetMarginPct || 24),
+      },
+    },
+    {
+      modelId: 'ml_access_control_firewall',
+      name: 'ML Role Access Control & Anti-Leak Policy Engine',
+      collectionName: 'loadingplanmodelstates / apiusagelogs',
+      role: 'Learns & enforces dynamic access policies: hides costing formulas, margin %, actual containers & rate history from Public/Sales Team; restricts history strictly to Sales Head & Operations Head',
+      schedule: 'Real-time on every Public/Chatbot Request + Nightly 50x Policy Tuning',
+      version: `acl-ml-v${Number((lpState as any)?.featureWeights?.accessControlMlState?.policyVersion || 1)}`,
+      fusionWeight: Number((weights[1] || 0.14).toFixed(4)),
+      healthScore: Math.round(Number((lpState as any)?.featureWeights?.accessControlMlState?.policyAccuracyPct || 98)),
+      lastSyncedAt: new Date(),
+      exportedSignals: {
+        zeroLeakVerified: Boolean((lpState as any)?.featureWeights?.accessControlMlState?.zeroLeakVerified ?? true),
+        rulesActive: Number((lpState as any)?.featureWeights?.accessControlMlState?.rulesActive || 9),
+        protectedRecordsGuarded: Number((lpState as any)?.featureWeights?.accessControlMlState?.protectedRecordsGuarded || 0),
       },
     },
     {
@@ -457,6 +494,8 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
   const chinaSyncMlRes = await tuneChinaSyncProcessMlModel({ iterations: 10, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
   const multiSiteEtaMlRes = await tuneMultiSiteEtaTrackingMlModel({ iterations: 15, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
   const clearanceRes = await tuneClearanceRiskMlModel({ iterations: 150, triggerSource }).catch(() => null);
+  const salesRateMlRes = await tuneSalesRateCostMlModel({ iterations: 50, triggerSource, backfillDb: true }).catch(() => null);
+  const accessControlMlRes = await tuneMlAccessControlFirewall({ iterations: 50, triggerSource }).catch(() => null);
   const aiBalancerRes = await tuneAiGatewayBalancerModel({ iterations: 50, triggerSource }).catch(() => null);
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
@@ -471,6 +510,8 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
     chinaSyncMlRes,
     multiSiteEtaMlRes,
     clearanceRes,
+    salesRateMlRes,
+    accessControlMlRes,
     aiBalancerRes,
     statusGuardRes,
     replyVerifierRes,

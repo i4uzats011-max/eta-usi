@@ -121,6 +121,42 @@ export default function PublicTrackerPage() {
   const [quoteDestination, setQuoteDestination] = useState('Nhava Sheva / JNPT (INNSA)');
   const [quoteCbm, setQuoteCbm] = useState('10');
   const [quoteWeight, setQuoteWeight] = useState('3500');
+  const [quoteItemName, setQuoteItemName] = useState('');
+  const [itemEstimateLoading, setItemEstimateLoading] = useState(false);
+  const [itemEstimateResult, setItemEstimateResult] = useState<any | null>(null);
+  const [itemEstimateError, setItemEstimateError] = useState<string | null>(null);
+
+  const handleEstimatePublicItemRate = async (overrideItem?: string) => {
+    const q = (overrideItem ?? quoteItemName).trim();
+    if (!q || q.length < 2) return;
+    if (overrideItem) setQuoteItemName(overrideItem);
+    setItemEstimateLoading(true);
+    setItemEstimateError(null);
+    try {
+      const res = await fetch('/api/public/rate-estimate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          itemName: q,
+          weightKg: quoteWeight,
+          volumeCbm: quoteCbm,
+          origin: quoteOrigin,
+          destination: quoteDestination,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.blockedByPolicy) {
+        setItemEstimateResult(null);
+        setItemEstimateError(data.message || data.error || 'Unable to fetch estimate');
+        return;
+      }
+      setItemEstimateResult(data.estimate || null);
+    } catch (e: any) {
+      setItemEstimateError(e?.message || 'Unable to compute estimated rate');
+    } finally {
+      setItemEstimateLoading(false);
+    }
+  };
 
   // Quick Booking Form States
   const [bookingForm, setBookingForm] = useState({
@@ -1120,9 +1156,81 @@ export default function PublicTrackerPage() {
                   <div className="border-b border-slate-100 pb-3">
                     <h3 className="font-extrabold text-base text-slate-900 flex items-center space-x-2">
                       <Calculator className="w-4 h-4 text-amber-500" />
-                      <span>Instant Freight Rate &amp; Cost Estimator</span>
+                      <span>Instant Item Freight Rate &amp; Cost Estimator</span>
                     </h3>
-                    <p className="text-xs text-slate-500">Transparent port-to-port and door-to-door freight pricing with customs clearance.</p>
+                    <p className="text-xs text-slate-500">Enter any commodity or item name for an instant as-on-today estimated freight rate (India customs &amp; handling inclusive).</p>
+                  </div>
+
+                  {/* Public Item-Name Rate Lookup (ZERO History / ZERO Internal Costing) */}
+                  <div className="bg-gradient-to-br from-amber-50 via-white to-slate-50 border border-amber-200 rounded-2xl p-4 space-y-3">
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={quoteItemName}
+                        onChange={(e) => setQuoteItemName(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') handleEstimatePublicItemRate(); }}
+                        placeholder="Enter Item Name (e.g. LED Charger, Solar Panel, Kids Toys, Spare Parts)..."
+                        className="flex-1 px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={itemEstimateLoading || quoteItemName.trim().length < 2}
+                        onClick={() => handleEstimatePublicItemRate()}
+                        className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 font-black text-xs transition shadow-sm flex items-center justify-center space-x-1.5 shrink-0 cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>{itemEstimateLoading ? 'Checking Rate...' : 'Get Item Rate'}</span>
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] font-bold text-slate-500 uppercase mr-1">Popular Items:</span>
+                      {['LED Charger', 'Kids Plastic Toys', 'Solar Panel', 'Hardware Tools', 'Sports Shoes'].map((sample) => (
+                        <button
+                          key={sample}
+                          type="button"
+                          onClick={() => handleEstimatePublicItemRate(sample)}
+                          className="px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 border border-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer transition"
+                        >
+                          {sample}
+                        </button>
+                      ))}
+                    </div>
+
+                    {itemEstimateError && (
+                      <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+                        {itemEstimateError}
+                      </div>
+                    )}
+
+                    {itemEstimateResult && (
+                      <div className="bg-slate-950 text-white rounded-xl p-4 border border-slate-800 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                          <div>
+                            <span className="text-[10px] font-bold uppercase text-amber-400">As-On-Today Public Rate Estimate • {itemEstimateResult.asOfDate}</span>
+                            <div className="text-sm font-black text-white">{itemEstimateResult.itemName}</div>
+                          </div>
+                          <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold">
+                            {itemEstimateResult.matchedCategory}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="bg-slate-900 border border-slate-800 rounded-xl p-3">
+                            <span className="text-[10px] text-slate-400 uppercase block font-bold">Weight-Basis Rate (Per KG)</span>
+                            <span className="text-lg font-black font-mono text-amber-400">
+                              ₹{Number(itemEstimateResult.ratePerKg?.low || 0).toLocaleString('en-IN')} – ₹{Number(itemEstimateResult.ratePerKg?.high || 0).toLocaleString('en-IN')} <span className="text-xs text-slate-400">/ KG</span>
+                            </span>
+                          </div>
+                          <div className="bg-slate-900 border border-slate-800 rounded-xl p-3">
+                            <span className="text-[10px] text-slate-400 uppercase block font-bold">Volume-Basis Rate (Per CBM)</span>
+                            <span className="text-lg font-black font-mono text-emerald-400">
+                              ₹{Number(itemEstimateResult.ratePerCbm?.low || 0).toLocaleString('en-IN')} – ₹{Number(itemEstimateResult.ratePerCbm?.high || 0).toLocaleString('en-IN')} <span className="text-xs text-slate-400">/ CBM</span>
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-slate-300">{itemEstimateResult.clearanceNote}</p>
+                        <p className="text-[10px] text-slate-400 italic">{itemEstimateResult.disclaimer}</p>
+                      </div>
+                    )}
                   </div>
 
                   {/* Mode Selector */}

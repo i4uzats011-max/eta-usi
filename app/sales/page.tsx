@@ -448,7 +448,20 @@ export default function SalesPortalPage() {
           prev.map((r) => {
             if (r.receipt === receiptNo) {
               const updated = { ...r };
-              if (field === 'rate') updated.rate = value;
+              if (field === 'rate') {
+                updated.rate = value;
+                if (data.updates) {
+                  updated.rateCostColor = data.updates.rateCostColor || '';
+                  updated.rateCostStatus = data.updates.rateCostStatus || '';
+                  updated.rateCostUnit = data.updates.rateCostUnit || '';
+                  updated.rateEnteredVal = data.updates.rateEnteredVal ?? 0;
+                  updated.rateEstimatedCostVal = data.updates.rateEstimatedCostVal ?? 0;
+                  updated.rateDiffPct = data.updates.rateDiffPct ?? 0;
+                  updated.rateCostAsOfDate = data.updates.rateCostAsOfDate || '';
+                  updated.rateCostTag = data.updates.rateCostTag || '';
+                  updated.rateCostReason = data.updates.rateCostReason || '';
+                }
+              }
               if (field === 'remarks') {
                 updated.salesRemarks = value;
                 updated.salesRemarksLockedBySalesHead = true;
@@ -577,6 +590,39 @@ export default function SalesPortalPage() {
           ? `Container-Wise (${selectedContainers.join(', ')})`
           : 'Sheet';
 
+      const updByReceipt = new Map<string, any>();
+      for (const resItem of data.results || []) {
+        if (resItem?.receipt && resItem?.updates) {
+          updByReceipt.set(String(resItem.receipt).trim(), resItem.updates);
+        }
+      }
+      if (updByReceipt.size > 0) {
+        setReceipts((prev) =>
+          prev.map((r) => {
+            const u = updByReceipt.get(String(r.receipt || '').trim());
+            if (!u) return r;
+            return {
+              ...r,
+              ...(u.rate !== undefined ? { rate: u.rate } : {}),
+              ...(u.salesPerson !== undefined ? { salesPerson: u.salesPerson } : {}),
+              ...(u.salesRemarks !== undefined ? { salesRemarks: u.salesRemarks, salesRemarksLockedBySalesHead: true } : {}),
+              ...(u.rateCostColor !== undefined
+                ? {
+                    rateCostColor: u.rateCostColor,
+                    rateCostStatus: u.rateCostStatus,
+                    rateCostUnit: u.rateCostUnit,
+                    rateEnteredVal: u.rateEnteredVal,
+                    rateEstimatedCostVal: u.rateEstimatedCostVal,
+                    rateDiffPct: u.rateDiffPct,
+                    rateCostAsOfDate: u.rateCostAsOfDate,
+                    rateCostTag: u.rateCostTag,
+                    rateCostReason: u.rateCostReason,
+                  }
+                : {}),
+            };
+          })
+        );
+      }
       setSheetEdits({});
       setSaveAllStatusMsg({
         type: 'success',
@@ -2168,7 +2214,7 @@ export default function SalesPortalPage() {
                               Rate {isSalesHeadOrDev ? '✏️' : '🔒'}:
                             </label>
                             {isSalesHeadOrDev ? (
-                              <div className="flex-1 flex items-center space-x-1">
+                              <div className="flex-1 flex items-center space-x-1.5">
                                 <input
                                   type="text"
                                   value={sheetEdits[row.receipt]?.rate !== undefined ? sheetEdits[row.receipt].rate : (row.rate || '')}
@@ -2177,13 +2223,65 @@ export default function SalesPortalPage() {
                                     handleCellSave(row.receipt, row.warehouse, 'rate', e.target.value);
                                   }}
                                   placeholder="Enter rate..."
-                                  className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-bold text-emerald-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                                  className={`w-full px-2.5 py-1.5 bg-white border rounded-lg text-xs font-bold focus:ring-2 focus:outline-none ${
+                                    sheetEdits[row.receipt]?.rate !== undefined
+                                      ? 'border-amber-400 text-slate-800 focus:ring-amber-400'
+                                      : row.rateCostColor === 'GREEN'
+                                      ? 'border-emerald-500 bg-emerald-50/40 text-emerald-900 focus:ring-emerald-500'
+                                      : row.rateCostColor === 'RED'
+                                      ? 'border-rose-500 bg-rose-50/40 text-rose-900 focus:ring-rose-500'
+                                      : row.rateCostColor === 'NORMAL'
+                                      ? 'border-sky-500 bg-sky-50/40 text-sky-900 focus:ring-sky-500'
+                                      : 'border-slate-300 text-emerald-800 focus:ring-emerald-500'
+                                  }`}
                                 />
+                                {sheetEdits[row.receipt]?.rate === undefined && row.rateCostColor && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
+                                    title={row.rateCostReason || row.rateCostTag}
+                                    className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[10px] font-black shrink-0 shadow-2xs"
+                                  >
+                                    <span
+                                      className={`w-2 h-2 rounded-full ${
+                                        row.rateCostColor === 'GREEN'
+                                          ? 'bg-emerald-500'
+                                          : row.rateCostColor === 'RED'
+                                          ? 'bg-rose-500'
+                                          : 'bg-sky-500'
+                                      }`}
+                                    />
+                                    <span
+                                      className={
+                                        row.rateCostColor === 'GREEN'
+                                          ? 'text-emerald-700'
+                                          : row.rateCostColor === 'RED'
+                                          ? 'text-rose-700'
+                                          : 'text-sky-700'
+                                      }
+                                    >
+                                      {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                    </span>
+                                  </button>
+                                )}
                                 {savingCells[rateKey] && <span className="text-amber-600 animate-pulse text-xs">💾</span>}
                                 {savedSuccessCells[rateKey] && <span className="text-emerald-600 font-bold text-xs">✓</span>}
                               </div>
                             ) : (
-                              <span className="font-bold text-emerald-800">{row.rate || 'Unassigned'}</span>
+                              <div className="flex items-center space-x-1.5">
+                                <span className="font-bold text-emerald-800">{row.rate || 'Unassigned'}</span>
+                                {row.rateCostColor && (
+                                  <span
+                                    title={row.rateCostReason || row.rateCostTag}
+                                    className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[10px] font-black"
+                                  >
+                                    <span className={`w-2 h-2 rounded-full ${row.rateCostColor === 'GREEN' ? 'bg-emerald-500' : row.rateCostColor === 'RED' ? 'bg-rose-500' : 'bg-sky-500'}`} />
+                                    <span className={row.rateCostColor === 'GREEN' ? 'text-emerald-700' : row.rateCostColor === 'RED' ? 'text-rose-700' : 'text-sky-700'}>
+                                      {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                    </span>
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
 
@@ -2604,7 +2702,7 @@ export default function SalesPortalPage() {
                               {row.quantity || 0}
                             </td>
 
-                            {/* RATE (Direct Inline Editable Cell by Sales Head & Developer) */}
+                            {/* RATE (Direct Inline Editable Cell by Sales Head & Developer — Green/Normal/Red Dot + Margin % ONLY after DB Save) */}
                             <td className="py-1 px-2 border-r border-slate-200 bg-amber-50/20 relative">
                               {isSalesHeadOrDev ? (
                                 <div className="flex items-center space-x-1">
@@ -2616,24 +2714,75 @@ export default function SalesPortalPage() {
                                       handleCellSave(row.receipt, row.warehouse, 'rate', e.target.value);
                                     }}
                                     placeholder="Enter rate..."
-                                    className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs font-bold text-emerald-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                                    className={`w-full px-2 py-1 border rounded text-xs font-bold focus:ring-2 focus:outline-none ${
+                                      sheetEdits[row.receipt]?.rate !== undefined
+                                        ? 'bg-amber-50 border-amber-400 text-slate-900 focus:ring-amber-400'
+                                        : row.rateCostColor === 'GREEN'
+                                        ? 'bg-emerald-50/70 border-emerald-500 text-emerald-900 focus:ring-emerald-500'
+                                        : row.rateCostColor === 'RED'
+                                        ? 'bg-rose-50/70 border-rose-500 text-rose-900 focus:ring-rose-500'
+                                        : row.rateCostColor === 'NORMAL'
+                                        ? 'bg-sky-50/70 border-sky-500 text-sky-900 focus:ring-sky-500'
+                                        : 'bg-white border-slate-300 text-emerald-800 focus:ring-emerald-500'
+                                    }`}
                                   />
-                                  {sheetEdits[row.receipt]?.rate !== undefined && (
-                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" title="Unsaved rate" />
-                                  )}
+                                  {sheetEdits[row.receipt]?.rate !== undefined ? (
+                                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" title="Unsaved — save to DB for Green/Red validation" />
+                                  ) : row.rateCostColor ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
+                                      title={row.rateCostReason || row.rateCostTag}
+                                      className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[9.5px] font-black shrink-0 hover:shadow-xs cursor-pointer"
+                                    >
+                                      <span
+                                        className={`w-2 h-2 rounded-full ${
+                                          row.rateCostColor === 'GREEN'
+                                            ? 'bg-emerald-500'
+                                            : row.rateCostColor === 'RED'
+                                            ? 'bg-rose-500'
+                                            : 'bg-sky-500'
+                                        }`}
+                                      />
+                                      <span
+                                        className={
+                                          row.rateCostColor === 'GREEN'
+                                            ? 'text-emerald-700'
+                                            : row.rateCostColor === 'RED'
+                                            ? 'text-rose-700'
+                                            : 'text-sky-700'
+                                        }
+                                      >
+                                        {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                      </span>
+                                    </button>
+                                  ) : null}
                                   {savingCells[rateKey] && (
                                     <span className="text-[10px] text-amber-600 animate-pulse">💾</span>
                                   )}
                                   {savedSuccessCells[rateKey] && (
-                                    <span className="text-[10px] text-emerald-600 font-bold" title="Saved & secured in DB">✓</span>
+                                    <span className="text-[10px] text-emerald-600 font-bold" title="Saved & validated in DB">✓</span>
                                   )}
                                 </div>
                               ) : (
-                                <div className="flex items-center justify-between px-1">
+                                <div className="flex items-center justify-between px-1 space-x-1">
                                   <span className="font-bold text-emerald-800">
                                     {row.rate || <span className="text-slate-400 italic font-normal">Unassigned</span>}
                                   </span>
-                                  <Lock className="w-3 h-3 text-slate-400 shrink-0 ml-1" title="Only Sales Head has permission to set or change rate" />
+                                  <div className="flex items-center space-x-1 shrink-0">
+                                    {row.rateCostColor && (
+                                      <span
+                                        title={row.rateCostReason || row.rateCostTag}
+                                        className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[9.5px] font-black"
+                                      >
+                                        <span className={`w-2 h-2 rounded-full ${row.rateCostColor === 'GREEN' ? 'bg-emerald-500' : row.rateCostColor === 'RED' ? 'bg-rose-500' : 'bg-sky-500'}`} />
+                                        <span className={row.rateCostColor === 'GREEN' ? 'text-emerald-700' : row.rateCostColor === 'RED' ? 'text-rose-700' : 'text-sky-700'}>
+                                          {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                        </span>
+                                      </span>
+                                    )}
+                                    <Lock className="w-3 h-3 text-slate-400" title="Only Sales Head has permission to set or change rate" />
+                                  </div>
                                 </div>
                               )}
                             </td>
@@ -3146,74 +3295,92 @@ export default function SalesPortalPage() {
                 </div>
               )}
 
+              {activeFlagInfo.row.rateCostColor && (
+                <div
+                  className={`p-3 rounded-xl border space-y-1 ${
+                    activeFlagInfo.row.rateCostColor === 'GREEN'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                      : activeFlagInfo.row.rateCostColor === 'RED'
+                      ? 'bg-rose-50 border-rose-300 text-rose-950'
+                      : 'bg-sky-50 border-sky-300 text-sky-950'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-black text-xs">
+                    <span className="flex items-center space-x-1.5">
+                      <span className={`w-2.5 h-2.5 rounded-full ${activeFlagInfo.row.rateCostColor === 'GREEN' ? 'bg-emerald-600' : activeFlagInfo.row.rateCostColor === 'RED' ? 'bg-rose-600' : 'bg-sky-600'}`} />
+                      <span>DB-Saved Rate vs As-On-Today Est. Cost ({activeFlagInfo.row.rateCostColor})</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white border text-[11px] font-mono font-black">
+                      Margin: {activeFlagInfo.row.rateDiffPct > 0 ? `+${activeFlagInfo.row.rateDiffPct}%` : `${activeFlagInfo.row.rateDiffPct || 0}%`}
+                    </span>
+                  </div>
+                  <div className="text-[11px] leading-snug">{activeFlagInfo.row.rateCostReason}</div>
+                </div>
+              )}
+
               {activeFlagInfo.row.costTagDetails && (
-                <div className="p-3 rounded-xl border bg-cyan-50/70 border-cyan-200 space-y-1.5">
+                <div className="p-3 rounded-xl border bg-cyan-50/70 border-cyan-200 space-y-2">
                   <div className="font-black text-cyan-950 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      ML Estimated Cost Tag ({activeFlagInfo.row.costTagDetails.deliveryStatus === 'DELIVERED' ? 'DELIVERED • ESTIMATED ML' : 'ESTIMATED ML'})
+                      ML Costing Summary ({activeFlagInfo.row.costTagDetails.deliveryStatus === 'DELIVERED' ? 'Delivered · Estimated Range' : 'Active · Estimated Range'})
                     </span>
-                    <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-cyan-200">
-                      ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg
-                      {activeFlagInfo.row.costTagDetails.displayCostPerCbm ? ` · ₹${Number(activeFlagInfo.row.costTagDetails.displayCostPerCbm).toLocaleString()}/CBM` : ''} · Today {activeFlagInfo.row.costTagDetails.todayVsAvgRatio}x
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-black ${activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'}`}>
+                      {activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? 'Above ₹12k–₹15k/CBM Standard' : 'Within ₹12k–₹15k/CBM Standard'}
                     </span>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
-                    <div>
-                      <strong>AVG / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastAvgPerKg}/kg ({activeFlagInfo.row.costTagDetails.avgSampleCount}x)
-                      {activeFlagInfo.row.costTagDetails.avgTotalKgInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalKgInr).toLocaleString()}</div> : null}
-                    </div>
-                    <div>
-                      <strong>MIN / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMinPerKg}/kg <span className="text-emerald-700">({activeFlagInfo.row.costTagDetails.minTouchCount}x)</span>
-                      {activeFlagInfo.row.costTagDetails.minTotalKgInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalKgInr).toLocaleString()}</div> : null}
-                    </div>
-                    <div>
-                      <strong>MAX / KG:</strong> ₹{activeFlagInfo.row.costTagDetails.pastMaxPerKg}/kg <span className="text-rose-700">({activeFlagInfo.row.costTagDetails.maxTouchCount}x)</span>
-                      {activeFlagInfo.row.costTagDetails.maxTotalKgInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalKgInr).toLocaleString()}</div> : null}
-                    </div>
+
+                  {/* Ordered Matrix: Estimated Range -> Actual Average -> Actual Max -> Actual Min */}
+                  <div className="bg-white p-2.5 rounded-lg border border-cyan-100 overflow-x-auto">
+                    <table className="w-full text-[10.5px] font-mono text-left">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500">
+                          <th className="py-1 pr-2 font-sans">Tier / Basis</th>
+                          <th className="py-1 pr-2">Customs Duty</th>
+                          <th className="py-1 pr-2">CHA + Line (×1.2)</th>
+                          <th className="py-1 pr-2">Risk &amp; BIS Policy</th>
+                          <th className="py-1 pr-2 font-bold text-slate-900">Total / CBM</th>
+                          <th className="py-1 font-bold text-slate-900">Total / KG</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        <tr className="bg-cyan-50/60 font-bold text-cyan-950">
+                          <td className="py-1.5 pr-2 font-sans">1. Estimated Range (±σ)</td>
+                          <td className="py-1.5 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.dutyPerCbm || 0).toLocaleString()} <span className="text-[9px] text-slate-500">(₹{activeFlagInfo.row.costTagDetails.dutyPerKg}/kg)</span></td>
+                          <td className="py-1.5 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.otherPerCbm || 0).toLocaleString()} <span className="text-[9px] text-slate-500">(CHA ₹{Math.round(activeFlagInfo.row.costTagDetails.chaPerCbm || 0)} + Line ₹{Math.round(activeFlagInfo.row.costTagDetails.linePerCbm || 0)})</span></td>
+                          <td className="py-1.5 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.riskPerCbm || 0).toLocaleString()} <span className="text-[9px] text-slate-500">({activeFlagInfo.row.costTagDetails.riskPolicyReservePct || 4.5}%)</span></td>
+                          <td className="py-1.5 pr-2 text-indigo-800">₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeLowCbm || activeFlagInfo.row.costTagDetails.totalEstPerCbm || 0).toLocaleString()} – ₹{Math.round(activeFlagInfo.row.costTagDetails.estRangeHighCbm || activeFlagInfo.row.costTagDetails.totalEstPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1.5 text-indigo-800">₹{activeFlagInfo.row.costTagDetails.estRangeLowKg || activeFlagInfo.row.costTagDetails.totalEstPerKg} – ₹{activeFlagInfo.row.costTagDetails.estRangeHighKg || activeFlagInfo.row.costTagDetails.totalEstPerKg}</td>
+                        </tr>
+                        <tr>
+                          <td className="py-1 pr-2 font-sans font-semibold text-slate-700">2. Actual Average ({activeFlagInfo.row.costTagDetails.avgSampleCount || 1}x)</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.dutyAvgPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.otherAvgPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.riskAvgPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2 font-bold">₹{Math.round(activeFlagInfo.row.costTagDetails.totalAvgPerCbm || activeFlagInfo.row.costTagDetails.pastAvgPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 font-bold">₹{activeFlagInfo.row.costTagDetails.totalAvgPerKg || activeFlagInfo.row.costTagDetails.pastAvgPerKg}</td>
+                        </tr>
+                        <tr className="text-rose-800">
+                          <td className="py-1 pr-2 font-sans font-semibold">3. Actual Max ({activeFlagInfo.row.costTagDetails.maxTouchCount || 1}x)</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMaxPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.otherMaxPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.riskMaxPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2 font-bold">₹{Math.round(activeFlagInfo.row.costTagDetails.totalMaxPerCbm || activeFlagInfo.row.costTagDetails.pastMaxPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 font-bold">₹{activeFlagInfo.row.costTagDetails.totalMaxPerKg || activeFlagInfo.row.costTagDetails.pastMaxPerKg}</td>
+                        </tr>
+                        <tr className="text-emerald-800">
+                          <td className="py-1 pr-2 font-sans font-semibold">4. Actual Min ({activeFlagInfo.row.costTagDetails.minTouchCount || 1}x)</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMinPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.otherMinPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2">₹{Math.round(activeFlagInfo.row.costTagDetails.riskMinPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 pr-2 font-bold">₹{Math.round(activeFlagInfo.row.costTagDetails.totalMinPerCbm || activeFlagInfo.row.costTagDetails.pastMinPerCbm || 0).toLocaleString()}</td>
+                          <td className="py-1 font-bold">₹{activeFlagInfo.row.costTagDetails.totalMinPerKg || activeFlagInfo.row.costTagDetails.pastMinPerKg}</td>
+                        </tr>
+                      </tbody>
+                    </table>
                   </div>
-                  {activeFlagInfo.row.costTagDetails.displayCostPerCbm && (
-                    <div className="grid grid-cols-3 gap-2 text-[11px] bg-white p-2 rounded border border-cyan-100">
-                      <div>
-                        <strong>AVG / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastAvgPerCbm || 0).toLocaleString()} ({activeFlagInfo.row.costTagDetails.avgCbmSampleCount || activeFlagInfo.row.costTagDetails.avgSampleCount}x)
-                        {activeFlagInfo.row.costTagDetails.avgTotalCbmInr ? <div className="text-[10px] font-bold text-slate-600">Total: ₹{Number(activeFlagInfo.row.costTagDetails.avgTotalCbmInr).toLocaleString()}</div> : null}
-                      </div>
-                      <div>
-                        <strong>MIN / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMinPerCbm || 0).toLocaleString()} <span className="text-emerald-700">({activeFlagInfo.row.costTagDetails.minCbmTouchCount || activeFlagInfo.row.costTagDetails.minTouchCount}x)</span>
-                        {activeFlagInfo.row.costTagDetails.minTotalCbmInr ? <div className="text-[10px] font-bold text-emerald-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.minTotalCbmInr).toLocaleString()}</div> : null}
-                      </div>
-                      <div>
-                        <strong>MAX / CBM:</strong> ₹{Number(activeFlagInfo.row.costTagDetails.pastMaxPerCbm || 0).toLocaleString()} <span className="text-rose-700">({activeFlagInfo.row.costTagDetails.maxCbmTouchCount || activeFlagInfo.row.costTagDetails.maxTouchCount}x)</span>
-                        {activeFlagInfo.row.costTagDetails.maxTotalCbmInr ? <div className="text-[10px] font-bold text-rose-700">Total: ₹{Number(activeFlagInfo.row.costTagDetails.maxTotalCbmInr).toLocaleString()}</div> : null}
-                      </div>
-                    </div>
-                  )}
-                  {activeFlagInfo.row.costTagDetails.dutyPerCbm !== undefined && (
-                    <div className="bg-white p-2 rounded border border-cyan-100 text-[11px] space-y-1">
-                      <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-800">
-                        <span>Structured Cost Matrix (Duty + CHA &amp; Shipping Line×1.2 = Total)</span>
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'}`}>
-                          {activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? '⚠️ Above ₹12k–₹15k/CBM Std' : '✓ Within ₹12k–₹15k/CBM Std'}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5 text-[10px] font-mono border-t border-slate-100 pt-1">
-                        <div className="font-bold text-slate-500">Unit</div>
-                        <div className="font-bold text-indigo-700">Duty (Min/Est/Max)</div>
-                        <div className="font-bold text-amber-700">Other CHA+Line×1.2</div>
-                        <div className="font-bold text-slate-900">Total (Min/Est/Max)</div>
-                        <div className="font-bold">Per CBM</div>
-                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.dutyPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMaxPerCbm || 0).toLocaleString()}</div>
-                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.otherMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.otherPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.otherMaxPerCbm || 0).toLocaleString()}</div>
-                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.totalMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.totalEstPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.totalMaxPerCbm || 0).toLocaleString()}</div>
-                        <div className="font-bold">Per KG</div>
-                        <div>₹{activeFlagInfo.row.costTagDetails.dutyMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.dutyPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.dutyMaxPerKg}</div>
-                        <div>₹{activeFlagInfo.row.costTagDetails.otherMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.otherPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.otherMaxPerKg}</div>
-                        <div>₹{activeFlagInfo.row.costTagDetails.totalMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.totalEstPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.totalMaxPerKg}</div>
-                      </div>
-                    </div>
-                  )}
                   {Array.isArray(activeFlagInfo.row.costTagDetails.whyChangedReasons) && activeFlagInfo.row.costTagDetails.whyChangedReasons.length > 0 && (
                     <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100 space-y-0.5">
-                      <strong>Calculation Base &amp; Reasons:</strong>
+                      <strong>Why This Costing (Plain Summary):</strong>
                       {activeFlagInfo.row.costTagDetails.whyChangedReasons.map((r: string, ri: number) => (
                         <div key={ri}>• {r}</div>
                       ))}
@@ -3300,79 +3467,51 @@ export default function SalesPortalPage() {
             </div>
 
             <div className="p-4 space-y-3 overflow-y-auto text-xs text-slate-800">
-              {/* Query Form */}
+              {/* Query Form — Item Name Only (ML auto-resolves HS Code, Costing, History Timeline & Online Search) */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="sm:col-span-6">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="flex-1">
                     <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
-                      Item Name / Question *
+                      Item Name / Short Note * (No HS Code needed — ML + Online Search Auto-Resolves)
                     </label>
                     <input
                       type="text"
                       value={aiAdvisorQuery}
                       onChange={(e) => setAiAdvisorQuery(e.target.value)}
                       onKeyDown={(e) => { if (e.key === 'Enter') handleAskCustomsAi(); }}
-                      placeholder="e.g. Solar panel, LED charger, Kids toy, Shoes, Spare parts..."
+                      placeholder="Type item name only (e.g. Solar panel, LED charger 18kg, Kids plastic toys, Power bank)..."
                       className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
-                  <div className="sm:col-span-3">
-                    <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
-                      HS Code (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={aiAdvisorHsn}
-                      onChange={(e) => setAiAdvisorHsn(e.target.value)}
-                      placeholder="e.g. 85414011"
-                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <div className="sm:col-span-3">
-                    <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
-                      Loading Date (Opt.)
-                    </label>
-                    <input
-                      type="date"
-                      value={aiAdvisorDate}
-                      onChange={(e) => setAiAdvisorDate(e.target.value)}
-                      className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none"
-                    />
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      disabled={aiAdvisorLoading || !aiAdvisorQuery.trim()}
+                      onClick={() => handleAskCustomsAi(aiAdvisorQuery, '')}
+                      className="w-full sm:w-auto px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center space-x-1.5 cursor-pointer"
+                    >
+                      {aiAdvisorLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                      <span>{aiAdvisorLoading ? 'Searching ML, DB History & Web...' : 'Search Rate & History'}</span>
+                    </button>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap gap-1">
-                    {[
-                      { q: 'Solar Panel', h: '85414011' },
-                      { q: 'Lithium Power Bank', h: '85076000' },
-                      { q: 'Kids Plastic Toys', h: '95030030' },
-                      { q: 'Men Sports Shoes', h: '64041990' },
-                      { q: 'LED Adapter Charger', h: '85044090' },
-                    ].map((chip) => (
-                      <button
-                        key={chip.q}
-                        type="button"
-                        onClick={() => {
-                          setAiAdvisorQuery(chip.q);
-                          setAiAdvisorHsn(chip.h);
-                          handleAskCustomsAi(chip.q, chip.h);
-                        }}
-                        className="px-2 py-1 rounded-md bg-white hover:bg-indigo-50 border border-slate-300 text-[10px] font-bold text-indigo-800"
-                      >
-                        {chip.q} ({chip.h})
-                      </button>
-                    ))}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={aiAdvisorLoading || (!aiAdvisorQuery.trim() && !aiAdvisorHsn.trim())}
-                    onClick={() => handleAskCustomsAi()}
-                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs flex items-center space-x-1.5"
-                  >
-                    {aiAdvisorLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                    <span>{aiAdvisorLoading ? 'Analyzing Laws & Rates...' : 'Ask Customs & Rate AI'}</span>
-                  </button>
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] font-bold text-slate-500 uppercase mr-1">Quick Items:</span>
+                  {['Solar Panel', 'Lithium Power Bank', 'Kids Plastic Toys', 'Men Sports Shoes', 'LED Adapter Charger'].map((itemLabel) => (
+                    <button
+                      key={itemLabel}
+                      type="button"
+                      onClick={() => {
+                        setAiAdvisorQuery(itemLabel);
+                        setAiAdvisorHsn('');
+                        handleAskCustomsAi(itemLabel, '');
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-white hover:bg-indigo-50 border border-slate-300 text-[10px] font-bold text-indigo-800 cursor-pointer"
+                    >
+                      {itemLabel}
+                    </button>
+                  ))}
                 </div>
               </div>
 
@@ -3384,10 +3523,10 @@ export default function SalesPortalPage() {
 
               {aiAdvisorResult?.structured && (
                 <div className="space-y-3">
-                  {/* Quick KPI & Rate Strip */}
+                  {/* Quick KPI & ML Cost + Recommended Rate Strip */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                     <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-                      <div className="text-[10px] font-bold text-slate-500 uppercase">HS Code &amp; GST</div>
+                      <div className="text-[10px] font-bold text-slate-500 uppercase">Auto HS &amp; GST</div>
                       <div className="text-sm font-black font-mono text-slate-900">
                         {aiAdvisorResult.structured.hsnCode}
                       </div>
@@ -3406,42 +3545,61 @@ export default function SalesPortalPage() {
                       </div>
                     </div>
 
-                    <div className={`p-2.5 rounded-xl border ${aiAdvisorResult.structured.chinaExportTaxFlag ? 'bg-rose-50 border-rose-300' : 'bg-emerald-50 border-emerald-200'}`}>
-                      <div className="text-[10px] font-bold uppercase text-slate-600">China Export Tax</div>
-                      <div className={`text-sm font-black ${aiAdvisorResult.structured.chinaExportTaxFlag ? 'text-rose-800' : 'text-emerald-800'}`}>
-                        {aiAdvisorResult.structured.chinaExportTaxFlag
-                          ? `YES (${aiAdvisorResult.structured.chinaExportTaxSince || '2024-12-01'})`
-                          : 'NO EXPORT TAX'}
+                    <div className="p-2.5 rounded-xl bg-cyan-50 border border-cyan-200">
+                      <div className="text-[10px] font-bold text-cyan-800 uppercase">ML Est. Cost Today</div>
+                      <div className="text-xs font-black font-mono text-cyan-950">
+                        {aiAdvisorResult.structured.mlCostingAsOfToday?.estCostKgRange || '—'}
                       </div>
-                      {aiAdvisorResult.structured.chinaExportTaxSearchUrl && (
-                        <a
-                          href={aiAdvisorResult.structured.chinaExportTaxSearchUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[10px] font-bold text-rose-700 underline inline-flex items-center space-x-0.5"
-                        >
-                          <span>Verify Online</span>
-                          <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      )}
+                      <div className="text-[10px] font-mono font-bold text-cyan-800">
+                        {aiAdvisorResult.structured.mlCostingAsOfToday?.estCostCbmRange || ''}
+                      </div>
                     </div>
 
                     <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200">
-                      <div className="text-[10px] font-bold text-indigo-700 uppercase">Suggested Rate + Buffer</div>
-                      <div className="text-sm font-black font-mono text-indigo-950">
-                        {aiAdvisorResult.structured.pricingAdvisor?.suggestedSafeRate
-                          ? `${aiAdvisorResult.structured.pricingAdvisor.suggestedSafeRate}/${aiAdvisorResult.structured.pricingAdvisor.dominantUnit}`
-                          : `+${aiAdvisorResult.structured.pricingAdvisor?.recommendedBufferPct || 8}% Buffer`}
+                      <div className="text-[10px] font-bold text-indigo-700 uppercase">ML Recommended Rate</div>
+                      <div className="text-xs font-black font-mono text-indigo-950">
+                        {aiAdvisorResult.structured.pricingAdvisor?.mlRecommendedKgRange || '—'}
                       </div>
-                      <div className="text-[10px] text-indigo-800">
-                        Buffer: +{aiAdvisorResult.structured.pricingAdvisor?.recommendedBufferPct || 8}% margin
+                      <div className="text-[10px] font-mono font-bold text-indigo-800">
+                        {aiAdvisorResult.structured.pricingAdvisor?.mlRecommendedCbmRange || ''}
                       </div>
                     </div>
                   </div>
 
+                  {/* Live Online Search Sources */}
+                  {aiAdvisorResult.structured.onlineSearch?.searchedOnline && (
+                    <div className="p-3 rounded-xl bg-sky-50/70 border border-sky-200 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-black text-sky-900">
+                        <span>🌐 Live Online Customs &amp; Market Search Intelligence</span>
+                        <span className="font-mono text-[10px] text-sky-700">{aiAdvisorResult.aiProvider}</span>
+                      </div>
+                      {aiAdvisorResult.structured.onlineSearch.summary && (
+                        <div className="text-[11px] text-slate-800 whitespace-pre-wrap leading-relaxed">
+                          {aiAdvisorResult.structured.onlineSearch.summary}
+                        </div>
+                      )}
+                      {Array.isArray(aiAdvisorResult.structured.onlineSearch.sources) && aiAdvisorResult.structured.onlineSearch.sources.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {aiAdvisorResult.structured.onlineSearch.sources.map((src: any, si: number) => (
+                            <a
+                              key={si}
+                              href={src.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-white border border-sky-200 text-[10px] font-semibold text-sky-800 hover:bg-sky-100"
+                            >
+                              <span className="truncate max-w-[180px]">{src.title}</span>
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Risk Calculation + Laws Summary */}
                   <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1.5">
-                    <div className="font-bold text-slate-900">Full Legal Compliance, Risk Math &amp; Container Strategy</div>
+                    <div className="font-bold text-slate-900">Full ML Decision Brief (Costing, Customs Rules &amp; Pricing)</div>
                     <div className="text-[11px] font-mono bg-slate-50 px-2.5 py-1.5 rounded border border-slate-200 text-slate-800">
                       {aiAdvisorResult.structured.riskBreakdown}
                     </div>
@@ -3450,38 +3608,53 @@ export default function SalesPortalPage() {
                     </div>
                   </div>
 
-                  {/* Historical Sales Head Quotes Table */}
+                  {/* Full Historical Timeline Quotes Table (Separated KG vs CBM) */}
                   {Array.isArray(aiAdvisorResult.structured.pricingAdvisor?.recentQuotes) &&
                     aiAdvisorResult.structured.pricingAdvisor.recentQuotes.length > 0 && (
                     <div className="border border-slate-200 rounded-xl overflow-hidden">
-                      <div className="px-3 py-2 bg-slate-900 text-white text-[11px] font-bold flex items-center justify-between">
-                        <span>Your Past Sales Head Quotes for Similar Items ({aiAdvisorResult.structured.pricingAdvisor.matchedQuotesCount} matched)</span>
-                        <span className="font-mono text-amber-300">
-                          Range: {aiAdvisorResult.structured.pricingAdvisor.historicalMin}–{aiAdvisorResult.structured.pricingAdvisor.historicalMax}/{aiAdvisorResult.structured.pricingAdvisor.dominantUnit}
+                      <div className="px-3 py-2 bg-slate-900 text-white text-[11px] font-bold flex flex-wrap items-center justify-between gap-2">
+                        <span>Past Quote Timeline for Similar Items ({aiAdvisorResult.structured.pricingAdvisor.matchedQuotesCount} matched)</span>
+                        <span className="font-mono text-amber-300 text-[10px]">
+                          {aiAdvisorResult.structured.pricingAdvisor.kgStats?.count > 0
+                            ? `KG (${aiAdvisorResult.structured.pricingAdvisor.kgStats.count}x): ₹${aiAdvisorResult.structured.pricingAdvisor.kgStats.min}–₹${aiAdvisorResult.structured.pricingAdvisor.kgStats.max}/kg`
+                            : ''}
+                          {aiAdvisorResult.structured.pricingAdvisor.kgStats?.count > 0 && aiAdvisorResult.structured.pricingAdvisor.cbmStats?.count > 0 ? ' | ' : ''}
+                          {aiAdvisorResult.structured.pricingAdvisor.cbmStats?.count > 0
+                            ? `CBM (${aiAdvisorResult.structured.pricingAdvisor.cbmStats.count}x): ₹${Number(aiAdvisorResult.structured.pricingAdvisor.cbmStats.min).toLocaleString()}–₹${Number(aiAdvisorResult.structured.pricingAdvisor.cbmStats.max).toLocaleString()}/CBM`
+                            : ''}
                         </span>
                       </div>
-                      <table className="w-full text-left border-collapse text-[11px]">
-                        <thead className="bg-slate-100 text-slate-700 uppercase text-[10px]">
-                          <tr>
-                            <th className="py-1.5 px-2.5">Party</th>
-                            <th className="py-1.5 px-2.5">Marka</th>
-                            <th className="py-1.5 px-2.5">Commodity</th>
-                            <th className="py-1.5 px-2.5">Quoted Rate</th>
-                            <th className="py-1.5 px-2.5">Receipt / Date</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-200">
-                          {aiAdvisorResult.structured.pricingAdvisor.recentQuotes.map((q: any, i: number) => (
-                            <tr key={i} className="hover:bg-slate-50">
-                              <td className="py-1.5 px-2.5 font-semibold">{q.party}</td>
-                              <td className="py-1.5 px-2.5 font-mono text-indigo-700">{q.marka}</td>
-                              <td className="py-1.5 px-2.5 truncate max-w-[160px]">{q.commodity}</td>
-                              <td className="py-1.5 px-2.5 font-mono font-bold text-emerald-700">{q.rateRaw}</td>
-                              <td className="py-1.5 px-2.5 font-mono text-slate-500">#{q.receipt} • {q.date || '—'}</td>
+                      <div className="overflow-x-auto max-h-60">
+                        <table className="w-full text-left border-collapse text-[11px]">
+                          <thead className="bg-slate-100 text-slate-700 uppercase text-[10px] sticky top-0">
+                            <tr>
+                              <th className="py-1.5 px-2.5">Date</th>
+                              <th className="py-1.5 px-2.5">Container / Receipt</th>
+                              <th className="py-1.5 px-2.5">Party &amp; Marka</th>
+                              <th className="py-1.5 px-2.5">Commodity</th>
+                              <th className="py-1.5 px-2.5">Quoted Rate</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {aiAdvisorResult.structured.pricingAdvisor.recentQuotes.map((q: any, i: number) => (
+                              <tr key={i} className="hover:bg-slate-50">
+                                <td className="py-1.5 px-2.5 font-mono text-slate-600 whitespace-nowrap">{q.date || '—'}</td>
+                                <td className="py-1.5 px-2.5 font-mono text-slate-700 whitespace-nowrap">
+                                  <span className="font-bold">{q.container}</span>
+                                  <span className="text-slate-400 ml-1">#{q.receipt}</span>
+                                </td>
+                                <td className="py-1.5 px-2.5 font-semibold">
+                                  {q.party} <span className="font-mono text-indigo-700 text-[10px]">({q.marka})</span>
+                                </td>
+                                <td className="py-1.5 px-2.5 truncate max-w-[160px]">{q.commodity}</td>
+                                <td className="py-1.5 px-2.5 font-mono font-bold text-emerald-700 whitespace-nowrap">
+                                  {q.rateRaw} <span className="text-[9px] text-slate-500">({q.unit})</span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   )}
                 </div>

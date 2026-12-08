@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
+import axios from 'axios';
 import { connectToDatabase } from '@/lib/mongodb';
-import { isSalesPersonOrHeadAuthenticated, isAdminAuthenticated } from '@/lib/auth';
+import {
+  getAuthenticatedUser,
+  isSalesPersonOrHeadAuthenticated,
+  isAdminAuthenticated,
+} from '@/lib/auth';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
@@ -12,39 +17,97 @@ import {
 } from '@/lib/salesClearanceRemarkEngine';
 import { MlMetaOrchestratorState } from '@/lib/mlMetaOrchestrator';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
+import {
+  computeAsOnTodayCostEstimates,
+  getAsOnTodayCostContext,
+} from '@/lib/salesRateCostMlModel';
+import { evaluateMlAccessControlAsync } from '@/lib/mlAccessControlFirewall';
+import { parseQuotedSamplesForHistory } from '@/lib/publicRateEstimator';
+import { TradeNewsModel } from '@/lib/tradeNewsService';
 import ApiUsageLog from '@/models/ApiUsageLog';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-function parseNumericRate(rawRate?: string): { value: number; unit: string; raw: string } | null {
-  const s = String(rawRate || '').trim();
-  if (!s) return null;
-  const match = s.match(/(\d+(?:\.\d+)?)/);
-  if (!match) return null;
-  const val = parseFloat(match[1]);
-  if (!Number.isFinite(val) || val <= 0 || val > 500000) return null;
-  const lower = s.toLowerCase();
-  const unit = /kg/.test(lower)
-    ? 'KG'
-    : /cbm|m3/.test(lower)
-    ? 'CBM'
-    : /ctn|carton|box/.test(lower)
-    ? 'CTN'
-    : /pc|pcs|piece/.test(lower)
-    ? 'PCS'
-    : 'UNIT';
-  return { value: val, unit, raw: s };
+async function runGeminiOnlineSearch(itemSubject: string, effectiveHsn: string): Promise<{
+  summary: string;
+  sources: Array<{ title: string; uri: string }>;
+  searchedOnline: boolean;
+}> {
+  try {
+    const geminiKey =
+      process.env.GEMINI_API_KEY ||
+      (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
+    if (!geminiKey) {
+      return { summary: '', sources: [], searchedOnline: false };
+    }
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`;
+    const resp = await axios.post(
+      url,
+      {
+        contents: [
+          {
+            parts: [
+              {
+                text: `Perform an online search for today's India import customs tariff (BCD/SWS/IGST), active BIS QCO orders, China export duty or VAT rebate policy, and China-to-India freight trends for item: "${itemSubject}" (candidate HSN ${effectiveHsn}). Summarize in 3 short factual bullets with dates if applicable.`,
+              },
+            ],
+          },
+        ],
+        tools: [{ googleSearch: {} }],
+        generationConfig: { temperature: 0.1, maxOutputTokens: 450 },
+      },
+      { headers: { 'Content-Type': 'application/json' }, timeout: 5500 }
+    );
+
+    const cand = resp.data?.candidates?.[0];
+    const summary = String(cand?.content?.parts?.[0]?.text || '').trim();
+    const rawChunks: any[] = cand?.groundingMetadata?.groundingChunks || [];
+    const sources: Array<{ title: string; uri: string }> = [];
+    const seen = new Set<string>();
+    for (const c of rawChunks) {
+      const uri = String(c?.web?.uri || '').trim();
+      const title = String(c?.web?.title || uri || 'Web Source').trim();
+      if (uri && !seen.has(uri)) {
+        seen.add(uri);
+        sources.push({ title: title.slice(0, 90), uri });
+      }
+      if (sources.length >= 6) break;
+    }
+
+    return {
+      summary,
+      sources,
+      searchedOnline: Boolean(summary || sources.length > 0),
+    };
+  } catch {
+    return { summary: '', sources: [], searchedOnline: false };
+  }
+}
+
+function calcUnitStats(vals: number[]) {
+  if (!vals.length) return { count: 0, min: null, avg: null, median: null, max: null };
+  const s = [...vals].sort((a, b) => a - b);
+  const sum = s.reduce((a, b) => a + b, 0);
+  return {
+    count: s.length,
+    min: s[0],
+    avg: Math.round((sum / s.length) * 10) / 10,
+    median: s[Math.floor(s.length / 2)],
+    max: s[s.length - 1],
+  };
 }
 
 export async function POST(req: NextRequest) {
   const isAuthorized = isSalesPersonOrHeadAuthenticated(req) || isAdminAuthenticated(req);
   if (!isAuthorized) {
-    return NextResponse.json({ error: 'Unauthorized. Sales Head or Admin access required.' }, { status: 401 });
+    return NextResponse.json({ error: 'Unauthorized. Sales Head, Operations Head, or Admin access required.' }, { status: 401 });
   }
 
   const startedAt = Date.now();
   try {
+    const authUser = getAuthenticatedUser(req);
     const body = await req.json();
     const rawQuery = String(body?.query || body?.itemName || '').trim();
     const explicitItem = String(body?.itemName || '').trim();
@@ -54,14 +117,22 @@ export async function POST(req: NextRequest) {
 
     if (!rawQuery && !explicitHsn) {
       return NextResponse.json(
-        { error: 'Please enter an Item Name, HS Code, or Customs/Rate question.' },
+        { error: 'Please enter an Item Name (e.g. Solar Panel, LED Charger, Kids Plastic Toys).' },
         { status: 400 }
       );
     }
 
     await connectToDatabase();
 
-    // 1. Identify HS Code & Commodity description via HS Catalog + Regex/Token Similarity
+    // Enforce inbuilt ML Role Access Control Firewall:
+    // History & Internal Costing/Margin breakdown permitted ONLY for Sales Head, Operations Head & Developer.
+    const acl = await evaluateMlAccessControlAsync({
+      queryText: rawQuery,
+      rawRole: authUser.role || 'sales_head',
+      hasTrackingToken: false,
+    });
+
+    // 1. Identify HS Code & Commodity description automatically from Item Name + short note
     const searchSubject = explicitItem || rawQuery;
     let hsnMatch = explicitHsn
       ? MASTER_HSN_CATALOG.find((h) => h.hsnCode.startsWith(explicitHsn)) || null
@@ -72,10 +143,19 @@ export async function POST(req: NextRequest) {
     const effectiveHsn = explicitHsn || hsnMatch?.hsnCode || '9997';
     const effectiveGst = hsnMatch?.gstRate ?? 18;
 
-    // 2. Load Remark Computation Context & Master ML Meta-Orchestrator Hub in parallel
-    const [context, metaHub] = await Promise.all([
+    // 2. Load Remark Context, Master Hub, Today ML Cost Context & Today's TradeNews in parallel
+    const [context, metaHub, todayCtx, todayNewsDocs] = await Promise.all([
       loadRemarkComputationContext(),
       MlMetaOrchestratorState.findOne({ hubKey: 'master_ml_orchestrator_v1' }).lean().catch(() => null),
+      getAsOnTodayCostContext(),
+      TradeNewsModel.find({
+        category: { $in: ['india_customs', 'china_customs', 'shipping_line', 'trade_policy'] },
+      })
+        .sort({ publishedAt: -1 })
+        .limit(4)
+        .select('title url source publishedAt')
+        .lean()
+        .catch(() => []),
     ]);
 
     const syntheticItemName = [searchSubject, hsnMatch?.itemName || ''].filter(Boolean).join(' ');
@@ -93,7 +173,7 @@ export async function POST(req: NextRequest) {
         commodity: syntheticItemName,
         hsnCode: effectiveHsn,
         warehouse: warehouseHint,
-        date: referenceDate || new Date().toISOString().slice(0, 10),
+        date: referenceDate || todayCtx.asOfDate,
         loadingDate: referenceDate || '',
         weight: body?.weightKg || '',
         volume: body?.volumeCbm || '',
@@ -107,106 +187,83 @@ export async function POST(req: NextRequest) {
       }
     );
 
-    // 3. Query Historical Sales Head Rates for same/similar commodities or HS chapters
-    const stopWords = new Set(['rate', 'price', 'customs', 'tax', 'india', 'china', 'export', 'import', 'hsn', 'code', 'bis', 'risk', 'check', 'what', 'for', 'the', 'and', 'with']);
+    // 3. ML As-On-Today 3-Component Costing (Duty + CHA/Line + Risk/BIS/Policy)
+    const mlCost = computeAsOnTodayCostEstimates({
+      commodity: syntheticItemName,
+      hsnCode: effectiveHsn,
+      warehouse: warehouseHint,
+      date: todayCtx.asOfDate,
+      weight: body?.weightKg,
+      volume: body?.volumeCbm,
+      todayCtx,
+    });
+
+    // 4. Query Historical Sales Head Rate Timeline (Permitted strictly for Sales Head / Operations Head / Developer)
+    const stopWords = new Set(['rate', 'price', 'customs', 'tax', 'india', 'china', 'export', 'import', 'hsn', 'code', 'bis', 'risk', 'check', 'what', 'for', 'the', 'and', 'with', 'history', 'item', 'name']);
     const tokens = searchSubject
       .toLowerCase()
       .replace(/[^a-z0-9\s]/g, ' ')
       .split(/\s+/)
       .filter((t) => t.length >= 3 && !stopWords.has(t))
-      .slice(0, 4);
+      .slice(0, 5);
 
     const rateRegex = tokens.length > 0
       ? new RegExp(tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'i')
       : null;
 
-    const [whRates, shRates, lpState] = await Promise.all([
-      rateRegex
+    const [whRates, shRates, lpState, onlineSearch] = await Promise.all([
+      acl.isAuthorizedForHistory && rateRegex
         ? WarehouseReceipt.find({
-            salesRate: { $nin: ['', null] },
-            $or: [{ english: rateRegex }, { commodity: rateRegex }],
+            $or: [{ salesRate: { $nin: ['', null] } }, { rate: { $nin: ['', null] } }],
+            $and: [{ $or: [{ english: rateRegex }, { commodity: rateRegex }] }],
           })
-            .select('receipt english commodity party mainMarka salesRate warehouse date')
+            .select('receipt english commodity party mainMarka salesRate rate warehouse date uploadedAt')
             .sort({ uploadedAt: -1 })
-            .limit(40)
+            .limit(80)
             .lean()
         : Promise.resolve([]),
-      rateRegex
+      acl.isAuthorizedForHistory && rateRegex
         ? Shipment.find({
-            rate: { $nin: ['', null] },
-            $or: [{ english: rateRegex }, { commodity: rateRegex }],
+            $or: [{ rate: { $nin: ['', null] } }, { salesRate: { $nin: ['', null] } }],
+            $and: [{ $or: [{ english: rateRegex }, { commodity: rateRegex }] }],
           })
-            .select('receipt english commodity party mainMarka rate container loadingDate date')
+            .select('receipt english commodity party mainMarka rate salesRate container loadingDate date uploadedAt')
             .sort({ uploadedAt: -1 })
-            .limit(40)
+            .limit(80)
             .lean()
         : Promise.resolve([]),
       LoadingPlanModelState.findOne({ modelKey: 'primary_loading_plan_model' })
-        .select('featureWeights.hsChapterPriceStats featureWeights.hsChapterRiskRates')
+        .select('featureWeights.hsChapterPriceStats featureWeights.hsChapterRiskRates featureWeights.salesRateMlState')
         .lean()
         .catch(() => null),
+      runGeminiOnlineSearch(searchSubject, effectiveHsn),
     ]);
 
-    const quotedSamples: Array<{
-      source: 'Warehouse' | 'Container';
-      receipt: string;
-      party: string;
-      marka: string;
-      commodity: string;
-      rateRaw: string;
-      rateNum: number;
-      unit: string;
-      date: string;
-    }> = [];
+    const allQuotes = acl.isAuthorizedForHistory
+      ? [
+          ...parseQuotedSamplesForHistory(whRates as any[], 'Warehouse'),
+          ...parseQuotedSamplesForHistory(shRates as any[], 'Container'),
+        ].sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+      : [];
 
-    for (const w of whRates as any[]) {
-      const parsed = parseNumericRate(w.salesRate);
-      if (!parsed) continue;
-      quotedSamples.push({
-        source: 'Warehouse',
-        receipt: w.receipt || '',
-        party: w.party || 'General Party',
-        marka: w.mainMarka || '—',
-        commodity: w.english || w.commodity || '',
-        rateRaw: parsed.raw,
-        rateNum: parsed.value,
-        unit: parsed.unit,
-        date: w.date || '',
-      });
-    }
-    for (const s of shRates as any[]) {
-      const parsed = parseNumericRate(s.rate);
-      if (!parsed) continue;
-      quotedSamples.push({
-        source: 'Container',
-        receipt: s.receipt || '',
-        party: s.party || 'General Party',
-        marka: s.mainMarka || '—',
-        commodity: s.english || s.commodity || '',
-        rateRaw: parsed.raw,
-        rateNum: parsed.value,
-        unit: parsed.unit,
-        date: s.loadingDate || s.date || '',
-      });
-    }
+    const kgStats = calcUnitStats(allQuotes.filter((q) => q.unit === 'KG').map((q) => q.rateNum));
+    const cbmStats = calcUnitStats(allQuotes.filter((q) => q.unit === 'CBM').map((q) => q.rateNum));
 
-    // Group dominant unit & compute historical min/median/max + Risk-Adjusted Buffer Margin
-    const hsCh = effectiveHsn.slice(0, 2);
-    const hsChapterStats: any = (lpState as any)?.featureWeights?.hsChapterPriceStats?.[hsCh] || null;
+    // Risk-Adjusted Buffer & ML Recommended Selling Rate (incorporating Sales Head learned margin %)
+    const targetMarginPct = todayCtx.learnedTargetMarginPct || 24;
+    const divisor = Math.max(0.55, 1 - targetMarginPct / 100);
+    const mlRecKgLow = Math.min(990, Math.round(mlCost.estLowKg / divisor));
+    const mlRecKgHigh = Math.min(999, Math.round(mlCost.estHighKg / divisor));
+    const mlRecCbmLow = Math.max(1000, Math.round(mlCost.estLowCbm / divisor));
+    const mlRecCbmHigh = Math.max(1050, Math.round(mlCost.estHighCbm / divisor));
 
-    const sortedNums = quotedSamples.map((q) => q.rateNum).sort((a, b) => a - b);
-    const histMin = sortedNums.length ? sortedNums[0] : hsChapterStats?.min || null;
-    const histMedian = sortedNums.length
-      ? sortedNums[Math.floor(sortedNums.length / 2)]
-      : hsChapterStats?.median || null;
-    const histMax = sortedNums.length ? sortedNums[sortedNums.length - 1] : hsChapterStats?.max || null;
-    const dominantUnit = quotedSamples[0]?.unit || 'KG';
+    const dominantUnit: 'KG' | 'CBM' =
+      kgStats.count >= cbmStats.count && kgStats.count > 0
+        ? 'KG'
+        : cbmStats.count > 0
+        ? 'CBM'
+        : 'KG';
 
-    // Risk-Based Buffering Formula (Regularized by Risk % + Export Tax + Movement Status):
-    // - Low Risk (<= 22%): +3% to +5% buffer
-    // - Medium Risk (23-54%): +7% to +10% buffer
-    // - High Risk / BIS / China Export Tax (55-74%): +12% to +16% buffer
-    // - Very High / Hold Risk (>= 75%): +18% to +22% buffer
     const riskPct = clearanceEval.riskPct;
     let bufferPct = 4;
     if (riskPct >= 75) bufferPct = 20;
@@ -214,99 +271,134 @@ export async function POST(req: NextRequest) {
     else if (riskPct >= 30) bufferPct = 8;
     if (clearanceEval.chinaExportTaxFlag) bufferPct = Math.min(25, bufferPct + 4);
 
-    const suggestedSafeRate = histMedian !== null ? Number((histMedian * (1 + bufferPct / 100)).toFixed(2)) : null;
-    const suggestedBufferOnly = histMedian !== null ? Number((histMedian * (bufferPct / 100)).toFixed(2)) : null;
+    const dominantMedian = dominantUnit === 'KG' ? kgStats.median : cbmStats.median;
+    const suggestedSafeRate =
+      dominantMedian !== null
+        ? Number((dominantMedian * (1 + bufferPct / 100)).toFixed(1))
+        : dominantUnit === 'KG'
+        ? Math.round((mlRecKgLow + mlRecKgHigh) / 2)
+        : Math.round((mlRecCbmLow + mlRecCbmHigh) / 2);
 
     const taxProfile = getHsnTaxProfile(effectiveHsn, syntheticItemName);
+    const mergedSources = [
+      ...onlineSearch.sources,
+      ...(Array.isArray(todayNewsDocs) ? todayNewsDocs : [])
+        .filter((n: any) => n?.url)
+        .map((n: any) => ({ title: `${n.source || 'Trade News'}: ${n.title}`, uri: n.url })),
+    ].slice(0, 6);
 
     const structuredBrief = {
       itemQuery: searchSubject,
+      asOfDate: todayCtx.asOfDate,
+      roleAuthorizedForHistory: acl.isAuthorizedForHistory,
       hsnCode: effectiveHsn,
       gstRate: effectiveGst,
       hsnDescription: hsnMatch?.description || customsEval.itemUse,
       indiaImportTax: taxProfile.indiaImportTax,
       chinaExportTax: taxProfile.chinaExportTax,
-      taxVector: taxProfile.taxVector,
       riskPct: clearanceEval.riskPct,
       riskLabel: clearanceEval.riskLabel,
       riskBreakdown: clearanceEval.details.riskBreakdown,
       bisRequired: clearanceEval.bisRequired,
       bisStandard: clearanceEval.details.bisStandard,
       bisFrom: clearanceEval.details.bisFrom,
-      bisUntil: clearanceEval.details.bisUntil,
       chinaExportTaxFlag: clearanceEval.chinaExportTaxFlag,
       chinaExportTaxSince: clearanceEval.details.chinaExportTaxSince || '',
       chinaExportTaxNotice: clearanceEval.details.chinaExportTaxNotice || '',
       chinaExportTaxReason: clearanceEval.chinaExportTaxReason || '',
       chinaExportTaxSearchUrl: clearanceEval.details.chinaExportTaxSearchUrl || '',
       movementStatus: clearanceEval.movementStatus,
-      movementReason: clearanceEval.details.movementReason,
       indiaRule: clearanceEval.details.indiaRule,
       chinaRule: clearanceEval.details.chinaRule,
       complianceTags: clearanceEval.details.complianceTags,
       containerSplitRule: customsEval.requiresPartialLoad
         ? `Partial Load Recommended: Max ${Math.round(customsEval.recommendedMaxFractionPerContainer * 100)}% per container (max ${customsEval.maxSingleItemCbmInContainer} CBM) to prevent customs hold.`
         : 'Full Container Loading Safe (100% quantity allowed in one container).',
+      mlCostingAsOfToday: acl.isAuthorizedForCalculation
+        ? {
+            estCostKgRange: `₹${Math.round(mlCost.estLowKg)}–₹${Math.round(mlCost.estHighKg)}/kg`,
+            estCostCbmRange: `₹${Math.round(mlCost.estLowCbm).toLocaleString('en-IN')}–₹${Math.round(mlCost.estHighCbm).toLocaleString('en-IN')}/CBM`,
+            dutyPerKg: mlCost.dutyKg,
+            otherPerKg: mlCost.otherKg,
+            riskReservePerKg: mlCost.riskReserveKg,
+            dutyPerCbm: mlCost.dutyCbm,
+            otherPerCbm: mlCost.otherCbm,
+            riskReservePerCbm: mlCost.riskReserveCbm,
+            learnedTargetMarginPct: targetMarginPct,
+            recommendedSellKgRange: `₹${mlRecKgLow}–₹${mlRecKgHigh}/kg`,
+            recommendedSellCbmRange: `₹${mlRecCbmLow.toLocaleString('en-IN')}–₹${mlRecCbmHigh.toLocaleString('en-IN')}/CBM`,
+          }
+        : undefined,
+      onlineSearch: {
+        searchedOnline: onlineSearch.searchedOnline,
+        summary: onlineSearch.summary,
+        sources: mergedSources,
+      },
       pricingAdvisor: {
-        matchedQuotesCount: quotedSamples.length,
-        usedFallbackHsChapter: sortedNums.length === 0 && Boolean(hsChapterStats),
+        matchedQuotesCount: allQuotes.length,
         dominantUnit,
-        historicalMin: histMin,
-        historicalMedian: histMedian,
-        historicalMax: histMax,
+        kgStats,
+        cbmStats,
+        historicalMin: dominantUnit === 'KG' ? kgStats.min : cbmStats.min,
+        historicalMedian: dominantMedian,
+        historicalMax: dominantUnit === 'KG' ? kgStats.max : cbmStats.max,
         recommendedBufferPct: bufferPct,
-        suggestedBufferValue: suggestedBufferOnly,
         suggestedSafeRate,
-        recentQuotes: quotedSamples.slice(0, 8),
+        mlRecommendedKgRange: `₹${mlRecKgLow}–₹${mlRecKgHigh}/kg`,
+        mlRecommendedCbmRange: `₹${mlRecCbmLow.toLocaleString('en-IN')}–₹${mlRecCbmHigh.toLocaleString('en-IN')}/CBM`,
+        recentQuotes: acl.isAuthorizedForHistory ? allQuotes.slice(0, 20) : [],
       },
       metaOrchestratorInfo: {
-        modelsSynced: Array.isArray((metaHub as any)?.registeredModels) ? (metaHub as any).registeredModels.length : 5,
+        modelsSynced: Array.isArray((metaHub as any)?.registeredModels) ? (metaHub as any).registeredModels.length : 7,
         lastSyncAt: (metaHub as any)?.lastNightlySyncAt || null,
       },
     };
 
-    // 4. Synthesize natural, actionable response via Dual AI (strictly grounded on structuredBrief)
     const deterministicAnswer = [
-      `**1. Item & HS Code:** ${searchSubject} — HSN \`${effectiveHsn}\` (India GST: ${effectiveGst}%)`,
-      `**2. Import & Export Tax Rates:** ${taxProfile.indiaImportTax.summaryLine} | ${taxProfile.chinaExportTax.summaryLine}`,
-      `**3. Risk Score (${riskPct}% — ${clearanceEval.riskLabel}):** ${clearanceEval.details.simpleSummaryLine}`,
-      `**3. India Customs Law & BIS:** ${clearanceEval.bisRequired ? `BIS Required since ${clearanceEval.details.bisFrom} (${clearanceEval.details.bisStandard})` : `No BIS Mandatory (${clearanceEval.details.bisStandard})`} • ${clearanceEval.details.indiaRule}`,
-      `**4. China Customs & Export Tax:** ${clearanceEval.chinaExportTaxFlag ? `⚠️ CHINA EXPORT TAX ACTIVE since ${clearanceEval.details.chinaExportTaxSince || '2024-12-01'} (${clearanceEval.details.chinaExportTaxNotice}): ${clearanceEval.chinaExportTaxReason}` : 'No active China Export Tax / VAT cut flagged'} • ${clearanceEval.details.chinaRule}`,
-      `**5. Risk Management & Container Rule:** ${clearanceEval.movementStatus} — ${structuredBrief.containerSplitRule}`,
-      `**7. Sales Head Rate & Buffer Suggestion:** ${
-        histMedian !== null
-          ? `Historical rates range ${histMin}–${histMax}/${dominantUnit} (Median ${histMedian}/${dominantUnit} across ${quotedSamples.length} records). With ${riskPct}% risk${clearanceEval.chinaExportTaxFlag ? ' + Export Tax risk' : ''}, keep a **+${bufferPct}% buffer (+${suggestedBufferOnly})** -> **Recommended Rate: ${suggestedSafeRate}/${dominantUnit}**.`
-          : `No direct historical rate quotes found yet for "${searchSubject}". Given ${riskPct}% risk, add a **+${bufferPct}% risk buffer margin** on your standard base rate.`
-      }`,
-    ].join('\n');
+      `**1. Auto-Detected Item & HS Profile:** ${searchSubject} → HSN \`${effectiveHsn}\` (GST ${effectiveGst}%) · Risk ${riskPct}% (${clearanceEval.riskLabel})`,
+      acl.isAuthorizedForCalculation
+        ? `**2. ML Estimated Cost Today (${todayCtx.asOfDate}):** **₹${Math.round(mlCost.estLowKg)}–₹${Math.round(mlCost.estHighKg)}/kg** | **₹${Math.round(mlCost.estLowCbm).toLocaleString('en-IN')}–₹${Math.round(mlCost.estHighCbm).toLocaleString('en-IN')}/CBM** (Duty + CHA/Line + ${mlCost.riskPolicyPct}% Risk/BIS Reserve)`
+        : '',
+      `**3. ML Recommended Rate (${targetMarginPct}% Learned Margin):** **₹${mlRecKgLow}–₹${mlRecKgHigh}/kg** | **₹${mlRecCbmLow.toLocaleString('en-IN')}–₹${mlRecCbmHigh.toLocaleString('en-IN')}/CBM**`,
+      acl.isAuthorizedForHistory
+        ? `**4. Historical Quote Timeline (${allQuotes.length} matched):** ${
+            kgStats.count > 0 ? `KG Rates (${kgStats.count}x): ₹${kgStats.min}–₹${kgStats.max}/kg (Avg ₹${kgStats.avg})` : 'No KG quotes'
+          } · ${
+            cbmStats.count > 0 ? `CBM Rates (${cbmStats.count}x): ₹${cbmStats.min?.toLocaleString('en-IN')}–₹${cbmStats.max?.toLocaleString('en-IN')}/CBM (Avg ₹${cbmStats.avg?.toLocaleString('en-IN')})` : 'No CBM quotes'
+          }`
+        : `**4. Rate History:** Restricted to Sales Head / Operations Head.`,
+      `**5. India & China Customs Rules:** ${clearanceEval.bisRequired ? `BIS Mandatory from ${clearanceEval.details.bisFrom} (${clearanceEval.details.bisStandard})` : 'No BIS Mandatory'} • ${clearanceEval.chinaExportTaxFlag ? `China Export Tax Active (${clearanceEval.details.chinaExportTaxSince || '2024-12-01'})` : 'No CN Export Tax'} • ${structuredBrief.containerSplitRule}`,
+      onlineSearch.summary ? `**6. Live Online Search Intelligence:** ${onlineSearch.summary}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     let aiResponse = deterministicAnswer;
-    let aiProvider = 'customs_ml_engine';
+    let aiProvider = onlineSearch.searchedOnline ? 'gemini_google_search+customs_ml' : 'customs_ml_engine';
 
     try {
       const promptRes = await Promise.race([
         executeDualAiCompletion({
-          systemPrompt: `You are the EXCLUSIVE Sales Head Customs Law, Export Tax & Rate/Buffer AI Advisor for India-China cargo logistics.
+          systemPrompt: `You are the Sales Head Exclusive Pricing Decision, ML Costing & Customs Intelligence Advisor.
 Rules:
-1. Write in clear, simple English (easy for logistics/sales teams to read fast).
-2. Cite ONLY the factual structured data given to you below — NEVER invent BIS dates, export tax percentages, or fake historical quotes.
-3. Cover all 6 sections concisely:
-   (a) HS Code & GST Rate
-   (b) Risk % Calculation & Plain-English Reason
-   (c) Indian Customs Law & Exact BIS Effective Date (or No BIS confirmed)
-   (d) Chinese Customs Law (GACC Mode 1039/0110) & China Export Tax Status + Effective Date
-   (e) Container Loading Risk Management (split % / hold / safe)
-   (f) Sales Head Rate History (whom & what rate was quoted) + Recommended Safe Rate with Buffer Margin %.`,
-          userPrompt: `User Question: ${rawQuery}\n\nVerified ML & DB Context:\n${JSON.stringify(structuredBrief, null, 2)}`,
+1. Sales Head ONLY typed Item Name/short phrase — do not ask them for HS code.
+2. Base EVERY number strictly on the Verified ML Costing, Timeline Rate History, and Live Online Search Context given below. NEVER fabricate past rates or BIS dates.
+3. Highlight:
+   - Today's ML Costing Range vs Recommended Safe Selling Rate (KG & CBM separately)
+   - When & at what rates this item was quoted historically (timeline highlights — only if roleAuthorizedForHistory is true)
+   - Key India BIS / China Export Tax / Risk alerts from ML + Online Search so the Sales Head takes a confident rate decision fast.`,
+          userPrompt: `Item Query: ${rawQuery}\n\nVerified Context:\n${JSON.stringify(structuredBrief, null, 2)}`,
           temperature: 0.15,
           maxTokens: 900,
           actionContext: 'sales_head_customs_advisor',
         }),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
       ]);
       if (promptRes && promptRes.text) {
         aiResponse = promptRes.text.trim();
-        aiProvider = promptRes.provider || 'dual_ai';
+        aiProvider = onlineSearch.searchedOnline
+          ? `google_search+${promptRes.provider || 'dual_ai'}`
+          : promptRes.provider || 'dual_ai';
       }
     } catch {
       // keep clean deterministicAnswer
@@ -318,9 +410,14 @@ Rules:
       endpoint: '/api/sales/customs-ai',
       model: aiProvider,
       status: 'success',
-      itemCount: quotedSamples.length,
+      itemCount: allQuotes.length,
       latencyMs: Date.now() - startedAt,
-      metadata: { hsnCode: effectiveHsn, riskPct, chinaExportTaxFlag: clearanceEval.chinaExportTaxFlag },
+      metadata: {
+        hsnCode: effectiveHsn,
+        riskPct,
+        searchedOnline: onlineSearch.searchedOnline,
+        chinaExportTaxFlag: clearanceEval.chinaExportTaxFlag,
+      },
     }).catch(() => {});
 
     return NextResponse.json({

@@ -89,6 +89,19 @@ export interface IShipment extends Document {
   salesRate?: string;           // Rate entered/proposed by Sales Head
   salesRateUpdatedAt?: Date;    // Timestamp when rate updated
   salesRateUpdatedBy?: string;  // User who updated rate
+  rateCostColor?: 'GREEN' | 'RED' | ''; // Set ONLY after DB save & ML validation
+  rateCostStatus?: string;
+  rateCostUnit?: 'KG' | 'CBM' | '';
+  rateEnteredVal?: number;
+  rateEstimatedCostVal?: number;
+  rateDiffPct?: number;
+  rateCostAsOfDate?: string;
+  rateCostTag?: string;
+  rateCostReason?: string;
+  rateMinHistVal?: number;
+  rateAvgHistVal?: number;
+  rateMaxHistVal?: number;
+  rateValidatedAt?: Date;
   salesRemarks?: string;        // Remarks entered manually by Sales Head ONLY
   salesRemarksUpdatedAt?: Date; // Timestamp when remarks updated
   salesRemarksUpdatedBy?: string; // User who updated remarks
@@ -237,6 +250,19 @@ const ShipmentSchema = new Schema<IShipment>({
   salesRate: { type: String, default: '', trim: true },
   salesRateUpdatedAt: { type: Date, default: null },
   salesRateUpdatedBy: { type: String, default: '', trim: true },
+  rateCostColor: { type: String, default: '' },
+  rateCostStatus: { type: String, default: '' },
+  rateCostUnit: { type: String, default: '' },
+  rateEnteredVal: { type: Number, default: 0 },
+  rateEstimatedCostVal: { type: Number, default: 0 },
+  rateDiffPct: { type: Number, default: 0 },
+  rateCostAsOfDate: { type: String, default: '' },
+  rateCostTag: { type: String, default: '' },
+  rateCostReason: { type: String, default: '' },
+  rateMinHistVal: { type: Number, default: 0 },
+  rateAvgHistVal: { type: Number, default: 0 },
+  rateMaxHistVal: { type: Number, default: 0 },
+  rateValidatedAt: { type: Date, default: null },
   salesRemarks: { type: String, default: '', trim: true },
   salesRemarksUpdatedAt: { type: Date, default: null },
   salesRemarksUpdatedBy: { type: String, default: '', trim: true },

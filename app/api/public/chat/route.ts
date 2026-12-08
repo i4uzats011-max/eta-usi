@@ -8,6 +8,12 @@ import { resolveLiveReceiptsForTrackingDoc } from '@/lib/liveTrackingResolver';
 import { getSmartExcuse, getLatestTradeNewsForContext } from '@/lib/tradeNewsService';
 import { callGeminiForChat } from '@/lib/geminiChatFallback';
 import ApiUsageLog from '@/models/ApiUsageLog';
+import {
+  buildAccessDeniedCalculationReply,
+  evaluateMlAccessControlAsync,
+  sanitizePublicChatbotOutput,
+} from '@/lib/mlAccessControlFirewall';
+import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 
 export const dynamic = 'force-dynamic';
 
@@ -176,13 +182,7 @@ function getReceiptTransitMetrics(r: any): { elapsedDays: number; isOver45Days: 
  * Remove internal reasoning tags e.g. <think>...</think> from Nemotron output
  */
 function cleanNemotronResponse(text: string): string {
-  if (!text) return '';
-  let cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  // Strip any accidental 11-char ISO container serials e.g. MSCU1234567, COSU1234567, TEMU1234567
-  cleaned = cleaned.replace(/\b[A-Z]{4}\d{7}\b/g, '[Protected Container]');
-  // Strip references to Master BL
-  cleaned = cleaned.replace(/\b(?:BL|B\/L|Bill of Lading)\s*#?\s*[A-Z0-9\-_]{6,}\b/gi, '[Protected B/L]');
-  return cleaned;
+  return sanitizePublicChatbotOutput(text);
 }
 
 /**
@@ -386,6 +386,85 @@ export async function POST(req: NextRequest) {
           });
         }
       }
+    }
+
+    // 5c. Inbuilt ML Access Control Firewall & Public Item-Name Rate Estimator
+    const userLangShort: 'hindi' | 'hinglish' | 'english' = isDevanagari
+      ? 'hindi'
+      : isHinglish
+      ? 'hinglish'
+      : 'english';
+
+    const acl = await evaluateMlAccessControlAsync({
+      queryText: lastMsgText,
+      rawRole: 'public',
+      hasTrackingToken: Boolean(token),
+    });
+
+    if (acl.detectedIntent.startsWith('BLOCKED_')) {
+      const blockedReply = buildAccessDeniedCalculationReply({
+        userLang: userLangShort,
+        classification: acl,
+      });
+      ApiUsageLog.create({
+        apiName: 'ml_access_control_firewall',
+        action: 'public_access_blocked',
+        endpoint: '/api/public/chat',
+        model: `ml_acl_v${acl.policyVersion}`,
+        status: 'blocked',
+        metadata: {
+          detectedIntent: acl.detectedIntent,
+          blockedSignals: acl.blockedSignals,
+          queryTokens: lastUserMessageText.split(/\s+/).filter((t) => t.length >= 4).slice(0, 8),
+        },
+      }).catch(() => {});
+
+      return NextResponse.json({
+        success: true,
+        model: `ml-access-firewall-v${acl.policyVersion}`,
+        reply: blockedReply,
+      });
+    }
+
+    const isGreetingOnly = /^(?:hi|hello|hey|namaste|hlo|ok|thanks|thank you|good morning|good evening)[!.\s]*$/i.test(
+      lastUserMessageText
+    );
+    const looksLikeTrackingNum = /\b(?:rs|as|yw)[-_ ]?\d+\b|\bussi[-_ ]?\d{2,4}\b/i.test(lastUserMessageText);
+    const shouldEstimateItemRate =
+      acl.detectedIntent === 'PUBLIC_RATE_LOOKUP' ||
+      (!isGreetingOnly && !looksLikeTrackingNum && resolvedReceipts.length === 0 && !token);
+
+    if (shouldEstimateItemRate && !isGreetingOnly) {
+      // Strip filler words to isolate the item name cleanly
+      const cleanedItemQuery = lastMsgText
+        .replace(
+          /\b(what|is|the|estimated|estimate|freight|shipping|rate|price|charge|charges|quote|cost|for|of|per|kg|cbm|check|tell|me|show|give|can|you|please|in|india|china|batao|kitna|ka|ki|ke|hai|chahiye|item|name)\b/gi,
+          ' '
+        )
+        .replace(/रेट|भाव|कितना|खर्च|अनुमानित|क्या|है|का|की|के|बताओ|बताइए/g, ' ')
+        .replace(/[?.,!₹]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const itemSubject = cleanedItemQuery.length >= 2 ? cleanedItemQuery : lastMsgText.slice(0, 80);
+      await connectToDatabase().catch(() => null);
+      const est = await computePublicItemRateEstimate({ itemName: itemSubject });
+
+      const kgStr = `₹${est.ratePerKg.low.toLocaleString('en-IN')}–₹${est.ratePerKg.high.toLocaleString('en-IN')}/kg`;
+      const cbmStr = `₹${est.ratePerCbm.low.toLocaleString('en-IN')}–₹${est.ratePerCbm.high.toLocaleString('en-IN')}/CBM`;
+
+      const publicRateReply =
+        userLangShort === 'hindi'
+          ? `**"${est.itemName}"** (${est.matchedCategory}) का आज (${est.asOfDate}) का अनुमानित फ्रेट रेट: **${kgStr}** (भार/KG आधारित) या **${cbmStr}** (वॉल्यूम/CBM आधारित)। ${est.clearanceNote} बुकिंग कन्फर्म करने के लिए आप हमारी टीम से संपर्क कर सकते हैं।`
+          : userLangShort === 'hinglish'
+          ? `**"${est.itemName}"** (${est.matchedCategory}) ka aaj (${est.asOfDate}) ka estimated freight rate **${kgStr}** (KG basis) ya **${cbmStr}** (CBM basis) hai. Final booking rate exact packing list (weight/CBM) par confirm hota hai.`
+          : `Estimated freight & clearance rate for **"${est.itemName}"** (${est.matchedCategory}) as of ${est.asOfDate}: **${kgStr}** (per KG basis) or **${cbmStr}** (per CBM basis). ${est.clearanceNote}`;
+
+      return NextResponse.json({
+        success: true,
+        model: 'sales-rate-ml-public-estimator',
+        reply: sanitizePublicChatbotOutput(publicRateReply),
+      });
     }
 
     // 5. Build System Prompt with China-to-India Trade Policy & Strict 6-Field Output Whitelist

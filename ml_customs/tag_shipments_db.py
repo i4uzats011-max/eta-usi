@@ -445,15 +445,34 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             other_kg_avg = other_prof["otherAvgPerKg"]
             other_kg_max = other_prof["otherMaxPerKg"]
 
-            total_est_cbm = round(display_cost_cbm + other_cbm_avg, 2)
-            total_min_cbm = round(touch_cbm["min"] + other_cbm_min, 2)
-            total_avg_cbm = round(avg_cbm + other_cbm_avg, 2)
-            total_max_cbm = round(touch_cbm["max"] + other_cbm_max, 2)
+            # Split CHA (₹50k-80k) vs Shipping Line (×1.2) + Explicit Risk/BIS/Customs Policy Component
+            cha_cbm = round(other_cbm_avg * 0.52, 2)
+            line_cbm = round(max(0.0, other_cbm_avg - cha_cbm), 2)
+            cha_kg = round(other_kg_avg * 0.52, 2)
+            line_kg = round(max(0.0, other_kg_avg - cha_kg), 2)
 
-            total_est_kg = round(display_cost_kg + other_kg_avg, 2)
-            total_min_kg = round(touch_kg["min"] + other_kg_min, 2)
-            total_avg_kg = round(avg_kg + other_kg_avg, 2)
-            total_max_kg = round(touch_kg["max"] + other_kg_max, 2)
+            bis_prob_v = float(bis_probs[idx])
+            tr_prob_v = float(tr_probs[idx])
+            risk_policy_pct = 3.5 + (4.5 if bis_prob_v >= 0.45 else 0.0) + (3.0 if tr_prob_v >= 0.45 else 0.0) + (3.0 if est_uplift >= 1.12 else 0.0)
+            risk_policy_pct = round(min(18.0, risk_policy_pct), 2)
+
+            risk_cbm_est = round((display_cost_cbm + other_cbm_avg) * (risk_policy_pct / 100.0), 2)
+            risk_cbm_min = round(risk_cbm_est * 0.65, 2)
+            risk_cbm_max = round(risk_cbm_est * 1.45, 2)
+
+            risk_kg_est = round((display_cost_kg + other_kg_avg) * (risk_policy_pct / 100.0), 2)
+            risk_kg_min = round(risk_kg_est * 0.65, 2)
+            risk_kg_max = round(risk_kg_est * 1.45, 2)
+
+            total_est_cbm = round(display_cost_cbm + other_cbm_avg + risk_cbm_est, 2)
+            total_min_cbm = round(touch_cbm["min"] + other_cbm_min + risk_cbm_min, 2)
+            total_avg_cbm = round(avg_cbm + other_cbm_avg + risk_cbm_est, 2)
+            total_max_cbm = round(touch_cbm["max"] + other_cbm_max + risk_cbm_max, 2)
+
+            total_est_kg = round(display_cost_kg + other_kg_avg + risk_kg_est, 2)
+            total_min_kg = round(touch_kg["min"] + other_kg_min + risk_kg_min, 2)
+            total_avg_kg = round(avg_kg + other_kg_avg + risk_kg_est, 2)
+            total_max_kg = round(touch_kg["max"] + other_kg_max + risk_kg_max, 2)
 
             above_std_15k = bool(total_est_cbm > 15000.0)
 
@@ -468,35 +487,37 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             max_total_cbm = round(total_max_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
             today_total_cbm = round(total_est_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
 
-            # Transparent Calculation Base & Costing Explanation (Duty + Other -> Total CBM & KG + >₹12k-₹15k Alert)
+            # Plain Human-Readable Costing Explanation (Est First -> Avg -> Max -> Min)
             implied_cif_kg = round(display_cost_kg / max(est_eff_pct / 100.0, 0.05), 2)
             reasons: List[str] = []
             reasons.append(
-                f"Duty Base: HSN {hsn} clean AVG ₹{touch_kg['avg']}/kg ({touch_kg['avgSampleCount']}x BOE) -> Eff Duty {est_eff_pct:.1f}% (BCD {bcd_r:g}%+SWS {sws_r:g}%{'+CAIDC 5%' if caidc_r > 0 else ''}+IGST {igst_r:g}%) on ~₹{implied_cif_kg}/kg CIF = ₹{display_cost_kg}/kg (Duty ₹{display_cost_cbm:,.0f}/CBM)"
+                f"Estimated Cost As-On-Today: Duty ₹{display_cost_cbm:,.0f}/CBM (₹{display_cost_kg}/kg at {est_eff_pct:.1f}% tariff on ~₹{implied_cif_kg}/kg CIF) + CHA & Line (×1.2) ₹{other_cbm_avg:,.0f}/CBM (₹{other_kg_avg}/kg) + Risk & BIS Policy Reserve ({risk_policy_pct:.1f}%) ₹{risk_cbm_est:,.0f}/CBM = Total ₹{total_est_cbm:,.0f}/CBM (₹{total_est_kg}/kg)"
             )
             reasons.append(
-                f"Other Base ({other_prof['shippingLine']} {other_prof['routeMode']}): CHA ₹50k-80k (Avg ₹65k) + Line ₹{other_prof['shippingLineBaseInr']:,.0f}×1.2 (₹{other_prof['shippingLineActual12Inr']:,.0f}) = ₹{other_prof['otherAvgContainerInr']:,.0f}/ctr -> Other ₹{other_cbm_avg:,.0f}/CBM & ₹{other_kg_avg}/kg"
+                f"Actual Historical Range: Avg ₹{total_avg_cbm:,.0f}/CBM (₹{total_avg_kg}/kg) · Max ₹{total_max_cbm:,.0f}/CBM (₹{total_max_kg}/kg) · Min ₹{total_min_cbm:,.0f}/CBM (₹{total_min_kg}/kg) from {touch_kg['avgSampleCount']}x verified bills"
             )
             reasons.append(
-                f"Total CBM: Duty ₹{display_cost_cbm:,.0f} + Other ₹{other_cbm_avg:,.0f} = ₹{total_est_cbm:,.0f}/CBM (Min ₹{total_min_cbm:,.0f} / Max ₹{total_max_cbm:,.0f}) | Total KG: ₹{total_est_kg}/kg (Min ₹{total_min_kg} / Max ₹{total_max_kg})"
+                f"Clearance Breakdown ({other_prof['shippingLine']} {other_prof['routeMode']}): CHA ₹50k–80k (Avg ₹65k) + Shipping Line ₹{other_prof['shippingLineBaseInr']:,.0f} × 1.2 (₹{other_prof['shippingLineActual12Inr']:,.0f}) = ₹{other_prof['otherAvgContainerInr']:,.0f} per container"
             )
             if total_est_cbm > 15000.0:
                 hi_reasons = []
                 if item_density > 260:
-                    hi_reasons.append(f"Heavy Cargo Density ({item_density:.0f} kg/m³ vs std 245)")
+                    hi_reasons.append(f"Heavy Cargo ({item_density:.0f} kg/m³ vs standard 245 kg/m³)")
                 if est_eff_pct >= 32.0:
-                    hi_reasons.append(f"High Tax Slab ({est_eff_pct:.1f}%)")
+                    hi_reasons.append(f"Higher Customs Duty Rate ({est_eff_pct:.1f}%)")
+                if bis_prob_v >= 0.45:
+                    hi_reasons.append(f"BIS Compliance Reserve ({bis_prob_v*100:.0f}%)")
                 if est_uplift >= 1.08:
-                    hi_reasons.append(f"Customs Valuation Uplift +{(est_uplift - 1.0) * 100:.0f}%")
+                    hi_reasons.append(f"Customs Value Uplift (+{(est_uplift - 1.0) * 100:.0f}%)")
                 if other_cbm_avg >= 1800:
-                    hi_reasons.append(f"CHA+Line×1.2 Other ₹{other_cbm_avg:,.0f}/CBM ({other_prof['routeMode']})")
+                    hi_reasons.append(f"CHA + Line Expense ₹{other_cbm_avg:,.0f}/CBM")
                 if touch_kg["avg"] > 55.0:
-                    hi_reasons.append(f"HSN {hsn} Hist Avg ₹{touch_kg['avg']}/kg")
+                    hi_reasons.append(f"Past Bill Avg ₹{touch_kg['avg']}/kg for HSN {hsn}")
                 if not hi_reasons:
-                    hi_reasons.append(f"HSN {hsn} Duty + Density Base")
-                reasons.append(f"Above Std ₹12k-₹15k/CBM Alert (₹{total_est_cbm:,.0f}/CBM): {', '.join(hi_reasons)}")
+                    hi_reasons.append(f"HSN {hsn} Duty + Weight Density")
+                reasons.append(f"Why Above ₹12k–₹15k/CBM Standard (₹{total_est_cbm:,.0f}/CBM): {', '.join(hi_reasons)}")
             else:
-                reasons.append(f"Within Std Benchmark (₹12k-₹15k/CBM): Total ₹{total_est_cbm:,.0f}/CBM")
+                reasons.append(f"Within Standard ₹12k–₹15k/CBM Benchmark: Total ₹{total_est_cbm:,.0f}/CBM")
             if est_uplift > 1.02:
                 reasons.append(f"Customs Valuation Uplift +{(est_uplift - 1.0) * 100:.1f}%")
             pt = str(doc.get("party") or "").strip().upper()
@@ -515,10 +536,9 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
 
             deliv_badge = " · DELIVERED EST" if is_delivered else ""
             tag_str = (
-                f"[ESTIMATED_ML{deliv_badge}] Total ₹{total_est_kg}/kg (Duty ₹{display_cost_kg}+Other ₹{other_kg_avg}) · "
-                f"Total ₹{total_est_cbm:,.0f}/CBM (Duty ₹{display_cost_cbm:,.0f}+Other ₹{other_cbm_avg:,.0f}) | "
-                f"CBM MIN ₹{total_min_cbm:,.0f} AVG ₹{total_avg_cbm:,.0f} MAX ₹{total_max_cbm:,.0f} | "
-                f"KG MIN ₹{total_min_kg} AVG ₹{total_avg_kg} MAX ₹{total_max_kg}"
+                f"[ESTIMATED_ML{deliv_badge}] Est Total ₹{total_est_cbm:,.0f}/CBM (₹{total_est_kg}/kg) [Duty+Other+Risk] | "
+                f"CBM Avg ₹{total_avg_cbm:,.0f} · Max ₹{total_max_cbm:,.0f} · Min ₹{total_min_cbm:,.0f} | "
+                f"KG Avg ₹{total_avg_kg} · Max ₹{total_max_kg} · Min ₹{total_min_kg}"
             )
 
             details = {
@@ -551,6 +571,19 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
                 "otherMinPerCbm": other_cbm_min,
                 "otherAvgPerCbm": other_cbm_avg,
                 "otherMaxPerCbm": other_cbm_max,
+                "chaPerKg": cha_kg,
+                "chaPerCbm": cha_cbm,
+                "linePerKg": line_kg,
+                "linePerCbm": line_cbm,
+                "riskPolicyReservePct": risk_policy_pct,
+                "riskPerKg": risk_kg_est,
+                "riskMinPerKg": risk_kg_min,
+                "riskAvgPerKg": risk_kg_est,
+                "riskMaxPerKg": risk_kg_max,
+                "riskPerCbm": risk_cbm_est,
+                "riskMinPerCbm": risk_cbm_min,
+                "riskAvgPerCbm": risk_cbm_est,
+                "riskMaxPerCbm": risk_cbm_max,
                 "otherContainerBreakdown": other_prof,
                 "totalEstPerKg": total_est_kg,
                 "totalMinPerKg": total_min_kg,

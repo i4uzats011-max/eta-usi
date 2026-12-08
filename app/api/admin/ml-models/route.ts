@@ -15,6 +15,8 @@ import {
 } from '@/lib/mlMetaOrchestrator';
 import { detectFeatureDriftAndAutoRetrain } from '@/lib/loadingPlanMlEngine';
 import { tuneClearanceRiskMlModel } from '@/lib/salesClearanceRemarkEngine';
+import { tuneSalesRateCostMlModel } from '@/lib/salesRateCostMlModel';
+import { tuneMlAccessControlFirewall, registerDynamicAccessControlRule } from '@/lib/mlAccessControlFirewall';
 import { tuneAiGatewayBalancerModel } from '@/lib/aiGatewayBalancer';
 import { tuneContainerStatusGuardModel } from '@/lib/containerStatusMlModel';
 import { tunePublicReplyAccuracyModel, tuneAuditLogLearningModel } from '@/lib/auditLogLearningModel';
@@ -176,6 +178,25 @@ export async function POST(req: NextRequest) {
       result = await tuneClearanceRiskMlModel({
         iterations: Math.max(1, Math.min(250, customIters || 150)),
         triggerSource: 'developer_manual_retune_150x',
+      });
+    } else if (target === 'sales_rate_cost_ml') {
+      result = await tuneSalesRateCostMlModel({
+        iterations: Math.max(1, Math.min(200, customIters || 50)),
+        triggerSource: 'developer_manual_retune',
+        backfillDb: true,
+      });
+    } else if (target === 'ml_access_control_firewall') {
+      result = await tuneMlAccessControlFirewall({
+        iterations: Math.max(1, Math.min(200, customIters || 50)),
+        triggerSource: 'developer_manual_retune',
+      });
+    } else if (target === 'add_access_control_rule' && body?.ruleText) {
+      result = await registerDynamicAccessControlRule({
+        ruleText: String(body.ruleText),
+        targetRoles: Array.isArray(body?.targetRoles) ? body.targetRoles : undefined,
+        category: body?.category || 'CUSTOM',
+        keywords: Array.isArray(body?.keywords) ? body.keywords : undefined,
+        action: body?.action || 'REDACT_AND_DENY',
       });
     } else if (target === 'ai_gateway_balancer_model') {
       result = await tuneAiGatewayBalancerModel({

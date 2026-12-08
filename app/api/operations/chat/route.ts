@@ -4,8 +4,11 @@ import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import ReceiptTracking from '@/models/ReceiptTracking';
-import { isOperationsHeadAuthenticated, isStaffOrAdminAuthenticated } from '@/lib/auth';
+import { getAuthenticatedUser, isOperationsHeadAuthenticated, isStaffOrAdminAuthenticated } from '@/lib/auth';
 import { computeContainerStatus } from '@/lib/containerStatus';
+import { evaluateMlAccessControlAsync } from '@/lib/mlAccessControlFirewall';
+import { computeAsOnTodayCostEstimates, getAsOnTodayCostContext } from '@/lib/salesRateCostMlModel';
+import { computePublicItemRateEstimate, parseQuotedSamplesForHistory } from '@/lib/publicRateEstimator';
 import {
   formatGlobalDate,
   parseReceiptDate,
@@ -191,6 +194,73 @@ export async function POST(req: NextRequest) {
 
     if (!rawQuery) {
       return NextResponse.json({ error: 'Query message is required' }, { status: 400 });
+    }
+
+    // Check if Operations Head is querying item rate / cost / quote history directly in Ops chat
+    const isRateOrCostQuery =
+      /\b(rate|rate history|past rate|costing|quote|margin|price per kg|price per cbm|कितना रेट|हिस्ट्री|कॉस्टिंग)\b/i.test(
+        rawQuery
+      ) && !/\b(?:ussi|usi)[-_ ]?\d{1,4}\b/i.test(rawQuery);
+
+    if (isRateOrCostQuery) {
+      const authUser = getAuthenticatedUser(req);
+      const acl = await evaluateMlAccessControlAsync({
+        queryText: rawQuery,
+        rawRole: authUser?.role || (isOperationsHeadAuthenticated(req) ? 'operations_head' : 'sales_person'),
+      });
+      const itemSubject = rawQuery
+        .replace(/\b(rate|history|past|costing|quote|margin|price|per|kg|cbm|for|of|show|check|tell|me|what|is|the)\b/gi, ' ')
+        .replace(/रेट|हिस्ट्री|कॉस्टिंग|बताओ|कितना/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim() || rawQuery;
+
+      if (acl.isAuthorizedForHistory) {
+        const [todayCtx, whDocs, shDocs] = await Promise.all([
+          getAsOnTodayCostContext(),
+          WarehouseReceipt.find({
+            $or: [{ salesRate: { $nin: ['', null] } }, { rate: { $nin: ['', null] } }],
+            $and: [{ $or: [{ english: new RegExp(escapeRegex(itemSubject), 'i') }, { commodity: new RegExp(escapeRegex(itemSubject), 'i') }] }],
+          })
+            .select('receipt english commodity party mainMarka salesRate rate warehouse date uploadedAt')
+            .sort({ uploadedAt: -1 })
+            .limit(15)
+            .lean(),
+          Shipment.find({
+            $or: [{ rate: { $nin: ['', null] } }, { salesRate: { $nin: ['', null] } }],
+            $and: [{ $or: [{ english: new RegExp(escapeRegex(itemSubject), 'i') }, { commodity: new RegExp(escapeRegex(itemSubject), 'i') }] }],
+          })
+            .select('receipt english commodity party mainMarka rate salesRate container loadingDate date uploadedAt')
+            .sort({ uploadedAt: -1 })
+            .limit(15)
+            .lean(),
+        ]);
+        const est = computeAsOnTodayCostEstimates({ commodity: itemSubject, todayCtx });
+        const timeline = [
+          ...parseQuotedSamplesForHistory(whDocs as any[], 'Warehouse'),
+          ...parseQuotedSamplesForHistory(shDocs as any[], 'Container'),
+        ]
+          .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+          .slice(0, 8);
+        const histLines = timeline
+          .map((q) => `• ${q.date || '—'} | ${q.container} #${q.receipt} | ${q.party} (${q.marka}): **${q.rateRaw}**`)
+          .join('\n');
+        return NextResponse.json({
+          success: true,
+          model: 'ops-ml-cost-and-history',
+          reply: [
+            `**ML Costing & Historical Quotes — ${itemSubject}** (HSN \`${est.hsnCode}\`, ${todayCtx.asOfDate})`,
+            `• **Est. Cost Today:** ₹${Math.round(est.estLowKg)}–₹${Math.round(est.estHighKg)}/kg | ₹${Math.round(est.estLowCbm).toLocaleString('en-IN')}–₹${Math.round(est.estHighCbm).toLocaleString('en-IN')}/CBM`,
+            `• **Past History (${timeline.length} recent):**\n${histLines || 'No exact historical rate entries found for this item.'}`,
+          ].join('\n'),
+        });
+      }
+
+      const pubEst = await computePublicItemRateEstimate({ itemName: itemSubject });
+      return NextResponse.json({
+        success: true,
+        model: 'ops-ml-rate-estimate-only',
+        reply: `**"${pubEst.itemName}"** Estimated Rate (${pubEst.asOfDate}): **₹${pubEst.ratePerKg.low}–₹${pubEst.ratePerKg.high}/kg** or **₹${pubEst.ratePerCbm.low.toLocaleString('en-IN')}–₹${pubEst.ratePerCbm.high.toLocaleString('en-IN')}/CBM**. (Rate history & internal costing restricted to Sales Head / Operations Head.)`,
+      });
     }
 
     const intent = await extractQueryIntent(rawQuery);

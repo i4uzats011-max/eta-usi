@@ -16,6 +16,7 @@ import {
 import { fetchAndStoreTradeNews } from '@/lib/tradeNewsService';
 import { syncRecentChinaUpdatesIfStale } from '@/lib/chinaSyncEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
+import { getAsOnTodayCostContext, validateSalesRateAgainstTodayCost } from '@/lib/salesRateCostMlModel';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -240,6 +241,19 @@ export async function GET(req: NextRequest) {
           salesRemarks: manualSalesRemark,
           salesRemarksUpdatedBy: isLockedBySalesHead ? (s.salesRemarksUpdatedBy || wh.salesRemarksUpdatedBy || '') : '',
           salesRemarksLockedBySalesHead: isLockedBySalesHead,
+          rateCostColor: s.rateCostColor || wh.rateCostColor || '',
+          rateCostStatus: s.rateCostStatus || wh.rateCostStatus || '',
+          rateCostUnit: s.rateCostUnit || wh.rateCostUnit || '',
+          rateEnteredVal: s.rateEnteredVal ?? wh.rateEnteredVal ?? 0,
+          rateEstimatedCostVal: s.rateEstimatedCostVal ?? wh.rateEstimatedCostVal ?? 0,
+          rateDiffPct: s.rateDiffPct ?? wh.rateDiffPct ?? 0,
+          rateCostAsOfDate: s.rateCostAsOfDate || wh.rateCostAsOfDate || '',
+          rateCostTag: s.rateCostTag || wh.rateCostTag || '',
+          rateCostReason: s.rateCostReason || wh.rateCostReason || '',
+          rateMinHistVal: s.rateMinHistVal ?? wh.rateMinHistVal ?? 0,
+          rateAvgHistVal: s.rateAvgHistVal ?? wh.rateAvgHistVal ?? 0,
+          rateMaxHistVal: s.rateMaxHistVal ?? wh.rateMaxHistVal ?? 0,
+          rateValidatedAt: s.rateValidatedAt || wh.rateValidatedAt || null,
           aiClearanceSummary: finalAiSummary,
           aiClearanceDetails: finalAiDetails,
           clearanceRiskPct: finalRiskPct,
@@ -423,6 +437,19 @@ export async function GET(req: NextRequest) {
           salesRemarks: manualSalesRemark,
           salesRemarksUpdatedBy: isLockedBySalesHead ? (r.salesRemarksUpdatedBy || '') : '',
           salesRemarksLockedBySalesHead: isLockedBySalesHead,
+          rateCostColor: r.rateCostColor || '',
+          rateCostStatus: r.rateCostStatus || '',
+          rateCostUnit: r.rateCostUnit || '',
+          rateEnteredVal: r.rateEnteredVal ?? 0,
+          rateEstimatedCostVal: r.rateEstimatedCostVal ?? 0,
+          rateDiffPct: r.rateDiffPct ?? 0,
+          rateCostAsOfDate: r.rateCostAsOfDate || '',
+          rateCostTag: r.rateCostTag || '',
+          rateCostReason: r.rateCostReason || '',
+          rateMinHistVal: r.rateMinHistVal ?? 0,
+          rateAvgHistVal: r.rateAvgHistVal ?? 0,
+          rateMaxHistVal: r.rateMaxHistVal ?? 0,
+          rateValidatedAt: r.rateValidatedAt || null,
           aiClearanceSummary: comp.remark,
           aiClearanceDetails: comp.details,
           clearanceRiskPct: comp.riskPct,
@@ -517,6 +544,7 @@ export async function PATCH(req: NextRequest) {
     // -----------------------------------------------------------------
     if (Array.isArray(body.items) && body.items.length > 0) {
       const now = new Date();
+      const todayCostCtx = await getAsOnTodayCostContext();
       let updatedCount = 0;
       const results: any[] = [];
       const mlFeedbackEntries: Array<{ receipt: string; warehouse?: string; commodity?: string; salesRemarks: string; updatedBy?: string }> = [];
@@ -535,6 +563,38 @@ export async function PATCH(req: NextRequest) {
             itemUpdates['Overall / Receipt Freight Rate'] = cleanRate;
             itemUpdates.salesRateUpdatedAt = now;
             itemUpdates.salesRateUpdatedBy = currentUser.username;
+
+            const regPre = new RegExp(`^${itemReceipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+            const recInfo: any = await WarehouseReceipt.findOne({ receipt: regPre })
+              .select('english commodity mainMarka warehouse date weight volume costTagDetails aiClearanceDetails')
+              .lean()
+              .catch(() => null);
+            const rVal = validateSalesRateAgainstTodayCost({
+              rateText: cleanRate,
+              receipt: itemReceipt,
+              commodity: recInfo?.english || recInfo?.commodity || '',
+              mainMarka: recInfo?.mainMarka || '',
+              warehouse: recInfo?.warehouse || item.warehouse || '',
+              date: recInfo?.date || '',
+              weight: recInfo?.weight || '',
+              volume: recInfo?.volume || '',
+              existingCostTagDetails: recInfo?.costTagDetails || null,
+              hsnCode: recInfo?.aiClearanceDetails?.hsnCode || '',
+              todayCtx: todayCostCtx,
+            });
+            itemUpdates.rateCostColor = rVal.rateCostColor;
+            itemUpdates.rateCostStatus = rVal.rateCostStatus;
+            itemUpdates.rateCostUnit = rVal.rateCostUnit;
+            itemUpdates.rateEnteredVal = rVal.rateEnteredVal;
+            itemUpdates.rateEstimatedCostVal = rVal.rateEstimatedCostVal;
+            itemUpdates.rateDiffPct = rVal.rateDiffPct;
+            itemUpdates.rateCostAsOfDate = rVal.rateCostAsOfDate;
+            itemUpdates.rateCostTag = rVal.rateCostTag;
+            itemUpdates.rateCostReason = rVal.rateCostReason;
+            itemUpdates.rateMinHistVal = rVal.rateMinHistVal;
+            itemUpdates.rateAvgHistVal = rVal.rateAvgHistVal;
+            itemUpdates.rateMaxHistVal = rVal.rateMaxHistVal;
+            itemUpdates.rateValidatedAt = now;
           }
         }
 
@@ -581,7 +641,7 @@ export async function PATCH(req: NextRequest) {
         await WarehouseReceipt.updateMany(whQ, { $set: itemUpdates });
         await Shipment.updateMany({ receipt: regExReceipt }, { $set: itemUpdates });
         updatedCount++;
-        results.push({ receipt: itemReceipt, success: true });
+        results.push({ receipt: itemReceipt, success: true, updates: itemUpdates });
       }
 
       if (mlFeedbackEntries.length > 0) {
@@ -656,6 +716,35 @@ export async function PATCH(req: NextRequest) {
       updates['Overall / Receipt Freight Rate'] = cleanRate;
       updates.salesRateUpdatedAt = now;
       updates.salesRateUpdatedBy = currentUser.username;
+
+      // DB-Save Rate Validation (Validate ONLY — never modifies rate; evaluates As-On-Today ML + Risk + News)
+      const todayCostCtx = await getAsOnTodayCostContext();
+      const rVal = validateSalesRateAgainstTodayCost({
+        rateText: cleanRate,
+        receipt: cleanReceipt,
+        commodity: (whDoc as any).english || (whDoc as any).commodity || '',
+        mainMarka: (whDoc as any).mainMarka || '',
+        warehouse: (whDoc as any).warehouse || '',
+        date: (whDoc as any).date || '',
+        weight: (whDoc as any).weight || '',
+        volume: (whDoc as any).volume || '',
+        existingCostTagDetails: (whDoc as any).costTagDetails || null,
+        hsnCode: (whDoc as any).aiClearanceDetails?.hsnCode || '',
+        todayCtx: todayCostCtx,
+      });
+      updates.rateCostColor = rVal.rateCostColor;
+      updates.rateCostStatus = rVal.rateCostStatus;
+      updates.rateCostUnit = rVal.rateCostUnit;
+      updates.rateEnteredVal = rVal.rateEnteredVal;
+      updates.rateEstimatedCostVal = rVal.rateEstimatedCostVal;
+      updates.rateDiffPct = rVal.rateDiffPct;
+      updates.rateCostAsOfDate = rVal.rateCostAsOfDate;
+      updates.rateCostTag = rVal.rateCostTag;
+      updates.rateCostReason = rVal.rateCostReason;
+      updates.rateMinHistVal = rVal.rateMinHistVal;
+      updates.rateAvgHistVal = rVal.rateAvgHistVal;
+      updates.rateMaxHistVal = rVal.rateMaxHistVal;
+      updates.rateValidatedAt = now;
     }
     if (salesPerson !== undefined) {
       updates.salesPerson = String(salesPerson).trim();
