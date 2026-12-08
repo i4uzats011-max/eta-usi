@@ -138,8 +138,15 @@ const ALL_MODELS_AND_AGENTS: ModelCardDef[] = [
   {
     id: 'warehouse_entry_anomaly_ml',
     name: 'Wrong Warehouse Entry & Packing Anomaly ML',
-    subtitle: 'Compares Item Name + Weight + CBM against finalized container plans & flags >=4.5% packing list mismatches',
+    subtitle: 'Compares Item Name + Weight + CBM against finalized container plans & historical warehouse entries & flags >=4.5% mismatches',
     schedule: 'Real-time Warehouse/Sales Load + Nightly 50x Calibration',
+    defaultIters: 50,
+  },
+  {
+    id: 'whatsapp_vector_ml',
+    name: 'Local WhatsApp Web QR Multimodal Vector ML',
+    subtitle: 'Local-only WhatsApp Web bot (text + image Vision): replies only at >=0.72 confidence, stays silent when unsure & passively learns from human replies',
+    schedule: 'Local 24x7 Daemon (Never Vercel) + Nightly 50x Vector Tune',
     defaultIters: 50,
   },
   {
@@ -648,6 +655,14 @@ export default function DeveloperMlPerformancePanel() {
                       : 'Re-Tune Model'}
                   </span>
                 </button>
+                {m.id === 'whatsapp_vector_ml' && (
+                  <a
+                    href="/whatsapp"
+                    className="w-full py-1.5 px-3 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                  >
+                    <span>Open Private WhatsApp QR &amp; ML Portal &rarr;</span>
+                  </a>
+                )}
               </div>
             );
           })}

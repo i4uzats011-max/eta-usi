@@ -1,0 +1,67 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { isAnyAuthenticated } from '@/lib/auth';
+import { connectToDatabase } from '@/lib/mongodb';
+import {
+  analyzeAndRespondWhatsappQuery,
+  learnWhatsappHumanReply,
+} from '@/lib/whatsappVectorMlModel';
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
+
+/**
+ * Local-Machine-Only Endpoint for the WhatsApp Web QR Bot:
+ *   - Strictly rejected on Vercel (`VERCEL === '1'`) so cloud deployments never execute WhatsApp automation.
+ *   - Private Access ONLY: rejects non-loopback requests unless authenticated as an Employee/Admin (`isAnyAuthenticated`).
+ *   - Runs multimodal (text + image) comprehension, DB/rate lookup, strict >=0.72 confidence gate,
+ *     and vector Q&A storage + passive learning from human replies.
+ */
+export async function POST(req: NextRequest) {
+  if (process.env.VERCEL === '1') {
+    return NextResponse.json(
+      { error: 'WhatsApp automation runs ONLY on your local 24/7 machine — never on Vercel.' },
+      { status: 403 }
+    );
+  }
+
+  const host = (req.headers.get('host') || '').toLowerCase();
+  const isLoopback = host.startsWith('127.0.0.1') || host.startsWith('localhost');
+  if (!isLoopback && !isAnyAuthenticated(req)) {
+    return NextResponse.json(
+      { error: 'Private access only. Employee authentication required.' },
+      { status: 401 }
+    );
+  }
+
+  try {
+    await connectToDatabase();
+    const body = await req.json();
+    const action = String(body?.action || 'query');
+
+    if (action === 'learn_human_reply') {
+      const res = await learnWhatsappHumanReply({
+        chatKey: String(body?.chatKey || 'unknown'),
+        senderName: String(body?.senderName || ''),
+        questionText: String(body?.questionText || ''),
+        humanReplyText: String(body?.humanReplyText || ''),
+        imageSummary: String(body?.imageSummary || ''),
+      });
+      return NextResponse.json({ success: true, ...res });
+    }
+
+    const reply = await analyzeAndRespondWhatsappQuery({
+      chatKey: String(body?.chatKey || 'unknown'),
+      senderName: String(body?.senderName || ''),
+      messageText: String(body?.messageText || ''),
+      imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,
+    });
+
+    return NextResponse.json({ success: true, ...reply });
+  } catch (err: any) {
+    console.error('[Local WhatsApp ML Error]:', err);
+    return NextResponse.json(
+      { success: false, shouldReply: false, error: err?.message || 'WhatsApp ML failed' },
+      { status: 500 }
+    );
+  }
+}

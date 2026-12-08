@@ -292,61 +292,89 @@ export function evaluateWarehouseEntryAnomaly(input: {
   };
 }
 
+let dbPriorsLoadedAt = 0;
+
+/**
+ * Enriches in-memory baselines using ALL historical WarehouseReceipt entries + finalized Shipments
+ * from MongoDB (beyond loading plans alone) with IQR-like density sanity filtering.
+ */
+export async function ensureWarehouseEntryDbPriorsLoaded(force = false): Promise<void> {
+  if (!force && dbPriorsLoadedAt > 0 && Date.now() - dbPriorsLoadedAt < 600_000) {
+    return;
+  }
+  try {
+    const [shipments, receipts] = await Promise.all([
+      Shipment.find({ english: { $nin: ['', null] } })
+        .select('english commodity weight volume quantity')
+        .limit(3000)
+        .lean(),
+      WarehouseReceipt.find({ $or: [{ english: { $nin: ['', null] } }, { commodity: { $nin: ['', null] } }] })
+        .select('english commodity weight volume quantity')
+        .limit(2500)
+        .lean(),
+    ]);
+
+    const baselines = loadWarehouseMetricBaselinesSync();
+    const extraBuckets = new Map<string, { w: number; c: number; d: number; n: number }>();
+
+    for (const row of [...(shipments as any[]), ...(receipts as any[])]) {
+      const wt = parseMetricNumber(row.weight);
+      const cbm = parseMetricNumber(row.volume);
+      const ctn = parseMetricNumber(row.quantity) || 1;
+      const nm = normItemKey(row.english || row.commodity);
+      if (nm && wt > 0 && cbm > 0.01) {
+        const d = wt / cbm;
+        if (d >= 40 && d <= 2200) {
+          const b = extraBuckets.get(nm) || { w: 0, c: 0, d: 0, n: 0 };
+          b.w += wt / ctn;
+          b.c += cbm / ctn;
+          b.d += d;
+          b.n += 1;
+          extraBuckets.set(nm, b);
+        }
+      }
+    }
+
+    for (const [k, b] of extraBuckets.entries()) {
+      const prev = baselines.itemBaselines[k];
+      if (!prev) {
+        baselines.itemBaselines[k] = finalizeBucket(b.w, b.c, b.d, b.n);
+      } else {
+        const tot = prev.samples + b.n;
+        baselines.itemBaselines[k] = {
+          avgKgPerCtn: Number(((prev.avgKgPerCtn * prev.samples + b.w) / tot).toFixed(2)),
+          avgCbmPerCtn: Number(((prev.avgCbmPerCtn * prev.samples + b.c) / tot).toFixed(4)),
+          avgDensity: Number(((prev.avgDensity * prev.samples + b.d) / tot).toFixed(1)),
+          samples: tot,
+        };
+      }
+    }
+    cachedWhBaselines = baselines;
+    dbPriorsLoadedAt = Date.now();
+  } catch {
+    // Graceful fallback to local JSON baselines
+  }
+}
+
 /**
  * Self-tuning 50x Trainer for Wrong Warehouse Entry / Packing List Anomaly ML Model:
- * Learns per-item & per-HS chapter density/weight/CBM norms directly from finalized MongoDB Shipments + DB Receipts
- * and logs cross-validated accuracy + detected anomaly counts into Master ML Hub.
+ * Learns per-item & per-HS chapter density/weight/CBM norms directly from BOTH finalized
+ * MongoDB Shipments AND ALL existing/historical WarehouseReceipt entries + Loading Plans.
  */
 export async function tuneWarehouseEntryMlModel(options: { iterations?: number; triggerSource?: string } = {}) {
   const iterations = Math.max(1, Math.min(200, options.iterations || 50));
 
-  const [shipments, receipts, msDoc] = await Promise.all([
-    Shipment.find({ english: { $nin: ['', null] } })
-      .select('english commodity weight volume quantity mainMarka')
-      .limit(3000)
-      .lean(),
+  await ensureWarehouseEntryDbPriorsLoaded(true);
+
+  const [receipts, msDoc] = await Promise.all([
     WarehouseReceipt.find({ $or: [{ english: { $nin: ['', null] } }, { commodity: { $nin: ['', null] } }] })
       .select('english commodity weight volume quantity mainMarka')
-      .limit(2000)
+      .limit(2500)
       .lean(),
     LoadingPlanModelState.findOne({ modelKey: 'primary_loading_plan_model' }),
   ]);
 
   const baselines = loadWarehouseMetricBaselinesSync();
-  // Merge finalized Shipment baselines freshly into itemBaselines
-  const extraBuckets = new Map<string, { w: number; c: number; d: number; n: number }>();
-  for (const s of shipments as any[]) {
-    const wt = parseMetricNumber(s.weight);
-    const cbm = parseMetricNumber(s.volume);
-    const ctn = parseMetricNumber(s.quantity) || 1;
-    const nm = normItemKey(s.english || s.commodity);
-    if (nm && wt > 0 && cbm > 0.01) {
-      const d = wt / cbm;
-      if (d >= 40 && d <= 2200) {
-        const b = extraBuckets.get(nm) || { w: 0, c: 0, d: 0, n: 0 };
-        b.w += wt / ctn;
-        b.c += cbm / ctn;
-        b.d += d;
-        b.n += 1;
-        extraBuckets.set(nm, b);
-      }
-    }
-  }
-  for (const [k, b] of extraBuckets.entries()) {
-    const prev = baselines.itemBaselines[k];
-    if (!prev) {
-      baselines.itemBaselines[k] = finalizeBucket(b.w, b.c, b.d, b.n);
-    } else {
-      const tot = prev.samples + b.n;
-      baselines.itemBaselines[k] = {
-        avgKgPerCtn: Number(((prev.avgKgPerCtn * prev.samples + b.w) / tot).toFixed(2)),
-        avgCbmPerCtn: Number(((prev.avgCbmPerCtn * prev.samples + b.c) / tot).toFixed(4)),
-        avgDensity: Number(((prev.avgDensity * prev.samples + b.d) / tot).toFixed(1)),
-        samples: tot,
-      };
-    }
-  }
-  cachedWhBaselines = baselines;
 
   let evaluatedCount = 0;
   let flaggedAnomaliesCount = 0;

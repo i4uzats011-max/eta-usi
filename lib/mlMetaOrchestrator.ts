@@ -18,6 +18,7 @@ import { detectFeatureDriftAndAutoRetrain } from '@/lib/loadingPlanMlEngine';
 import { tuneSalesRateCostMlModel } from '@/lib/salesRateCostMlModel';
 import { tuneMlAccessControlFirewall } from '@/lib/mlAccessControlFirewall';
 import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
+import { tuneWhatsappVectorMlModel } from '@/lib/whatsappVectorMlModel';
 
 export interface IRegisteredMlModel {
   modelId: string;
@@ -266,6 +267,7 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
             'sales_rate_cost_ml',
             'ml_access_control_firewall',
             'warehouse_entry_anomaly_ml',
+            'whatsapp_vector_ml',
             'ai_gateway_balancer_model',
           ].includes(m.modelId)
       )
@@ -398,6 +400,22 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
       },
     },
     {
+      modelId: 'whatsapp_vector_ml',
+      name: 'WhatsApp Multimodal QR Vector Responder & Passive Human Learner',
+      collectionName: 'whatsappqavectors / loadingplanmodelstates',
+      role: 'Understands text+images on local WhatsApp Web QR session; stays silent if unsure (<0.72 conf) & learns Q&A vectors from human replies',
+      schedule: 'Local 24x7 Watcher Only (Never Vercel) + 25x Vector Sync',
+      version: 'wa-vec-v1.0',
+      fusionWeight: Number((weights[4] || 0.1).toFixed(4)),
+      healthScore: 94,
+      lastSyncedAt: new Date(),
+      exportedSignals: {
+        totalVectorsStored: Number((lpState as any)?.featureWeights?.whatsappVectorMlState?.totalVectorsStored || 0),
+        humanLearnedPairs: Number((lpState as any)?.featureWeights?.whatsappVectorMlState?.humanLearnedPairs || 0),
+        localOnlyWhatsappBot: true,
+      },
+    },
+    {
       modelId: 'ai_gateway_balancer_model',
       name: 'Central AI Failsafe Router & Quota Balancer (ML->AI Bridge)',
       collectionName: 'apiusagelogs / mlmetaorchestratorstates',
@@ -515,6 +533,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
   const salesRateMlRes = await tuneSalesRateCostMlModel({ iterations: 50, triggerSource, backfillDb: true }).catch(() => null);
   const accessControlMlRes = await tuneMlAccessControlFirewall({ iterations: 50, triggerSource }).catch(() => null);
   const warehouseEntryMlRes = await tuneWarehouseEntryMlModel({ iterations: 50, triggerSource }).catch(() => null);
+  const whatsappVectorMlRes = await tuneWhatsappVectorMlModel({ iterations: 25, triggerSource }).catch(() => null);
   const aiBalancerRes = await tuneAiGatewayBalancerModel({ iterations: 50, triggerSource }).catch(() => null);
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
@@ -532,6 +551,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
     salesRateMlRes,
     accessControlMlRes,
     warehouseEntryMlRes,
+    whatsappVectorMlRes,
     aiBalancerRes,
     statusGuardRes,
     replyVerifierRes,

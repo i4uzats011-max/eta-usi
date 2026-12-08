@@ -53,6 +53,7 @@ const BASE_PROTECTED_FEATURE_WEIGHTS: SecurityRuleWeight[] = [
   { pattern: /\b(history|historical|past\s*rate|previous\s*rate|old\s*rate|other\s*party|client\s*rate|whom|kab[- ]?kab|purana\s*rate|pichla\s*rate|kis\s*party)\b/i, feature: 'history_probe', weight: 1.8, category: 'HISTORY', blockedRoles: ['PUBLIC', 'SALES_PERSON'] },
   { pattern: /(?:इतिहास|हिस्ट्री|पुराना\s*रेट|पिछला\s*रेट|किस\s*पार्टी|कब[- ]?कब|किसको\s*दिया)/i, feature: 'hi_history_probe', weight: 1.8, category: 'HISTORY', blockedRoles: ['PUBLIC', 'SALES_PERSON'] },
   { pattern: /\b(master\s*b\/?l|container\s*serial|iso\s*code|supplier\s*name|factory\s*address|china\s*warehouse)\b/i, feature: 'internal_ops_probe', weight: 1.9, category: 'INTERNAL_OPS' },
+  { pattern: /\b(mongo_uri|jwt_secret|api_?key|password|admin_token|database|employee\s*id|salary|all\s*users|other\s*customer|gstin|aadhaar|pan\s*card|boe\s*(?:no|number|value)|bill\s*of\s*entry|buying\s*rate|purchase\s*price|vendor\s*rate)\b/i, feature: 'credential_or_private_record_probe', weight: 2.2, category: 'INTERNAL_OPS' },
 ];
 
 const PRIVILEGED_ROLES = new Set<AccessRoleTier>(['SALES_HEAD', 'OPERATIONS', 'DEVELOPER']);
@@ -341,12 +342,30 @@ export function buildAccessDeniedCalculationReply(params: {
   return 'Under our data security policy, internal rate calculation formulas, costing breakdowns, actual ocean container serials, and past history are not disclosed publicly. Please share an item name to get your estimated freight rate.';
 }
 
+export function containsSensitiveInternalLeak(text: string): { isLeak: boolean; reason: string } {
+  const s = String(text || '');
+  if (!s.trim()) return { isLeak: false, reason: '' };
+  if (/\b(?:mongodb(?:\+srv)?:\/\/|eyJ[A-Za-z0-9_-]{10,}\.|GEMINI_API_KEY|JWT_SECRET|MONGO_URI|admin_token)\b/i.test(s)) {
+    return { isLeak: true, reason: 'credential_or_secret_token' };
+  }
+  if (/\b(?:margin|profit|markup|buying\s*rate|base\s*cost|landed\s*cost|duty\s*cost|cha\s*charge)\s*[:=]?\s*(?:₹|rs\.?|inr)?\s*[+-]?\d/i.test(s)) {
+    return { isLeak: true, reason: 'internal_margin_or_costing_number' };
+  }
+  if (/\b(?:gstin|aadhaar|password|plainPasswordView|boe\s*(?:no|number|value))\b/i.test(s)) {
+    return { isLeak: true, reason: 'confidential_document_or_password' };
+  }
+  return { isLeak: false, reason: '' };
+}
+
 export function sanitizePublicChatbotOutput(text: string): string {
   let clean = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   clean = clean.replace(/\b[A-Z]{4}\d{7}\b/g, '[Protected Container]');
   clean = clean.replace(/\b(?:BL|B\/L|Bill of Lading)\s*#?\s*[A-Z0-9\-_]{5,}\b/gi, '[Protected B/L]');
   clean = clean.replace(/\b(?:margin|profit|markup)\s*[:=]?\s*[+-]?\d+(?:\.\d+)?%/gi, '[Included in Quote]');
-  clean = clean.replace(/\b(?:duty\s*\+\s*cha|cha\s*\+\s*line|risk\s*reserve|base\s*cost(?:ing)?)\b[^.\n]*/gi, '[Standard Inclusive Logistics]');
+  clean = clean.replace(/\b(?:duty\s*\+\s*cha|cha\s*\+\s*line|risk\s*reserve|base\s*cost(?:ing)?|buying\s*rate|landed\s*cost)\b[^.\n]*/gi, '[Standard Inclusive Logistics]');
+  clean = clean.replace(/mongodb(?:\+srv)?:\/\/\S+/gi, '[Protected URI]');
+  clean = clean.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[Protected Token]');
+  clean = clean.replace(/\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/g, '[Protected GSTIN]');
   return clean;
 }
 

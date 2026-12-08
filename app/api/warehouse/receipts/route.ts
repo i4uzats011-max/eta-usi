@@ -25,7 +25,7 @@ import {
   syncRecentChinaUpdatesIfStale,
 } from '@/lib/chinaSyncEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
-import { evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
+import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -46,6 +46,7 @@ export async function GET(req: NextRequest) {
 
   try {
     await connectToDatabase();
+    await ensureWarehouseEntryDbPriorsLoaded();
 
     const query: Record<string, any> = { quantity: { $gt: 0 } };
 
@@ -935,6 +936,7 @@ export async function DELETE(req: NextRequest) {
 
   try {
     await connectToDatabase();
+    await ensureWarehouseEntryDbPriorsLoaded();
 
     const query: Record<string, any> = id ? { _id: id } : { receipt: new RegExp(`^${receipt!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') };
     if (!id && warehouse) {

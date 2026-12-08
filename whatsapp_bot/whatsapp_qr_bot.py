@@ -1,0 +1,477 @@
+"""
+Local-Only WhatsApp Web QR Vector Bot (NEVER deployed/run on Vercel)
+--------------------------------------------------------------------
+1. Launches a persistent Chromium session (`ml_customs/data/whatsapp_session/`) at
+   https://web.whatsapp.com and streams live state + scannable QR image to
+   `ml_customs/data/whatsapp_qr_status.json` & `whatsapp_qr.png` for the private `/whatsapp` page.
+2. Monitors unread incoming chats (extracts BOTH message text and recent product/receipt image screenshots).
+3. Sends query to local ML Hub (`http://127.0.0.1:3099/api/local/whatsapp-ml`):
+   - STRICT ANTI-HALLUCINATION RULE: Only replies if ML Mode is ON AND confidence >= threshold (default 0.72).
+     If ML does not know with high confidence -> stays 100% SILENT (NO REPLY)!
+   - ANTI-BAN HUMAN BEHAVIOR: Natural read pause (3.5s–8s) + realistic keystroke-by-keystroke typing cadence.
+   - PASSIVE + MANUAL LEARNING: Watches human operator replies OR manual replies queued from `/whatsapp`
+     and stores `(customer question -> reply)` vectors in MongoDB + SQLite.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import random
+import signal
+import time
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from ml_customs.database import DATA_STORE_DIR, DB_PATH, get_conn, init_db
+from ml_customs.daemon_24x7 import _load_dotenv_if_present
+
+SESSION_DIR = os.path.join(DATA_STORE_DIR, "whatsapp_session")
+BOT_STATE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot_state.json")
+QR_STATUS_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_qr_status.json")
+QR_IMAGE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_qr.png")
+BOT_CONFIG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot_config.json")
+BOT_PID_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot.pid")
+MANUAL_OUTBOX_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_manual_outbox.json")
+
+
+def _ensure_sqlite_wa_table() -> None:
+    init_db(DB_PATH)
+    conn = get_conn(DB_PATH)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS whatsapp_qa_vectors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_key TEXT NOT NULL,
+            sender_name TEXT,
+            question_text TEXT,
+            reply_text TEXT,
+            reply_source TEXT,
+            confidence REAL,
+            learned_from_human INTEGER DEFAULT 0,
+            created_at TEXT
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def _load_bot_config() -> Dict[str, Any]:
+    cfg = {
+        "mlModeEnabled": True,
+        "confidenceThreshold": 0.72,
+        "passiveLearnEnabled": True,
+    }
+    if os.path.exists(BOT_CONFIG_PATH):
+        try:
+            loaded = json.load(open(BOT_CONFIG_PATH, "r", encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg["mlModeEnabled"] = bool(loaded.get("mlModeEnabled", True))
+                cfg["confidenceThreshold"] = float(loaded.get("confidenceThreshold", 0.72))
+                cfg["passiveLearnEnabled"] = bool(loaded.get("passiveLearnEnabled", True))
+        except Exception:
+            pass
+    return cfg
+
+
+def _load_qr_status_events() -> List[Dict[str, Any]]:
+    if os.path.exists(QR_STATUS_PATH):
+        try:
+            data = json.load(open(QR_STATUS_PATH, "r", encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("events"), list):
+                return data["events"][-50:]
+        except Exception:
+            pass
+    return []
+
+
+def _write_qr_status(
+    status: str,
+    detail: str = "",
+    qr_png_bytes: Optional[bytes] = None,
+    events: Optional[List[Dict[str, Any]]] = None,
+    pending_human: Optional[Dict[str, Any]] = None,
+) -> None:
+    os.makedirs(DATA_STORE_DIR, exist_ok=True)
+    if qr_png_bytes:
+        with open(QR_IMAGE_PATH, "wb") as img_fp:
+            img_fp.write(qr_png_bytes)
+    elif status == "connected" and os.path.exists(QR_IMAGE_PATH):
+        try:
+            os.remove(QR_IMAGE_PATH)
+        except Exception:
+            pass
+
+    existing_events = events if events is not None else _load_qr_status_events()
+    pending_list = []
+    if pending_human:
+        for k, v in list(pending_human.items())[-15:]:
+            pending_list.append({
+                "chatKey": k,
+                "question": v.get("question", ""),
+                "ts": v.get("ts", 0),
+                "confidence": v.get("confidence", 0),
+            })
+
+    payload = {
+        "status": status,
+        "detail": detail,
+        "hasQrImage": bool(qr_png_bytes or (status == "qr_ready" and os.path.exists(QR_IMAGE_PATH))),
+        "pid": os.getpid(),
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+        "events": existing_events[-50:],
+        "pendingSilentChats": pending_list,
+    }
+    with open(QR_STATUS_PATH, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, ensure_ascii=False)
+
+
+def _append_event(events: List[Dict[str, Any]], kind: str, chat: str, question: str, reply: str, conf: float, source: str) -> List[Dict[str, Any]]:
+    events.append({
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "kind": kind,
+        "chat": chat,
+        "question": question[:300],
+        "reply": reply[:500],
+        "confidence": round(float(conf or 0), 3),
+        "source": source,
+    })
+    return events[-50:]
+
+
+def _save_local_qa_log(chat_key: str, sender: str, q: str, ans: str, src: str, conf: float, human: bool) -> None:
+    try:
+        _ensure_sqlite_wa_table()
+        conn = get_conn(DB_PATH)
+        conn.execute(
+            """
+            INSERT INTO whatsapp_qa_vectors (chat_key, sender_name, question_text, reply_text, reply_source, confidence, learned_from_human, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (chat_key, sender, q, ans, src, conf, 1 if human else 0, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def _call_local_whatsapp_ml(payload: Dict[str, Any]) -> Dict[str, Any]:
+    local_url = (os.environ.get("LOCAL_APP_URL") or "http://127.0.0.1:3099").strip().rstrip("/")
+    url = f"{local_url}/api/local/whatsapp-ml"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _human_type_and_send(page: Any, text: str) -> None:
+    """Types character-by-character with randomized human intervals so WhatsApp stays 100% natural."""
+    box = page.locator('footer div[contenteditable="true"]').last
+    box.click()
+    time.sleep(random.uniform(0.4, 0.9))
+    for ch in text:
+        if ch == "\n":
+            page.keyboard.press("Shift+Enter")
+        else:
+            page.keyboard.type(ch, delay=random.randint(45, 115))
+        if ch in (".", ",", "?", "।"):
+            time.sleep(random.uniform(0.18, 0.45))
+    time.sleep(random.uniform(0.5, 1.2))
+    page.keyboard.press("Enter")
+
+
+def _load_bot_state() -> Dict[str, Any]:
+    if os.path.exists(BOT_STATE_PATH):
+        try:
+            return json.load(open(BOT_STATE_PATH, "r", encoding="utf-8"))
+        except Exception:
+            pass
+    return {"replied_sigs": {}, "pending_human": {}, "last_reply_ts": {}}
+
+
+def _save_bot_state(st: Dict[str, Any]) -> None:
+    os.makedirs(DATA_STORE_DIR, exist_ok=True)
+    for k in ("replied_sigs", "pending_human"):
+        if len(st.get(k, {})) > 500:
+            keys = list(st[k].keys())[-300:]
+            st[k] = {x: st[k][x] for x in keys}
+    with open(BOT_STATE_PATH, "w", encoding="utf-8") as fp:
+        json.dump(st, fp, ensure_ascii=False)
+
+
+def _open_chat_by_name(page: Any, chat_name: str) -> bool:
+    try:
+        search_box = page.locator('div[contenteditable="true"][data-tab="3"]').first
+        if search_box.count() > 0:
+            search_box.click()
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+            page.keyboard.type(chat_name[:40], delay=35)
+            time.sleep(1.5)
+            first_row = page.locator('#pane-side div[role="listitem"]').first
+            if first_row.count() > 0:
+                first_row.click()
+                time.sleep(1.1)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes]]:
+    """Detects whether WhatsApp Web is connected (#pane-side), showing a QR code, or still loading."""
+    try:
+        if page.locator("#pane-side").count() > 0:
+            return "connected", None
+    except Exception:
+        pass
+
+    qr_selectors = [
+        'div[data-testid="qrcode"]',
+        'div[data-ref] canvas',
+        'canvas[aria-label*="Scan" i]',
+        'canvas[aria-label*="QR" i]',
+    ]
+    for sel in qr_selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                png = loc.screenshot()
+                if png and len(png) > 500:
+                    return "qr_ready", png
+        except Exception:
+            continue
+
+    return "loading", None
+
+
+def _process_manual_outbox(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+    if not os.path.exists(MANUAL_OUTBOX_PATH):
+        return
+    try:
+        items = json.load(open(MANUAL_OUTBOX_PATH, "r", encoding="utf-8"))
+        if not isinstance(items, list) or len(items) == 0:
+            return
+        os.remove(MANUAL_OUTBOX_PATH)
+    except Exception:
+        return
+
+    for item in items:
+        chat_key = str(item.get("chatKey") or "").strip()
+        reply_text = str(item.get("replyText") or "").strip()
+        question_text = str(item.get("questionText") or "").strip()
+        if not chat_key or not reply_text:
+            continue
+        if _open_chat_by_name(page, chat_key):
+            _human_type_and_send(page, reply_text)
+            state.setdefault("last_reply_ts", {})[chat_key] = time.time()
+            state.get("pending_human", {}).pop(chat_key, None)
+            events = _append_event(events, "MANUAL_REPLIED", chat_key, question_text, reply_text, 0.96, "EMPLOYEE_MANUAL")
+            try:
+                if question_text:
+                    _call_local_whatsapp_ml({
+                        "action": "learn_human_reply",
+                        "chatKey": chat_key,
+                        "senderName": chat_key,
+                        "questionText": question_text,
+                        "humanReplyText": reply_text,
+                        "imageSummary": "",
+                    })
+                    _save_local_qa_log(chat_key, chat_key, question_text, reply_text, "EMPLOYEE_MANUAL", 0.96, True)
+            except Exception:
+                pass
+
+
+def run_whatsapp_qr_bot() -> None:
+    _load_dotenv_if_present()
+    if os.environ.get("VERCEL") == "1":
+        print("[ABORT] WhatsApp bot is strictly forbidden on Vercel.", flush=True)
+        return
+
+    from playwright.sync_api import sync_playwright
+
+    os.makedirs(SESSION_DIR, exist_ok=True)
+    _ensure_sqlite_wa_table()
+    state = _load_bot_state()
+    events = _load_qr_status_events()
+
+    with open(BOT_PID_PATH, "w", encoding="utf-8") as pid_fp:
+        pid_fp.write(str(os.getpid()))
+
+    def _cleanup(*_args: Any) -> None:
+        _write_qr_status("stopped", "WhatsApp QR bot stopped.", events=events, pending_human=state.get("pending_human"))
+        try:
+            if os.path.exists(BOT_PID_PATH):
+                os.remove(BOT_PID_PATH)
+        except Exception:
+            pass
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _cleanup)
+        except Exception:
+            pass
+
+    _write_qr_status("loading", "Launching local Chromium browser for WhatsApp Web...", events=events, pending_human=state.get("pending_human"))
+    print("[WHATSAPP-ML] Launching Chromium with persistent profile for QR Login...", flush=True)
+    print(f"[WHATSAPP-ML] Session path: {SESSION_DIR}", flush=True)
+
+    try:
+        with sync_playwright() as p:
+            headless_mode = os.environ.get("WHATSAPP_HEADLESS", "0") == "1"
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=SESSION_DIR,
+                headless=headless_mode,
+                args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
+                viewport=None if not headless_mode else {"width": 1280, "height": 860},
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            _write_qr_status("loading", "Loading https://web.whatsapp.com ...", events=events, pending_human=state.get("pending_human"))
+            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
+            print("[WHATSAPP-ML] WhatsApp Web opened. Waiting for QR scan or existing session...", flush=True)
+
+            while True:
+                try:
+                    cfg = _load_bot_config()
+                    wa_status, qr_png = _detect_wa_page_state_and_capture_qr(page)
+
+                    if wa_status != "connected":
+                        detail = "Scan this WhatsApp QR from Linked Devices on your phone." if wa_status == "qr_ready" else "Loading WhatsApp Web & syncing chats..."
+                        _write_qr_status(wa_status, detail, qr_png_bytes=qr_png, events=events, pending_human=state.get("pending_human"))
+                        time.sleep(2.5)
+                        continue
+
+                    _write_qr_status(
+                        "connected",
+                        "Connected · ML Mode Active" if cfg["mlModeEnabled"] else "Connected · Manual Monitoring Mode (ML Auto-Reply OFF)",
+                        events=events,
+                        pending_human=state.get("pending_human"),
+                    )
+
+                    # 0. Send any manual employee replies queued from /whatsapp Reply System UI
+                    _process_manual_outbox(page, state, events)
+
+                    # 1. Passive Learner Check: inspect pending unanswered chats to see if Human Operator replied
+                    if cfg["passiveLearnEnabled"]:
+                        for p_chat, p_info in list(state.get("pending_human", {}).items()):
+                            if time.time() - p_info.get("ts", 0) > 86400:
+                                state["pending_human"].pop(p_chat, None)
+                                continue
+                            try:
+                                if _open_chat_by_name(page, p_chat):
+                                    out_msgs = page.locator("div.message-out span.selectable-text")
+                                    if out_msgs.count() > 0:
+                                        last_human = out_msgs.last.inner_text().strip()
+                                        if last_human and last_human != p_info.get("last_seen_out", ""):
+                                            _call_local_whatsapp_ml({
+                                                "action": "learn_human_reply",
+                                                "chatKey": p_chat,
+                                                "senderName": p_chat,
+                                                "questionText": p_info.get("question", ""),
+                                                "humanReplyText": last_human,
+                                                "imageSummary": p_info.get("imageSummary", ""),
+                                            })
+                                            _save_local_qa_log(p_chat, p_chat, p_info.get("question", ""), last_human, "HUMAN_OPERATOR", 0.95, True)
+                                            events = _append_event(events, "LEARNED_HUMAN", p_chat, p_info.get("question", ""), last_human, 0.95, "HUMAN_OPERATOR")
+                                            print(f"[LEARNED FROM HUMAN] {p_chat}: Q='{p_info.get('question','')[:40]}' -> A='{last_human[:40]}'", flush=True)
+                                            state["pending_human"].pop(p_chat, None)
+                            except Exception:
+                                pass
+
+                    # 2. Check unread badges in WhatsApp sidebar
+                    unread_badges = page.locator('#pane-side span[aria-label*="unread" i], #pane-side span[aria-label*="अपठित"]')
+                    if unread_badges.count() > 0:
+                        badge = unread_badges.first
+                        badge.click()
+                        time.sleep(random.uniform(1.5, 2.8))
+
+                        header_title = ""
+                        try:
+                            header_title = page.locator("header span[dir='auto']").first.inner_text().strip()
+                        except Exception:
+                            header_title = "Client"
+
+                        in_msgs = page.locator("div.message-in")
+                        if in_msgs.count() > 0:
+                            last_in = in_msgs.last
+                            txt_el = last_in.locator("span.selectable-text")
+                            q_text = txt_el.last.inner_text().strip() if txt_el.count() > 0 else ""
+
+                            img_b64: Optional[str] = None
+                            try:
+                                img_el = last_in.locator("img[src^='blob:']")
+                                if img_el.count() > 0:
+                                    raw_png = img_el.first.screenshot()
+                                    img_b64 = base64.b64encode(raw_png).decode("ascii")
+                            except Exception:
+                                img_b64 = None
+
+                            msg_sig = f"{header_title}::{q_text[:80]}::{1 if img_b64 else 0}"
+                            last_ts = state.get("last_reply_ts", {}).get(header_title, 0)
+
+                            if (q_text or img_b64) and msg_sig not in state.get("replied_sigs", {}) and (time.time() - last_ts > 20):
+                                res = _call_local_whatsapp_ml({
+                                    "action": "query",
+                                    "chatKey": header_title,
+                                    "senderName": header_title,
+                                    "messageText": q_text,
+                                    "imageBase64": img_b64,
+                                })
+                                state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+                                conf_score = float(res.get("confidenceScore", 0))
+                                min_conf = float(cfg.get("confidenceThreshold", 0.72))
+
+                                if cfg["mlModeEnabled"] and res.get("shouldReply") and res.get("replyText") and conf_score >= min_conf:
+                                    delay_s = min(9.0, max(2.5, float(res.get("humanDelayMs", 4000)) / 1000.0))
+                                    time.sleep(delay_s)
+                                    _human_type_and_send(page, res["replyText"])
+                                    state.setdefault("last_reply_ts", {})[header_title] = time.time()
+                                    _save_local_qa_log(
+                                        header_title, header_title, q_text, res["replyText"],
+                                        str(res.get("replySource", "ML")), conf_score, False
+                                    )
+                                    events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", res["replyText"], conf_score, str(res.get("replySource", "ML")))
+                                    print(f"[REPLIED conf={conf_score}] {header_title}: {res['replyText'][:70]}", flush=True)
+                                else:
+                                    # Unconfident (<threshold) or ML Mode OFF: Stay 100% SILENT (NO REPLY); monitor for human answer
+                                    out_msgs = page.locator("div.message-out span.selectable-text")
+                                    last_out_prev = out_msgs.last.inner_text().strip() if out_msgs.count() > 0 else ""
+                                    q_disp = q_text or res.get("imageSummary", "") or "[Image Query]"
+                                    state.setdefault("pending_human", {})[header_title] = {
+                                        "question": q_disp,
+                                        "imageSummary": res.get("imageSummary", ""),
+                                        "last_seen_out": last_out_prev,
+                                        "confidence": conf_score,
+                                        "ts": time.time(),
+                                    }
+                                    events = _append_event(
+                                        events,
+                                        "NO_REPLY_SILENT",
+                                        header_title,
+                                        q_disp,
+                                        "",
+                                        conf_score,
+                                        "SILENT_UNKNOWN" if cfg["mlModeEnabled"] else "MANUAL_ONLY",
+                                    )
+                                    print(f"[SILENT conf={conf_score}] No reply sent to '{header_title}' — waiting for human reply", flush=True)
+
+                                _save_bot_state(state)
+                                _write_qr_status("connected", "Connected · ML Mode Active", events=events, pending_human=state.get("pending_human"))
+
+                    time.sleep(random.uniform(3.5, 6.0))
+                except Exception as loop_err:
+                    print(f"[WHATSAPP-ML Loop Note]: {loop_err}", flush=True)
+                    _write_qr_status("loading", f"Reconnecting WhatsApp session ({str(loop_err)[:80]})", events=events, pending_human=state.get("pending_human"))
+                    time.sleep(5)
+    except Exception as fatal_err:
+        _write_qr_status("error", str(fatal_err), events=events, pending_human=state.get("pending_human"))
+        print(f"[WHATSAPP-ML ERROR]: {fatal_err}", flush=True)
+    finally:
+        _cleanup()
+
+
+if __name__ == "__main__":
+    run_whatsapp_qr_bot()

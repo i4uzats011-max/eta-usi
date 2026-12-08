@@ -10,6 +10,8 @@
     "ml:train-loading": "py ml/train_loading_plan_model.py",
     "ml:daemon": "py -m ml_customs.daemon_24x7",
     "ml:daemon:once": "py -m ml_customs.daemon_24x7 --once",
+    "ml:whatsapp": "py -m whatsapp_bot.whatsapp_qr_bot",
+    "sync:tailscale": "powershell -ExecutionPolicy Bypass -File scripts/tailscale_sync.ps1",
     "china:sync": "node scripts/sync_china_warehouse.js",
     "china:verify": "node scripts/sync_china_warehouse.js --verify",
     "china:sunday": "node scripts/sync_china_warehouse.js --sunday",

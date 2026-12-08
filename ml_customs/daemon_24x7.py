@@ -378,6 +378,34 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
     return {"ranTune": False, "newFolders": 0, "newFiles": 0}
 
 
+def _auto_pull_github_updates() -> bool:
+    """When running on remote 24/7 server, automatically pulls new commits pushed via GitHub/Tailscale."""
+    if os.environ.get("VERCEL") == "1" or os.environ.get("ML_AUTO_GIT_PULL", "1") == "0":
+        return False
+    repo_root = os.path.dirname(BASE_DIR)
+    if not os.path.isdir(os.path.join(repo_root, ".git")):
+        return False
+    try:
+        import subprocess
+        subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=20)
+        local_h = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
+        remote_h = subprocess.run(["git", "rev-parse", "origin/main"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
+        if local_h and remote_h and local_h != remote_h:
+            diff_res = subprocess.run(["git", "diff", "--name-only", local_h, remote_h], cwd=repo_root, capture_output=True, text=True)
+            res = subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=30)
+            if res.returncode == 0:
+                _log(f"[AUTO-SYNC] Pulled new update from GitHub ({local_h[:7]} -> {remote_h[:7]})")
+                changed = diff_res.stdout or ""
+                if os.path.isdir(os.path.join(repo_root, ".next")) and any(ext in changed for ext in (".ts", ".tsx", "package.json")):
+                    _log("[AUTO-SYNC] Rebuilding local Next.js bundle after update...")
+                    npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+                    subprocess.run([npm_cmd, "run", "build"], cwd=repo_root, capture_output=True, text=True, timeout=300)
+                return True
+    except Exception as e:
+        _log(f"Auto-pull note: {e}")
+    return False
+
+
 def run_forever() -> None:
     _load_dotenv_if_present()
     interval = max(15, int(os.environ.get("ML_WATCH_INTERVAL_SEC") or 60))
@@ -387,6 +415,7 @@ def run_forever() -> None:
     )
     while True:
         try:
+            _auto_pull_github_updates()
             run_single_scan_and_sync(force_tune=False)
         except Exception as exc:
             _log(f"Daemon cycle error (auto-recovering): {exc}")

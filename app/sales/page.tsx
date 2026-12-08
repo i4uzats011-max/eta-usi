@@ -935,6 +935,14 @@ export default function SalesPortalPage() {
 
           {/* Tab Switcher, Notification Bell, User Profile & Always-Visible Solid Logout */}
           <div className="flex items-center flex-wrap gap-2 sm:gap-3 ml-auto">
+            <Link
+              href="/whatsapp"
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition flex items-center space-x-1.5"
+              title="Private WhatsApp Web QR Loading & ML Auto-Reply System"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>WhatsApp QR &amp; ML</span>
+            </Link>
             {/* Notification Bell */}
             <div className="relative" ref={notifRef}>
               <button

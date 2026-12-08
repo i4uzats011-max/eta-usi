@@ -49,14 +49,15 @@ if "%PY_CMD%"=="" (
 )
 echo [OK] Python runtime: %PY_CMD%
 
-REM 3. Ensure required Python ML libraries are installed
-%PY_CMD% -c "import pypdf, openpyxl, sklearn, numpy, scipy, joblib, pymongo, pandas" >nul 2>nul
+REM 3. Ensure required Python ML libraries + Playwright WhatsApp Chromium runtime are installed
+%PY_CMD% -c "import pypdf, openpyxl, sklearn, numpy, scipy, joblib, pymongo, pandas, playwright" >nul 2>nul
 if errorlevel 1 (
-  echo [SETUP] Installing required Python ML libraries...
+  echo [SETUP] Installing required Python ML ^& WhatsApp Browser libraries...
   %PY_CMD% -m pip install --upgrade pip --quiet
-  %PY_CMD% -m pip install --quiet pypdf openpyxl scikit-learn numpy scipy joblib pymongo pandas xlrd
+  %PY_CMD% -m pip install --quiet pypdf openpyxl scikit-learn numpy scipy joblib pymongo pandas xlrd playwright
+  %PY_CMD% -m playwright install chromium
 )
-echo [OK] Python ML libraries verified.
+echo [OK] Python ML libraries ^& Chromium WhatsApp runtime verified.
 
 REM 4. Find or Auto-Install Node.js LTS
 where node >nul 2>nul
@@ -80,6 +81,12 @@ where npm >nul 2>nul && (
     start "USI_Local_ML_Hub" /min cmd /c "npx next dev -p 3099"
   )
   timeout /t 4 /nobreak >nul
+)
+
+REM 4b. Launch Local WhatsApp QR-Link Vector Bot Browser Window (unless WHATSAPP_BOT_ENABLED=0)
+if not "%WHATSAPP_BOT_ENABLED%"=="0" (
+  echo [OK] Opening Local WhatsApp QR Browser Session ^(Text + Image ML Vector Bot^)...
+  start "USI_WhatsApp_ML_Bot" cmd /c "%PY_CMD% -m whatsapp_bot.whatsapp_qr_bot"
 )
 
 REM 5. Infinite Self-Healing 24/7 Local Learning Loop

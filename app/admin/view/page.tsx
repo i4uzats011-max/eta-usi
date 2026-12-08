@@ -2114,6 +2114,14 @@ export default function InternalEmployeeViewPage() {
             >
               Public Tracker
             </Link>
+            <Link
+              href="/whatsapp"
+              className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition flex items-center space-x-1"
+              title="Private Employee WhatsApp QR Loading & Auto-Reply ML Portal"
+            >
+              <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+              <span>WhatsApp QR</span>
+            </Link>
             <button
               onClick={() => setShowPasswordModal(true)}
               className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl border border-amber-200 hover:bg-amber-50 text-amber-700 text-xs font-bold transition flex items-center space-x-1"

@@ -17,7 +17,7 @@ import { fetchAndStoreTradeNews } from '@/lib/tradeNewsService';
 import { syncRecentChinaUpdatesIfStale } from '@/lib/chinaSyncEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { getAsOnTodayCostContext, validateSalesRateAgainstTodayCost } from '@/lib/salesRateCostMlModel';
-import { evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
+import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -33,6 +33,7 @@ export async function GET(req: NextRequest) {
 
   try {
     await connectToDatabase();
+    await ensureWarehouseEntryDbPriorsLoaded();
     const { searchParams } = new URL(req.url);
     const mode = searchParams.get('mode') || 'warehouse_date'; // 'warehouse_date' | 'container' | 'marka'
 
