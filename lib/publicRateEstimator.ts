@@ -14,7 +14,19 @@ export interface PublicEstimatedRateResult {
   asOfDate: string;
   ratePerKg: { low: number; mid: number; high: number };
   ratePerCbm: { low: number; mid: number; high: number };
-  recommendedUnit: 'KG' | 'CBM';
+  ratePerPiece?: { low: number; mid: number; high: number } | null;
+  isPieceWiseCustomsCategory: boolean;
+  recommendedUnit: 'KG' | 'CBM' | 'PCS';
+  standardDensityKgPerCbm: number;
+  hasExactDimensions: boolean;
+  providedWeightKg?: number;
+  providedVolumeCbm?: number;
+  providedPieceCount?: number;
+  actualDensityKgPerCbm?: number;
+  isHeavyCargoOver200?: boolean;
+  tailoredRateNote: string;
+  estimatedTotalInr?: { low: number; high: number } | null;
+  packingPromptMessage: string;
   clearanceNote: string;
   routeLabel: string;
   disclaimer: string;
@@ -174,6 +186,7 @@ export async function computePublicItemRateEstimate(params: {
   itemName: string;
   weightKg?: number | string;
   volumeCbm?: number | string;
+  pieceCount?: number | string;
   origin?: string;
   destination?: string;
 }): Promise<PublicEstimatedRateResult> {
@@ -189,6 +202,7 @@ export async function computePublicItemRateEstimate(params: {
 
   const wNum = Number(params.weightKg || 0);
   const vNum = Number(params.volumeCbm || 0);
+  const pcsNum = Number(params.pieceCount || 0);
   const cost = computeAsOnTodayCostEstimates({
     commodity: [cleanItem, hsnMatch?.itemName || ''].filter(Boolean).join(' '),
     hsnCode: hsnMatch?.hsnCode,
@@ -229,9 +243,67 @@ export async function computePublicItemRateEstimate(params: {
   const ratePerKg = toPublicBand(cost.estLowKg, cost.estMidKg, cost.estHighKg, market.kgP50, market.kgP85, true);
   const ratePerCbm = toPublicBand(cost.estLowCbm, cost.estMidCbm, cost.estHighCbm, market.cbmP50, market.cbmP85, false);
 
-  // Recommend KG if heavy/dense (>= 450 kg/CBM) else CBM
-  const ratio = vNum > 0 && wNum > 0 ? wNum / vNum : 320;
-  const recommendedUnit: 'KG' | 'CBM' = ratio >= 450 ? 'KG' : 'CBM';
+  // Detect Customs Piece-Wise / Unit-Wise Tariff Categories (Footwear, Watches, Eyewear, Apparel, Electronics, Solar Panels, Mobility)
+  const isPieceWiseCustomsCategory =
+    /^(61|62|64|91|8517|8528|9004|8711|8712)/.test(String(cost.hsnCode || '')) ||
+    /\b(shoe|shoes|footwear|slipper|sandal|watch|smartwatch|sunglass|eyewear|goggles|phone|mobile|tablet|monitor|tv|jacket|garment|jeans|shirt|cycle|bicycle|scooter|helmet|solar\s*panel|inverter|battery\s*pack)\b/i.test(cleanItem);
+
+  const estWtPerPcs = isPieceWiseCustomsCategory ? 0.55 : 0.35;
+  const pcsBaseLow = Math.max(18, Math.round(ratePerKg.low * estWtPerPcs));
+  const pcsBaseHigh = Math.max(pcsBaseLow + 8, Math.round(ratePerKg.high * (estWtPerPcs * 1.15)));
+  const ratePerPiece =
+    isPieceWiseCustomsCategory || pcsNum > 0
+      ? { low: pcsBaseLow, mid: Math.round((pcsBaseLow + pcsBaseHigh) / 2), high: pcsBaseHigh }
+      : null;
+
+  // Core 200 KG = 1 CBM Standard Parameter + Piece-Wise Customs Rule Pricing Model
+  const STANDARD_KG_PER_CBM = 200;
+  const hasExactDimensions = (wNum > 0 && vNum > 0) || (isPieceWiseCustomsCategory && pcsNum > 0);
+  const actualDensityKgPerCbm = wNum > 0 && vNum > 0 ? Number((wNum / vNum).toFixed(1)) : undefined;
+  const isHeavyCargoOver200 = Boolean(actualDensityKgPerCbm && actualDensityKgPerCbm > STANDARD_KG_PER_CBM);
+  const recommendedUnit: 'KG' | 'CBM' | 'PCS' =
+    isPieceWiseCustomsCategory && pcsNum > 0 && !(wNum > 0 && vNum > 0)
+      ? 'PCS'
+      : isHeavyCargoOver200
+      ? 'KG'
+      : isPieceWiseCustomsCategory
+      ? 'PCS'
+      : 'CBM';
+
+  const packingPromptMessage = isPieceWiseCustomsCategory
+    ? `Please share your Packing Details — CBM, Weight (KG), and Total Units / Pieces (PCS) — since customs classification for "${cleanItem}" often evaluates piece-wise units alongside our ${STANDARD_KG_PER_CBM} kg/CBM standard.`
+    : `Please share your Packing Details — Weight (KG) and Volume (CBM) — so we can confirm your exact rate using our ${STANDARD_KG_PER_CBM} kg = 1 CBM standard.`;
+
+  let tailoredRateNote = packingPromptMessage;
+  let estimatedTotalInr: { low: number; high: number } | null = null;
+
+  if (wNum > 0 && vNum > 0 && actualDensityKgPerCbm !== undefined) {
+    if (isHeavyCargoOver200) {
+      const excessRatio = Math.min(0.25, ((actualDensityKgPerCbm - STANDARD_KG_PER_CBM) / STANDARD_KG_PER_CBM) * 0.06);
+      let totLow = Math.round(wNum * ratePerKg.low * (1 + excessRatio));
+      let totHigh = Math.round(wNum * ratePerKg.high * (1 + excessRatio));
+      if (isPieceWiseCustomsCategory && pcsNum > 0 && ratePerPiece) {
+        totLow = Math.max(totLow, Math.round(pcsNum * ratePerPiece.low));
+        totHigh = Math.max(totHigh, Math.round(pcsNum * ratePerPiece.high));
+      }
+      estimatedTotalInr = { low: totLow, high: totHigh };
+      tailoredRateNote = `Density ${actualDensityKgPerCbm} kg/CBM (> ${STANDARD_KG_PER_CBM} kg/CBM standard) -> Heavy Weight Per-KG basis${pcsNum > 0 ? ` + ${pcsNum} PCS check` : ''}. Confirmed Est. Total: ₹${totLow.toLocaleString('en-IN')}–₹${totHigh.toLocaleString('en-IN')}.`;
+    } else {
+      let totLow = Math.round(vNum * ratePerCbm.low);
+      let totHigh = Math.round(vNum * ratePerCbm.high);
+      if (isPieceWiseCustomsCategory && pcsNum > 0 && ratePerPiece) {
+        totLow = Math.max(totLow, Math.round(pcsNum * ratePerPiece.low));
+        totHigh = Math.max(totHigh, Math.round(pcsNum * ratePerPiece.high));
+      }
+      estimatedTotalInr = { low: totLow, high: totHigh };
+      tailoredRateNote = `Density ${actualDensityKgPerCbm} kg/CBM (≤ ${STANDARD_KG_PER_CBM} kg/CBM standard) -> CBM basis${pcsNum > 0 ? ` (${pcsNum} PCS unit-verified)` : ''}. Confirmed Est. Total: ₹${totLow.toLocaleString('en-IN')}–₹${totHigh.toLocaleString('en-IN')}.`;
+    }
+  } else if (pcsNum > 0 && ratePerPiece) {
+    const pLow = Math.round(pcsNum * ratePerPiece.low);
+    const pHigh = Math.round(pcsNum * ratePerPiece.high);
+    estimatedTotalInr = { low: pLow, high: pHigh };
+    tailoredRateNote = `Piece-wise Customs Unit Estimate (${pcsNum} PCS @ ₹${ratePerPiece.low}–₹${ratePerPiece.high}/pc): Confirmed Est. Total ₹${pLow.toLocaleString('en-IN')}–₹${pHigh.toLocaleString('en-IN')}. Share CBM & Weight (KG) for final multi-parameter lock.`;
+  }
 
   const clearanceNote = cost.bisRequired
     ? 'Special compliance category (BIS/regulatory documentation check applies at destination).'
@@ -247,11 +319,23 @@ export async function computePublicItemRateEstimate(params: {
     asOfDate: todayCtx.asOfDate,
     ratePerKg,
     ratePerCbm,
+    ratePerPiece,
+    isPieceWiseCustomsCategory,
     recommendedUnit,
+    standardDensityKgPerCbm: STANDARD_KG_PER_CBM,
+    hasExactDimensions,
+    providedWeightKg: wNum > 0 ? wNum : undefined,
+    providedVolumeCbm: vNum > 0 ? vNum : undefined,
+    providedPieceCount: pcsNum > 0 ? pcsNum : undefined,
+    actualDensityKgPerCbm,
+    isHeavyCargoOver200,
+    tailoredRateNote,
+    estimatedTotalInr,
+    packingPromptMessage,
     clearanceNote,
     routeLabel,
     disclaimer:
-      'Indicative all-inclusive estimated freight & clearance range verified by ML model as on today. Final booking rate depends on exact packing list, weight/CBM ratio, and port verification.',
+      'Indicative all-inclusive estimated freight & clearance range verified by ML model as on today. Final booking rate depends on exact packing list, weight/CBM ratio (200 kg/CBM standard), and customs piece-wise units where applicable.',
     mlVerified: true,
   };
 }

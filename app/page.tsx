@@ -122,11 +122,14 @@ export default function PublicTrackerPage() {
   const [quoteCbm, setQuoteCbm] = useState('10');
   const [quoteWeight, setQuoteWeight] = useState('3500');
   const [quoteItemName, setQuoteItemName] = useState('');
+  const [quoteItemWeightKg, setQuoteItemWeightKg] = useState('');
+  const [quoteItemVolumeCbm, setQuoteItemVolumeCbm] = useState('');
+  const [quoteItemPieces, setQuoteItemPieces] = useState('');
   const [itemEstimateLoading, setItemEstimateLoading] = useState(false);
   const [itemEstimateResult, setItemEstimateResult] = useState<any | null>(null);
   const [itemEstimateError, setItemEstimateError] = useState<string | null>(null);
 
-  const handleEstimatePublicItemRate = async (overrideItem?: string) => {
+  const handleEstimatePublicItemRate = async (overrideItem?: string, includePacking = true) => {
     const q = (overrideItem ?? quoteItemName).trim();
     if (!q || q.length < 2) return;
     if (overrideItem) setQuoteItemName(overrideItem);
@@ -138,8 +141,9 @@ export default function PublicTrackerPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           itemName: q,
-          weightKg: quoteWeight,
-          volumeCbm: quoteCbm,
+          weightKg: includePacking ? quoteItemWeightKg.trim() || undefined : undefined,
+          volumeCbm: includePacking ? quoteItemVolumeCbm.trim() || undefined : undefined,
+          pieceCount: includePacking ? quoteItemPieces.trim() || undefined : undefined,
           origin: quoteOrigin,
           destination: quoteDestination,
         }),
@@ -1213,7 +1217,7 @@ export default function PublicTrackerPage() {
                             {itemEstimateResult.matchedCategory}
                           </span>
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className={`grid grid-cols-1 gap-2.5 ${itemEstimateResult.ratePerPiece ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
                           <div className="bg-slate-900 border border-slate-800 rounded-xl p-3">
                             <span className="text-[10px] text-slate-400 uppercase block font-bold">Weight-Basis Rate (Per KG)</span>
                             <span className="text-lg font-black font-mono text-amber-400">
@@ -1226,7 +1230,62 @@ export default function PublicTrackerPage() {
                               ₹{Number(itemEstimateResult.ratePerCbm?.low || 0).toLocaleString('en-IN')} – ₹{Number(itemEstimateResult.ratePerCbm?.high || 0).toLocaleString('en-IN')} <span className="text-xs text-slate-400">/ CBM</span>
                             </span>
                           </div>
+                          {itemEstimateResult.ratePerPiece && (
+                            <div className="bg-slate-900 border border-indigo-700/60 rounded-xl p-3">
+                              <span className="text-[10px] text-indigo-300 uppercase block font-bold">Customs Piece-Wise (Per Unit)</span>
+                              <span className="text-lg font-black font-mono text-indigo-300">
+                                ₹{Number(itemEstimateResult.ratePerPiece?.low || 0).toLocaleString('en-IN')} – ₹{Number(itemEstimateResult.ratePerPiece?.high || 0).toLocaleString('en-IN')} <span className="text-xs text-slate-400">/ PCS</span>
+                              </span>
+                            </div>
+                          )}
                         </div>
+
+                        {/* Step 2: Optional Packing List Details (Weight, CBM, Total Units) -> 200 kg/CBM exact quote */}
+                        <div className="bg-slate-900/90 border border-amber-500/30 rounded-xl p-3 space-y-2">
+                          <div className="text-[11px] font-bold text-amber-300">
+                            {itemEstimateResult.hasExactDimensions
+                              ? itemEstimateResult.tailoredRateNote
+                              : itemEstimateResult.packingPromptMessage}
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={quoteItemWeightKg}
+                              onChange={(e) => setQuoteItemWeightKg(e.target.value)}
+                              placeholder="Weight (KG)"
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white font-mono"
+                            />
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.1"
+                              value={quoteItemVolumeCbm}
+                              onChange={(e) => setQuoteItemVolumeCbm(e.target.value)}
+                              placeholder="Volume (CBM)"
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white font-mono"
+                            />
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={quoteItemPieces}
+                              onChange={(e) => setQuoteItemPieces(e.target.value)}
+                              placeholder="Units / PCS (Opt.)"
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white font-mono"
+                            />
+                            <button
+                              type="button"
+                              disabled={itemEstimateLoading}
+                              onClick={() => handleEstimatePublicItemRate(undefined, true)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black cursor-pointer"
+                            >
+                              Confirm Exact Rate
+                            </button>
+                          </div>
+                        </div>
+
                         <p className="text-[11px] text-slate-300">{itemEstimateResult.clearanceNote}</p>
                         <p className="text-[10px] text-slate-400 italic">{itemEstimateResult.disclaimer}</p>
                       </div>

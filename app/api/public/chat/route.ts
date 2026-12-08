@@ -435,30 +435,85 @@ export async function POST(req: NextRequest) {
       (!isGreetingOnly && !looksLikeTrackingNum && resolvedReceipts.length === 0 && !token);
 
     if (shouldEstimateItemRate && !isGreetingOnly) {
-      // Strip filler words to isolate the item name cleanly
-      const cleanedItemQuery = lastMsgText
-        .replace(
-          /\b(what|is|the|estimated|estimate|freight|shipping|rate|price|charge|charges|quote|cost|for|of|per|kg|cbm|check|tell|me|show|give|can|you|please|in|india|china|batao|kitna|ka|ki|ke|hai|chahiye|item|name)\b/gi,
-          ' '
-        )
-        .replace(/रेट|भाव|कितना|खर्च|अनुमानित|क्या|है|का|की|के|बताओ|बताइए/g, ' ')
-        .replace(/[?.,!₹]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      // Extract optional Weight (KG), Volume (CBM), and Pieces/Units (PCS) from current message
+      const wtMatch = lastMsgText.match(/(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilo|किलो)/i);
+      const cbmMatch = lastMsgText.match(/(\d+(?:\.\d+)?)\s*(?:cbm|m3|सी\.?बी\.?एम)/i);
+      const pcsMatch = lastMsgText.match(/(\d+(?:\.\d+)?)\s*(?:pcs?|pieces?|units?|pairs?|nos?|पीस|यूनिट)/i);
+      const weightVal = wtMatch ? parseFloat(wtMatch[1]) : undefined;
+      const cbmVal = cbmMatch ? parseFloat(cbmMatch[1]) : undefined;
+      const pcsVal = pcsMatch ? parseFloat(pcsMatch[1]) : undefined;
+
+      // Strip filler words + numbers/units to isolate item name cleanly; if current message only has packing details, pull item from previous user turn!
+      const stripItem = (txt: string) =>
+        txt
+          .replace(/\d+(?:\.\d+)?\s*(?:kg|kgs|kilo|cbm|m3|pcs?|pieces?|units?|pairs?|nos?|किलो|पीस|यूनिट)/gi, ' ')
+          .replace(
+            /\b(what|is|the|estimated|estimate|freight|shipping|rate|price|charge|charges|quote|cost|for|of|per|kg|cbm|pcs|piece|unit|check|tell|me|show|give|can|you|please|in|india|china|batao|kitna|ka|ki|ke|hai|chahiye|item|name|weight|volume|packing|details|mera|my|cargo)\b/gi,
+            ' '
+          )
+          .replace(/रेट|भाव|कितना|खर्च|अनुमानित|क्या|है|का|की|के|बताओ|बताइए|वजन|मेरा/g, ' ')
+          .replace(/[?.,!₹]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      let cleanedItemQuery = stripItem(lastMsgText);
+      if (cleanedItemQuery.length < 2 && cleanMessages.length >= 2) {
+        const prevUsers = cleanMessages.slice(0, -1).filter((m) => m.role === 'user').reverse();
+        for (const pm of prevUsers) {
+          const prevClean = stripItem(pm.content);
+          if (prevClean.length >= 2) {
+            cleanedItemQuery = prevClean;
+            break;
+          }
+        }
+      }
 
       const itemSubject = cleanedItemQuery.length >= 2 ? cleanedItemQuery : lastMsgText.slice(0, 80);
       await connectToDatabase().catch(() => null);
-      const est = await computePublicItemRateEstimate({ itemName: itemSubject });
+      const est = await computePublicItemRateEstimate({
+        itemName: itemSubject,
+        weightKg: weightVal,
+        volumeCbm: cbmVal,
+        pieceCount: pcsVal,
+      });
 
       const kgStr = `₹${est.ratePerKg.low.toLocaleString('en-IN')}–₹${est.ratePerKg.high.toLocaleString('en-IN')}/kg`;
       const cbmStr = `₹${est.ratePerCbm.low.toLocaleString('en-IN')}–₹${est.ratePerCbm.high.toLocaleString('en-IN')}/CBM`;
+      const pcsStr = est.ratePerPiece
+        ? `₹${est.ratePerPiece.low.toLocaleString('en-IN')}–₹${est.ratePerPiece.high.toLocaleString('en-IN')}/pc`
+        : '';
 
-      const publicRateReply =
-        userLangShort === 'hindi'
-          ? `**"${est.itemName}"** (${est.matchedCategory}) का आज (${est.asOfDate}) का अनुमानित फ्रेट रेट: **${kgStr}** (भार/KG आधारित) या **${cbmStr}** (वॉल्यूम/CBM आधारित)। ${est.clearanceNote} बुकिंग कन्फर्म करने के लिए आप हमारी टीम से संपर्क कर सकते हैं।`
-          : userLangShort === 'hinglish'
-          ? `**"${est.itemName}"** (${est.matchedCategory}) ka aaj (${est.asOfDate}) ka estimated freight rate **${kgStr}** (KG basis) ya **${cbmStr}** (CBM basis) hai. Final booking rate exact packing list (weight/CBM) par confirm hota hai.`
-          : `Estimated freight & clearance rate for **"${est.itemName}"** (${est.matchedCategory}) as of ${est.asOfDate}: **${kgStr}** (per KG basis) or **${cbmStr}** (per CBM basis). ${est.clearanceNote}`;
+      let publicRateReply = '';
+      if (est.hasExactDimensions && est.estimatedTotalInr) {
+        const totStr = `₹${est.estimatedTotalInr.low.toLocaleString('en-IN')}–₹${est.estimatedTotalInr.high.toLocaleString('en-IN')}`;
+        const dimSummary = [
+          est.providedWeightKg ? `${est.providedWeightKg} KG` : '',
+          est.providedVolumeCbm ? `${est.providedVolumeCbm} CBM` : '',
+          est.providedPieceCount ? `${est.providedPieceCount} PCS` : '',
+        ].filter(Boolean).join(' · ');
+
+        publicRateReply =
+          userLangShort === 'hindi'
+            ? `**"${est.itemName}"** (${dimSummary}${est.actualDensityKgPerCbm ? ` = **${est.actualDensityKgPerCbm} kg/CBM**` : ''}, मानक 200 kg/CBM व कस्टम नियम) के लिए पक्का अनुमानित रेट: **${est.recommendedUnit === 'PCS' && pcsStr ? `${pcsStr} (Piece-Wise)` : est.isHeavyCargoOver200 ? `${kgStr} (Heavy Weight Basis)` : `${cbmStr} (CBM Basis)`}** · कुल अनुमानित राशि: **${totStr}**। ${est.clearanceNote}`
+            : userLangShort === 'hinglish'
+            ? `**"${est.itemName}"** (${dimSummary}${est.actualDensityKgPerCbm ? ` = **${est.actualDensityKgPerCbm} kg/CBM**` : ''}, 200 kg/CBM & customs unit rule) ke hisab se confirmed estimated rate: **${est.recommendedUnit === 'PCS' && pcsStr ? `${pcsStr} (Piece-Wise)` : est.isHeavyCargoOver200 ? `${kgStr} (Weight Basis)` : `${cbmStr} (CBM Basis)`}** · Total Approx: **${totStr}**.`
+            : `Confirmed tailored estimate for **"${est.itemName}"** (${dimSummary}${est.actualDensityKgPerCbm ? ` = **${est.actualDensityKgPerCbm} kg/CBM**` : ''}, 200 kg/CBM standard): **${est.recommendedUnit === 'PCS' && pcsStr ? `${pcsStr} (Piece-Wise Customs Basis)` : est.isHeavyCargoOver200 ? `${kgStr} (Per KG Heavy Basis)` : `${cbmStr} (Per CBM Basis)`}** · Estimated Total: **${totStr}**. ${est.clearanceNote}`;
+      } else {
+        const rateSummaryEn = `${kgStr} (Per KG), ${cbmStr} (Per CBM)${pcsStr ? `, or ${pcsStr} (Per Piece/Unit)` : ''}`;
+        const askPackingHi = est.isPieceWiseCustomsCategory
+          ? `कृपया अपनी **Packing Details (Weight KG, Volume CBM और कुल Units / Pieces)** बताएं — कस्टम नियमों के तहत इस आइटम में **पीस-वाइज (Unit)** व **200 kg = 1 CBM** नियम दोनों लागू होते हैं, जिससे मैं आपको सटीक रेट कन्फर्म कर दूँगा।`
+          : `कृपया अपनी **Packing Details (Weight KG और Volume CBM)** बताएं (मानक पैरामीटर **1 CBM = 200 KG**) — मैं तुरंत सटीक रेट कन्फर्म कर दूँगा।`;
+        const askPackingEn = est.isPieceWiseCustomsCategory
+          ? `Give me your **packing details (CBM, Weight in KG, and Total Units/Pieces)** — since customs rules also evaluate piece-wise units for this cargo alongside our **200 kg/CBM standard**, I will confirm the exact rate.`
+          : `Give me your **packing details (CBM and Weight in KG)** so I can confirm the exact rate using our **200 kg/CBM standard**.`;
+
+        publicRateReply =
+          userLangShort === 'hindi'
+            ? `**"${est.itemName}"** (${est.matchedCategory}) का आज (${est.asOfDate}) का सामान्य अनुमानित रेट: **${kgStr}** या **${cbmStr}**${pcsStr ? ` या **${pcsStr}**` : ''}।\n💡 ${askPackingHi}`
+            : userLangShort === 'hinglish'
+            ? `**"${est.itemName}"** (${est.matchedCategory}) ka aaj (${est.asOfDate}) ka normal estimated rate: **${kgStr}** / **${cbmStr}**${pcsStr ? ` / **${pcsStr}**` : ''}.\n💡 Apni **packing details (Weight KG, CBM${est.isPieceWiseCustomsCategory ? ' aur total Units/Pieces' : ''})** batayein — main 200 kg/CBM rule ke hisab se exact rate confirm kar dunga.`
+            : `Indicative freight & clearance rate for **"${est.itemName}"** (${est.matchedCategory}) as of ${est.asOfDate}: **${rateSummaryEn}**.\n💡 ${askPackingEn}`;
+      }
 
       return NextResponse.json({
         success: true,

@@ -23,6 +23,7 @@ export async function POST(req: NextRequest) {
     const itemName = String(body?.itemName || body?.query || '').trim();
     const weightKg = body?.weightKg;
     const volumeCbm = body?.volumeCbm;
+    const pieceCount = body?.pieceCount;
     const origin = String(body?.origin || '').trim();
     const destination = String(body?.destination || '').trim();
 
@@ -75,6 +76,7 @@ export async function POST(req: NextRequest) {
       itemName,
       weightKg,
       volumeCbm,
+      pieceCount,
       origin,
       destination,
     });
