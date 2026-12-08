@@ -239,8 +239,9 @@ def _log_local_daemon_telemetry_to_mongo(
     summary: Dict[str, Any], reason: str, new_folders: int, new_files: int, paired_invoices: int, duration_ms: int
 ) -> None:
     """Writes Local 24x7 training run heartbeat & learning curve directly to MongoDB Atlas for Developer Portal UI."""
+    client = None
     try:
-        db = get_mongo_db()
+        client, db = get_mongo_db()
         if db is None:
             return
         m = summary.get("metrics", {})
@@ -270,6 +271,12 @@ def _log_local_daemon_telemetry_to_mongo(
         )
     except Exception as e:
         _log(f"Mongo telemetry note: {e}")
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
