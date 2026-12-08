@@ -53,10 +53,14 @@ const nextConfig = {
   experimental: {
     optimizePackageImports: ['lucide-react', 'recharts', 'framer-motion', 'date-fns'],
   },
-  webpack: (config) => {
+  webpack: (config, { dev }) => {
     config.resolve.symlinks = false;
     if (config.resolveLoader) {
       config.resolveLoader.symlinks = false;
+    }
+    if (dev) {
+      // Avoid PackFileCacheStrategy EISDIR/snapshot failures on non-NTFS / Windows external drives (F:\)
+      config.cache = { type: 'memory' };
     }
     return config;
   },

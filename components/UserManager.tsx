@@ -41,6 +41,14 @@ export interface UserItem {
   adminAccessGranted?: boolean;
   adminAccessGrantedBy?: string;
   adminAccessGrantedAt?: string | null;
+  ewayAccessGranted?: boolean;
+  ewayPermissions?: {
+    canGenerate?: boolean;
+    canTest?: boolean;
+    canExtend?: boolean;
+    canCancel?: boolean;
+    canManage?: boolean;
+  };
   createdBy?: string;
   lastLoginAt?: string | null;
   createdAt?: string;
@@ -83,6 +91,15 @@ export default function UserManager() {
   const [editIsActive, setEditIsActive] = useState(true);
   const [editAdminAccessGranted, setEditAdminAccessGranted] = useState(false);
   const [createAdminAccessGranted, setCreateAdminAccessGranted] = useState(false);
+  const [createEwayAccessGranted, setCreateEwayAccessGranted] = useState(false);
+  const [editEwayAccessGranted, setEditEwayAccessGranted] = useState(false);
+  const [editEwayPerms, setEditEwayPerms] = useState({
+    canGenerate: true,
+    canTest: true,
+    canExtend: true,
+    canCancel: true,
+    canManage: true,
+  });
   const [isEditing, setIsEditing] = useState(false);
 
   // Form states: Reset User Password
@@ -324,6 +341,14 @@ export default function UserManager() {
           password: createPassword.trim(),
           role: createRole,
           adminAccessGranted: createAdminAccessGranted,
+          ewayAccessGranted: createEwayAccessGranted,
+          ewayPermissions: {
+            canGenerate: createEwayAccessGranted,
+            canTest: createEwayAccessGranted,
+            canExtend: createEwayAccessGranted,
+            canCancel: createEwayAccessGranted,
+            canManage: createEwayAccessGranted,
+          },
         }),
       });
 
@@ -353,6 +378,15 @@ export default function UserManager() {
     setEditRole(user.role);
     setEditIsActive(user.isActive);
     setEditAdminAccessGranted(Boolean(user.adminAccessGranted));
+    const hasEway = Boolean(user.ewayAccessGranted || user.role === 'developer' || user.role === 'biller');
+    setEditEwayAccessGranted(hasEway);
+    setEditEwayPerms({
+      canGenerate: user.ewayPermissions?.canGenerate ?? hasEway,
+      canTest: user.ewayPermissions?.canTest ?? hasEway,
+      canExtend: user.ewayPermissions?.canExtend ?? hasEway,
+      canCancel: user.ewayPermissions?.canCancel ?? hasEway,
+      canManage: user.ewayPermissions?.canManage ?? hasEway,
+    });
     setShowEditModal(true);
     setError(null);
   };
@@ -373,6 +407,10 @@ export default function UserManager() {
           role: editRole,
           isActive: editIsActive,
           adminAccessGranted: editAdminAccessGranted,
+          ewayAccessGranted: editEwayAccessGranted,
+          ewayPermissions: editEwayAccessGranted
+            ? editEwayPerms
+            : { canGenerate: false, canTest: false, canExtend: false, canCancel: false, canManage: false },
         }),
       });
 
@@ -790,7 +828,14 @@ export default function UserManager() {
                           </button>
                         </div>
                       ) : (
-                        <span className="text-[11px] text-slate-500 italic">No admin privilege</span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-[11px] text-slate-500 italic">No admin</span>
+                          {user.ewayAccessGranted && (
+                            <span className="text-[10px] font-bold text-amber-300 bg-amber-500/15 px-2 py-0.5 rounded-full border border-amber-500/30">
+                              E-Way Rights
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
 
@@ -1048,6 +1093,25 @@ export default function UserManager() {
                 </div>
               </div>
 
+              {/* Grant E-Way Bill Rights (Mobile & Web) */}
+              <div className="p-3 rounded-2xl bg-slate-950 border border-amber-500/30 flex items-center justify-between">
+                <div>
+                  <span className="text-xs font-bold text-amber-300 block">E-Way Bill Portal Rights (/eway)</span>
+                  <span className="text-[11px] text-slate-400">Allow Make, Test, JSON Upload, Extend &amp; Cancel from Mobile/PC</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCreateEwayAccessGranted(!createEwayAccessGranted)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                    createEwayAccessGranted
+                      ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
+                      : 'bg-slate-800 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {createEwayAccessGranted ? 'E-Way: GRANTED' : 'E-Way: OFF'}
+                </button>
+              </div>
+
               {/* Submit Buttons */}
               <div className="pt-3 flex items-center justify-end space-x-3">
                 <button
@@ -1200,6 +1264,62 @@ export default function UserManager() {
                     )}
                   </button>
                 </div>
+              </div>
+
+              {/* E-Way Bill Granular Rights (Make, Test, Extend, Cancel, Vehicle) */}
+              <div className="p-3.5 rounded-2xl bg-slate-950 border border-amber-500/30 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-amber-300 block">E-Way Bill Rights (Mobile &amp; Web)</span>
+                    <span className="text-[11px] text-slate-400">
+                      Grant per-action rights for `/eway` &amp; `/biller`
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditEwayAccessGranted(!editEwayAccessGranted)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      editEwayAccessGranted
+                        ? 'bg-emerald-500/20 border-emerald-500 text-emerald-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {editEwayAccessGranted ? 'E-Way: GRANTED' : 'E-Way: OFF'}
+                  </button>
+                </div>
+                {editEwayAccessGranted && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+                    {[
+                      { key: 'canGenerate', label: 'Make / JSON' },
+                      { key: 'canTest', label: 'Test Mode' },
+                      { key: 'canExtend', label: 'Extend Validity' },
+                      { key: 'canCancel', label: 'Cancel E-Way' },
+                      { key: 'canManage', label: 'Vehicle / PDF' },
+                    ].map((item) => {
+                      const active = Boolean((editEwayPerms as any)[item.key]);
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() =>
+                            setEditEwayPerms((prev) => ({
+                              ...prev,
+                              [item.key]: !active,
+                            }))
+                          }
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border flex items-center justify-between transition ${
+                            active
+                              ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                              : 'bg-slate-900 border-slate-700 text-slate-400'
+                          }`}
+                        >
+                          <span>{item.label}</span>
+                          <span>{active ? '✓' : '✕'}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Login Status Active / Inactive */}

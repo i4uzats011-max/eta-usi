@@ -3,7 +3,7 @@ import { connectToDatabase } from '@/lib/mongodb';
 import Bill from '@/models/Bill';
 import EwayCredential from '@/models/EwayCredential';
 import Seller from '@/models/Seller';
-import { isAnyAuthenticated, getAuthenticatedUser } from '@/lib/auth';
+import { isAnyAuthenticated, getAuthenticatedUser, resolveUserEwayRights } from '@/lib/auth';
 import {
   getGstinCreditStats,
   validateEwayBillPayload,
@@ -20,7 +20,8 @@ import {
 import { ensureAutomationTimerRunning } from '@/lib/ewayBillAutomationAgent';
 import { recordEditLog } from '@/lib/auditLog';
 import { getStateCode } from '@/lib/states';
-import { normalizeNicUqcUnit } from '@/lib/ewayBillJson';
+import { normalizeNicUqcUnit, normalizeSingleEwayJsonEntry } from '@/lib/ewayBillJson';
+import { generateEWayBillPDF } from '@/lib/ewayBillPdf';
 
 export const dynamic = 'force-dynamic';
 
@@ -75,14 +76,46 @@ export async function GET(req: NextRequest) {
       ...mappedLegacy.filter((l) => !sellerCredentials.some((s) => s.gstin && s.gstin === l.gstin)),
     ];
 
-    // 2. Fetch live credit balance
-    const stats = await getGstinCreditStats();
+    // 2. Fetch live credit balance & recent active/saved E-Way bills for Mobile & Web
+    const [stats, rights, recentBillsRaw] = await Promise.all([
+      getGstinCreditStats(),
+      resolveUserEwayRights(req),
+      Bill.find({ eWayBillNo: { $exists: true, $nin: ['', null] } })
+        .select(
+          '_id billNumber receipt sellerName sellerGstin customerName destination totalAmount distance vehicleNumber eWayBillNo eWayBillDate eWayBillValidUpto eWayBillStatus eWayBillPdfBase64 updatedAt'
+        )
+        .sort({ updatedAt: -1 })
+        .limit(40)
+        .lean()
+        .catch(() => []),
+    ]);
+
+    const recentBills = (recentBillsRaw as any[]).map((b) => ({
+      _id: String(b._id),
+      billNumber: b.billNumber,
+      receipt: b.receipt,
+      sellerName: b.sellerName,
+      sellerGstin: b.sellerGstin,
+      customerName: b.customerName,
+      destination: b.destination,
+      totalAmount: b.totalAmount,
+      distance: b.distance,
+      vehicleNumber: b.vehicleNumber,
+      eWayBillNo: b.eWayBillNo,
+      eWayBillDate: b.eWayBillDate,
+      eWayBillValidUpto: b.eWayBillValidUpto,
+      eWayBillStatus: b.eWayBillStatus || 'ACTIVE',
+      hasPdf: Boolean(b.eWayBillPdfBase64 && String(b.eWayBillPdfBase64).length > 200),
+      updatedAt: b.updatedAt,
+    }));
 
     return NextResponse.json({
       success: true,
       stats,
+      permissions: rights,
       credentials: mergedProfiles,
       sellers: sellerCredentials,
+      recentBills,
     });
   } catch (error: any) {
     console.error('Error fetching E-Way bill settings/stats:', error);
@@ -91,7 +124,8 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAnyAuthenticated(req)) {
+  const rights = await resolveUserEwayRights(req);
+  if (!rights.authenticated) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -102,6 +136,31 @@ export async function POST(req: NextRequest) {
     await connectToDatabase();
     const body = await req.json();
     const { action = 'generate' } = body;
+
+    if (!rights.granted) {
+      return NextResponse.json(
+        { error: 'Permission denied: Developer has not granted E-Way Bill rights to your account.' },
+        { status: 403 }
+      );
+    }
+
+    const wantsTestMode = Boolean(body?.test_mode);
+    if (action === 'generate') {
+      if (wantsTestMode && !rights.canTest && !rights.canGenerate) {
+        return NextResponse.json({ error: 'Permission denied: E-Way Test right not granted.' }, { status: 403 });
+      }
+      if (!wantsTestMode && !rights.canGenerate) {
+        return NextResponse.json({ error: 'Permission denied: Live E-Way Generation right not granted.' }, { status: 403 });
+      }
+    } else if (action === 'extend_validity' && !rights.canExtend) {
+      return NextResponse.json({ error: 'Permission denied: Extend Validity right not granted.' }, { status: 403 });
+    } else if (action === 'cancel' && !rights.canCancel) {
+      return NextResponse.json({ error: 'Permission denied: Cancel E-Way right not granted.' }, { status: 403 });
+    } else if ((action === 'update_vehicle' || action === 'update_transporter') && !rights.canManage && !rights.canGenerate) {
+      return NextResponse.json({ error: 'Permission denied: Update Vehicle/Transporter right not granted.' }, { status: 403 });
+    } else if ((action === 'validate' || action === 'test_credentials') && !rights.canTest && !rights.canGenerate) {
+      return NextResponse.json({ error: 'Permission denied: E-Way Test/Validation right not granted.' }, { status: 403 });
+    }
 
     // ----------------------------------------------------
     // Action 1: Save / Update E-Way Credentials Profile
@@ -268,8 +327,8 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // 3. Construct Payload if not explicitly passed
-      let payload = body.payload;
+      // 3. Construct or Normalize Payload (handles ALL uploaded/pasted NIC E-Way types: O/I, INV/BOE/CHL, 1..4)
+      let payload = body.payload ? normalizeSingleEwayJsonEntry(body.payload) : null;
       if (!payload && billDoc) {
         const docNo = String(billDoc.billNumber || billDoc.receipt || 'INV-001').replace(/[^a-zA-Z0-9\-_/]/g, '').slice(0, 16);
         const todayDate = new Date();
@@ -385,10 +444,16 @@ export async function POST(req: NextRequest) {
       }
 
       if (!targetBill && genResult.ewaybill_no) {
-        // Create new Bill entry in DB so ALL generated E-Way bills are saved in DB
+        // Create valid Bill entry in DB so ALL generated E-Way bills (live or test) are saved cleanly
+        const desiredBillNo = String(payload?.docNo || genResult.doc_no || `EWB-${genResult.ewaybill_no}`).trim();
+        const conflict = await Bill.findOne({ billNumber: desiredBillNo }).select('_id').lean().catch(() => null);
+        const safeBillNumber = conflict ? `${desiredBillNo}-${String(genResult.ewaybill_no).slice(-5)}` : desiredBillNo;
+
         targetBill = new Bill({
-          billNumber: payload?.docNo || genResult.doc_no || `EWB-${genResult.ewaybill_no}`,
-          receipt: payload?.docNo || '',
+          billNumber: safeBillNumber,
+          receipt: String(payload?.docNo || genResult.doc_no || `EWB-${genResult.ewaybill_no}`).trim(),
+          hsnCode: String(payload?.mainHsnCode || payload?.itemList?.[0]?.hsnCode || '9997'),
+          igst: Number(payload?.itemList?.[0]?.igstRate ?? 18),
           sellerName: payload?.fromTrdName || (creds as any).sellerName || (creds as any).fromTrdName || 'NORDEX INTERNATIONAL',
           sellerGstin: payload?.fromGstin || creds.gstin || '',
           sellerAddress: payload?.fromAddr1 || '',
@@ -397,7 +462,10 @@ export async function POST(req: NextRequest) {
           sellerStateCode: String(payload?.fromStateCode || '07'),
           customerName: payload?.toTrdName || 'Consignee',
           customerGst: payload?.toGstin || 'URP',
-          destination: payload?.toPlace || payload?.toAddr1 || '',
+          consigneeName: payload?.toTrdName || 'Consignee',
+          consigneeGstin: payload?.toGstin || 'URP',
+          consigneeAddress: payload?.toAddr1 || '',
+          destination: payload?.toPlace || payload?.toAddr1 || 'Delhi',
           taxableValue: Number(payload?.totalValue || 0),
           cgstAmount: Number(payload?.cgstValue || 0),
           sgstAmount: Number(payload?.sgstValue || 0),
@@ -406,11 +474,11 @@ export async function POST(req: NextRequest) {
           distance: Number(payload?.transDistance || 50),
           vehicleNumber: payload?.vehicleNo || '',
           isDispatched: false,
-          dispatchStatus: 'pending',
-          status: 'generated',
+          dispatchStatus: 'Pending Dispatch',
         });
       }
 
+      let savedPdfBase64 = '';
       if (targetBill && genResult.ewaybill_no) {
         targetBill.eWayBillNo = genResult.ewaybill_no;
         if (genResult.ewaybill_date) targetBill.eWayBillDate = genResult.ewaybill_date;
@@ -427,7 +495,7 @@ export async function POST(req: NextRequest) {
           payload,
         };
 
-        // Auto-fetch official PDF and save inside Bill in DB so downloading/printing uses 0 extra tokens
+        // 1) Try official NIC PDF; 2) Always guarantee local NIC-compliant PDF fallback so download NEVER fails!
         try {
           const pdfFetch = await fetchEwayBillPdf({
             gstin,
@@ -437,10 +505,24 @@ export async function POST(req: NextRequest) {
             test_mode: Boolean(test_mode),
           });
           if (pdfFetch.success && pdfFetch.pdf_base64) {
-            targetBill.eWayBillPdfBase64 = pdfFetch.pdf_base64;
+            savedPdfBase64 = pdfFetch.pdf_base64;
           }
         } catch {
-          // quiet fallback
+          // fallback below
+        }
+
+        if (!savedPdfBase64) {
+          try {
+            const doc = generateEWayBillPDF(targetBill.toObject(), false);
+            const dataUri = doc.output('datauristring');
+            savedPdfBase64 = dataUri.split(',')[1] || '';
+          } catch {
+            // quiet fallback
+          }
+        }
+
+        if (savedPdfBase64) {
+          targetBill.eWayBillPdfBase64 = savedPdfBase64;
         }
 
         await targetBill.save();
@@ -449,7 +531,7 @@ export async function POST(req: NextRequest) {
           action: 'UPDATE',
           entityType: 'Bill',
           entityId: String(targetBill._id),
-          description: `Generated E-Way Bill ${genResult.ewaybill_no} (Doc: ${payload?.docNo})`,
+          description: `Generated ${test_mode ? 'TEST ' : ''}E-Way Bill ${genResult.ewaybill_no} (Doc: ${payload?.docNo})`,
           details: {
             ewaybill_no: genResult.ewaybill_no,
             billNumber: targetBill.billNumber,
@@ -469,7 +551,10 @@ export async function POST(req: NextRequest) {
         already_existed: genResult.already_existed,
         credits_remaining: genResult.credits_remaining,
         test_mode: genResult.test_mode,
-        message: genResult.message || `E-Way Bill ${genResult.ewaybill_no} successfully generated!`,
+        savedToDb: Boolean(targetBill?._id),
+        savedBillId: targetBill?._id ? String(targetBill._id) : undefined,
+        pdf_base64: savedPdfBase64 || undefined,
+        message: genResult.message || `E-Way Bill ${genResult.ewaybill_no} generated & saved successfully!`,
       });
     }
 
@@ -597,8 +682,8 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: cancelResult.error }, { status: 400 });
       }
 
-      // Remove or flag cancelled eWayBill in bills collection
-      if (ewaybill_no) {
+      // Remove or flag cancelled eWayBill in bills collection (skip mutating live bill during test_mode)
+      if (ewaybill_no && !test_mode) {
         await Bill.updateMany(
           { eWayBillNo: ewaybill_no },
           {
@@ -706,7 +791,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: extendResult.error }, { status: 400 });
       }
 
-      if (ewaybill_no && extendResult.valid_upto) {
+      if (ewaybill_no && extendResult.valid_upto && !test_mode) {
         await Bill.updateMany(
           { eWayBillNo: ewaybill_no },
           { $set: { eWayBillValidUpto: extendResult.valid_upto } }

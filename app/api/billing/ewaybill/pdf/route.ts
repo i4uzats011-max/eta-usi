@@ -1,15 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import Bill from '@/models/Bill';
-import { isAnyAuthenticated } from '@/lib/auth';
+import { resolveUserEwayRights } from '@/lib/auth';
 import { fetchEwayBillPdf, resolveEwayCredentials } from '@/lib/ewayBillService';
 import { generateEWayBillPDF } from '@/lib/ewayBillPdf';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  if (!isAnyAuthenticated(req)) {
+  const rights = await resolveUserEwayRights(req);
+  if (!rights.authenticated) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  if (!rights.granted) {
+    return NextResponse.json(
+      { error: 'Forbidden: E-Way Bill PDF download right is not granted for your account.' },
+      { status: 403 }
+    );
   }
 
   try {

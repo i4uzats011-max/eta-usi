@@ -20,6 +20,7 @@ import { tuneMlAccessControlFirewall, registerDynamicAccessControlRule } from '@
 import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
 import { tuneWhatsappVectorMlModel } from '@/lib/whatsappVectorMlModel';
 import { tuneActualCostSheetMlModel } from '@/lib/actualCostSheetMlModel';
+import { tuneBillingAutofillMlModel } from '@/lib/billingAutofillMlModel';
 import { tuneAiGatewayBalancerModel } from '@/lib/aiGatewayBalancer';
 import { tuneContainerStatusGuardModel } from '@/lib/containerStatusMlModel';
 import { tunePublicReplyAccuracyModel, tuneAuditLogLearningModel } from '@/lib/auditLogLearningModel';
@@ -224,6 +225,11 @@ export async function POST(req: NextRequest) {
       });
     } else if (target === 'actual_cost_sheet_ml') {
       result = await tuneActualCostSheetMlModel({
+        iterations: Math.max(1, Math.min(200, customIters || 50)),
+        triggerSource: 'developer_manual_retune',
+      });
+    } else if (target === 'billing_autofill_ml') {
+      result = await tuneBillingAutofillMlModel({
         iterations: Math.max(1, Math.min(200, customIters || 50)),
         triggerSource: 'developer_manual_retune',
       });

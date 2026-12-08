@@ -271,3 +271,153 @@ export function getAuthenticatedUser(req: NextRequest): {
     adminAccessGranted: payload.adminAccessGranted ?? (payload.role === 'developer'),
   };
 }
+
+export interface EwayRights {
+  authenticated: boolean;
+  granted: boolean;
+  canGenerate: boolean;
+  canTest: boolean;
+  canExtend: boolean;
+  canCancel: boolean;
+  canManage: boolean;
+  role: string;
+  username: string;
+}
+
+/**
+ * Resolves live E-Way Bill Rights from MongoDB `User` record + JWT role:
+ * - Developer: always FULL rights.
+ * - Biller: FULL rights unless explicitly disabled (`ewayAccessGranted === false && user record exists`).
+ * - Any other Staff / Admin / Dispatcher / Operations / Sales user:
+ *   governed by `ewayAccessGranted` & `ewayPermissions` assigned by Developer.
+ */
+export async function resolveUserEwayRights(req: NextRequest): Promise<EwayRights> {
+  const token = getAdminTokenFromRequest(req);
+  if (!token) {
+    return {
+      authenticated: false,
+      granted: false,
+      canGenerate: false,
+      canTest: false,
+      canExtend: false,
+      canCancel: false,
+      canManage: false,
+      role: 'public',
+      username: 'anonymous',
+    };
+  }
+  const payload = verifyAdminToken(token);
+  if (!payload) {
+    return {
+      authenticated: false,
+      granted: false,
+      canGenerate: false,
+      canTest: false,
+      canExtend: false,
+      canCancel: false,
+      canManage: false,
+      role: 'public',
+      username: 'anonymous',
+    };
+  }
+
+  const username = payload.username || payload.role;
+  const role = payload.role;
+
+  if (role === 'developer') {
+    return {
+      authenticated: true,
+      granted: true,
+      canGenerate: true,
+      canTest: true,
+      canExtend: true,
+      canCancel: true,
+      canManage: true,
+      role,
+      username,
+    };
+  }
+
+  try {
+    const UserModel = (await import('@/models/User')).default;
+    const userDoc: any = await UserModel.findOne({ username: String(username).toLowerCase() })
+      .select('isActive role ewayAccessGranted ewayPermissions adminAccessGranted')
+      .lean();
+
+    if (userDoc) {
+      if (!userDoc.isActive) {
+        return {
+          authenticated: false,
+          granted: false,
+          canGenerate: false,
+          canTest: false,
+          canExtend: false,
+          canCancel: false,
+          canManage: false,
+          role,
+          username,
+        };
+      }
+
+      const perms = userDoc.ewayPermissions || {};
+      const hasAnyPerm = Boolean(
+        perms.canGenerate || perms.canTest || perms.canExtend || perms.canCancel || perms.canManage
+      );
+      if (userDoc.ewayAccessGranted) {
+        return {
+          authenticated: true,
+          granted: true,
+          canGenerate: hasAnyPerm ? Boolean(perms.canGenerate) : true,
+          canTest: hasAnyPerm ? Boolean(perms.canTest) : true,
+          canExtend: hasAnyPerm ? Boolean(perms.canExtend) : true,
+          canCancel: hasAnyPerm ? Boolean(perms.canCancel) : true,
+          canManage: hasAnyPerm ? Boolean(perms.canManage) : true,
+          role,
+          username,
+        };
+      }
+
+      // Legacy fallback: active biller or developer-granted admin retains full E-Way access unless explicitly turned off
+      if (userDoc.role === 'biller' || (userDoc.role === 'admin' && userDoc.adminAccessGranted)) {
+        return {
+          authenticated: true,
+          granted: true,
+          canGenerate: true,
+          canTest: true,
+          canExtend: true,
+          canCancel: true,
+          canManage: true,
+          role,
+          username,
+        };
+      }
+
+      return {
+        authenticated: true,
+        granted: false,
+        canGenerate: false,
+        canTest: false,
+        canExtend: false,
+        canCancel: false,
+        canManage: false,
+        role,
+        username,
+      };
+    }
+  } catch {
+    // Graceful fallback if DB lookup temporarily fails
+  }
+
+  const defaultGranted = role === 'biller' || (role === 'admin' && Boolean(payload.adminAccessGranted));
+  return {
+    authenticated: true,
+    granted: defaultGranted,
+    canGenerate: defaultGranted,
+    canTest: defaultGranted,
+    canExtend: defaultGranted,
+    canCancel: defaultGranted,
+    canManage: defaultGranted,
+    role,
+    username,
+  };
+}

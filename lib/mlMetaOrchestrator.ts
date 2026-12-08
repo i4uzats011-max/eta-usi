@@ -20,6 +20,7 @@ import { tuneMlAccessControlFirewall } from '@/lib/mlAccessControlFirewall';
 import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
 import { tuneWhatsappVectorMlModel } from '@/lib/whatsappVectorMlModel';
 import { tuneActualCostSheetMlModel } from '@/lib/actualCostSheetMlModel';
+import { tuneBillingAutofillMlModel } from '@/lib/billingAutofillMlModel';
 
 export interface IRegisteredMlModel {
   modelId: string;
@@ -433,6 +434,21 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
       },
     },
     {
+      modelId: 'billing_autofill_ml',
+      name: 'Billing & E-Way Auto-Fill ML',
+      collectionName: 'bills / shipments / loadingplanmodelstates',
+      role: 'Auto-fills Container/Marka/Qty/Vehicle E-Way & Bill fields & predicts Taxable Value from Vehicle Type, Item Type & Past Bill patterns',
+      schedule: 'Live Auto-Fill + Nightly 50x Calibration',
+      version: 'billing-autofill-ml-v1.0',
+      fusionWeight: Number((weights[4] || 0.1).toFixed(4)),
+      healthScore: 95,
+      lastSyncedAt: new Date(),
+      exportedSignals: {
+        trainSamples: Number((lpState as any)?.featureWeights?.billingAutofillMlState?.trainSamples || 0),
+        trainR2: Number((lpState as any)?.featureWeights?.billingAutofillMlState?.trainR2 || 0),
+      },
+    },
+    {
       modelId: 'ai_gateway_balancer_model',
       name: 'Central AI Failsafe Router & Quota Balancer (ML->AI Bridge)',
       collectionName: 'apiusagelogs / mlmetaorchestratorstates',
@@ -552,6 +568,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
   const warehouseEntryMlRes = await tuneWarehouseEntryMlModel({ iterations: 50, triggerSource }).catch(() => null);
   const whatsappVectorMlRes = await tuneWhatsappVectorMlModel({ iterations: 25, triggerSource }).catch(() => null);
   const actualCostSheetMlRes = await tuneActualCostSheetMlModel({ iterations: 50, triggerSource }).catch(() => null);
+  const billingAutofillMlRes = await tuneBillingAutofillMlModel({ iterations: 50, triggerSource }).catch(() => null);
   const aiBalancerRes = await tuneAiGatewayBalancerModel({ iterations: 50, triggerSource }).catch(() => null);
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
@@ -571,6 +588,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
     warehouseEntryMlRes,
     whatsappVectorMlRes,
     actualCostSheetMlRes,
+    billingAutofillMlRes,
     aiBalancerRes,
     statusGuardRes,
     replyVerifierRes,

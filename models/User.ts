@@ -15,6 +15,16 @@ export interface IUser {
   adminAccessGranted?: boolean;
   adminAccessGrantedBy?: string;
   adminAccessGrantedAt?: Date | null;
+  ewayAccessGranted?: boolean;
+  ewayPermissions?: {
+    canGenerate?: boolean;
+    canTest?: boolean;
+    canExtend?: boolean;
+    canCancel?: boolean;
+    canManage?: boolean;
+  };
+  ewayAccessGrantedBy?: string;
+  ewayAccessGrantedAt?: Date | null;
   createdBy?: string;
   lastModifiedBy?: string;
   lastModifiedByRole?: string;
@@ -84,6 +94,27 @@ const UserSchema: Schema = new Schema<IUser>(
       trim: true,
     },
     adminAccessGrantedAt: {
+      type: Date,
+      default: null,
+    },
+    ewayAccessGranted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    ewayPermissions: {
+      canGenerate: { type: Boolean, default: false },
+      canTest: { type: Boolean, default: false },
+      canExtend: { type: Boolean, default: false },
+      canCancel: { type: Boolean, default: false },
+      canManage: { type: Boolean, default: false },
+    },
+    ewayAccessGrantedBy: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    ewayAccessGrantedAt: {
       type: Date,
       default: null,
     },

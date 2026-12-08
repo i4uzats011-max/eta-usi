@@ -173,6 +173,11 @@ export async function POST(req: NextRequest) {
     const hashedPassword = hashPassword(password.trim());
 
     const adminAccessGranted = body.adminAccessGranted !== undefined ? Boolean(body.adminAccessGranted) : (role === 'developer');
+    const ewayAccessGranted =
+      body.ewayAccessGranted !== undefined
+        ? Boolean(body.ewayAccessGranted)
+        : role === 'developer' || role === 'biller';
+    const ewayPerms = body.ewayPermissions || {};
     const newUser = await User.create({
       username: cleanUsername,
       name: (name || '').trim(),
@@ -182,6 +187,16 @@ export async function POST(req: NextRequest) {
       adminAccessGranted,
       adminAccessGrantedBy: adminAccessGranted ? creator : '',
       adminAccessGrantedAt: adminAccessGranted ? new Date() : null,
+      ewayAccessGranted,
+      ewayPermissions: {
+        canGenerate: ewayPerms.canGenerate !== undefined ? Boolean(ewayPerms.canGenerate) : ewayAccessGranted,
+        canTest: ewayPerms.canTest !== undefined ? Boolean(ewayPerms.canTest) : ewayAccessGranted,
+        canExtend: ewayPerms.canExtend !== undefined ? Boolean(ewayPerms.canExtend) : ewayAccessGranted,
+        canCancel: ewayPerms.canCancel !== undefined ? Boolean(ewayPerms.canCancel) : ewayAccessGranted,
+        canManage: ewayPerms.canManage !== undefined ? Boolean(ewayPerms.canManage) : ewayAccessGranted,
+      },
+      ewayAccessGrantedBy: ewayAccessGranted ? creator : '',
+      ewayAccessGrantedAt: ewayAccessGranted ? new Date() : null,
       createdBy: creator,
     });
 
@@ -309,6 +324,36 @@ export async function PUT(req: NextRequest) {
       user.adminAccessGranted = isGranted;
       user.adminAccessGrantedBy = authUser?.username || 'developer';
       user.adminAccessGrantedAt = isGranted ? new Date() : null;
+    }
+    if (body.ewayAccessGranted !== undefined) {
+      const eGranted = Boolean(body.ewayAccessGranted);
+      user.ewayAccessGranted = eGranted;
+      user.ewayAccessGrantedBy = authUser?.username || 'developer';
+      user.ewayAccessGrantedAt = eGranted ? new Date() : null;
+      if (eGranted && !body.ewayPermissions) {
+        user.ewayPermissions = {
+          canGenerate: true,
+          canTest: true,
+          canExtend: true,
+          canCancel: true,
+          canManage: true,
+        };
+      }
+    }
+    if (body.ewayPermissions && typeof body.ewayPermissions === 'object') {
+      const p = body.ewayPermissions;
+      user.ewayPermissions = {
+        canGenerate: Boolean(p.canGenerate),
+        canTest: Boolean(p.canTest),
+        canExtend: Boolean(p.canExtend),
+        canCancel: Boolean(p.canCancel),
+        canManage: Boolean(p.canManage ?? p.canGenerate),
+      };
+      if (p.canGenerate || p.canTest || p.canExtend || p.canCancel) {
+        user.ewayAccessGranted = true;
+        user.ewayAccessGrantedBy = authUser?.username || 'developer';
+        user.ewayAccessGrantedAt = user.ewayAccessGrantedAt || new Date();
+      }
     }
     user.lastModifiedBy = authUser.username;
     user.lastModifiedByRole = authUser.role;

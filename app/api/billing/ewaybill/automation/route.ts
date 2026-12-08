@@ -7,7 +7,7 @@ import {
   scheduleAutoExtend,
   ensureAutomationTimerRunning,
 } from '@/lib/ewayBillAutomationAgent';
-import { isStaffOrAdminAuthenticated, isBillerAuthenticated } from '@/lib/auth';
+import { resolveUserEwayRights } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -48,8 +48,12 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isStaffOrAdminAuthenticated(req) && !isBillerAuthenticated(req)) {
-    return NextResponse.json({ error: 'Unauthorized: Biller or Admin authentication required' }, { status: 401 });
+  const rights = await resolveUserEwayRights(req);
+  if (!rights.authenticated) {
+    return NextResponse.json({ error: 'Unauthorized: Login required' }, { status: 401 });
+  }
+  if (!rights.granted) {
+    return NextResponse.json({ error: 'Forbidden: E-Way Bill Rights not granted for your account.' }, { status: 403 });
   }
 
   ensureAutomationTimerRunning();
@@ -75,6 +79,9 @@ export async function POST(req: NextRequest) {
     // Action 1: Schedule Cancellation
     // -------------------------------------------------------------
     if (action === 'schedule_cancel') {
+      if (!rights.canCancel) {
+        return NextResponse.json({ error: 'Permission denied: Cancel E-Way right required.' }, { status: 403 });
+      }
       if (!cancelAt) {
         return NextResponse.json({ error: 'Cancellation date and time (cancelAt) is required.' }, { status: 400 });
       }
@@ -99,6 +106,9 @@ export async function POST(req: NextRequest) {
     // Action 2: Schedule Validity Extension
     // -------------------------------------------------------------
     if (action === 'schedule_extend') {
+      if (!rights.canExtend) {
+        return NextResponse.json({ error: 'Permission denied: Extend E-Way right required.' }, { status: 403 });
+      }
       if (!extendAt) {
         return NextResponse.json({ error: 'Validity extension date and time (extendAt) is required.' }, { status: 400 });
       }

@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "node scripts/dev-safe.js",
     "build": "node scripts/build-safe.js",
-    "start": "next start",
+    "start": "node scripts/start-safe.js",
     "cron:7am": "node scripts/cron-7am-sync.js",
     "ml:train-loading": "py ml/train_loading_plan_model.py",
     "ml:daemon": "py -m ml_customs.daemon_24x7",

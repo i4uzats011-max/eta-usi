@@ -32,45 +32,46 @@ export interface EWayBillItemPayload {
 
 export interface EWayBillEntryPayload {
   userGstin?: string;
-  supplyType: 'O'; // Outward
-  subSupplyType: number; // 1: Supply (NIC standard integer)
+  supplyType: 'O' | 'I' | string; // Outward or Inward
+  subSupplyType: number | string; // 1..12 (1 Supply, 2 Import, 3 Export, 4 Job Work, 5 SKD/CKD, etc.)
   subSupplyDesc?: string;
-  docType: 'INV'; // INV: Tax Invoice
-  docNo: string; // Invoice / Bill Number (e.g. NI/26-27/349)
+  docType: 'INV' | 'BIL' | 'CHL' | 'BOE' | 'CNT' | 'OTH' | string; // Tax Invoice, Bill of Supply, Challan, BOE, etc.
+  docNo: string; // Invoice / Bill / BOE / Challan Number
   docDate: string; // DD/MM/YYYY
-  transType: number; // 1: Regular
+  transType?: number; // 1: Regular, 2: Bill To-Ship To, 3: Bill From-Dispatch From, 4: Combination
+  transactionType?: number;
   fromGstin: string;
   fromTrdName: string;
   fromAddr1: string;
   fromAddr2: string;
   fromPlace: string;
-  actualFromStateCode: number; // 7 for Delhi
+  actualFromStateCode: number; // e.g. 7 for Delhi
   fromPincode: number; // e.g. 110042
-  fromStateCode: number; // 7 for Delhi
+  fromStateCode: number; // e.g. 7 for Delhi
   toGstin: string; // 'URP' for unregistered or 15-digit GSTIN
   toTrdName: string;
   toAddr1: string;
   toAddr2: string;
   toPlace: string;
   toPincode: number; // e.g. 110036
-  actualToStateCode: number; // 7 for Delhi
-  toStateCode: number; // 7 for Delhi
+  actualToStateCode: number; // e.g. 7 for Delhi
+  toStateCode: number; // e.g. 7 for Delhi
   totalValue: number; // Total Taxable Value
   cgstValue: number;
   sgstValue: number;
   igstValue: number;
   cessValue: number;
-  TotNonAdvolVal: number; // 0
-  OthValue: number; // 0
+  TotNonAdvolVal?: number; // 0
+  OthValue?: number; // 0
   totInvValue: number; // Grand Total Invoice Value
-  transMode: number; // 1: Road (integer)
+  transMode: number | string; // 1: Road, 2: Rail, 3: Air, 4: Ship
   transDistance: number; // 0 (or in KM)
   transporterName: string;
   transporterId: string;
   transDocNo: string;
   transDocDate: string;
   vehicleNo: string; // e.g. "DL01LAH5192"
-  vehicleType: string; // 'R' if vehicleNo is present, else ''
+  vehicleType: string; // 'R' or 'O' (ODC), else ''
   mainHsnCode: string; // e.g. "94039900"
   itemList: EWayBillItemPayload[];
 }
@@ -505,4 +506,181 @@ export function downloadEWayBillJson(bills: any | any[], customFilename?: string
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+}
+
+function normalizeNicDateString(rawDate?: string): string {
+  const s = String(rawDate || '').trim();
+  if (!s) return formatEWayBillDate(new Date());
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(s)) return s;
+  const iso = s.match(/^(\d{4})[-/](\d{2})[-/](\d{2})/);
+  if (iso) return `${iso[3]}/${iso[2]}/${iso[1]}`;
+  return formatEWayBillDate(s);
+}
+
+/**
+ * Normalizes a single E-Way Bill JSON entry of ANY type:
+ * - Outward (O) or Inward (I)
+ * - Supply (1), Import (2), Export (3), Job Work (4), SKD/CKD (5), Job Work Return (6), Sales Return (7), Own Use (9), Line Sales (10), Others (8/12)
+ * - Document Types: INV, BIL, CHL, BOE, CNT, OTH
+ * - Transaction Types: 1 (Regular), 2 (Bill To-Ship To), 3 (Bill From-Dispatch From), 4 (Combination)
+ * - Transport Modes: 1 (Road), 2 (Rail), 3 (Air), 4 (Ship)
+ */
+export function normalizeSingleEwayJsonEntry(raw: Record<string, any>): Record<string, any> {
+  const e = { ...(raw || {}) };
+  const supplyTypeRaw = String(e.supplyType || 'O').trim().toUpperCase();
+  const supplyType = supplyTypeRaw === 'I' || supplyTypeRaw === 'INWARD' ? 'I' : 'O';
+  const subSupplyType = Number(e.subSupplyType) || (supplyType === 'I' && String(e.docType || '').toUpperCase() === 'BOE' ? 2 : 1);
+  const docType = String(e.docType || (subSupplyType === 2 ? 'BOE' : subSupplyType === 4 ? 'CHL' : 'INV'))
+    .trim()
+    .toUpperCase();
+
+  const fromStateCode = Number(e.fromStateCode || e.actualFromStateCode || 7) || 7;
+  const toStateCode = Number(e.toStateCode || e.actualToStateCode || fromStateCode || 7) || 7;
+  const actualFromStateCode = Number(e.actualFromStateCode || fromStateCode);
+  const actualToStateCode = Number(e.actualToStateCode || toStateCode);
+
+  const transactionType = Number(e.transactionType || e.transType || 1) || 1;
+  const cleanVehicle = sanitizeVehicleNumber(e.vehicleNo || e.vehicleNumber || '');
+  const transMode = String(e.transMode || (cleanVehicle ? '1' : '1'));
+
+  const rawItems = Array.isArray(e.itemList) && e.itemList.length > 0 ? e.itemList : [
+    {
+      itemNo: 1,
+      productName: e.productName || 'Commercial Cargo',
+      productDesc: e.productDesc || e.productName || 'Commercial Cargo',
+      hsnCode: e.mainHsnCode || e.hsnCode || '9997',
+      quantity: Number(e.quantity || 1),
+      qtyUnit: normalizeNicUqcUnit(e.qtyUnit || 'PCS'),
+      taxableAmount: Number(e.totalValue || 0),
+      cgstRate: Number(e.cgstRate || 0),
+      sgstRate: Number(e.sgstRate || 0),
+      igstRate: Number(e.igstRate || 18),
+      cessRate: Number(e.cessRate || 0),
+      cessNonAdvol: Number(e.cessNonAdvol || 0),
+    },
+  ];
+
+  const normalizedItems = rawItems.map((it: any, idx: number) => ({
+    ...it,
+    itemNo: Number(it.itemNo || idx + 1),
+    productName: String(it.productName || it.description || 'Commercial Goods').trim().slice(0, 100),
+    productDesc: String(it.productDesc || it.productName || it.description || 'Commercial Goods').trim().slice(0, 100),
+    hsnCode: Number(String(it.hsnCode || e.mainHsnCode || '9997').replace(/\D/g, '')) || 9997,
+    quantity: Number(it.quantity || 1),
+    qtyUnit: normalizeNicUqcUnit(it.qtyUnit || it.unit || 'PCS'),
+    taxableAmount: Number(it.taxableAmount || it.amount || 0),
+    cgstRate: Number(it.cgstRate || 0),
+    sgstRate: Number(it.sgstRate || 0),
+    igstRate: Number(it.igstRate || 0),
+    cessRate: Number(it.cessRate || 0),
+    cessNonAdvol: Number(it.cessNonAdvol || 0),
+  }));
+
+  const totalValue =
+    e.totalValue !== undefined
+      ? Number(e.totalValue)
+      : Number(normalizedItems.reduce((s: number, it: any) => s + Number(it.taxableAmount || 0), 0).toFixed(2));
+  const cgstValue = Number(e.cgstValue || 0);
+  const sgstValue = Number(e.sgstValue || 0);
+  const igstValue = Number(e.igstValue || 0);
+  const cessValue = Number(e.cessValue || 0);
+  const othValue = Number(e.OthValue || 0);
+  const totInvValue =
+    e.totInvValue !== undefined
+      ? Number(e.totInvValue)
+      : Number((totalValue + cgstValue + sgstValue + igstValue + cessValue + othValue).toFixed(2));
+
+  return {
+    ...e,
+    supplyType,
+    subSupplyType,
+    ...(subSupplyType === 8 || subSupplyType === 12 ? { subSupplyDesc: e.subSupplyDesc || 'Other Supply Movement' } : {}),
+    docType,
+    docNo: String(e.docNo || e.billNumber || `DOC-${Date.now().toString().slice(-6)}`).trim().slice(0, 16),
+    docDate: normalizeNicDateString(e.docDate),
+    transactionType,
+    transType: transactionType,
+    fromGstin: String(e.fromGstin || e.userGstin || 'URP').trim().toUpperCase(),
+    fromTrdName: String(e.fromTrdName || 'Consignor').trim().slice(0, 100),
+    fromAddr1: String(e.fromAddr1 || 'Dispatch Address').trim().slice(0, 120),
+    fromPlace: String(e.fromPlace || 'Delhi').trim().slice(0, 50),
+    fromPincode: Number(e.fromPincode) || 110006,
+    fromStateCode,
+    actualFromStateCode,
+    toGstin: String(e.toGstin || 'URP').trim().toUpperCase(),
+    toTrdName: String(e.toTrdName || 'Consignee').trim().slice(0, 100),
+    toAddr1: String(e.toAddr1 || 'Delivery Address').trim().slice(0, 120),
+    toPlace: String(e.toPlace || 'Delhi').trim().slice(0, 50),
+    toPincode: Number(e.toPincode) || 110006,
+    toStateCode,
+    actualToStateCode,
+    totalValue,
+    cgstValue,
+    sgstValue,
+    igstValue,
+    cessValue,
+    totInvValue,
+    transMode,
+    transDistance: Number(e.transDistance ?? 50) || 0,
+    ...(cleanVehicle ? { vehicleNo: cleanVehicle, vehicleType: String(e.vehicleType || 'R').toUpperCase() } : {}),
+    ...(e.transporterId ? { transporterId: String(e.transporterId).trim().toUpperCase() } : {}),
+    ...(e.transDocNo ? { transDocNo: String(e.transDocNo).trim() } : {}),
+    ...(e.transDocDate ? { transDocDate: normalizeNicDateString(e.transDocDate) } : {}),
+    mainHsnCode: String(e.mainHsnCode || normalizedItems[0]?.hsnCode || '9997'),
+    itemList: normalizedItems,
+  };
+}
+
+/**
+ * Accepts ANY uploaded or pasted E-Way Bill JSON structure:
+ *   1. NIC Bulk `{ version: "...", billLists: [ ... ] }`
+ *   2. Wrapper `{ payload: { ... } }`
+ *   3. Array `[ { ... }, ... ]`
+ *   4. Single raw entry `{ docNo, fromGstin, toGstin, itemList, ... }`
+ */
+export function parseAndNormalizeAnyEwayJson(rawInput: string | any): {
+  entries: Record<string, any>[];
+  detectedFormat: string;
+  error?: string;
+} {
+  try {
+    const parsed = typeof rawInput === 'string' ? JSON.parse(rawInput) : rawInput;
+    if (!parsed || typeof parsed !== 'object') {
+      return { entries: [], detectedFormat: 'invalid', error: 'JSON must be an object or array.' };
+    }
+
+    if (Array.isArray(parsed.billLists)) {
+      const entries = parsed.billLists.filter(Boolean).map(normalizeSingleEwayJsonEntry);
+      if (entries.length === 0) {
+        return { entries: [], detectedFormat: 'nic_billLists', error: 'billLists array is empty.' };
+      }
+      return { entries, detectedFormat: `NIC Bulk (${entries.length} bills in billLists)` };
+    }
+
+    if (Array.isArray(parsed)) {
+      const entries = parsed.filter(Boolean).map(normalizeSingleEwayJsonEntry);
+      if (entries.length === 0) {
+        return { entries: [], detectedFormat: 'json_array', error: 'JSON array is empty.' };
+      }
+      return { entries, detectedFormat: `JSON Array (${entries.length} bills)` };
+    }
+
+    if (parsed.payload && typeof parsed.payload === 'object') {
+      return {
+        entries: [normalizeSingleEwayJsonEntry(parsed.payload)],
+        detectedFormat: 'Wrapped Single Payload',
+      };
+    }
+
+    return {
+      entries: [normalizeSingleEwayJsonEntry(parsed)],
+      detectedFormat: 'Single E-Way Bill JSON',
+    };
+  } catch (err: any) {
+    return {
+      entries: [],
+      detectedFormat: 'parse_error',
+      error: `Invalid JSON: ${err?.message || 'Unable to parse'}`,
+    };
+  }
 }

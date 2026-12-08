@@ -157,6 +157,13 @@ const ALL_MODELS_AND_AGENTS: ModelCardDef[] = [
     defaultIters: 50,
   },
   {
+    id: 'billing_autofill_ml',
+    name: 'Billing & E-Way Auto-Fill ML',
+    subtitle: 'Predicts Taxable Value & auto-fills shipment/GST fields from Container No., Marka, Quantity, Vehicle Type & Item Type patterns',
+    schedule: 'Live Auto-Fill + Nightly 50x Calibration',
+    defaultIters: 50,
+  },
+  {
     id: 'eta_tracking_agent',
     name: 'ETA & Live Container Tracking Agent',
     subtitle: 'Permanent MongoDB snapshot + LDB Railway & Carrier ETA reconciliation',

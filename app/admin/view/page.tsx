@@ -14,7 +14,7 @@ import {
   X, SlidersHorizontal, FileType, Star, Bookmark, ChevronDown,
   LayoutGrid, Filter, Check, CheckCircle2, Clock, TrendingUp, ArrowUpDown,
   CheckSquare, Square, Eye, EyeOff, Lock, Key, Languages, ExternalLink, Copy,
-  Link2, Plus, Anchor, MessageSquare, Warehouse, Tag
+  Link2, Plus, Anchor, MessageSquare, Warehouse, Tag, Truck
 } from 'lucide-react';
 import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
 import {
@@ -2121,6 +2121,14 @@ export default function InternalEmployeeViewPage() {
             >
               <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
               <span>WhatsApp QR</span>
+            </Link>
+            <Link
+              href="/eway"
+              className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold transition flex items-center space-x-1"
+              title="Mobile E-Way Bill Portal (JSON Upload, Test, Extend, Cancel)"
+            >
+              <Truck className="w-3.5 h-3.5 text-amber-600" />
+              <span>E-Way</span>
             </Link>
             <button
               onClick={() => setShowPasswordModal(true)}

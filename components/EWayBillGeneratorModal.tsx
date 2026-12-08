@@ -36,7 +36,12 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
-import { convertBillToEWayEntry, extractPincode, sanitizeVehicleNumber } from '@/lib/ewayBillJson';
+import {
+  convertBillToEWayEntry,
+  extractPincode,
+  parseAndNormalizeAnyEwayJson,
+  sanitizeVehicleNumber,
+} from '@/lib/ewayBillJson';
 
 interface EWayBillGeneratorModalProps {
   isOpen: boolean;
@@ -93,6 +98,9 @@ export default function EWayBillGeneratorModal({
   const [uploadedJsonString, setUploadedJsonString] = useState<string>('');
   const [jsonFileName, setJsonFileName] = useState<string>('');
   const [parsedJsonPayload, setParsedJsonPayload] = useState<any | null>(null);
+  const [parsedJsonList, setParsedJsonList] = useState<any[]>([]);
+  const [selectedJsonIndex, setSelectedJsonIndex] = useState<number>(0);
+  const [jsonFormatBadge, setJsonFormatBadge] = useState<string>('');
   const [jsonParseError, setJsonParseError] = useState<string | null>(null);
 
   // ---------------------------------------------------------------------------
@@ -596,7 +604,26 @@ export default function EWayBillGeneratorModal({
     }
   };
 
-  // Handle File Upload for JSON
+  const applyParsedJsonText = (rawText: string) => {
+    const res = parseAndNormalizeAnyEwayJson(rawText);
+    if (res.error || res.entries.length === 0) {
+      setJsonParseError(res.error || 'Invalid E-Way JSON.');
+      setParsedJsonPayload(null);
+      setParsedJsonList([]);
+      setJsonFormatBadge('');
+      return;
+    }
+    setParsedJsonList(res.entries);
+    setSelectedJsonIndex(0);
+    setParsedJsonPayload(res.entries[0]);
+    setJsonFormatBadge(res.detectedFormat);
+    setJsonParseError(null);
+    if (res.entries[0]?.fromPincode) setFromPincode(String(res.entries[0].fromPincode));
+    if (res.entries[0]?.toPincode) setToPincode(String(res.entries[0].toPincode));
+    if (res.entries[0]?.transDistance !== undefined) setTransDistance(Number(res.entries[0].transDistance) || 50);
+  };
+
+  // Handle File Upload for ALL E-Way Bill JSON Formats (billLists, array, payload, single)
   const handleJsonFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -606,15 +633,7 @@ export default function EWayBillGeneratorModal({
     reader.onload = (event) => {
       const content = event.target?.result as string;
       setUploadedJsonString(content);
-      try {
-        const parsed = JSON.parse(content);
-        const actualPayload = parsed.payload ? parsed.payload : parsed;
-        setParsedJsonPayload(actualPayload);
-        setJsonParseError(null);
-      } catch (err: any) {
-        setJsonParseError(`Invalid JSON file format: ${err.message}`);
-        setParsedJsonPayload(null);
-      }
+      applyParsedJsonText(content);
     };
     reader.readAsText(file);
   };
@@ -624,18 +643,12 @@ export default function EWayBillGeneratorModal({
     setUploadedJsonString(val);
     if (!val.trim()) {
       setParsedJsonPayload(null);
+      setParsedJsonList([]);
+      setJsonFormatBadge('');
       setJsonParseError(null);
       return;
     }
-    try {
-      const parsed = JSON.parse(val);
-      const actualPayload = parsed.payload ? parsed.payload : parsed;
-      setParsedJsonPayload(actualPayload);
-      setJsonParseError(null);
-    } catch (err: any) {
-      setJsonParseError(`Invalid JSON syntax: ${err.message}`);
-      setParsedJsonPayload(null);
-    }
+    applyParsedJsonText(val);
   };
 
   // 1. Free Pre-Validation (0 Credits Consumed)
@@ -1365,11 +1378,32 @@ export default function EWayBillGeneratorModal({
               {parsedJsonPayload && (
                 <div className="p-3 bg-slate-950 border border-slate-800 rounded-2xl space-y-2">
                   <div className="flex items-center justify-between text-xs font-black text-amber-400">
-                    <span>Parsed JSON Inspection</span>
+                    <span>Parsed JSON Inspection {jsonFormatBadge ? `· ${jsonFormatBadge}` : ''}</span>
                     <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 text-[10px] rounded-full">
-                      Valid Syntax
+                      {parsedJsonPayload.supplyType === 'I' ? 'Inward' : 'Outward'} · {parsedJsonPayload.docType || 'INV'}
                     </span>
                   </div>
+                  {parsedJsonList.length > 1 && (
+                    <div className="flex flex-wrap gap-1.5 pb-1">
+                      {parsedJsonList.map((entry, idx) => (
+                        <button
+                          key={`${entry.docNo || idx}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setSelectedJsonIndex(idx);
+                            setParsedJsonPayload(entry);
+                          }}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                            selectedJsonIndex === idx
+                              ? 'bg-amber-500 text-slate-950 border-amber-400'
+                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-amber-400/50'
+                          }`}
+                        >
+                          #{idx + 1} {entry.docNo || 'Doc'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
                     <div>
                       <span className="text-slate-400 block">Doc No / Date:</span>
