@@ -48,6 +48,8 @@ interface WaState {
     question: string;
     confidence: number;
     ts: number;
+    employeeInternalContext?: string;
+    employeeSuggestedDraft?: string;
   }>;
   totalVectors: number;
   humanLearnedCount: number;
@@ -68,9 +70,10 @@ export default function PrivateWhatsappQrPage() {
   const [waState, setWaState] = useState<WaState | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Manual Reply Box (for silent/unanswered chats)
+  // Manual Reply Box (for silent/unanswered chats + Employee Fast-Reply Assist)
   const [replyTargetChat, setReplyTargetChat] = useState('');
   const [replyTargetQuestion, setReplyTargetQuestion] = useState('');
+  const [replyAssistContext, setReplyAssistContext] = useState('');
   const [manualReplyText, setManualReplyText] = useState('');
   const [sendingManual, setSendingManual] = useState(false);
 
@@ -316,7 +319,7 @@ export default function PrivateWhatsappQrPage() {
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                ML Rule: <strong className="text-emerald-300">Reply ONLY if known &ge; {Math.round((waState?.confidenceThreshold || 0.72) * 100)}%</strong> · Unsure queries stay <strong className="text-amber-300">100% SILENT (No Reply)</strong> &amp; learn when you answer.
+                ML Rule: <strong className="text-emerald-300">Reply ONLY if safe &amp; known &ge; {Math.round((waState?.confidenceThreshold || 0.72) * 100)}%</strong> · Unsure &amp; Private queries (<strong className="text-rose-300">Cost, Container Actuals, B/L, Destination, Route, Rate</strong>) stay <strong className="text-amber-300">100% SILENT (No Reply)</strong>.
               </p>
             </div>
           </div>
@@ -493,7 +496,7 @@ export default function PrivateWhatsappQrPage() {
                   type="text"
                   value={testInput}
                   onChange={(e) => setTestInput(e.target.value)}
-                  placeholder='Try "LED bulb 9w rate" or "margin batao" or "xyz"'
+                  placeholder='Try "RS-21-1045 status" or "container no / BL / rate / route" (blocks private!)'
                   className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-cyan-400"
                 />
                 <button
@@ -521,6 +524,18 @@ export default function PrivateWhatsappQrPage() {
                     </span>
                   </div>
                   <p className="text-[11px] opacity-90">{testOutput.replyText || testOutput.reason}</p>
+                  {testOutput.employeeInternalContext && (
+                    <div className="mt-1.5 p-2 rounded-lg bg-slate-950/90 border border-cyan-500/30 text-[11px] text-cyan-200">
+                      <span className="font-bold text-cyan-300">Employee-Only Ref (Not sent to client): </span>
+                      {testOutput.employeeInternalContext}
+                    </div>
+                  )}
+                  {testOutput.employeeSuggestedDraft && (
+                    <div className="text-[11px] text-emerald-300/90">
+                      <span className="font-bold">Suggested Fast Draft: </span>
+                      {testOutput.employeeSuggestedDraft}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -549,6 +564,10 @@ export default function PrivateWhatsappQrPage() {
                       onClick={() => {
                         setReplyTargetChat(p.chatKey);
                         setReplyTargetQuestion(p.question);
+                        setReplyAssistContext(p.employeeInternalContext || '');
+                        if (p.employeeSuggestedDraft) {
+                          setManualReplyText(p.employeeSuggestedDraft);
+                        }
                       }}
                       className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-left text-xs text-amber-200 cursor-pointer"
                     >
@@ -556,6 +575,15 @@ export default function PrivateWhatsappQrPage() {
                       <span className="opacity-80">{p.question.slice(0, 45)}</span>
                     </button>
                   ))}
+                </div>
+              )}
+
+              {replyAssistContext && (
+                <div className="p-3 rounded-xl bg-cyan-950/50 border border-cyan-500/30 text-xs text-cyan-200 space-y-1">
+                  <div className="font-bold text-cyan-300 text-[11px] uppercase tracking-wider">
+                    🔒 Employee-Only Fast-Reply Assist (Private — Never Auto-Sent to Customer)
+                  </div>
+                  <div className="font-mono text-[11px] leading-relaxed">{replyAssistContext}</div>
                 </div>
               )}
 

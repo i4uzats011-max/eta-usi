@@ -19,6 +19,7 @@ import { tuneSalesRateCostMlModel } from '@/lib/salesRateCostMlModel';
 import { tuneMlAccessControlFirewall, registerDynamicAccessControlRule } from '@/lib/mlAccessControlFirewall';
 import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
 import { tuneWhatsappVectorMlModel } from '@/lib/whatsappVectorMlModel';
+import { tuneActualCostSheetMlModel } from '@/lib/actualCostSheetMlModel';
 import { tuneAiGatewayBalancerModel } from '@/lib/aiGatewayBalancer';
 import { tuneContainerStatusGuardModel } from '@/lib/containerStatusMlModel';
 import { tunePublicReplyAccuracyModel, tuneAuditLogLearningModel } from '@/lib/auditLogLearningModel';
@@ -219,6 +220,11 @@ export async function POST(req: NextRequest) {
     } else if (target === 'whatsapp_vector_ml') {
       result = await tuneWhatsappVectorMlModel({
         iterations: Math.max(1, Math.min(100, customIters || 25)),
+        triggerSource: 'developer_manual_retune',
+      });
+    } else if (target === 'actual_cost_sheet_ml') {
+      result = await tuneActualCostSheetMlModel({
+        iterations: Math.max(1, Math.min(200, customIters || 50)),
         triggerSource: 'developer_manual_retune',
       });
     } else if (target === 'add_access_control_rule' && body?.ruleText) {

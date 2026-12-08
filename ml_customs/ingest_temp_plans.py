@@ -71,14 +71,21 @@ def resolve_learning_paths_from_env() -> Dict[str, List[str]]:
         or os.environ.get("ML_INVOICE_RESOURCES_PATH")
         or os.environ.get("LEARNING_PATH_INVOICE")
     )
+    cost_sheet_paths = _split_paths(os.environ.get("ML_COST_SHEETS_PATH") or os.environ.get("LEARNING_PATH_COST_SHEETS"))
+    primary_cost_dir = os.path.join(os.path.dirname(BASE_DIR), "cost sheets")
+    legacy_cost_dir = os.path.join(os.path.dirname(BASE_DIR), "data for lerning", "actual_cost_sheets")
+    for cdir in (primary_cost_dir, legacy_cost_dir):
+        if cdir not in cost_sheet_paths:
+            cost_sheet_paths.append(cdir)
     extra_paths = _split_paths(os.environ.get("ML_LEARNING_PATHS") or os.environ.get("LEARNING_PATH_FILE"))
     return {
         "other": other_paths,
         "china_documents": china_paths,
         "predicted_invoices": pred_inv_paths,
         "invoice_resources": pred_inv_paths,
+        "cost_sheets": cost_sheet_paths,
         "extra": extra_paths,
-        "all": list(dict.fromkeys(other_paths + china_paths + pred_inv_paths + extra_paths)),
+        "all": list(dict.fromkeys(other_paths + china_paths + pred_inv_paths + cost_sheet_paths + extra_paths)),
     }
 
 

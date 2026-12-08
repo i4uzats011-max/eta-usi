@@ -43,6 +43,7 @@ from .ingest_temp_plans import (
 from .parsers import parse_shipment_folder, parse_temp_plan_workbook_fast
 from .party_profiler import compute_and_sync_party_profiles
 from .tag_shipments_db import compute_and_sync_cost_tags
+from .cost_sheet_trainer import run_actual_cost_sheet_training
 from .train_models import train_all_models
 from .mongo_sync import get_mongo_db
 
@@ -300,11 +301,12 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
         except Exception as e:
             _log(f"Folder ingest note ({sid}): {e}")
 
-    # 2. Scan standalone unstructured files across ALL 3 env paths + temp plans
+    # 2. Scan standalone unstructured files across ALL 4 env paths + temp plans
     watch_groups = (
         [("other_data", p) for p in env_cfg["other"]]
         + [("china_documents", p) for p in env_cfg["china_documents"]]
         + [("predicted_invoices", p) for p in env_cfg["predicted_invoices"]]
+        + [("cost_sheets", p) for p in env_cfg.get("cost_sheets", [])]
         + [("extra_learning", p) for p in env_cfg["extra"]]
         + [("temp_plans", os.environ.get("ML_TEMP_PLANS_DIR") or DEFAULT_TEMP_DIR)]
     )
@@ -354,6 +356,8 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
         _record_learning_curve(summary, reason)
         compute_and_sync_party_profiles(sync_mongo=True)
         compute_and_sync_cost_tags(sync_mongo=True)
+        cost_sheet_res = run_actual_cost_sheet_training()
+        _log(f"Actual Cost Sheet ML -> sheets={cost_sheet_res.get('sheetsParsed', 0)} | trained={cost_sheet_res.get('ridgeModelTrained', False)}")
 
         # Count Predicted Invoice vs Actual Other/China paired containers in SQLite
         paired_invoices = 0

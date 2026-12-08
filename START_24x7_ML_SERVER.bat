@@ -16,10 +16,11 @@ if not exist ".env.local" (
     if exist ".env.example" (
       copy ".env.example" ".env.local" >nul
       echo [SETUP] Created .env.local from .env.example.
-      echo         Set MONGO_URI + your 3 learning paths in .env.local:
+      echo         Set MONGO_URI + your 4 learning paths in .env.local:
       echo           1. ML_OTHER_LEARNING_PATH
       echo           2. ML_CHINA_DOCUMENTS_PATH
       echo           3. ML_PREDICTED_INVOICE_PATH
+      echo           4. ML_COST_SHEETS_PATH ^(Actual Container Cost Sheets Excel^)
     )
   )
 )

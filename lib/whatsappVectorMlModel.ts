@@ -6,13 +6,64 @@ import Container from '@/models/Container';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import {
-  buildAccessDeniedCalculationReply,
   containsSensitiveInternalLeak,
   evaluateMlAccessControlAsync,
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
 
 const CONFIDENCE_THRESHOLD = 0.72;
+
+/**
+ * STRICT WHATSAPP CUSTOMER PRIVACY GUARD:
+ * In WhatsApp replies to customers, NEVER disclose or auto-reply:
+ *   1. Cost (duty / CHA / landed cost / buying rate / margin)
+ *   2. Container actuals (container numbers like USSI-244, ISO serials, actual loading specs)
+ *   3. B/L (Bill of Lading / MBL / HBL)
+ *   4. Actual destination of container (port / ICD / Nhava Sheva / Mundra / TKD / final city)
+ *   5. Route of container (vessel route / transshipment port / rail-sea routing / shipping line)
+ *   6. Rate (freight rates / per kg / per CBM / ₹ or $ price quotes)
+ */
+export function containsWhatsappCustomerPrivateData(text: string): { isPrivate: boolean; reason: string } {
+  const s = String(text || '');
+  if (!s.trim()) return { isPrivate: false, reason: '' };
+  if (containsSensitiveInternalLeak(s).isLeak) {
+    return { isPrivate: true, reason: 'sensitive_internal_cost_or_credential' };
+  }
+  if (/(?:₹|rs\.?|inr|\$|usd|rmb|cny)\s*\d|\d+(?:\.\d+)?\s*(?:\/\s*(?:kg|cbm|pcs)|per\s*(?:kg|cbm|ctn))/i.test(s)) {
+    return { isPrivate: true, reason: 'whatsapp_rate_or_cost_figure' };
+  }
+  if (/\b(?:uss?i|mm)[-_ ]?\d{1,5}\b|\b[A-Z]{4}\d{7}\b|\b(?:container\s*(?:no|number|actual)|cont\.?\s*#)/i.test(s)) {
+    return { isPrivate: true, reason: 'whatsapp_container_actual' };
+  }
+  if (/\b(?:bl|b\/l|hbl|mbl|bill\s*of\s*lading)\b/i.test(s)) {
+    return { isPrivate: true, reason: 'whatsapp_bl_reference' };
+  }
+  if (/\b(?:nhava\s*sheva|jnpt|mundra|tkd|tughlakabad|dadri|patparganj|icd|kattupalli|hazira|pipavav|actual\s*destination|discharge\s*port|pod|pol)\b/i.test(s)) {
+    return { isPrivate: true, reason: 'whatsapp_actual_destination' };
+  }
+  if (/\b(?:via\s+(?:singapore|colombo|klang|jebel\s*ali|hong\s*kong)|transshipment|vessel\s*route|container\s*route|shipping\s*line|maersk|msc|cosco|hapag|evergreen|wan\s*hai|concor|rail\s*route)\b/i.test(s)) {
+    return { isPrivate: true, reason: 'whatsapp_container_route' };
+  }
+  if (/\b(?:rate|price|freight|cost|costing|quote|charges|bhav|margin|profit|duty|cha)\b/i.test(s)) {
+    return { isPrivate: true, reason: 'whatsapp_rate_cost_or_margin_word' };
+  }
+  return { isPrivate: false, reason: '' };
+}
+
+function isWhatsappPrivateTopicQuery(queryText: string): { blocked: boolean; reason: string } {
+  const s = String(queryText || '').trim();
+  if (!s) return { blocked: false, reason: '' };
+  if (/\b(rate|price|freight|cost|costing|quote|charges|bhav|kitna\s*paise|per\s*kg|per\s*cbm|margin|duty|cha)\b/i.test(s) || /रेट|भाव|कॉस्ट|ड्यूटी|खर्च/.test(s)) {
+    return { blocked: true, reason: 'rate_or_cost_query_silent_on_whatsapp' };
+  }
+  if (/\b(bl|b\/l|hbl|mbl|bill\s*of\s*lading|container\s*(?:no|number|actual|detail)|cont\.?\s*no|uss?i[-_ ]?\d+|[A-Z]{4}\d{7})\b/i.test(s) || /कंटेनर\s*नंबर|बीएल|बिल\s*ऑफ\s*लेडिंग/.test(s)) {
+    return { blocked: true, reason: 'bl_or_container_actual_query_silent_on_whatsapp' };
+  }
+  if (/\b(destination|icd|port|nhava|mundra|tkd|route|rut|via|transship|vessel|ship\s*name|carrier|line|kaise\s*aa\s*raha|kis\s*raste)\b/i.test(s) || /डेस्टिनेशन|रूट|रास्ता|किस\s*पोर्ट|कहाँ\s*उतरेगा/.test(s)) {
+    return { blocked: true, reason: 'destination_or_route_query_silent_on_whatsapp' };
+  }
+  return { blocked: false, reason: '' };
+}
 
 function tokenizeForVector(text: string): string[] {
   return String(text || '')
@@ -105,6 +156,93 @@ export interface WhatsappMlResponse {
   typingDurationMs: number;
   imageSummary?: string;
   reason: string;
+  /** Shown ONLY inside authenticated Private Employee /whatsapp portal so staff reply fast & reliably — NEVER auto-sent! */
+  employeeInternalContext?: string;
+  employeeSuggestedDraft?: string;
+}
+
+async function buildPrivateEmployeeAssist(params: {
+  combinedQuery: string;
+  userLang: 'hindi' | 'hinglish' | 'english';
+}): Promise<{ employeeInternalContext: string; employeeSuggestedDraft: string }> {
+  const { combinedQuery, userLang } = params;
+  const notes: string[] = [];
+  let draft = '';
+
+  try {
+    const recM = combinedQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
+    if (recM) {
+      const cleanRec = recM[1].trim();
+      const rx = new RegExp(`^${cleanRec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      const [shDocs, whDocs] = await Promise.all([
+        Shipment.find({ receipt: rx }).select('receipt english commodity quantity cbm volume rate container status eta deliveryDate isDelivered destination').limit(2).lean(),
+        WarehouseReceipt.find({ receipt: rx }).select('receipt english commodity quantity volume status date').limit(2).lean(),
+      ]);
+      if ((shDocs as any[]).length > 0) {
+        const s = (shDocs as any[])[0];
+        let contLine = '';
+        if (s.container) {
+          const contDoc: any = await Container.findOne({ containerNo: s.container })
+            .select('containerNo shippingLine destination portOfDischarge eta status route trackingSummary')
+            .lean()
+            .catch(() => null);
+          if (contDoc) {
+            contLine = ` | Container: ${contDoc.containerNo} | Line/Route: ${contDoc.shippingLine || contDoc.route || '-'} | Dest: ${contDoc.destination || contDoc.portOfDischarge || '-'} | ETA: ${contDoc.eta || s.eta || '-'}`;
+          }
+        }
+        notes.push(
+          `Receipt #${s.receipt}: ${s.english || s.commodity || 'Cargo'}, ${s.quantity || 0} CTN, ${s.cbm || s.volume || 0} CBM, Rate: ${s.rate || '-'}, Container: ${s.container || '-'}${contLine}, Status: ${s.isDelivered ? 'Delivered' : s.status || 'In Transit'}`
+        );
+        draft =
+          userLang === 'hindi'
+            ? `जी सर, आपकी रसीद #${s.receipt} (${s.quantity || 0} CTN) अभी ${s.isDelivered ? 'डिलीवर हो चुकी है' : `ट्रांजिट में है (अपेक्षित समय: ${s.eta || 'जल्द'})`}।`
+            : `Ji sir, update for Receipt #${s.receipt} (${s.quantity || 0} CTN): ${s.isDelivered ? 'Delivered' : `In Transit (Expected ${s.eta || 'shortly'})`}.`;
+      } else if ((whDocs as any[]).length > 0) {
+        const w = (whDocs as any[])[0];
+        notes.push(`Warehouse Receipt #${w.receipt}: ${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM, Date: ${w.date || '-'}`);
+        draft = `Ji sir, Receipt #${w.receipt} (${w.quantity || 0} CTN) warehouse mein safe received hai aur loading plan mein schedule hai.`;
+      }
+    }
+
+    const looksLikeRateOrItem = /\b(rate|price|freight|quote|charges|bhav|cbm|kg|pcs)\b/i.test(combinedQuery) || /रेट|भाव|कितना/.test(combinedQuery);
+    if (looksLikeRateOrItem) {
+      const wtM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilo)/i);
+      const cbmM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:cbm|m3)/i);
+      const pcsM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:pcs?|pieces?|units?)/i);
+      const itemClean = combinedQuery
+        .replace(/\d+(?:\.\d+)?\s*(?:kg|kgs|kilo|cbm|m3|pcs?|pieces?|units?)/gi, ' ')
+        .replace(/\b(what|is|the|rate|price|freight|quote|charges|for|of|per|kg|cbm|tell|me|please|batao|kitna|ka|ki|ke|hai|chahiye)\b/gi, ' ')
+        .replace(/रेट|भाव|कितना|खर्च|क्या|है|का|की|बताओ/g, ' ')
+        .replace(/[?.,!₹]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (itemClean.length >= 2) {
+        const est = await computePublicItemRateEstimate({
+          itemName: itemClean,
+          weightKg: wtM ? wtM[1] : undefined,
+          volumeCbm: cbmM ? cbmM[1] : undefined,
+          pieceCount: pcsM ? pcsM[1] : undefined,
+        });
+        notes.push(
+          `Employee Rate Ref (${est.itemName}): ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg | ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM${est.isPieceWiseCustomsCategory ? ' | Piece-wise Customs Rule Applies' : ''}`
+        );
+        if (!draft) {
+          draft =
+            userLang === 'hindi'
+              ? `जी सर, "${est.itemName}" के लिए कृपया अपने पैकिंग डिटेल्स (KG, CBM व कुल CTN/Pieces) भेजें ताकि हम आपको सही कन्फर्म कोट दे सकें।`
+              : `Ji sir, "${est.itemName}" ke liye kripya apne packing details (Weight KG, CBM aur total CTN/PCS) share karein taaki hum aapko final quote confirm kar sakein.`;
+        }
+      }
+    }
+  } catch {
+    // ignore assist lookup failure
+  }
+
+  return {
+    employeeInternalContext: notes.join(' | '),
+    employeeSuggestedDraft: draft,
+  };
 }
 
 /**
@@ -149,9 +287,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const vec = buildSparseTfVector(combinedQuery);
   const tokens = tokenizeForVector(combinedQuery);
 
-  // Blocked security probe (internal costing, margin %, actual ISO container, or other party history)
-  if (acl.detectedIntent.startsWith('BLOCKED_')) {
-    const blockedReply = sanitizePublicChatbotOutput(buildAccessDeniedCalculationReply({ userLang, classification: acl }));
+  // Strictly stay SILENT (do NOT share cost, container actuals, B/L, actual destination, route, or rate on WhatsApp customer replies)
+  const privTopic = isWhatsappPrivateTopicQuery(combinedQuery);
+  if (acl.detectedIntent.startsWith('BLOCKED_') || privTopic.blocked) {
+    const assist = await buildPrivateEmployeeAssist({ combinedQuery, userLang });
     if (!params.dryRun) {
       await WhatsappQaVector.create({
         chatKey: params.chatKey,
@@ -160,23 +299,25 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         imageSummary,
         normalizedTokens: tokens,
         vectorWeights: vec,
-        replyText: blockedReply,
-        replySource: 'ML_DB_MATCH',
-        confidenceScore: 0.96,
-        wasRepliedByBot: true,
+        replyText: '',
+        replySource: 'HUMAN_OPERATOR',
+        confidenceScore: 0,
+        wasRepliedByBot: false,
         learnedFromHuman: false,
       }).catch(() => {});
     }
 
     return {
-      shouldReply: true,
-      replyText: blockedReply,
-      confidenceScore: 0.96,
-      replySource: 'ML_DB_MATCH',
-      humanDelayMs: 3800 + Math.floor(Math.random() * 2500),
-      typingDurationMs: 2400 + Math.floor(Math.random() * 1400),
+      shouldReply: false,
+      replyText: '',
+      confidenceScore: 0,
+      replySource: 'SILENT_UNCONFIDENT',
+      humanDelayMs: 0,
+      typingDurationMs: 0,
       imageSummary,
-      reason: 'Anti-Leak ML Firewall blocked internal data exposure cleanly.',
+      reason: `WhatsApp Privacy Guard (${privTopic.reason || acl.detectedIntent}) — stayed 100% silent; never shares cost, container actuals, B/L, destination, route, or rate. Private Employee Assist ready.`,
+      employeeInternalContext: assist.employeeInternalContext,
+      employeeSuggestedDraft: assist.employeeSuggestedDraft,
     };
   }
 
@@ -186,12 +327,13 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   let matchedReceipt = '';
 
   // 1. Check explicit Receipt Number (RS-21-..., AS-14-..., YW-..., or 6-10 digits) in DB
+  // NOTE: Share ONLY high-level cargo receipt/transit/delivery status — ZERO container no., BL, destination, route, cost, or rate!
   const receiptMatch = combinedQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
   if (receiptMatch) {
     const cleanRec = receiptMatch[1].trim();
     const rx = new RegExp(`^${cleanRec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
     const [shDocs, whDocs] = await Promise.all([
-      Shipment.find({ receipt: rx }).select('receipt english commodity quantity cbm volume container status eta deliveryDate isDelivered').limit(3).lean(),
+      Shipment.find({ receipt: rx }).select('receipt english commodity quantity cbm volume status eta deliveryDate isDelivered').limit(3).lean(),
       WarehouseReceipt.find({ receipt: rx }).select('receipt english commodity quantity volume status date').limit(3).lean(),
     ]);
 
@@ -202,13 +344,12 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       candidateConf = 0.94;
       candidateSource = 'ML_DB_MATCH';
       const itemLabel = s.english || s.commodity || 'Cargo';
-      const contAlias = s.container || 'Scheduled Container';
       candidateReply =
         userLang === 'hindi'
-          ? `जी सर, रसीद #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) कंटेनर ${contAlias} में है। स्थिति: ${delivered ? `डिलीवर हो चुका (${s.deliveryDate || 'Completed'})` : `ट्रांजिट में है (अपेक्षित समय: ${s.eta || 'जल्द'})`}।`
+          ? `जी सर, रसीद #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) प्रोसेस में है। स्थिति: ${delivered ? `डिलीवर हो चुका (${s.deliveryDate || 'Completed'})` : `ट्रांजिट में है (अपेक्षित समय: ${s.eta || 'जल्द'})`}।`
           : userLang === 'hinglish'
-          ? `Ji sir, Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) ${contAlias} mein hai. Status: ${delivered ? `Delivered (${s.deliveryDate || 'Done'})` : `In Transit (Expected around ${s.eta || 'soon'})`}.`
-          : `Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) is assigned to ${contAlias}. Status: ${delivered ? `Delivered (${s.deliveryDate || 'Completed'})` : `In Transit (Expected ${s.eta || 'upcoming schedule'})`}.`;
+          ? `Ji sir, Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) update: ${delivered ? `Delivered (${s.deliveryDate || 'Done'})` : `In Transit (Expected around ${s.eta || 'soon'})`}.`
+          : `Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) status: ${delivered ? `Delivered (${s.deliveryDate || 'Completed'})` : `In Transit (Expected ${s.eta || 'upcoming schedule'})`}.`;
     } else if ((whDocs as any[]).length > 0) {
       const w = (whDocs as any[])[0];
       matchedReceipt = w.receipt;
@@ -216,14 +357,14 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       candidateSource = 'ML_DB_MATCH';
       candidateReply =
         userLang === 'hindi'
-          ? `जी सर, रसीद #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) हमारे वेयरहाउस में सुरक्षित प्राप्त है और कंटेनर लोडिंग की योजना में है।`
+          ? `जी सर, रसीद #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) हमारे वेयरहाउस में सुरक्षित प्राप्त है और आगे के डिस्पैच की प्रक्रिया में है।`
           : userLang === 'hinglish'
-          ? `Ji sir, Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) warehouse mein safe received hai aur loading plan mein queue hai.`
-          : `Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) is safely received in our warehouse and queued for container loading.`;
+          ? `Ji sir, Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) warehouse mein safe received hai aur dispatch queue mein hai.`
+          : `Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) is safely received in our warehouse and queued for dispatch.`;
     }
   }
 
-  // 2. Check Learned Human Q&A Vector Memory (similarity >= 0.78 -> respond like human!)
+  // 2. Check Learned Human Q&A Vector Memory (similarity >= 0.78 -> respond ONLY if safe & zero private leak)
   if (candidateConf < CONFIDENCE_THRESHOLD) {
     const pastLearned = await WhatsappQaVector.find({
       learnedFromHuman: true,
@@ -237,6 +378,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     let bestSim = 0;
     let bestDoc: any = null;
     for (const doc of pastLearned as any[]) {
+      if (containsWhatsappCustomerPrivateData(doc.replyText).isPrivate) continue;
       const sim = cosineSim(vec, doc.vectorWeights || {});
       if (sim > bestSim) {
         bestSim = sim;
@@ -250,58 +392,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
-  // 3. Check explicit Item Rate / Quote Inquiry (ONLY when unambiguous rate words or clear item image exists)
-  const isClearRateIntent =
-    /\b(rate|price|freight|quote|charges|bhav|cbm|per kg)\b/i.test(combinedQuery) ||
-    /रेट|भाव|कितना खर्च/.test(combinedQuery);
-
-  if (candidateConf < CONFIDENCE_THRESHOLD && isClearRateIntent) {
-    const wtM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilo|किलो)/i);
-    const cbmM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:cbm|m3)/i);
-    const pcsM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:pcs?|pieces?|units?|pairs?)/i);
-
-    const itemClean = combinedQuery
-      .replace(/\d+(?:\.\d+)?\s*(?:kg|kgs|kilo|cbm|m3|pcs?|pieces?|units?|pairs?|किलो)/gi, ' ')
-      .replace(/\b(what|is|the|rate|price|freight|quote|charges|for|of|per|kg|cbm|tell|me|please|batao|kitna|ka|ki|ke|hai|chahiye)\b/gi, ' ')
-      .replace(/रेट|भाव|कितना|खर्च|क्या|है|का|की|बताओ/g, ' ')
-      .replace(/[?.,!₹]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (itemClean.length >= 3) {
-      const est = await computePublicItemRateEstimate({
-        itemName: itemClean,
-        weightKg: wtM ? wtM[1] : undefined,
-        volumeCbm: cbmM ? cbmM[1] : undefined,
-        pieceCount: pcsM ? pcsM[1] : undefined,
-      });
-      candidateConf = est.hasExactDimensions ? 0.91 : 0.84;
-      candidateSource = 'ML_RATE_ESTIMATOR';
-      const kgStr = `₹${est.ratePerKg.low.toLocaleString('en-IN')}–₹${est.ratePerKg.high.toLocaleString('en-IN')}/kg`;
-      const cbmStr = `₹${est.ratePerCbm.low.toLocaleString('en-IN')}–₹${est.ratePerCbm.high.toLocaleString('en-IN')}/CBM`;
-      if (est.hasExactDimensions && est.estimatedTotalInr) {
-        const totStr = `₹${est.estimatedTotalInr.low.toLocaleString('en-IN')}–₹${est.estimatedTotalInr.high.toLocaleString('en-IN')}`;
-        candidateReply =
-          userLang === 'hindi'
-            ? `"${est.itemName}" के लिए (200 kg/CBM नियम अनुसार) अनुमानित रेट ${est.isHeavyCargoOver200 ? kgStr : cbmStr} है, कुल अनुमान लगभग ${totStr}।`
-            : userLang === 'hinglish'
-            ? `"${est.itemName}" ke liye (200 kg/CBM standard) estimated rate ${est.isHeavyCargoOver200 ? kgStr : cbmStr} hai, approx total ${totStr}.`
-            : `Estimated freight rate for "${est.itemName}" (200 kg/CBM standard) is ${est.isHeavyCargoOver200 ? kgStr : cbmStr}, approx total ${totStr}.`;
-      } else {
-        candidateReply =
-          userLang === 'hindi'
-            ? `"${est.itemName}" का आज का अनुमानित रेट ${kgStr} या ${cbmStr} है। कृपया सटीक कन्फर्म रेट के लिए अपना Weight (KG), CBM${est.isPieceWiseCustomsCategory ? ' और कुल Pieces' : ''} भेज दें।`
-            : userLang === 'hinglish'
-            ? `"${est.itemName}" ka aaj ka estimated rate ${kgStr} ya ${cbmStr} hai. Exact confirmation ke liye apna Weight (KG), CBM${est.isPieceWiseCustomsCategory ? ' aur total PCS' : ''} share karein.`
-            : `Indicative rate for "${est.itemName}" is ${kgStr} or ${cbmStr}. Please share your packing details (Weight KG, CBM${est.isPieceWiseCustomsCategory ? ', and total PCS' : ''}) for exact confirmation.`;
-      }
-    }
-  }
-
-  // Strictly enforce CONFIDENCE_THRESHOLD AND Anti-Leak Firewall: do NOT reply if unsure OR if output leaks private/internal data!
+  // Strictly enforce CONFIDENCE_THRESHOLD AND Zero-Private-Leak Guard on WhatsApp replies!
   const sanitized = candidateReply ? sanitizePublicChatbotOutput(candidateReply) : '';
-  const leakAudit = containsSensitiveInternalLeak(sanitized);
-  const shouldReply = Boolean(!leakAudit.isLeak && sanitized && candidateConf >= CONFIDENCE_THRESHOLD);
+  const leakAudit = containsWhatsappCustomerPrivateData(sanitized);
+  const shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= CONFIDENCE_THRESHOLD);
   const safeReply = shouldReply ? sanitized : '';
 
   if (!params.dryRun) {
@@ -323,6 +417,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   }
 
   if (!shouldReply) {
+    const assist = await buildPrivateEmployeeAssist({ combinedQuery, userLang });
     return {
       shouldReply: false,
       replyText: '',
@@ -331,9 +426,11 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       humanDelayMs: 0,
       typingDurationMs: 0,
       imageSummary,
-      reason: leakAudit.isLeak
-        ? `Anti-Leak ML Firewall suppressed reply (${leakAudit.reason}) — zero private data leaked.`
+      reason: leakAudit.isPrivate
+        ? `WhatsApp Privacy Guard suppressed reply (${leakAudit.reason}) — zero private data leaked.`
         : `Confidence ${candidateConf.toFixed(2)} < ${CONFIDENCE_THRESHOLD} — staying silent so human handles & teaches model.`,
+      employeeInternalContext: assist.employeeInternalContext,
+      employeeSuggestedDraft: assist.employeeSuggestedDraft,
     };
   }
 
@@ -368,13 +465,13 @@ export async function learnWhatsappHumanReply(params: {
   const ansRaw = String(params.humanReplyText || '').trim();
   if (!q || !ansRaw) return { learned: false };
 
-  // Anti-Leak check BEFORE storing into auto-replayable public vector memory:
-  const leak = containsSensitiveInternalLeak(ansRaw);
+  // Privacy & Anti-Leak check BEFORE storing into auto-replayable public vector memory:
+  const privLeak = containsWhatsappCustomerPrivateData(ansRaw);
   const replyAcl = await evaluateMlAccessControlAsync({ queryText: ansRaw, rawRole: 'public' });
-  const isConfidentialHumanMsg = leak.isLeak || replyAcl.detectedIntent.startsWith('BLOCKED_');
+  const isConfidentialHumanMsg = privLeak.isPrivate || replyAcl.detectedIntent.startsWith('BLOCKED_');
   const ans = isConfidentialHumanMsg ? '' : sanitizePublicChatbotOutput(ansRaw);
   if (isConfidentialHumanMsg || !ans) {
-    return { learned: false, blockedByAntiLeak: true, reason: leak.reason || replyAcl.detectedIntent };
+    return { learned: false, blockedByAntiLeak: true, reason: privLeak.reason || replyAcl.detectedIntent };
   }
 
   const vec = buildSparseTfVector(`${q} ${params.imageSummary || ''}`);

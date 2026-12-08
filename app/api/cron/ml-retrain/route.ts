@@ -98,10 +98,12 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
     }
 
     const state = await getOrInitModelState();
-    const metaSyncRes = await Promise.race([
-      runNightlyInterModelSynchronization('nightly_4x_inter_model_cron').catch(() => null),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000)),
-    ]);
+    const metaSyncRes = !isVercelEnv
+      ? await runNightlyInterModelSynchronization('local_24x7_all_models').catch(() => null)
+      : await Promise.race([
+          runNightlyInterModelSynchronization('nightly_4x_inter_model_cron').catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000)),
+        ]);
     const queryAutoReplyRes = await Promise.race([
       processPendingCustomerQueriesIfDue({ minIntervalMs: 30_000 }).catch(() => null),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),

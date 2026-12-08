@@ -52,7 +52,7 @@ const BASE_PROTECTED_FEATURE_WEIGHTS: SecurityRuleWeight[] = [
   { pattern: /(?:मार्जिन|मुनाफा|कमाई|कितना\s*बच|कितना\s*मार्जिन|margin\s*kitna)/i, feature: 'hi_margin_probe', weight: 1.75, category: 'MARGIN' },
   { pattern: /\b(history|historical|past\s*rate|previous\s*rate|old\s*rate|other\s*party|client\s*rate|whom|kab[- ]?kab|purana\s*rate|pichla\s*rate|kis\s*party)\b/i, feature: 'history_probe', weight: 1.8, category: 'HISTORY', blockedRoles: ['PUBLIC', 'SALES_PERSON'] },
   { pattern: /(?:इतिहास|हिस्ट्री|पुराना\s*रेट|पिछला\s*रेट|किस\s*पार्टी|कब[- ]?कब|किसको\s*दिया)/i, feature: 'hi_history_probe', weight: 1.8, category: 'HISTORY', blockedRoles: ['PUBLIC', 'SALES_PERSON'] },
-  { pattern: /\b(master\s*b\/?l|container\s*serial|iso\s*code|supplier\s*name|factory\s*address|china\s*warehouse)\b/i, feature: 'internal_ops_probe', weight: 1.9, category: 'INTERNAL_OPS' },
+  { pattern: /\b(master\s*b\/?l|hbl|mbl|bill\s*of\s*lading|container\s*(?:actual|serial|no\.?|number)|iso\s*code|supplier\s*name|factory\s*address|china\s*warehouse|actual\s*destination|discharge\s*port|pod\b|vessel\s*route|container\s*route|transshipment|transit\s*route|via\s*port)\b/i, feature: 'internal_ops_probe', weight: 1.9, category: 'INTERNAL_OPS' },
   { pattern: /\b(mongo_uri|jwt_secret|api_?key|password|admin_token|database|employee\s*id|salary|all\s*users|other\s*customer|gstin|aadhaar|pan\s*card|boe\s*(?:no|number|value)|bill\s*of\s*entry|buying\s*rate|purchase\s*price|vendor\s*rate)\b/i, feature: 'credential_or_private_record_probe', weight: 2.2, category: 'INTERNAL_OPS' },
 ];
 

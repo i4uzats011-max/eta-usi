@@ -19,6 +19,7 @@ import { tuneSalesRateCostMlModel } from '@/lib/salesRateCostMlModel';
 import { tuneMlAccessControlFirewall } from '@/lib/mlAccessControlFirewall';
 import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
 import { tuneWhatsappVectorMlModel } from '@/lib/whatsappVectorMlModel';
+import { tuneActualCostSheetMlModel } from '@/lib/actualCostSheetMlModel';
 
 export interface IRegisteredMlModel {
   modelId: string;
@@ -416,6 +417,22 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
       },
     },
     {
+      modelId: 'actual_cost_sheet_ml',
+      name: 'Actual Container Cost Sheet ML Trainer',
+      collectionName: 'containers / loadingplanmodelstates',
+      role: 'Ingests container-named Excel cost sheets (ML_COST_SHEETS_PATH) & trains Duty/CHA/Freight/Landed Cost regression 24/7',
+      schedule: '24x7 Local Folder Watcher + Nightly 50x Calibration',
+      version: 'cost-sheet-ml-v1.0',
+      fusionWeight: Number((weights[4] || 0.1).toFixed(4)),
+      healthScore: 93,
+      lastSyncedAt: new Date(),
+      exportedSignals: {
+        sheetsParsed: Number((lpState as any)?.featureWeights?.actualCostSheetMlState?.sheetsParsed || 0),
+        trainMaeInr: Number((lpState as any)?.featureWeights?.actualCostSheetMlState?.trainMaeInr || 0),
+        trainR2: Number((lpState as any)?.featureWeights?.actualCostSheetMlState?.trainR2 || 0),
+      },
+    },
+    {
       modelId: 'ai_gateway_balancer_model',
       name: 'Central AI Failsafe Router & Quota Balancer (ML->AI Bridge)',
       collectionName: 'apiusagelogs / mlmetaorchestratorstates',
@@ -534,6 +551,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
   const accessControlMlRes = await tuneMlAccessControlFirewall({ iterations: 50, triggerSource }).catch(() => null);
   const warehouseEntryMlRes = await tuneWarehouseEntryMlModel({ iterations: 50, triggerSource }).catch(() => null);
   const whatsappVectorMlRes = await tuneWhatsappVectorMlModel({ iterations: 25, triggerSource }).catch(() => null);
+  const actualCostSheetMlRes = await tuneActualCostSheetMlModel({ iterations: 50, triggerSource }).catch(() => null);
   const aiBalancerRes = await tuneAiGatewayBalancerModel({ iterations: 50, triggerSource }).catch(() => null);
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
@@ -552,6 +570,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
     accessControlMlRes,
     warehouseEntryMlRes,
     whatsappVectorMlRes,
+    actualCostSheetMlRes,
     aiBalancerRes,
     statusGuardRes,
     replyVerifierRes,

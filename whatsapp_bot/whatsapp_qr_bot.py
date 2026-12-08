@@ -113,6 +113,8 @@ def _write_qr_status(
                 "question": v.get("question", ""),
                 "ts": v.get("ts", 0),
                 "confidence": v.get("confidence", 0),
+                "employeeInternalContext": v.get("employeeInternalContext", ""),
+                "employeeSuggestedDraft": v.get("employeeSuggestedDraft", ""),
             })
 
     payload = {
@@ -445,6 +447,8 @@ def run_whatsapp_qr_bot() -> None:
                                         "imageSummary": res.get("imageSummary", ""),
                                         "last_seen_out": last_out_prev,
                                         "confidence": conf_score,
+                                        "employeeInternalContext": res.get("employeeInternalContext", ""),
+                                        "employeeSuggestedDraft": res.get("employeeSuggestedDraft", ""),
                                         "ts": time.time(),
                                     }
                                     events = _append_event(

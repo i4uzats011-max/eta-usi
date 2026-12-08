@@ -150,6 +150,13 @@ const ALL_MODELS_AND_AGENTS: ModelCardDef[] = [
     defaultIters: 50,
   },
   {
+    id: 'actual_cost_sheet_ml',
+    name: 'Actual Container Cost Sheet ML Trainer',
+    subtitle: 'Watches Excel Actual Cost Sheets named by Container No. (ML_COST_SHEETS_PATH) & trains landed Duty/CHA/Freight cost regression',
+    schedule: '24x7 Folder Watcher + Nightly 50x Calibration',
+    defaultIters: 50,
+  },
+  {
     id: 'eta_tracking_agent',
     name: 'ETA & Live Container Tracking Agent',
     subtitle: 'Permanent MongoDB snapshot + LDB Railway & Carrier ETA reconciliation',
