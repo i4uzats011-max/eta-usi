@@ -32,7 +32,41 @@ from .tag_shipments_db import compute_and_sync_cost_tags
 
 DEFAULT_TEMP_DIR = r"C:\Users\USER\Desktop\desktops temp -last\temp\1"
 DEFAULT_LEARN_DIR = os.path.join(os.path.dirname(BASE_DIR), "data for lerning")
+DEFAULT_UNC_LEARN_DIR = r"\\usi1\F\data\e drive\SERVER\UTRAKSHI BILLS DEATILS\UKC\infinitylines\Utrakshi Invoice\USI NEW"
 IMAGES_DIR = os.path.join(DATA_STORE_DIR, "product_images")
+
+
+def _iter_shipment_dirs(learn_dir: str = DEFAULT_LEARN_DIR, extra_dirs: Optional[List[str]] = None) -> List[Tuple[str, str]]:
+    """Collect unique `(shipment_id, folder_path)` across local `data for lerning` and accessible UNC server archives."""
+    roots = [learn_dir] + (extra_dirs if extra_dirs is not None else [DEFAULT_UNC_LEARN_DIR])
+    skip_names = {"USI", "USI NEW", "NEW FOLDER", "NEW FOLDER (2)", "NEW FOLDER (3)", "DAILY WORK", "GENERATED_PL_CI"}
+    seen: Dict[str, str] = {}
+    for root_dir in roots:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        try:
+            entries = sorted(os.listdir(root_dir))
+        except Exception:
+            continue
+        for entry in entries:
+            full = os.path.join(root_dir, entry)
+            if not os.path.isdir(full):
+                continue
+            up = entry.upper().strip()
+            if up in skip_names:
+                continue
+            if up == "MM":
+                try:
+                    for sub in sorted(os.listdir(full)):
+                        subp = os.path.join(full, sub)
+                        if os.path.isdir(subp) and sub not in seen:
+                            seen[sub] = subp
+                except Exception:
+                    pass
+                continue
+            if entry not in seen:
+                seen[entry] = full
+    return sorted(seen.items(), key=lambda x: x[0])
 IMAGE_INDEX_PATH = os.path.join(DATA_STORE_DIR, "item_image_index.json")
 EXPANSION_RULES_PATH = os.path.join(DATA_STORE_DIR, "packing_expansion_rules.json")
 PARTY_PRESETS_PATH = os.path.join(DATA_STORE_DIR, "clearance_party_presets.json")
@@ -302,21 +336,23 @@ def _ingest_invoice_pl_pdf_rules(
     expansion_rules: Dict[str, Dict[str, Any]],
 ) -> int:
     """
-    Parse `IN-*.pdf` and `PL-*.pdf` across `data for lerning/USI-*` to learn clean historical
+    Parse `IN-*.pdf` and `PL-*.pdf` across all local + UNC shipment folders to learn clean historical
     Customs Item Descriptions, Units (`PCS`/`KGS`/`DOZ`), and Minimum-Duty Unit Prices (USD).
     """
-    if not os.path.isdir(learn_dir):
+    shipment_dirs = _iter_shipment_dirs(learn_dir)
+    if not shipment_dirs:
         return 0
     rows_learned = 0
     in_pat = re.compile(
         r"^\s*\d+\s+([A-Z0-9][A-Z0-9\s\-/&(),.]{2,60}?)\s+(\d+(?:\.\d+)?)\s+(PCS|KGS|DOZ|SET|PAIR)\s+\d+(?:\.\d+)?\s+(\d+(?:\.\d+)?)",
         re.I,
     )
-    for sdir in sorted(os.listdir(learn_dir)):
-        spath = os.path.join(learn_dir, sdir)
-        if not os.path.isdir(spath):
+    for sdir, spath in shipment_dirs:
+        try:
+            fns = sorted(os.listdir(spath))
+        except Exception:
             continue
-        for fn in sorted(os.listdir(spath)):
+        for fn in fns:
             up = fn.upper()
             if not up.endswith(".PDF") or not (up.startswith("IN-") or up.startswith("IN ")):
                 continue
@@ -402,13 +438,13 @@ def extract_all_shippers_and_consignees(learn_dir: str = DEFAULT_LEARN_DIR, temp
     _add_consignee("STARLINE IMPEX PVT LTD", "CONSIGNEE: STARLINE IMPEX PVT LTD\nNEW DELHI / ICD TUGHLAKABAD, INDIA", "builtin")
     _add_consignee("RADHEKRISHNA TRADING CO.", "CONSIGNEE: RADHEKRISHNA TRADING CO.\nDELHI NCR / ICD KATHUWAS, INDIA", "builtin")
 
-    # 1. Extract from BOE PDFs in data for lerning
-    if os.path.isdir(learn_dir):
-        for sdir in sorted(os.listdir(learn_dir)):
-            fdir = os.path.join(learn_dir, sdir)
-            if not os.path.isdir(fdir):
-                continue
-            for fn in os.listdir(fdir):
+    # 1. Extract from BOE PDFs & PL/Copy sheets across local `data for lerning` + UNC `USI NEW`
+    for sdir, fdir in _iter_shipment_dirs(learn_dir):
+        try:
+            fns = os.listdir(fdir)
+        except Exception:
+            continue
+        for fn in fns:
                 fu = fn.upper()
                 if fn.lower().endswith(".xlsx") and ("COPY" in fu or "FINAL" in fu) and not fn.startswith("~$"):
                     try:
@@ -753,16 +789,16 @@ def ingest_temp_plans_and_generate(temp_dir: str = DEFAULT_TEMP_DIR, learn_dir: 
                 "lineItemsPrepared": gen_info.get("line_items", 0),
             })
 
-    # Deep scan ALL USI-* folders inside `data for lerning` (IMAGE-*.xlsx, *PLAN*.xlsx, IN-*.pdf)
+    # Deep scan ALL USI-* & MM* folders across `data for lerning` + UNC `USI NEW` (IMAGE-*.xlsx, *PLAN*.xlsx, IN-*.pdf)
     learn_images_added = 0
     learn_plans_scanned = 0
     learn_image_books = 0
-    if os.path.isdir(learn_dir):
-        for sdir in sorted(os.listdir(learn_dir)):
-            spath = os.path.join(learn_dir, sdir)
-            if not os.path.isdir(spath):
-                continue
-            for fn in sorted(os.listdir(spath)):
+    for sdir, spath in _iter_shipment_dirs(learn_dir):
+        try:
+            fns = sorted(os.listdir(spath))
+        except Exception:
+            continue
+        for fn in fns:
                 up = fn.upper()
                 if not up.endswith(".XLSX") or fn.startswith("~$"):
                     continue

@@ -17,6 +17,7 @@ import {
   resolveRowCostTag,
 } from '@/lib/costTagLookup';
 import { parseMetricNumber } from '@/lib/metricUtils';
+import { parseAndEnrichUnstructuredClearanceInputs } from '@/lib/clearanceUnstructuredParser';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -197,6 +198,40 @@ export async function POST(req: NextRequest) {
   try {
     await connectToDatabase();
     const user = getAuthenticatedUser(req);
+    const contentType = req.headers.get('content-type') || '';
+
+    // Multipart upload: Unstructured China Supplier PL/Images/PDF/Excel + Container # (ZERO Blocking)
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await req.formData();
+      const action = String(formData.get('action') || 'process_unstructured');
+      if (action === 'process_unstructured') {
+        const containerNoInput = String(formData.get('containerNo') || '').trim();
+        const pastedText = String(formData.get('pastedText') || '');
+        const uploadedFiles: Array<{ name: string; buffer: Buffer; mime: string }> = [];
+        for (const entry of formData.getAll('files')) {
+          if (entry && typeof (entry as any).arrayBuffer === 'function') {
+            const f = entry as File;
+            const ab = await f.arrayBuffer();
+            uploadedFiles.push({
+              name: f.name || 'upload.bin',
+              buffer: Buffer.from(ab),
+              mime: f.type || 'application/octet-stream',
+            });
+          }
+        }
+        const parsedRes = await parseAndEnrichUnstructuredClearanceInputs({
+          files: uploadedFiles,
+          pastedText,
+          containerNo: containerNoInput,
+        });
+        return NextResponse.json({
+          success: true,
+          containerNo: containerNoInput,
+          ...parsedRes,
+        });
+      }
+    }
+
     const body = await req.json();
     const action = body?.action;
 

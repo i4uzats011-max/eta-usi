@@ -53,6 +53,9 @@ export default function ClearanceDashboardPage() {
   const [selectedContainer, setSelectedContainer] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [loadingSource, setLoadingSource] = useState(false);
+  const [unstructuredFiles, setUnstructuredFiles] = useState<File[]>([]);
+  const [unstructuredText, setUnstructuredText] = useState('');
+  const [processingUnstructured, setProcessingUnstructured] = useState(false);
 
   // Format & Party Header
   const [formatId, setFormatId] = useState<'STANDARD_3SHEET_PL_CI' | 'COMPACT_SINGLE_SHEET' | 'MULTI_MARKA_CUSTOMS_SPLIT'>('STANDARD_3SHEET_PL_CI');
@@ -287,6 +290,48 @@ export default function ClearanceDashboardPage() {
       setStatusMsg(`Error: ${e.message}`);
     } finally {
       setGenerating(false);
+    }
+  }
+
+  async function handleProcessUnstructuredData(replaceExisting = false) {
+    if (unstructuredFiles.length === 0 && !unstructuredText.trim()) {
+      setStatusMsg('Upload supplier Excel (.xlsx/.xlsm/.xls), PDF, Images, CSV, or paste raw text first.');
+      return;
+    }
+    setProcessingUnstructured(true);
+    setStatusMsg('');
+    try {
+      const fd = new FormData();
+      fd.append('action', 'process_unstructured');
+      fd.append('containerNo', containerNo || selectedContainer || '');
+      fd.append('pastedText', unstructuredText);
+      for (const f of unstructuredFiles) {
+        fd.append('files', f);
+      }
+      const res = await fetch('/api/clearance', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to process unstructured supplier files');
+      const incoming: LineItem[] = (data.items || []).map((it: any, idx: number) => ({
+        ...it,
+        sno: idx + 1,
+      }));
+      if (incoming.length === 0) {
+        setStatusMsg('No structured rows detected in upload — try selecting exact Excel/CSV/Text or add rows below.');
+      } else {
+        setItems((prev) => {
+          const base = replaceExisting ? [] : prev;
+          return [...base, ...incoming].map((row, idx) => ({ ...row, sno: idx + 1 }));
+        });
+        setStatusMsg(
+          `Processed ${incoming.length} items (${(data.formatsDetected || []).join(', ')}) • Embedded Excel Images: ${data.extractedExcelImagesCount || 0} • Uploaded Photos: ${data.uploadedPhotosCount || 0} • AI Translated: ${data.aiTranslatedCount || 0} (Zero Blocking — Clearance Ready).`
+        );
+        setUnstructuredFiles([]);
+        setUnstructuredText('');
+      }
+    } catch (e: any) {
+      setStatusMsg(`Unstructured Parse Error: ${e.message}`);
+    } finally {
+      setProcessingUnstructured(false);
     }
   }
 
@@ -620,6 +665,79 @@ export default function ClearanceDashboardPage() {
                     </option>
                   ))}
                 </select>
+              </div>
+            </div>
+
+            {/* Step 2: Post-Loading Unstructured Supplier Data + Images Upload (ZERO Blocking) */}
+            <div className="bg-slate-900 border border-emerald-700/50 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-emerald-300 flex items-center gap-2">
+                    <Sparkles className="w-4 h-4" />
+                    <span>Step 2 Clearance Studio: Upload Unstructured Supplier Data &amp; Embedded Excel / Product Photos</span>
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    Supports <strong className="text-slate-200">.xlsx / .xlsm (WPS DISPIMG &amp; floating Excel photos)</strong>, <strong className="text-slate-200">.xls / .xlsb / .csv</strong>, <strong className="text-slate-200">.pdf</strong>, <strong className="text-slate-200">.jpg / .png / .webp</strong> &amp; raw WeChat/WhatsApp text — auto-translates, extracts embedded images &amp; maps HSN/BIS with <strong>zero blocking</strong>.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="text-slate-400">Container #:</span>
+                  <input
+                    value={containerNo}
+                    onChange={(e) => setContainerNo(e.target.value)}
+                    placeholder="e.g. CMAU7817342 / USI-350"
+                    className="w-48 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
+                <label className="lg:col-span-5 flex flex-col justify-center items-center border-2 border-dashed border-slate-700 hover:border-emerald-500 rounded-xl p-3 cursor-pointer bg-slate-950/70 transition text-center">
+                  <span className="text-xs font-semibold text-white">
+                    {unstructuredFiles.length > 0
+                      ? `${unstructuredFiles.length} file(s) ready: ${unstructuredFiles.map((f) => f.name).join(', ').slice(0, 80)}`
+                      : 'Click or Drop Excel (.xlsx/.xlsm/.xls), PDF, CSV & Product Images'}
+                  </span>
+                  <span className="text-[10px] text-slate-400 mt-1">
+                    Extracts both WPS DISPIMG() &amp; floating drawing images row-by-row automatically
+                  </span>
+                  <input
+                    type="file"
+                    multiple
+                    accept=".xlsx,.xlsm,.xls,.xlsb,.csv,.pdf,.txt,.json,.png,.jpg,.jpeg,.webp"
+                    className="hidden"
+                    onChange={(e) => setUnstructuredFiles(Array.from(e.target.files || []))}
+                  />
+                </label>
+
+                <div className="lg:col-span-5">
+                  <textarea
+                    rows={3}
+                    value={unstructuredText}
+                    onChange={(e) => setUnstructuredText(e.target.value)}
+                    placeholder="Or paste messy WhatsApp / WeChat / Supplier PL lines (English or Chinese)..."
+                    className="w-full h-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white placeholder:text-slate-500"
+                  />
+                </div>
+
+                <div className="lg:col-span-2 flex flex-col gap-1.5 justify-center">
+                  <button
+                    type="button"
+                    disabled={processingUnstructured}
+                    onClick={() => handleProcessUnstructuredData(false)}
+                    className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white"
+                  >
+                    {processingUnstructured ? 'Processing...' : '+ Append to PL/CI'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={processingUnstructured}
+                    onClick={() => handleProcessUnstructuredData(true)}
+                    className="w-full py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-[11px] font-semibold text-cyan-300 border border-slate-700"
+                  >
+                    Replace &amp; Auto-Fill
+                  </button>
+                </div>
               </div>
             </div>
 
