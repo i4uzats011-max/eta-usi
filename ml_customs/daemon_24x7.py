@@ -379,30 +379,76 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
 
 
 def _auto_pull_github_updates() -> bool:
-    """When running on remote 24/7 server, automatically pulls new commits pushed via GitHub/Tailscale."""
+    """When running on remote 24/7 server, automatically pulls new commits via Git OR GitHub ZIP fallback."""
     if os.environ.get("VERCEL") == "1" or os.environ.get("ML_AUTO_GIT_PULL", "1") == "0":
         return False
     repo_root = os.path.dirname(BASE_DIR)
-    if not os.path.isdir(os.path.join(repo_root, ".git")):
-        return False
+    import subprocess
+
+    # Path A: Standard git pull if git & .git are present
+    if os.path.isdir(os.path.join(repo_root, ".git")) and shutil.which("git"):
+        try:
+            subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=20)
+            local_h = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
+            remote_h = subprocess.run(["git", "rev-parse", "origin/main"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
+            if local_h and remote_h and local_h != remote_h:
+                diff_res = subprocess.run(["git", "diff", "--name-only", local_h, remote_h], cwd=repo_root, capture_output=True, text=True)
+                res = subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=30)
+                if res.returncode == 0:
+                    _log(f"[AUTO-SYNC] Pulled new update from GitHub ({local_h[:7]} -> {remote_h[:7]})")
+                    changed = diff_res.stdout or ""
+                    if os.path.isdir(os.path.join(repo_root, ".next")) and any(ext in changed for ext in (".ts", ".tsx", "package.json")):
+                        _log("[AUTO-SYNC] Rebuilding local Next.js bundle after update...")
+                        npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+                        subprocess.run([npm_cmd, "run", "build"], cwd=repo_root, capture_output=True, text=True, timeout=300)
+                    return True
+        except Exception as e:
+            _log(f"Auto-pull git note: {e}")
+
+    # Path B: Zero-Git HTTPS Zip Sync (for Windows PCs where Git is not installed)
+    sha_marker = os.path.join(DATA_STORE_DIR, "github_main_sha.txt")
     try:
-        import subprocess
-        subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=20)
-        local_h = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
-        remote_h = subprocess.run(["git", "rev-parse", "origin/main"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
-        if local_h and remote_h and local_h != remote_h:
-            diff_res = subprocess.run(["git", "diff", "--name-only", local_h, remote_h], cwd=repo_root, capture_output=True, text=True)
-            res = subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=30)
-            if res.returncode == 0:
-                _log(f"[AUTO-SYNC] Pulled new update from GitHub ({local_h[:7]} -> {remote_h[:7]})")
-                changed = diff_res.stdout or ""
-                if os.path.isdir(os.path.join(repo_root, ".next")) and any(ext in changed for ext in (".ts", ".tsx", "package.json")):
-                    _log("[AUTO-SYNC] Rebuilding local Next.js bundle after update...")
-                    npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
-                    subprocess.run([npm_cmd, "run", "build"], cwd=repo_root, capture_output=True, text=True, timeout=300)
-                return True
-    except Exception as e:
-        _log(f"Auto-pull note: {e}")
+        req = urllib.request.Request(
+            "https://api.github.com/repos/i4uzats011-max/eta-usi/commits/main",
+            headers={"User-Agent": "USI-24x7-Sync"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+        remote_sha = str(meta.get("sha") or "").strip()
+        prev_sha = open(sha_marker, "r", encoding="utf-8").read().strip() if os.path.exists(sha_marker) else ""
+        if remote_sha and remote_sha != prev_sha:
+            import zipfile
+            import tempfile
+            zip_url = "https://github.com/i4uzats011-max/eta-usi/archive/refs/heads/main.zip"
+            with tempfile.TemporaryDirectory() as tmpd:
+                zip_fp = os.path.join(tmpd, "main.zip")
+                urllib.request.urlretrieve(zip_url, zip_fp)
+                with zipfile.ZipFile(zip_fp, "r") as zf:
+                    zf.extractall(tmpd)
+                extracted_dirs = [d for d in os.listdir(tmpd) if os.path.isdir(os.path.join(tmpd, d))]
+                if extracted_dirs:
+                    src_root = os.path.join(tmpd, extracted_dirs[0])
+                    skip_prefixes = (".git", "node_modules", ".next", "ml_customs/data", "ml_customs\\data", ".env")
+                    for root_dir, _, files in os.walk(src_root):
+                        rel_dir = os.path.relpath(root_dir, src_root)
+                        if rel_dir != "." and any(rel_dir.startswith(sp) for sp in skip_prefixes):
+                            continue
+                        dst_dir = repo_root if rel_dir == "." else os.path.join(repo_root, rel_dir)
+                        os.makedirs(dst_dir, exist_ok=True)
+                        for fn in files:
+                            if fn in (".env", ".env.local"):
+                                continue
+                            shutil.copy2(os.path.join(root_dir, fn), os.path.join(dst_dir, fn))
+            os.makedirs(DATA_STORE_DIR, exist_ok=True)
+            with open(sha_marker, "w", encoding="utf-8") as fp:
+                fp.write(remote_sha)
+            _log(f"[AUTO-SYNC-ZIP] Updated local code from GitHub main ({remote_sha[:7]})")
+            if os.path.isdir(os.path.join(repo_root, ".next")):
+                npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+                subprocess.run([npm_cmd, "run", "build"], cwd=repo_root, capture_output=True, text=True, timeout=300)
+            return True
+    except Exception:
+        pass
     return False
 
 
