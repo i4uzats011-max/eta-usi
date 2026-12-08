@@ -11,6 +11,7 @@ Set-Location $Root
 $DataDir = Join-Path $Root "ml_customs\data"
 $ShaFile = Join-Path $DataDir "github_main_sha.txt"
 $BuildIdFile = Join-Path $Root ".next\BUILD_ID"
+$MiddlewareManifest = Join-Path $Root ".next\server\middleware-manifest.json"
 
 # Ensure all 6 ML folders exist automatically
 foreach ($d in @("cost sheets", "data for lerning", "china documents", "predicted invoices", "other learning", "temp plans", "ml_customs\data")) {
@@ -21,6 +22,7 @@ foreach ($d in @("cost sheets", "data for lerning", "china documents", "predicte
 }
 
 $updatedCode = $false
+$pendingSha = ""
 
 # Path A: Standard Git pull if Git is installed and working tree is clean
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
@@ -37,7 +39,7 @@ if ($gitCmd -and (Test-Path (Join-Path $Root ".git"))) {
                 git pull --ff-only origin main
                 if ($LASTEXITCODE -eq 0) {
                     $updatedCode = $true
-                    $remoteH | Set-Content $ShaFile -Encoding UTF8
+                    $pendingSha = $remoteH
                 }
             }
         } else {
@@ -56,7 +58,7 @@ if ($gitCmd -and (Test-Path (Join-Path $Root ".git"))) {
         if ($ForceUpdate -or ($remoteSha -and $remoteSha -ne $prevSha)) {
             Write-Host "[AUTO-UPDATE] Downloading latest GitHub update ($($remoteSha.Substring(0,7)))..." -ForegroundColor Cyan
             Stop-Process -Name node,python -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 700
+            Start-Sleep -Milliseconds 900
 
             $zipPath = Join-Path $env:TEMP "eta_usi_update.zip"
             $extractRoot = Join-Path $env:TEMP "eta_usi_extract"
@@ -68,7 +70,7 @@ if ($gitCmd -and (Test-Path (Join-Path $Root ".git"))) {
             if (Test-Path $srcDir) {
                 robocopy $srcDir $Root /E /XD node_modules .next .git "ml_customs\data" "data for lerning" "cost sheets" "china documents" "predicted invoices" "other learning" "temp plans" /XF .env .env.local /NFL /NDL /NJH /NJS | Out-Null
                 $updatedCode = $true
-                $remoteSha | Set-Content $ShaFile -Encoding UTF8
+                $pendingSha = $remoteSha
                 Write-Host "[OK] Latest code synced cleanly (data folders & .env.local preserved)." -ForegroundColor Green
             }
             Remove-Item $zipPath, $extractRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -78,10 +80,13 @@ if ($gitCmd -and (Test-Path (Join-Path $Root ".git"))) {
     }
 }
 
-# Rebuild cleanly if new code arrived OR .next\BUILD_ID is missing
-if ($updatedCode -or -not (Test-Path $BuildIdFile)) {
-    Write-Host "[BUILD] Installing dependencies & building Next.js production bundle..." -ForegroundColor Cyan
+$buildValid = (Test-Path $BuildIdFile) -and (Test-Path $MiddlewareManifest)
+
+# Rebuild cleanly if new code arrived OR existing .next build is missing/incomplete
+if ($updatedCode -or -not $buildValid) {
+    Write-Host "[BUILD] Installing dependencies & building complete Next.js bundle..." -ForegroundColor Cyan
     Stop-Process -Name node -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 600
     if (Test-Path (Join-Path $Root ".next")) {
         Remove-Item (Join-Path $Root ".next") -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -89,17 +94,22 @@ if ($updatedCode -or -not (Test-Path $BuildIdFile)) {
         & npm.cmd install --no-audit --no-fund
     }
     & npm.cmd run build
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "[OK] Next.js production build ready!" -ForegroundColor Green
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $BuildIdFile) -and (Test-Path $MiddlewareManifest)) {
+        if ($pendingSha) {
+            $pendingSha | Set-Content $ShaFile -Encoding UTF8
+        }
+        Write-Host "[OK] Complete Next.js production build ready!" -ForegroundColor Green
     } else {
-        Write-Host "[WARN] Build exited with code $LASTEXITCODE." -ForegroundColor Yellow
+        Write-Host "[WARN] Build incomplete; removing partial .next so local server falls back safely to dev mode." -ForegroundColor Yellow
+        if (Test-Path (Join-Path $Root ".next")) {
+            Remove-Item (Join-Path $Root ".next") -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 } else {
-    Write-Host "[OK] Code & .next build are already up-to-date." -ForegroundColor Green
+    Write-Host "[OK] Code & .next build are already complete and up-to-date." -ForegroundColor Green
 }
 
 if ($updatedCode) {
-    # Signal batch wrapper to re-exec updated START_24x7_ML_SERVER.bat cleanly from line 1
     exit 42
 }
 exit 0

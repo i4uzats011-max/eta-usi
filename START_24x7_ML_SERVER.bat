@@ -87,7 +87,9 @@ where npm >nul 2>nul && (
     call npm.cmd install --no-audit --no-fund
   )
   set "LOCAL_APP_URL=http://127.0.0.1:3099"
-  if exist ".next\BUILD_ID" (
+  set "HAS_VALID_BUILD=0"
+  if exist ".next\BUILD_ID" if exist ".next\server\middleware-manifest.json" set "HAS_VALID_BUILD=1"
+  if "%HAS_VALID_BUILD%"=="1" (
     echo [OK] Starting Local Next.js ML Hub Server on http://127.0.0.1:3099 ...
     start "USI_Local_ML_Hub" /min cmd /c "npx next start -p 3099"
   ) else (
