@@ -5,10 +5,20 @@ color 0B
 
 echo ============================================================================
 echo   US INTERNATIONAL LOGISTICS - 24/7 LOCAL AUTONOMOUS ML SERVER
-echo   Runs ONLY on this local machine 24/7 (Vercel Serverless stays Quota-Safe!)
-echo   Auto-installs Python, Node.js ^& ML dependencies if missing on this PC.
+echo   1-Click Auto-Update from GitHub + Auto-Build + 24/7 ML + Employee WhatsApp
 echo ============================================================================
 echo.
+
+REM 0. Automatic 1-Click GitHub Pull & Production Rebuild (unless --skip-update or ML_SKIP_BAT_UPDATE=1)
+if /i "%~1"=="--skip-update" goto SKIP_AUTO_UPDATE
+if "%ML_SKIP_BAT_UPDATE%"=="1" goto SKIP_AUTO_UPDATE
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\auto_update.ps1"
+if "%ERRORLEVEL%"=="42" (
+  echo [INFO] Updated batch/code loaded - launching refreshed START_24x7_ML_SERVER.bat...
+  call "%~f0" --skip-update
+  exit /b %ERRORLEVEL%
+)
+:SKIP_AUTO_UPDATE
 
 REM 1. Ensure .env.local or .env exists & create built-in ML learning folders automatically
 for %%D in ("cost sheets" "data for lerning" "china documents" "predicted invoices" "other learning" "temp plans") do (
@@ -74,7 +84,7 @@ if errorlevel 1 (
 where npm >nul 2>nul && (
   if not exist "node_modules" (
     echo [SETUP] Installing Node.js dependencies for local Meta-Orchestrator Hub...
-    call npm install --no-audit --no-fund
+    call npm.cmd install --no-audit --no-fund
   )
   set "LOCAL_APP_URL=http://127.0.0.1:3099"
   if exist ".next\BUILD_ID" (
