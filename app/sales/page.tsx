@@ -2244,7 +2244,7 @@ export default function SalesPortalPage() {
                               Rate {isSalesHeadOrDev ? '✏️' : '🔒'}:
                             </label>
                             {isSalesHeadOrDev ? (
-                              <div className="flex-1 flex items-center space-x-1.5">
+                              <div className="flex-1 flex flex-col space-y-1">
                                 <input
                                   type="text"
                                   value={sheetEdits[row.receipt]?.rate !== undefined ? sheetEdits[row.receipt].rate : (row.rate || '')}
@@ -2258,7 +2258,7 @@ export default function SalesPortalPage() {
                                     handleCellSave(row.receipt, row.warehouse, 'rate', e.target.value);
                                   }}
                                   placeholder="Enter rate..."
-                                  className={`w-full px-2.5 py-1.5 bg-white border rounded-lg text-xs font-bold focus:ring-2 focus:outline-none ${
+                                  className={`w-full px-2.5 py-1.5 bg-white border rounded-lg text-xs font-mono font-bold focus:ring-2 focus:outline-none ${
                                     sheetEdits[row.receipt]?.rate !== undefined
                                       ? 'border-amber-400 text-slate-800 focus:ring-amber-400'
                                       : row.rateCostColor === 'GREEN'
@@ -2270,43 +2270,53 @@ export default function SalesPortalPage() {
                                       : 'border-slate-300 text-emerald-800 focus:ring-emerald-500'
                                   }`}
                                 />
-                                {sheetEdits[row.receipt]?.rate === undefined && row.rateCostColor && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
-                                    title={row.rateCostReason || row.rateCostTag}
-                                    className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border text-[10px] font-black shrink-0 shadow-2xs ${
-                                      row.rateCostColor === 'GREEN'
-                                        ? 'bg-emerald-50 border-emerald-300'
-                                        : row.rateCostColor === 'RED'
-                                        ? 'bg-rose-50 border-rose-300'
-                                        : 'bg-yellow-50 border-yellow-400'
-                                    }`}
-                                  >
-                                    <span
-                                      className={`w-2 h-2 rounded-full ${
-                                        row.rateCostColor === 'GREEN'
-                                          ? 'bg-emerald-500'
-                                          : row.rateCostColor === 'RED'
-                                          ? 'bg-rose-500'
-                                          : 'bg-yellow-500'
-                                      }`}
-                                    />
-                                    <span
-                                      className={
-                                        row.rateCostColor === 'GREEN'
-                                          ? 'text-emerald-700'
-                                          : row.rateCostColor === 'RED'
-                                          ? 'text-rose-700'
-                                          : 'text-yellow-800'
-                                      }
-                                    >
-                                      {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                <div className="flex items-center justify-between gap-1">
+                                  {sheetEdits[row.receipt]?.rate !== undefined ? (
+                                    <span className="inline-flex items-center space-x-1 text-[10px] font-bold text-amber-700">
+                                      <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                                      <span>Unsaved (Enter/Blur)</span>
                                     </span>
-                                  </button>
-                                )}
-                                {savingCells[rateKey] && <span className="text-amber-600 animate-pulse text-xs">💾</span>}
-                                {savedSuccessCells[rateKey] && <span className="text-emerald-600 font-bold text-xs">✓</span>}
+                                  ) : row.rateCostColor ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
+                                      title={row.rateCostReason || row.rateCostTag}
+                                      className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border text-[10px] font-black shrink-0 shadow-2xs ${
+                                        row.rateCostColor === 'GREEN'
+                                          ? 'bg-emerald-50 border-emerald-300'
+                                          : row.rateCostColor === 'RED'
+                                          ? 'bg-rose-50 border-rose-300'
+                                          : 'bg-yellow-50 border-yellow-400'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`w-2 h-2 rounded-full ${
+                                          row.rateCostColor === 'GREEN'
+                                            ? 'bg-emerald-500'
+                                            : row.rateCostColor === 'RED'
+                                            ? 'bg-rose-500'
+                                            : 'bg-yellow-500'
+                                        }`}
+                                      />
+                                      <span
+                                        className={
+                                          row.rateCostColor === 'GREEN'
+                                            ? 'text-emerald-700'
+                                            : row.rateCostColor === 'RED'
+                                            ? 'text-rose-700'
+                                            : 'text-yellow-800'
+                                        }
+                                      >
+                                        {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                        {row.rateCostUnit ? ` · ${row.rateCostUnit}` : ''}
+                                      </span>
+                                    </button>
+                                  ) : <span />}
+                                  <div className="flex items-center space-x-1">
+                                    {savingCells[rateKey] && <span className="text-amber-600 animate-pulse text-xs">💾</span>}
+                                    {savedSuccessCells[rateKey] && <span className="text-emerald-600 font-bold text-xs">✓</span>}
+                                  </div>
+                                </div>
                               </div>
                             ) : (
                               <div className="flex items-center space-x-1.5">
@@ -2589,13 +2599,13 @@ export default function SalesPortalPage() {
                           KGS/CBM
                         </th>
                         <th className="py-2.5 px-3 border-r border-emerald-800 text-right">CTN</th>
-                        <th className="py-2.5 px-3 border-r border-emerald-800 bg-[#0d452b] min-w-[110px]">
+                        <th className="py-2.5 px-3 border-r border-emerald-800 bg-[#0d452b] min-w-[140px]">
                           Rate {isSalesHeadOrDev ? '✏️' : '🔒'}
                         </th>
-                        <th className="py-2.5 px-3 border-r border-emerald-800 bg-[#0d452b] min-w-[140px]">
+                        <th className="py-2.5 px-3 border-r border-emerald-800 bg-[#0d452b] min-w-[135px]">
                           Sales Person 👤
                         </th>
-                        <th className="py-2.5 px-3 border-r border-emerald-800 bg-[#0d452b] min-w-[390px]">
+                        <th className="py-2.5 px-3 border-r border-emerald-800 bg-[#0d452b] min-w-[340px]">
                           Remarks (Sales Head • BIS &amp; Risk %) 💬
                         </th>
                         <th className="py-2.5 px-3 border-r border-emerald-800 text-center">Status</th>
@@ -2743,10 +2753,10 @@ export default function SalesPortalPage() {
                               {row.quantity || 0}
                             </td>
 
-                            {/* RATE (Direct Inline Editable Cell by Sales Head & Developer — Green/Normal/Red Dot + Margin % ONLY after DB Save) */}
-                            <td className="py-1 px-2 border-r border-slate-200 bg-amber-50/20 relative">
+                            {/* RATE (Direct Inline Editable Cell — Wide Input Above + Green/Yellow/Red Dot & Margin % Below) */}
+                            <td className="py-1.5 px-2 border-r border-slate-200 bg-amber-50/20 relative align-top min-w-[140px]">
                               {isSalesHeadOrDev ? (
-                                <div className="flex items-center space-x-1">
+                                <div className="flex flex-col space-y-1">
                                   <input
                                     type="text"
                                     value={sheetEdits[row.receipt]?.rate !== undefined ? sheetEdits[row.receipt].rate : (row.rate || '')}
@@ -2760,7 +2770,7 @@ export default function SalesPortalPage() {
                                       handleCellSave(row.receipt, row.warehouse, 'rate', e.target.value);
                                     }}
                                     placeholder="Enter rate..."
-                                    className={`w-full px-2 py-1 border rounded text-xs font-bold focus:ring-2 focus:outline-none ${
+                                    className={`w-full min-w-[110px] px-2.5 py-1 border rounded text-xs font-mono font-bold focus:ring-2 focus:outline-none ${
                                       sheetEdits[row.receipt]?.rate !== undefined
                                         ? 'bg-amber-50 border-amber-400 text-slate-900 focus:ring-amber-400'
                                         : row.rateCostColor === 'GREEN'
@@ -2772,49 +2782,59 @@ export default function SalesPortalPage() {
                                         : 'bg-white border-slate-300 text-emerald-800 focus:ring-emerald-500'
                                     }`}
                                   />
-                                  {sheetEdits[row.receipt]?.rate !== undefined ? (
-                                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" title="Unsaved — save to DB for Green/Yellow/Red margin" />
-                                  ) : row.rateCostColor ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
-                                      title={row.rateCostReason || row.rateCostTag}
-                                      className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border text-[10px] font-black shrink-0 hover:shadow-xs cursor-pointer ${
-                                        row.rateCostColor === 'GREEN'
-                                          ? 'bg-emerald-50 border-emerald-300'
-                                          : row.rateCostColor === 'RED'
-                                          ? 'bg-rose-50 border-rose-300'
-                                          : 'bg-yellow-50 border-yellow-400'
-                                      }`}
-                                    >
-                                      <span
-                                        className={`w-2 h-2 rounded-full ${
-                                          row.rateCostColor === 'GREEN'
-                                            ? 'bg-emerald-500'
-                                            : row.rateCostColor === 'RED'
-                                            ? 'bg-rose-500'
-                                            : 'bg-yellow-500'
-                                        }`}
-                                      />
-                                      <span
-                                        className={
-                                          row.rateCostColor === 'GREEN'
-                                            ? 'text-emerald-700'
-                                            : row.rateCostColor === 'RED'
-                                            ? 'text-rose-700'
-                                            : 'text-yellow-800'
-                                        }
-                                      >
-                                        {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                  <div className="flex items-center justify-between gap-1 min-h-[18px]">
+                                    {sheetEdits[row.receipt]?.rate !== undefined ? (
+                                      <span className="inline-flex items-center space-x-1 text-[9.5px] font-bold text-amber-700">
+                                        <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                                        <span>Unsaved (Enter/Blur)</span>
                                       </span>
-                                    </button>
-                                  ) : null}
-                                  {savingCells[rateKey] && (
-                                    <span className="text-[10px] text-amber-600 animate-pulse">💾</span>
-                                  )}
-                                  {savedSuccessCells[rateKey] && (
-                                    <span className="text-[10px] text-emerald-600 font-bold" title="Saved & validated in DB">✓</span>
-                                  )}
+                                    ) : row.rateCostColor ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
+                                        title={row.rateCostReason || row.rateCostTag}
+                                        className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border text-[10px] font-black shrink-0 hover:shadow-xs cursor-pointer ${
+                                          row.rateCostColor === 'GREEN'
+                                            ? 'bg-emerald-50 border-emerald-300'
+                                            : row.rateCostColor === 'RED'
+                                            ? 'bg-rose-50 border-rose-300'
+                                            : 'bg-yellow-50 border-yellow-400'
+                                        }`}
+                                      >
+                                        <span
+                                          className={`w-2 h-2 rounded-full ${
+                                            row.rateCostColor === 'GREEN'
+                                              ? 'bg-emerald-500'
+                                              : row.rateCostColor === 'RED'
+                                              ? 'bg-rose-500'
+                                              : 'bg-yellow-500'
+                                          }`}
+                                        />
+                                        <span
+                                          className={
+                                            row.rateCostColor === 'GREEN'
+                                              ? 'text-emerald-700'
+                                              : row.rateCostColor === 'RED'
+                                              ? 'text-rose-700'
+                                              : 'text-yellow-800'
+                                          }
+                                        >
+                                          {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
+                                          {row.rateCostUnit ? ` · ${row.rateCostUnit}` : ''}
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <span />
+                                    )}
+                                    <div className="flex items-center space-x-1 shrink-0">
+                                      {savingCells[rateKey] && (
+                                        <span className="text-[10px] text-amber-600 animate-pulse">💾</span>
+                                      )}
+                                      {savedSuccessCells[rateKey] && (
+                                        <span className="text-[10px] text-emerald-600 font-bold" title="Saved & validated in DB">✓</span>
+                                      )}
+                                    </div>
+                                  </div>
                                 </div>
                               ) : (
                                 <div className="flex items-center justify-between px-1 space-x-1">
@@ -2872,7 +2892,7 @@ export default function SalesPortalPage() {
                             </td>
 
                             {/* REMARKS (Auto-filled Point-by-Point Weighted Clearance Risk % + Reasons + India-China BIS rules; Locked once edited by Sales Head) */}
-                            <td className="py-1.5 px-2 border-r border-slate-200 relative align-top min-w-[390px]">
+                            <td className="py-1.5 px-2 border-r border-slate-200 relative align-top min-w-[340px] max-w-[400px] whitespace-normal">
                               {isSalesHeadOrDev ? (
                                 <div className="space-y-1">
                                   <div className="flex items-center justify-between flex-wrap gap-1 text-[10px]">

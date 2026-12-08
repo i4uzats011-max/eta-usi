@@ -343,7 +343,7 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
         build_vector_index(DB_PATH)
         ingest_temp_plans_and_generate()
         epochs = int(os.environ.get("ML_DAEMON_EPOCHS") or 100)
-        summary = train_all_models(epochs=epochs, trigger_source=f"daemon_24x7_{reason}")
+        summary = train_all_models(trigger_source=f"daemon_24x7_{reason}")
         _record_learning_curve(summary, reason)
         compute_and_sync_party_profiles(sync_mongo=True)
         compute_and_sync_cost_tags(sync_mongo=True)

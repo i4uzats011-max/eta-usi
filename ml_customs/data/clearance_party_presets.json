@@ -1,6 +1,42 @@
 {
-  "generatedAt": "2026-12-08T02:30:19.495470+00:00",
+  "generatedAt": "2026-12-08T03:45:43.751898+00:00",
   "shippers": [
+    {
+      "id": "SHP_301NO3010LAIYINROADXINSHENGC",
+      "name": "301, NO.30-10, LAIYIN ROAD, XINSHENG COMMUNITY, LONGGANG STREET, LONGG",
+      "text": "EXPORTER:深圳乐博汽摩配件有限公司                                                                                                                                                                                                                                                                                                        SHENZHEN LOBOO MOTOR ACCESSORIES CO.,LTD\n301, NO.30-10, LAIYIN ROAD, XINSHENG COMMUNITY, LONGGANG STREET, LONGGANG DISTRICT, SHENZHEN. (MANUFACTURE IS LOCATED AT 101,NO.30-4,DISHAN\nLAIYIN ROAD,XINSHENG COMMUNITY, LONGGANG\nSTREET, LONGGANG DISTRICT, SHENZHEN)",
+      "source": "USI-39/GZ 39 (1)P - ACopy.xlsx"
+    },
+    {
+      "id": "SHP_ADD4FLOORA5BUILDINGDONGHUA",
+      "name": "ADD: 4  FLOOR A-5 BUILDING DONGHUA",
+      "text": "EXPORTER:广西高阳珠宝有限公司                                                                                                                                              GUANGXI HIGH SUN JEWELRY  .CO. , LTD          \nADD: 4  FLOOR A-5 BUILDING DONGHUA\nINDUSTRIAL ZONE WUZHOU INDUSTRIAL\nPARK GUANGXI CHINA",
+      "source": "USI-97/USI-97 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_ADDUNIT108ROOM701BLOCKBNEWMA",
+      "name": "ADD: UNIT 108, ROOM 701, BLOCK B,NEW MANDARIN CENTRE,",
+      "text": "EXPORTER:精密解决方案（香港）有限公司                                                                                                                                                                                                                                                                                    PRECISE SOLUTIONS (HK) LIMITED\nADD: UNIT 108, ROOM 701, BLOCK B,NEW MANDARIN CENTRE,\n14 SCIENCE MUSEUM ROAD, TSIM SHA TSUI, KOWLOON",
+      "source": "USI-104/IN- USI1045212 FINAL (1).xlsx"
+    },
+    {
+      "id": "SHP_ADDUNIT5015035THFLOORPACIFIC",
+      "name": "ADD: UNIT 501-503 , 5TH FLOOR , PACIFIC FINANCE",
+      "text": "EXPORTER:优邦（广州）国际物流有限公司                                                                                                                                                                                                                                                                                                        UNIBEST (GZ) INT'L LOGISTICS CO.,LTD\nADD: UNIT 501-503 , 5TH FLOOR , PACIFIC FINANCE \nCENTER ,NO.32 HUAXIA ROAD , TIANHE \nDISTRICT, GUANGZHOU, CHINA.",
+      "source": "USI-165 YIWU/USI-165 YIWU 831 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_ADDUNIT5015035THFLOOR",
+      "name": "ADD:UNIT 501-503 , 5TH FLOOR ,",
+      "text": "EXPORTER: 广州优联国际物流有限公司                                                                                                                                                                                                                                                                                                            UNIBEST (GZ) INT'L LOGISTICS CO.,LTD\nADD:UNIT 501-503 , 5TH FLOOR ,\nPACIFIC FINANCE CENTER ,\nNO.32 HUAXIA ROAD , TIANHE*",
+      "source": "USI-106/USI-106  FINAL - Copy.xlsx"
+    },
+    {
+      "id": "SHP_ADDUNITFGH24THFLOORSANXIN",
+      "name": "ADD:UNIT FGH, 24TH FLOOR,SANXIN",
+      "text": "EXPORTER: 广州优联国际物流有限公司                                                                                                                                                                                                                                                                                                                                                                           UNIBEST (GZ) INT'L LOGISTICS CO.,LTD\nADD:UNIT FGH, 24TH FLOOR,SANXIN\nPLAZA,NO.33 HUANGPU AVENUE WEST,GUANGZHOU,CHINA",
+      "source": "USI-25/GZ-25 (1)PP - Copy.xlsx"
+    },
     {
       "id": "SHP_ADDRESSRM13UNITA12FPHASE1KAI",
       "name": "ADDRESS:RM 13 UNIT A1 2/F PHASE 1 KAISER ESTATE NO.41",
@@ -14,10 +50,28 @@
       "source": "USI-257/USI-257 (1) - Copy.xlsx"
     },
     {
+      "id": "SHP_CIXIFORTUNEELECTRICALAPPLIAN",
+      "name": "CIXI FORTUNE ELECTRICAL APPLIANCES CO.,LTD.",
+      "text": "EXPORTER: 慈溪市福春电器有限公司\nCIXI FORTUNE ELECTRICAL APPLIANCES CO.,LTD.\nADDRESS : NO.8 ZHOUTANG, ZHOUXIANG TOWN,\nCIXI, NINGBO, ZHEJIANG, CHINA",
+      "source": "USI-76/HMMU4443028 - Copy.xlsx"
+    },
+    {
       "id": "SHP_EASTWESTTRADINGCOMPANY",
       "name": "EAST WEST TRADING COMPANY",
       "text": "EXPORTER: 东西方贸易公司\nEAST WEST TRADING COMPANY\nADDRESS:ROOM 701 UNIT 108 7/F TOWER B NEW MANDARIN PLAZA                                                                                                                                                                                                                                                                 14 SCIENCE MUSEUM ROAD TSIMSHATSUI KL",
-      "source": "USI-198/USI-198 - Copy.xlsx"
+      "source": "USI-162/USI-162 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_EXPORTERZHEJIANGJIAERCHENGAU",
+      "name": "EXPORTER: 浙江嘉尔成汽车零部件有限公司                                              ",
+      "text": "EXPORTER: 浙江嘉尔成汽车零部件有限公司                                                                                                                                                                                                                                                                                                      ZHEJIANG JIAERCHENG AUTO PARTS CO., LTD.                                                                            NO.118, YONGQING ROAD, DAQIAO TOWN, NANHU , DISTRICT, JIAXING, ZHEJIANG, CHINA.,CHINA",
+      "source": "USI-64/USI-64 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_GUANGDONGORANGESTARELECTRICA",
+      "name": "GUANGDONG ORANGE STAR ELECTRICAL APPLIANCES CO., LTD",
+      "text": "EXPORTER:广东橙星电器有限公司\nGUANGDONG ORANGE STAR ELECTRICAL APPLIANCES CO., LTD\nADD.: 3RD BUILDING, NO.8 LONGHUA AVENUE, JIUZHOUJIANG ECOCNOMIC DEVELOPMENT\nZONE, LIANJIANG CITY, GUANGDONG, CHINA",
+      "source": "USI-32/USI-32 - Copy.xlsx"
     },
     {
       "id": "SHP_HONGKONGKQSINTERNATIONALTRAD",
@@ -32,16 +86,40 @@
       "source": "USI-278/SHANGHAI-USI 278PLAN-886CTNS-TGBU4933653 - Copy.xlsx"
     },
     {
+      "id": "SHP_LIJIESTAINLESSSTEELCOMPANYLI",
+      "name": "LIJIE STAINLESS STEEL COMPANY LIMITED",
+      "text": "EXPORTER: 立杰不锈钢有限公司                                                                                                        \nLIJIE STAINLESS STEEL COMPANY LIMITED \nFLAT/RM 1406B 14/F \nTHE BELGIAN BANK BUILDING \nNOS 721-725 NATHAN ROAD MONGKOK",
+      "source": "USI-121/USI-121 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_NINGBOPEACEPORTIMPEXPCOLTD",
+      "name": "NINGBO PEACEPORT IMP. & EXP. CO., LTD",
+      "text": "EXPORTER:宁波和平港进出口有限公司\nNINGBO PEACEPORT IMP. & EXP. CO., LTD\n4-5 TH FL, TIANYUAN BLDG., NO.9 JIEFANG RD(S) \nHAISHU DISTRICT,NINGBO, CHINA",
+      "source": "USI-22/USI-22 FOR FINAL IN PL - Copy.xlsx"
+    },
+    {
       "id": "SHP_NINGBOSANZHAODAAUTOPARTSCOLT",
       "name": "NINGBO SANZHAODA AUTOPARTS CO.,LTD",
       "text": "EXPORTER:宁波三兆达汽车零部件有限公司\nNINGBO SANZHAODA AUTOPARTS CO.,LTD \nWEST WANGCHUNSHAN, TAOYUAN VILLAGE, HENGJIE, HAISHU, NINGBO, CHINA",
-      "source": "USI-345/345 FE - Copy.xlsx"
+      "source": "USI-100/YIWU-100 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_NINGBOSHIMAOTONGINTERNATIONA",
+      "name": "NINGBO SHIMAOTONG INTERNATIONAL CO.,LTD",
+      "text": "EXPORTER:宁波世贸通国际有限公司\nNINGBO SHIMAOTONG INTERNATIONAL CO.,LTD\nADD: FLOOR12,GUTING BUILDING,HEFENG\nCREATIVE SQUARE,NO.495,JIANGDONG NORTH ROAD,NINGBO",
+      "source": "USI-59/USI-59 - Copy.xlsx"
     },
     {
       "id": "SHP_PRECISESOLUTIONSHKLIMITED",
       "name": "PRECISE SOLUTIONS (HK) LIMITED",
       "text": "EXPORTER:精密解决方案（香港）有限公司\nPRECISE SOLUTIONS (HK) LIMITED\nADD:UNIT 108, ROOM 701, BLOCK B, NEW MANDARIN CENTRE,                                                                                                                                                                                            14 SCIENCE MUSEUM ROAD,                                                                                                                                                                                                                                                                          TSIM SHA TSUI, KOWLOON",
       "source": "USI-214/USI-214 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_RM13UNITA12FPHASE1KAISERESTA",
+      "name": "RM 13 UNIT A1 2/F PHASE 1 KAISER ESTATE NO.41 MAN",
+      "text": "EXPORTER:YUREI TRADING CO.,LIMITED\nRM 13 UNIT A1 2/F PHASE 1 KAISER ESTATE NO.41 MAN\nYUE STREET HUNGHOM KL",
+      "source": "USI-125/USI-125 - Copy.xlsx"
     },
     {
       "id": "SHP_SHANDONGYINQIANFITNESSEQUIPM",
@@ -51,15 +129,27 @@
     },
     {
       "id": "SHP_SHENZHENLOBOOMOTORACCESSORIE",
-      "name": "SHENZHEN LOBOO MOTOR ACCESSORIES CO.,LTD",
-      "text": "EXPORTER: 深圳市乐步摩托车配件有限公司\nSHENZHEN LOBOO MOTOR ACCESSORIES CO.,LTD\nADD: 301, NO.30-10, LAIYIN ROAD,\nXINSHENG COMMUNITY, LONGGANG\nSTREET, LONGGANG*",
-      "source": "USI-222/USI-222 - Copy.xlsx"
+      "name": "SHENZHEN LOBOO MOTOR ACCESSORIES CO.,LTD                              ",
+      "text": "EXPORTER: 深圳乐博汽摩配件有限公司\nSHENZHEN LOBOO MOTOR ACCESSORIES CO.,LTD                                                                                                                                                301, NO.30-10, LAIYIN ROAD, XINSHENG COMMUNITY, LONGGANG STREET, LONGGANG DISTRICT,    SHENZHEN",
+      "source": "USI-58/USI-58 - Copy (2).xlsx"
+    },
+    {
+      "id": "SHP_SHININGLIFEDECCOLIMITED",
+      "name": "SHINING LIFE DEC. CO., LIMITED",
+      "text": "EXPORTER: 耀眼人生装饰有限公司\nSHINING LIFE DEC. CO., LIMITED\nADD:ROOM 1002 10/F EASEY\nCOMMERCIAL BUILDING 253-261 HENNESSY ROAD WAN CHAI HK",
+      "source": "USI-89/GZ 89 - Copy.xlsx"
     },
     {
       "id": "SHP_UNIBESTGZINTLLOGISTICSCOLTD",
       "name": "UNIBEST (GZ) INT'L LOGISTICS CO.,LTD",
-      "text": "EXPORTER: 广州优联国际物流有限公司 \nUNIBEST (GZ) INT'L LOGISTICS CO.,LTD\nADD:UNIT 501-503 , 5TH FLOOR , \nPACIFIC FINANCE CENTER , \nNO.32 HUAXIA ROAD , TIANHE \nDISTRICT, GUANGZHOU, CHINA.",
-      "source": "USI-309/USI-309 (Autosaved) - Copy.xlsx"
+      "text": "EXPORTER: 广州优联国际物流有限公司                                                                                                          \nUNIBEST (GZ) INT'L LOGISTICS CO.,LTD\nADD:UNIT 501-503 , 5TH FLOOR ,\nPACIFIC FINANCE CENTER ,\nNO.32 HUAXIA ROAD , TIANHE*",
+      "source": "USI-115/USI-115 FINAL - Copy.xlsx"
+    },
+    {
+      "id": "SHP_YINGKOUJARAYMACHINERYCOLTD",
+      "name": "YINGKOU JARAY MACHINERY CO.,LTD",
+      "text": "EXPORTER: 营口嘉瑞机械有限公司\nYINGKOU JARAY MACHINERY CO.,LTD \nNO.62,GUAN TONG LI,DA QING ROAD, \nZHAN QIAN DISTRICT,YINGKOU CITY, \nLIAONING PROVINCE",
+      "source": "USI-101/USI-101 CSNU7626017 FULL CONTAINER - Copy.xlsx"
     },
     {
       "id": "SHP_YIWUYOUWANGINTERNATIONALTRAD",
@@ -68,10 +158,34 @@
       "source": "builtin"
     },
     {
+      "id": "SHP_YUREITRADINGCOLIMITED",
+      "name": "YUREI TRADING CO.,LIMITED",
+      "text": "EXPORTER:裕瑞贸易有限公司                                                                                                                                   \nYUREI TRADING CO.,LIMITED\nADDRESS:RM 13 UNIT A1 2/F PHASE 1 KAISER ESTATE NO.41 \nMAN YUE STREET HUNGHOM KL",
+      "source": "USI-114/GZ-114 - Copy.xlsx"
+    },
+    {
       "id": "SHP_ZHEJIANGJIAERCHENGAUTOPARTSC",
-      "name": "ZHEJIANG JIAERCHENG AUTO PARTS CO., LTD.",
-      "text": "EXPORTER: 浙江嘉尔成汽车零部件有限公司\nZHEJIANG JIAERCHENG AUTO PARTS CO., LTD.\nADD: NO.118, YONGQING ROAD, DAQIAO\nTOWN, NANHU ,DISTRICT, JIAXING,\nZHEJIANG, CHINA",
-      "source": "USI-224/USI-224 - Copy.xlsx"
+      "name": "ZHEJIANG JIAERCHENG  AUTO PARTS CO.,LTD",
+      "text": "EXPORTER: 浙江嘉尔诚汽车零部件有限公司\nZHEJIANG JIAERCHENG  AUTO PARTS CO.,LTD \nNO.118, YONGQING ROAD, DAQIAO TOWN, NANHU DISTRICT, JIAXING,                                      ZHEJIANG, CHINA",
+      "source": "USI-112/USI-112 (2) - Copy.xlsx"
+    },
+    {
+      "id": "SHP_ZHONGSHANNEWECANENTERPRISE",
+      "name": "ZHONGSHAN NEWECAN ENTERPRISE",
+      "text": "EXPORTER: 中山纽康企业发展有限公司\nZHONGSHAN NEWECAN ENTERPRISE\nDEVELOPMENT CORPORATION LIMITED\nROOM 506/507,5F,NO. 23,NAN'AN ROAD,\nSHIQI DISTRICT, ZHONGSHAN ,\nGUANGDONG, CHINA",
+      "source": "USI-68/USI-68 FULL CONTAINER - Copy.xlsx"
+    },
+    {
+      "id": "SHP_ZHONGSHANNEWECANENTERPRISEDE",
+      "name": "ZHONGSHAN NEWECAN ENTERPRISE DEVELOPMENT CORPORATION LIMITED",
+      "text": "EXPORTER: 中山市纽威肯企业发展有限公司\nZHONGSHAN NEWECAN ENTERPRISE DEVELOPMENT CORPORATION LIMITED \nROOM 2212,YUFENG TOWER, NO.118,XINGWEN ROAD, EAST\nDISTRICT,ZHONGSHAN CITY,GUANGDONG,CHINA.",
+      "source": "USI-107/107 FULL CONTAINER FFAU8152960 - Copy.xlsx"
+    },
+    {
+      "id": "SHP_ZHONGSHANPUSDARYTRADINGCOLTD",
+      "name": "ZHONGSHAN PUSDARY TRADING CO., LTD",
+      "text": "EXPORTER: 中山市普赛瑞贸易有限公司\nZHONGSHAN PUSDARY TRADING CO., LTD\nADD: NO 166 DONGFU ROAD DONGFENG\nTOWN ZHONGSHAN CITY, GUANGDONG\nCHINA",
+      "source": "MM15/HMMU4598122 - Copy.xlsx"
     }
   ],
   "consignees": [
@@ -79,25 +193,43 @@
       "id": "CNS_ASOVERSEAS",
       "name": "A S OVERSEAS",
       "text": "CONSIGNEE:A S OVERSEAS \nGROUND FLOOR,A-19,FIEE COMPLEX KARTAR TOWER,OKHLA\nINDUSTRIAL AREA ESTATE PLASE,\nNEW DELHI,SOUTH DELHI,DELHI,110020\nGST : 07AJRPV8025C1ZV",
-      "source": "USI-297/USI-297 - Copy.xlsx"
+      "source": "USI-182/USI-182 - Copy.xlsx"
     },
     {
       "id": "CNS_HUNDREDMILESOVERSEASINC",
       "name": "HUNDRED MILES OVERSEAS INC",
-      "text": "CONSIGNEE:HUNDRED MILES OVERSEAS INC\n1ST FLOOR, KH NO 136/2, NEAR                 \nPRIMARY SCHOOL,BADLI VILLAGE\nNEW DELHI, NORTH DELHI, DELHI,,110042 \nGST:07ETSPK2298M1ZP",
-      "source": "USI-203/USI-203 - Copy.xlsx"
+      "text": "CONSIGNEE:HUNDRED MILES OVERSEAS INC                                                                                                                                                 \n1ST FLOOR, KH NO 136/2, NEAR PRIMARY SCHOOL,BADLI VILLAGE,                                                                                                      \nNEW DELHI, NORTH DELHI DELHI, 110042                                                                                                                                                             \nGST : 07ETSPK2298M1ZP",
+      "source": "USI-104/USI-104 - Copy.xlsx"
+    },
+    {
+      "id": "CNS_HUNDREDMILESOVERSEASINC1STFL",
+      "name": "HUNDRED MILES OVERSEAS INC                                            ",
+      "text": "CONSIGNEE:HUNDRED MILES OVERSEAS INC                                                                                                                                                                                                                                                                                                          1ST FLOOR, KH NO 136/2, NEAR PRIMARY SCHOOL,BADLI VILLAGE,                                                                                                                                                                                                                                                                         NEW DELHI, NORTH DELHI DELHI, 110042                                                                                                                                                                                                                                                                                                                          GST : 07ETSPK2298M1ZP",
+      "source": "USI-165 YIWU/USI-165 YIWU 831 - Copy.xlsx"
     },
     {
       "id": "CNS_INFINITYLINESOVERSEAS",
       "name": "INFINITY LINES OVERSEAS",
       "text": "CONSIGNEE:INFINITY LINES OVERSEAS                                                                                                                                                                                                                                                                                                            \nSHOP NO 31 FIRST FLOOR CSC NO 6, ROHINI SEC 7,                                                                                                     \nNEAR PKT C-7, NEW DELHI, NORTH DELHI, DELHI, 110086                                                                                        \nGST : 07ERUPB5508M1Z9",
-      "source": "USI-215/USI 215 FINAL (1) - Copy.xlsx"
+      "source": "USI-109/USI-109 - Copy.xlsx"
+    },
+    {
+      "id": "CNS_INFINITYLINESOVERSEASSHOPNO3",
+      "name": "INFINITY LINES OVERSEAS                                               ",
+      "text": "CONSIGNEE:INFINITY LINES OVERSEAS                                                                                                                                                                                                                                                                                                         SHOP NO 31 FIRST FLOOR CSC NO 6, ROHINI SEC 7, NEAR PKT C-7,                                                                                                            NEW DELHI, NORTH DELHI, DELHI, 110086                                                                                                                                             GST : 07ERUPB5508M1Z9",
+      "source": "USI-113/USI-113 - Copy.xlsx"
+    },
+    {
+      "id": "CNS_INFINITYLINESOVERSEASADDRESS",
+      "name": "INFINITY LINES OVERSEAS                                               ",
+      "text": "CONSIGNEE:INFINITY LINES OVERSEAS                                                                                                                                          ADDRESS : SHOP NO 31 FIRST FLOOR                                                                                                                                                                   CSC NO 6, ROHINI SEC 7, NEAR PKT C-7, NEW DELHI, NORTH DELHI DELHI, 110086                                                                     GST:07ERUPB5508M1Z9",
+      "source": "USI-92/YW-92 - Copy.xlsx"
     },
     {
       "id": "CNS_RADHEOVERSEAS",
       "name": "RADHE OVERSEAS",
       "text": "CONSIGNEE:RADHE OVERSEAS                                                                                                                         \nFLOOR NO.: GROUND FLOOR BUILDING NO./FLAT NO.: A 19 ROAD/STREET: FIEE COMPLE                                                                                                                                                                                                                      LOCALITY/SUB LOCALITY: OKHLA PHASE II CITY/TOWN/VILLAGE: NEW DELHI DISTRICT:                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                SOUTH EAST DELHI STATE: DELHI PIN CODE: 110020                                                                                                                                                                                                                         \nGST:07AFIPW5101K1Z8",
-      "source": "USI-231/USI-231 FE (1) - Copy.xlsx"
+      "source": "USI-149/USI-149 - Copy.xlsx"
     },
     {
       "id": "CNS_RADHEKRISHNATRADINGCO",
@@ -120,8 +252,14 @@
     {
       "id": "CNS_UTRAKSHIOVERSEASINC",
       "name": "UTRAKSHI OVERSEAS INC",
-      "text": "CONSIGNEE:UTRAKSHI OVERSEAS INC\nBASEMENT FLOOR, KH.NO. 28/6/5, VILLAGE, BADLI, NEAR MCD\nSCHOOL, BADLI, NEW, NEW DELHI, NORTH WEST DELHI, DELHI,110042 \nGSTIN: 07DPMPK5946D1ZM",
-      "source": "USI-199/USI-199 - Copy.xlsx"
+      "text": "CONSIGNEE:UTRAKSHI OVERSEAS INC\nBASEMENT FLOOR, KH.NO. 28/6/5, VILLAGE, BADLI, NEAR MCD                \nSCHOOL, BADLI, NEW, NEW DELHI, NORTH WEST DELHI, DELHI,110042                                                                                                                                                                                                                                                                  GSTIN: 07DPMPK5946D1ZM",
+      "source": "USI-119/USI-119 (2) - Copy.xlsx"
+    },
+    {
+      "id": "CNS_UTRAKSHIOVERSEASINCBASEMENTF",
+      "name": "UTRAKSHI OVERSEAS INC                                                 ",
+      "text": "CONSIGNEE:UTRAKSHI OVERSEAS INC                                                                                                                                                                                                                                                                                                                                BASEMENT FLOOR, KH.NO. 28/6/5 VILLAGE, BADLI, NEAR MCD SCHOOL, BADLI, NEW, NEW DELHI NORTH WEST DELHI, DELHI,110042\nGST : 07DPMPK5946D1ZM",
+      "source": "USI-52/USI-52R - Copy.xlsx"
     }
   ],
   "portsOfDischarge": [
