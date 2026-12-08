@@ -329,6 +329,14 @@ export async function POST(req: NextRequest) {
 
       // 3. Construct or Normalize Payload (handles ALL uploaded/pasted NIC E-Way types: O/I, INV/BOE/CHL, 1..4)
       let payload = body.payload ? normalizeSingleEwayJsonEntry(body.payload) : null;
+      if (payload) {
+        if (!payload.vehicleNo && customVehicle) {
+          payload.vehicleNo = sanitizeVehicleNumber(customVehicle);
+        }
+        if (transDistance && (!payload.transDistance || Number(payload.transDistance) <= 0)) {
+          payload.transDistance = Number(transDistance) || 50;
+        }
+      }
       if (!payload && billDoc) {
         const docNo = String(billDoc.billNumber || billDoc.receipt || 'INV-001').replace(/[^a-zA-Z0-9\-_/]/g, '').slice(0, 16);
         const todayDate = new Date();
@@ -447,7 +455,11 @@ export async function POST(req: NextRequest) {
         // Create valid Bill entry in DB so ALL generated E-Way bills (live or test) are saved cleanly
         const desiredBillNo = String(payload?.docNo || genResult.doc_no || `EWB-${genResult.ewaybill_no}`).trim();
         const conflict = await Bill.findOne({ billNumber: desiredBillNo }).select('_id').lean().catch(() => null);
-        const safeBillNumber = conflict ? `${desiredBillNo}-${String(genResult.ewaybill_no).slice(-5)}` : desiredBillNo;
+        const safeBillNumber = test_mode
+          ? `${desiredBillNo}-TEST-${String(genResult.ewaybill_no).slice(-4)}`
+          : conflict
+          ? `${desiredBillNo}-${String(genResult.ewaybill_no).slice(-5)}`
+          : desiredBillNo;
 
         targetBill = new Bill({
           billNumber: safeBillNumber,

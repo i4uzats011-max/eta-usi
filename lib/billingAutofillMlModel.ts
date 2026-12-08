@@ -25,17 +25,18 @@ export const VEHICLE_TYPE_PROFILES: VehicleTypeProfile[] = [
   { vehicleTypeKey: 'TRAILER_40FT', label: '40ft Heavy Trailer', capacityKg: 28000, valueScaleFactor: 1.30, defaultDistanceKm: 920 },
 ];
 
-export function inferVehicleTypeProfile(rawType?: string): VehicleTypeProfile {
-  const s = String(rawType || '').trim().toUpperCase();
-  const exact = VEHICLE_TYPE_PROFILES.find((v) => v.vehicleTypeKey === s);
+export function inferVehicleTypeProfile(rawType?: string, rawVehicleNo?: string): VehicleTypeProfile {
+  const s = `${String(rawType || '')} ${String(rawVehicleNo || '')}`.trim().toUpperCase();
+  const explicit = String(rawType || '').trim().toUpperCase();
+  const exact = VEHICLE_TYPE_PROFILES.find((v) => v.vehicleTypeKey === explicit);
   if (exact) return exact;
   if (/3W|RICKSHAW|AUTO|TEMPO\s*SMALL/.test(s)) return VEHICLE_TYPE_PROFILES[0];
-  if (/ACE|HATHI|PICKUP|BOLERO/.test(s)) return VEHICLE_TYPE_PROFILES[1];
-  if (/407|14\s*FT|CANTER/.test(s)) return VEHICLE_TYPE_PROFILES[2];
+  if (/ACE|HATHI|PICKUP|BOLERO|DOST/.test(s)) return VEHICLE_TYPE_PROFILES[1];
+  if (/407|14\s*FT|CANTER|DL1G|DL1L/.test(s)) return VEHICLE_TYPE_PROFILES[2];
   if (/EICHER|17\s*FT|19\s*FT/.test(s)) return VEHICLE_TYPE_PROFILES[3];
   if (/20\s*FT|22\s*FT/.test(s)) return VEHICLE_TYPE_PROFILES[4];
-  if (/32\s*FT|SXL|MXL/.test(s)) return VEHICLE_TYPE_PROFILES[5];
-  if (/40\s*FT|TRAILER/.test(s)) return VEHICLE_TYPE_PROFILES[6];
+  if (/32\s*FT|SXL|MXL|CONTAINER/.test(s)) return VEHICLE_TYPE_PROFILES[5];
+  if (/40\s*FT|TRAILER|NL0|HR55|MH46/.test(s)) return VEHICLE_TYPE_PROFILES[6];
   return VEHICLE_TYPE_PROFILES[2]; // safe default: Tata 407 / 14ft
 }
 
@@ -80,6 +81,7 @@ function tokenize(text: string): string[] {
 export function computeMlTaxableValuePrediction(params: {
   quantity: number;
   vehicleType?: string;
+  vehicleNumber?: string;
   itemName: string;
   hsnCode?: string;
   pastBillsSample?: Array<{
@@ -96,7 +98,7 @@ export function computeMlTaxableValuePrediction(params: {
   learnedBias?: number;
 }) {
   const qty = Math.max(1, Number(params.quantity) || 1);
-  const vehProf = inferVehicleTypeProfile(params.vehicleType);
+  const vehProf = inferVehicleTypeProfile(params.vehicleType, params.vehicleNumber);
   const itemBench = inferItemCategoryBenchmark(params.itemName, params.hsnCode);
   const qTokens = new Set(tokenize(params.itemName));
   const cleanMarka = String(params.marka || '').trim().toLowerCase();
@@ -167,6 +169,8 @@ export async function predictBillingAndEwayAutofill(params: {
   container: string;
   marka: string;
   quantity?: number;
+  unit?: string;
+  overrideRate?: number;
   vehicleType?: string;
   vehicleNumber?: string;
   itemType?: string;
@@ -212,7 +216,26 @@ export async function predictBillingAndEwayAutofill(params: {
   const shipArr = shipments as any[];
   const totalShipmentCartons = shipArr.reduce((s, r) => s + (Number(r.quantity) || 0), 0) || 1;
   const totalShipmentWeight = shipArr.reduce((s, r) => s + (Number(r.weight) || 0), 0) || 0;
-  const chosenQty = Math.max(1, Number(params.quantity) || totalShipmentCartons || 1);
+  const totalShipmentPcs = totalShipmentCartons * 10;
+  const unitNorm = String(params.unit || 'CTN').trim().toUpperCase();
+  const qtyInDisplayUnit = Math.max(
+    1,
+    Number(params.quantity) ||
+      (unitNorm === 'PCS'
+        ? totalShipmentPcs
+        : unitNorm.includes('KG')
+        ? totalShipmentWeight || totalShipmentCartons
+        : totalShipmentCartons) ||
+      1
+  );
+  // Convert display quantity back into Carton-equivalent so historical per-carton past bills align
+  const chosenCartonEquiv =
+    unitNorm === 'PCS'
+      ? Math.max(0.25, qtyInDisplayUnit / Math.max(1, totalShipmentPcs / Math.max(1, totalShipmentCartons)))
+      : unitNorm.includes('KG') && totalShipmentWeight > 0
+      ? Math.max(0.25, (qtyInDisplayUnit / totalShipmentWeight) * Math.max(1, totalShipmentCartons))
+      : qtyInDisplayUnit;
+  const chosenQty = Math.max(1, Number(chosenCartonEquiv) || 1);
   const ratio = Math.min(2, Math.max(0.05, chosenQty / Math.max(1, totalShipmentCartons)));
 
   const itemDescriptions = Array.from(
@@ -238,12 +261,18 @@ export async function predictBillingAndEwayAutofill(params: {
   const mlVal = computeMlTaxableValuePrediction({
     quantity: chosenQty,
     vehicleType: params.vehicleType,
+    vehicleNumber: params.vehicleNumber,
     itemName: primaryItemName,
     hsnCode: primaryHsn,
     pastBillsSample: pastBills as any[],
     marka: markaClean,
     learnedBias,
   });
+
+  // Compute exact ML recommended rate per chosen unit (CTN / PCS / KGS) so Qty * Rate === Taxable Value
+  const mlRecommendedRate = Number((mlVal.taxableValue / Math.max(1, qtyInDisplayUnit)).toFixed(2));
+  const hasOverrideRate = Number(params.overrideRate) > 0;
+  const appliedRate = hasOverrideRate ? Number(Number(params.overrideRate).toFixed(2)) : mlRecommendedRate;
 
   // Seller resolution
   const activeSeller: any =
@@ -270,7 +299,9 @@ export async function predictBillingAndEwayAutofill(params: {
   const isIntraState = sellerStateCode === consigneeStateCode;
 
   const igstRate = Number(matchingBillSample?.igst ?? mlVal.defaultIgst ?? 18);
-  const taxableValue = mlVal.taxableValue;
+  const taxableValue = hasOverrideRate
+    ? Number((qtyInDisplayUnit * appliedRate).toFixed(2))
+    : mlVal.taxableValue;
   const cgstAmount = isIntraState ? Number(((taxableValue * (igstRate / 2)) / 100).toFixed(2)) : 0;
   const sgstAmount = isIntraState ? Number(((taxableValue * (igstRate / 2)) / 100).toFixed(2)) : 0;
   const igstAmount = !isIntraState ? Number(((taxableValue * igstRate) / 100).toFixed(2)) : 0;
@@ -290,9 +321,9 @@ export async function predictBillingAndEwayAutofill(params: {
     hsnCode: mlVal.defaultHsn,
     igst: igstRate,
     billingUnit: mlVal.unitHint,
-    totalCartons: chosenQty,
-    quantityPcs: chosenQty,
-    quantityKg: Math.round(totalShipmentWeight * ratio),
+    totalCartons: unitNorm === 'CTN' ? qtyInDisplayUnit : Math.round(chosenQty),
+    quantityPcs: unitNorm === 'PCS' ? qtyInDisplayUnit : Math.round(totalShipmentPcs * ratio),
+    quantityKg: unitNorm.includes('KG') ? qtyInDisplayUnit : Math.round(totalShipmentWeight * ratio),
     taxableValue,
     cgst: isIntraState ? igstRate / 2 : 0,
     sgst: isIntraState ? igstRate / 2 : 0,
@@ -320,9 +351,9 @@ export async function predictBillingAndEwayAutofill(params: {
         itemNo: 1,
         description: primaryItemName,
         hsnCode: mlVal.defaultHsn,
-        quantity: chosenQty,
-        unit: normalizeNicUqcUnit(mlVal.unitHint),
-        rate: mlVal.perUnitInr,
+        quantity: qtyInDisplayUnit,
+        unit: normalizeNicUqcUnit(unitNorm || mlVal.unitHint),
+        rate: appliedRate,
         amount: taxableValue,
       },
     ],
@@ -341,11 +372,16 @@ export async function predictBillingAndEwayAutofill(params: {
       version: '1.0.0621',
       billLists: [ewayEntry],
     },
+    mlRecommendedRate,
+    appliedRate,
+    unit: unitNorm,
+    taxableValue,
+    isOverrideRate: hasOverrideRate,
     mlMeta: {
       confidencePct: mlVal.confidencePct,
       vehicleProfile: mlVal.vehicleProfile,
       itemCategory: mlVal.itemCategory,
-      perUnitInr: mlVal.perUnitInr,
+      perUnitInr: mlRecommendedRate,
       matchedShipmentsCount: shipArr.length,
       matchedPastBillsCount: mlVal.matchedPastBillsCount,
       isIntraState,

@@ -230,7 +230,7 @@ def _trigger_central_meta_hub() -> str:
     url = f"{base_url}/api/cron/ml-retrain?force=1"
     try:
         req = urllib.request.Request(url, method="POST", headers={"Authorization": f"Bearer {secret}"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=300) as resp:
             return f"HTTP {resp.status} ({base_url})"
     except Exception as e:
         return f"Local Node hub deferred ({e})"
@@ -342,7 +342,7 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
                 _log(f"File ingest note ({fpath}): {e}")
 
     now_ts = time.time()
-    tune_interval_sec = max(5, int(os.environ.get("ML_TUNE_CYCLE_MINUTES") or 30)) * 60
+    tune_interval_sec = max(5, int(os.environ.get("ML_TUNE_CYCLE_MINUTES") or 15)) * 60
     due_periodic_tune = (now_ts - float(state.get("lastFullTuneAt") or 0)) >= tune_interval_sec
 
     if new_folders > 0 or new_files > 0 or due_periodic_tune or force_tune:

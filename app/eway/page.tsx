@@ -241,6 +241,23 @@ export default function MobileEwayPortalPage() {
   const [mlBanner, setMlBanner] = useState('');
   const [mlErr, setMlErr] = useState('');
 
+  // Quick Direct Mobile Form State (Make E-Way Bill directly without needing a JSON file)
+  const [showQuickForm, setShowQuickForm] = useState(false);
+  const [qSupplyType, setQSupplyType] = useState<'O' | 'I'>('O');
+  const [qDocType, setQDocType] = useState<'INV' | 'BOE' | 'CHL' | 'BIL'>('INV');
+  const [qDocNo, setQDocNo] = useState(() => `MOB-${Date.now().toString().slice(-5)}`);
+  const [qBuyerName, setQBuyerName] = useState('');
+  const [qBuyerGstin, setQBuyerGstin] = useState('URP');
+  const [qToPin, setQToPin] = useState('110006');
+  const [qItemName, setQItemName] = useState('Commercial Cargo Goods');
+  const [qHsn, setQHsn] = useState('85399090');
+  const [qQty, setQQty] = useState('10');
+  const [qUnit, setQUnit] = useState('CTN');
+  const [qTaxable, setQTaxable] = useState('65000');
+  const [qIgst, setQIgst] = useState('18');
+  const [qVehNo, setQVehNo] = useState('');
+  const [qDistKm, setQDistKm] = useState('35');
+
   const loadPortalData = useCallback(async () => {
     try {
       const res = await fetch('/api/billing/ewaybill', { cache: 'no-store' });
@@ -486,7 +503,10 @@ export default function MobileEwayPortalPage() {
     const errors: string[] = [];
 
     for (let i = 0; i < targets.length; i++) {
-      const entry = targets[i];
+      const entry = {
+        ...targets[i],
+        userGstin: gstin.trim().toUpperCase() || targets[i]?.userGstin || targets[i]?.fromGstin,
+      };
       try {
         const res = await fetch('/api/billing/ewaybill', {
           method: 'POST',
@@ -495,9 +515,9 @@ export default function MobileEwayPortalPage() {
             action: 'generate',
             sellerId: selectedProfileId || undefined,
             credentialId: selectedProfileId || undefined,
-            gstin,
-            gstin_username: apiUsername,
-            password: apiPassword,
+            gstin: gstin.trim().toUpperCase(),
+            gstin_username: apiUsername.trim(),
+            password: apiPassword.trim(),
             payload: entry,
             test_mode: testMode,
             vehicleNumber: entry.vehicleNo,
@@ -1033,6 +1053,204 @@ export default function MobileEwayPortalPage() {
               )}
             </div>
 
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-black text-emerald-300 flex items-center gap-2">
+                  <Truck className="w-4 h-4 text-emerald-400" />
+                  <span>Direct Mobile E-Way Form (Bina JSON Upload Ke Banaye)</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickForm((v) => !v)}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold cursor-pointer"
+                >
+                  {showQuickForm ? 'Hide Form' : 'Open Quick Form'}
+                </button>
+              </div>
+              {showQuickForm && (
+                <div className="space-y-2.5 pt-1">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <select
+                      value={qSupplyType}
+                      onChange={(e) => setQSupplyType(e.target.value as 'O' | 'I')}
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    >
+                      <option value="O">Outward (O)</option>
+                      <option value="I">Inward (I)</option>
+                    </select>
+                    <select
+                      value={qDocType}
+                      onChange={(e) => setQDocType(e.target.value as any)}
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    >
+                      <option value="INV">Tax Invoice (INV)</option>
+                      <option value="BOE">Import BOE (BOE)</option>
+                      <option value="CHL">Challan (CHL)</option>
+                      <option value="BIL">Bill of Supply (BIL)</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={qDocNo}
+                      onChange={(e) => setQDocNo(e.target.value)}
+                      placeholder="Doc / Invoice No."
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                    />
+                    <input
+                      type="text"
+                      value={qVehNo}
+                      onChange={(e) => setQVehNo(e.target.value.toUpperCase())}
+                      placeholder="Vehicle No. DL01AB1234"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                    />
+                    <input
+                      type="text"
+                      value={qBuyerName}
+                      onChange={(e) => setQBuyerName(e.target.value)}
+                      placeholder="Party / Consignee Name"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    />
+                    <input
+                      type="text"
+                      value={qBuyerGstin}
+                      onChange={(e) => setQBuyerGstin(e.target.value.toUpperCase())}
+                      placeholder="Party GSTIN or URP"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                    />
+                    <input
+                      type="text"
+                      value={qToPin}
+                      onChange={(e) => setQToPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="To Pincode (e.g. 110006)"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      value={qDistKm}
+                      onChange={(e) => setQDistKm(e.target.value)}
+                      placeholder="Distance KM"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                    />
+                    <input
+                      type="text"
+                      value={qItemName}
+                      onChange={(e) => setQItemName(e.target.value)}
+                      placeholder="Item Description"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    />
+                    <input
+                      type="text"
+                      value={qHsn}
+                      onChange={(e) => setQHsn(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                      placeholder="HSN Code"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                    />
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        min={1}
+                        value={qQty}
+                        onChange={(e) => setQQty(e.target.value)}
+                        placeholder="Qty"
+                        className="w-2/3 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                      />
+                      <input
+                        type="text"
+                        value={qUnit}
+                        onChange={(e) => setQUnit(e.target.value.toUpperCase())}
+                        placeholder="Unit"
+                        className="w-1/3 px-2 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        min={1}
+                        value={qTaxable}
+                        onChange={(e) => setQTaxable(e.target.value)}
+                        placeholder="Taxable ₹"
+                        className="w-2/3 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                      />
+                      <input
+                        type="number"
+                        value={qIgst}
+                        onChange={(e) => setQIgst(e.target.value)}
+                        placeholder="GST%"
+                        className="w-1/3 px-2 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const val = Number(qTaxable) || 55000;
+                      const gst = Number(qIgst) || 18;
+                      const fromG = gstin.trim().toUpperCase() || '07AAIHH1727F1ZH';
+                      const toG = qBuyerGstin.trim().toUpperCase() || 'URP';
+                      const fromSt = Number(fromG.slice(0, 2)) || extState || 7;
+                      const toSt = /^\d{2}/.test(toG) ? Number(toG.slice(0, 2)) : fromSt;
+                      const sameState = fromSt === toSt;
+                      const taxAmt = Number(((val * gst) / 100).toFixed(2));
+                      const now = new Date();
+                      const dd = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+                      const built = {
+                        version: '1.0.0621',
+                        billLists: [
+                          {
+                            userGstin: fromG,
+                            supplyType: qSupplyType,
+                            subSupplyType: qDocType === 'BOE' ? 2 : qDocType === 'CHL' ? 4 : 1,
+                            docType: qDocType,
+                            docNo: qDocNo.trim() || `MOB-${Date.now().toString().slice(-5)}`,
+                            docDate: dd,
+                            transactionType: 1,
+                            fromGstin: qSupplyType === 'I' ? toG : fromG,
+                            fromTrdName: 'US LOGISTICS',
+                            fromAddr1: extPlace || 'Badli Industrial Area',
+                            fromPlace: extPlace || 'Delhi',
+                            fromPincode: Number(extPin) || 110042,
+                            fromStateCode: qSupplyType === 'I' ? toSt : fromSt,
+                            actualFromStateCode: qSupplyType === 'I' ? toSt : fromSt,
+                            toGstin: qSupplyType === 'I' ? fromG : toG,
+                            toTrdName: qBuyerName.trim() || 'Consignee Party',
+                            toAddr1: 'Delivery Address',
+                            toPlace: 'Delivery City',
+                            toPincode: Number(qToPin) || 110006,
+                            toStateCode: qSupplyType === 'I' ? fromSt : toSt,
+                            actualToStateCode: qSupplyType === 'I' ? fromSt : toSt,
+                            totalValue: val,
+                            cgstValue: sameState ? Number((taxAmt / 2).toFixed(2)) : 0,
+                            sgstValue: sameState ? Number((taxAmt / 2).toFixed(2)) : 0,
+                            igstValue: sameState ? 0 : taxAmt,
+                            totInvValue: Number((val + taxAmt).toFixed(2)),
+                            transMode: 1,
+                            transDistance: Number(qDistKm) || 35,
+                            ...(qVehNo.trim() ? { vehicleNo: qVehNo.trim(), vehicleType: 'R' } : {}),
+                            itemList: [
+                              {
+                                productName: qItemName.trim() || 'Commercial Cargo',
+                                hsnCode: Number(qHsn) || 85399090,
+                                quantity: Number(qQty) || 1,
+                                qtyUnit: qUnit.trim() || 'CTN',
+                                taxableAmount: val,
+                                cgstRate: sameState ? gst / 2 : 0,
+                                sgstRate: sameState ? gst / 2 : 0,
+                                igstRate: sameState ? 0 : gst,
+                              },
+                            ],
+                          },
+                        ],
+                      };
+                      parseJsonText(JSON.stringify(built, null, 2));
+                    }}
+                    className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs cursor-pointer"
+                  >
+                    ⚡ Prepare Mobile E-Way JSON & Load Below
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-black text-white flex items-center gap-2">
@@ -1061,7 +1279,7 @@ export default function MobileEwayPortalPage() {
               <span className="text-[10px] text-slate-400 mt-0.5">
                 Supports NIC bulk billLists[], JSON array, wrapped payload, Inward/Outward, BOE, CHL, INV
               </span>
-              <input type="file" accept=".json,application/json" onChange={handleFileUpload} className="hidden" />
+              <input type="file" accept=".json,application/json,text/plain,*/*" onChange={handleFileUpload} className="hidden" />
             </label>
 
             <textarea
@@ -1124,6 +1342,30 @@ export default function MobileEwayPortalPage() {
                 </div>
               </div>
             )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs">
+              <span className="font-bold text-slate-300">Filing Mode (Switch Here):</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTestMode(true)}
+                  className={`px-3 py-1.5 rounded-lg font-black text-[11px] cursor-pointer ${
+                    testMode ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  🧪 TEST SANDBOX (0 Credits)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTestMode(false)}
+                  className={`px-3 py-1.5 rounded-lg font-black text-[11px] cursor-pointer ${
+                    !testMode ? 'bg-rose-500 text-white' : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  🔴 LIVE GST PORTAL
+                </button>
+              </div>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button

@@ -5,11 +5,10 @@ const path = require('path');
 
 const cwd = process.cwd();
 const nextDir = path.join(cwd, '.next');
-const buildIdPath = path.join(nextDir, 'BUILD_ID');
 const mmPath = path.join(nextDir, 'server', 'middleware-manifest.json');
 
-// If .next holds an incomplete production build or missing manifest, wipe .next cleanly before starting dev
-if (fs.existsSync(buildIdPath) && !fs.existsSync(mmPath)) {
+// Always clean stale .next before starting dev so webpack-runtime.js and server chunks (e.g. ./9276.js) never mismatch
+if (fs.existsSync(nextDir)) {
   try {
     fs.rmSync(nextDir, { recursive: true, force: true });
   } catch {

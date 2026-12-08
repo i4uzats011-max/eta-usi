@@ -1349,7 +1349,7 @@ export default function EWayBillGeneratorModal({
                   <span className="text-[10px] text-slate-400 mt-1">Government JSON Schema Compliant</span>
                   <input
                     type="file"
-                    accept=".json,application/json"
+                    accept=".json,application/json,text/plain,*/*"
                     onChange={handleJsonFileUpload}
                     className="hidden"
                   />

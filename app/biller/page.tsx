@@ -441,8 +441,18 @@ export default function BillerPortalPage() {
 
   // Vehicle Number & Delivery details in manual form
   const [formVehicleNumber, setFormVehicleNumber] = useState('');
+  const [formVehicleType, setFormVehicleType] = useState('AUTO');
   const [formDestination, setFormDestination] = useState('');
   const [formEWayBillNo, setFormEWayBillNo] = useState('');
+
+  // ML Rate & Taxable Value Auto-Fill State (Billing Workflow)
+  const [mlSuggestedRate, setMlSuggestedRate] = useState<number>(0);
+  const [mlConfidencePct, setMlConfidencePct] = useState<number>(0);
+  const [mlVehicleLabel, setMlVehicleLabel] = useState<string>('');
+  const [mlRateNote, setMlRateNote] = useState<string>('');
+  const [mlTaxableBusy, setMlTaxableBusy] = useState<boolean>(false);
+  const [isRateManuallyOverridden, setIsRateManuallyOverridden] = useState<boolean>(false);
+  const mlAutoFillTimerRef = useRef<any>(null);
 
   // Marka Multiple Addresses (Sending / Dispatch Locations)
   const [currentMarkaAddresses, setCurrentMarkaAddresses] = useState<any[]>([]);
@@ -745,23 +755,18 @@ export default function BillerPortalPage() {
       }
     } catch {}
 
-    // Ensure lineRate, lineAmount, taxableValue are ready and prefilled so bill can be made immediately
+    // Auto-run ML Rate & Taxable Value prediction for dispatch request (with safe 100 fallback only if rate empty)
     setTimeout(() => {
-      setLineRate((prev) => {
-        if (prev && parseFloat(prev) > 0) return prev;
-        return '100';
+      runBillerMlPrediction({
+        container: contName,
+        marka: mName,
+        vehicleNo: vehNo,
+        quantity: ctnCount,
+        unit: 'CTN',
+        itemDesc: commodityName,
+        forceApplyRate: true,
       });
-      setLineAmount((prev) => {
-        if (prev && parseFloat(prev) > 0) return prev;
-        const c = parseFloat(ctnCount) || 1;
-        return String(c * 100);
-      });
-      setTaxableValue((prev) => {
-        if (prev && parseFloat(prev) > 0) return prev;
-        const c = parseFloat(ctnCount) || 1;
-        return String(c * 100);
-      });
-    }, 150);
+    }, 180);
 
     setLookupMessage(
       `✓ Dispatch request loaded: Receipt #${rNo} (Bill No: #${rNo}) | Container: ${contName || '—'} | Marka: ${mName || '—'} | Item: ${commodityName} | Vehicle: ${vehNo || '—'} | ${ctnCount} CTN | Destination: ${dest || '—'}`
@@ -895,6 +900,87 @@ export default function BillerPortalPage() {
     }
   };
 
+  // ML Auto-Fill Rate & Taxable Value Predictor (Container + Marka + Vehicle + Qty + Past Bills)
+  const runBillerMlPrediction = async (overrides?: {
+    container?: string;
+    marka?: string;
+    vehicleNo?: string;
+    vehicleType?: string;
+    quantity?: string;
+    unit?: string;
+    itemDesc?: string;
+    forceApplyRate?: boolean;
+  }) => {
+    const contVal = (overrides?.container ?? singleContainer).trim();
+    const markaVal = (overrides?.marka ?? (mainMarka || singleSelectedMarka)).trim();
+    const itemVal = (overrides?.itemDesc ?? (lineDescription || commodity)).trim();
+    if (!markaVal && !itemVal && !contVal) return;
+
+    const unitVal = (overrides?.unit ?? lineUnit ?? 'CTN').trim().toUpperCase();
+    const qtyNum = parseFloat(overrides?.quantity ?? (lineQuantity || totalCartons || '1')) || 1;
+    const vehNoVal = (overrides?.vehicleNo ?? formVehicleNumber).trim();
+    const rawVehType = overrides?.vehicleType ?? formVehicleType;
+    const vehTypeParam = rawVehType && rawVehType !== 'AUTO' ? rawVehType : undefined;
+
+    setMlTaxableBusy(true);
+    try {
+      const res = await fetch('/api/billing/ml-autofill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          container: contVal,
+          marka: markaVal,
+          quantity: qtyNum,
+          unit: unitVal,
+          vehicleType: vehTypeParam,
+          vehicleNumber: vehNoVal || undefined,
+          itemType: itemVal || undefined,
+          sellerId: selectedSellerId || undefined,
+        }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.success) return;
+
+      const recRate = Number(data.mlRecommendedRate || data.appliedRate || 0);
+      if (recRate > 0) {
+        setMlSuggestedRate(recRate);
+      }
+      if (data.mlMeta?.confidencePct) setMlConfidencePct(Number(data.mlMeta.confidencePct));
+      if (data.mlMeta?.vehicleProfile?.label) setMlVehicleLabel(String(data.mlMeta.vehicleProfile.label));
+      if (data.mlMeta?.learnedPatternSummary) setMlRateNote(String(data.mlMeta.learnedPatternSummary));
+
+      // Apply ML Rate & Taxable Value automatically unless user manually overrode rate
+      if ((overrides?.forceApplyRate || !isRateManuallyOverridden) && recRate > 0) {
+        if (overrides?.forceApplyRate) setIsRateManuallyOverridden(false);
+        const calcTaxable = Number((qtyNum * recRate).toFixed(2));
+        setLineRate(String(recRate));
+        setItemRate(String(recRate));
+        setLineAmount(String(calcTaxable));
+        setTaxableValue(String(calcTaxable));
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setMlTaxableBusy(false);
+    }
+  };
+
+  // Reactive ML Rate & Taxable Value refresh on Container / Marka / Vehicle / Qty / Item workflow
+  useEffect(() => {
+    const activeMarka = (mainMarka || singleSelectedMarka).trim();
+    const activeItem = (lineDescription || commodity).trim();
+    if (!activeMarka && !activeItem) return;
+    if (mlAutoFillTimerRef.current) clearTimeout(mlAutoFillTimerRef.current);
+    mlAutoFillTimerRef.current = setTimeout(() => {
+      runBillerMlPrediction();
+    }, 350);
+    return () => {
+      if (mlAutoFillTimerRef.current) clearTimeout(mlAutoFillTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [singleContainer, singleSelectedMarka, mainMarka, formVehicleNumber, formVehicleType, lineUnit, lineDescription]);
+
   // Two-way reactive auto calculation between Rate, Amount, Quantity and Cartons
   const handleLineQuantityChange = (val: string) => {
     setLineQuantity(val);
@@ -911,32 +997,44 @@ export default function BillerPortalPage() {
         setTaxableValue(calcAmt);
       } else if (!isNaN(a) && a > 0) {
         setLineRate((a / q).toFixed(2));
+        setItemRate((a / q).toFixed(2));
+      } else {
+        runBillerMlPrediction({ quantity: val, forceApplyRate: true });
       }
     }
   };
 
   const handleLineRateChange = (val: string) => {
     setLineRate(val);
+    setItemRate(val);
+    setIsRateManuallyOverridden(true);
     const r = parseFloat(val);
-    const q = parseFloat(lineQuantity);
+    const q = parseFloat(lineQuantity) || parseFloat(totalCartons) || 0;
     if (!isNaN(r) && r > 0 && !isNaN(q) && q > 0) {
       const calcAmt = (q * r).toFixed(2);
       setLineAmount(calcAmt);
       setTaxableValue(calcAmt);
     } else if (!val) {
+      setIsRateManuallyOverridden(false);
       setLineAmount('');
+      setTaxableValue('');
     }
   };
 
   const handleLineAmountChange = (val: string) => {
     setLineAmount(val);
     setTaxableValue(val);
+    setIsRateManuallyOverridden(true);
     const a = parseFloat(val);
-    const q = parseFloat(lineQuantity);
+    const q = parseFloat(lineQuantity) || parseFloat(totalCartons) || 0;
     if (!isNaN(a) && a > 0 && !isNaN(q) && q > 0) {
-      setLineRate((a / q).toFixed(2));
+      const newR = (a / q).toFixed(2);
+      setLineRate(newR);
+      setItemRate(newR);
     } else if (!val) {
+      setIsRateManuallyOverridden(false);
       setLineRate('');
+      setItemRate('');
       setLineAmount('');
     }
   };
@@ -1403,6 +1501,7 @@ export default function BillerPortalPage() {
 
     setMainMarka(cleanMarka);
     setSelectedMarkas([cleanMarka]);
+    setIsRateManuallyOverridden(false);
 
     // 1. Fetch saved address for this Marka immediately so it is ready for billing
     fetchMarkaDeliveryLocations(cleanMarka);
@@ -4038,12 +4137,13 @@ export default function BillerPortalPage() {
       sellerName: currentSeller?.name || 'US Logistics',
       sellerAddress: currentSeller?.address || '',
       sellerCity: currentSeller?.city || 'Delhi',
-      sellerPincode: currentSeller?.pincode || '110006',
+      sellerPincode: currentSeller?.pincode || '110042',
       sellerStateCode: currentSeller?.stateCode || '07',
-      consigneeGstin: purchaserGstin || '',
+      consigneeGstin: registrationType === 'Registered' && purchaserGstin ? purchaserGstin : 'URP',
       consigneeName: purchaserName || partyName || 'General Party',
-      consigneeAddress: purchaserAddress || '',
+      consigneeAddress: consigneeAddress || purchaserAddress || formDestination || 'Delhi',
       consigneeState: consigneeState || 'Delhi',
+      consigneeStateCode: consigneeStateCode || '07',
       party: partyName || purchaserName || 'General Party',
       totalAmount: calculatedTotalAmt,
       taxableValue: invoiceTaxableTotal,
@@ -4105,6 +4205,15 @@ export default function BillerPortalPage() {
           </div>
 
           <div className="flex items-center space-x-1.5 sm:space-x-2">
+            <Link
+              href="/eway"
+              className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-[11px] font-black flex items-center space-x-1 transition"
+              title="Open Mobile E-Way Bill App (JSON Upload, Test, Extend & Cancel)"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Mobile E-Way</span>
+              <span className="sm:hidden">E-Way</span>
+            </Link>
             {/* QUICK DAY / NIGHT MODE TOGGLE BUTTON */}
             <button
               type="button"
@@ -5453,14 +5562,14 @@ export default function BillerPortalPage() {
                     </div>
                   </div>
 
-                  {/* Vehicle Number (Biller or Dispatcher) */}
+                  {/* Vehicle Number + ML Vehicle Type (Biller or Dispatcher) */}
                   <div className="space-y-1.5 sm:col-span-1">
                     <label className="text-xs font-bold text-emerald-400 flex items-center justify-between">
                       <span className="flex items-center space-x-1">
                         <Truck className="w-3.5 h-3.5" />
                         <span>2. Vehicle No.</span>
                       </span>
-                      <span className="text-[10px] text-slate-400">Biller / Dispatcher</span>
+                      <span className="text-[10px] text-slate-400">ML Rate Weight</span>
                     </label>
                     <input
                       type="text"
@@ -5469,6 +5578,20 @@ export default function BillerPortalPage() {
                       placeholder="e.g. DL 01 AB 1234"
                       className="w-full px-3 py-2 bg-slate-900 border border-emerald-500/50 rounded-xl text-xs text-emerald-300 font-black uppercase tracking-wider focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
                     />
+                    <select
+                      value={formVehicleType}
+                      onChange={(e) => setFormVehicleType(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-slate-950 border border-emerald-500/30 rounded-lg text-[10px] text-emerald-200 font-bold outline-none focus:border-emerald-400"
+                    >
+                      <option value="AUTO">🤖 Auto Detect Vehicle Type</option>
+                      <option value="3W_ERICKSHAW">3-Wheeler / E-Rickshaw</option>
+                      <option value="TATA_ACE">Tata Ace / Chhota Hathi</option>
+                      <option value="TATA_407_14FT">Tata 407 / Canter 14ft</option>
+                      <option value="EICHER_17FT_19FT">Eicher 17ft / 19ft Truck</option>
+                      <option value="TRUCK_20FT_22FT">20ft / 22ft Closed Container</option>
+                      <option value="CONTAINER_32FT">32ft SXL / MXL Container</option>
+                      <option value="TRAILER_40FT">40ft Heavy Trailer</option>
+                    </select>
                   </div>
 
                   {/* Destination */}
@@ -5510,36 +5633,7 @@ export default function BillerPortalPage() {
                       />
                       <button
                         type="button"
-                        onClick={() => {
-                          setEWayGeneratorTargetBill({
-                            billNumber: formBillNumber || receiptNo || 'INV-001',
-                            receipt: receiptNo,
-                            sellerGstin: currentSeller?.gstin || '',
-                            sellerName: currentSeller?.name || 'US Logistics',
-                            sellerAddress: currentSeller?.address || '',
-                            sellerCity: currentSeller?.city || 'Delhi',
-                            sellerPincode: currentSeller?.pincode || '110006',
-                            sellerStateCode: currentSeller?.stateCode || '07',
-                            consigneeGstin: purchaserGstin || '',
-                            consigneeName: purchaserName || partyName || 'General Party',
-                            consigneeAddress: purchaserAddress || '',
-                            consigneeState: consigneeState || 'Delhi',
-                            party: partyName || purchaserName || 'General Party',
-                            totalAmount: calculatedTotalAmt,
-                            taxableValue: invoiceTaxableTotal,
-                            cgstAmount: isDeliveryInDelhi ? (calculatedTotalAmt - invoiceTaxableTotal) / 2 : 0,
-                            sgstAmount: isDeliveryInDelhi ? (calculatedTotalAmt - invoiceTaxableTotal) / 2 : 0,
-                            igstAmount: !isDeliveryInDelhi ? (calculatedTotalAmt - invoiceTaxableTotal) : 0,
-                            totalCartons: Number(totalCartons) || 1,
-                            commodity: commodity || lineDescription,
-                            hsnCode: hsnCode || lineHsn,
-                            vehicleNumber: formVehicleNumber,
-                            destination: formDestination,
-                            eWayBillNo: formEWayBillNo,
-                            items: invoiceItems.length > 0 ? invoiceItems : undefined,
-                          });
-                          setShowEWayGeneratorModal(true);
-                        }}
+                        onClick={() => openEWayBillModalWithCurrentData('json_upload')}
                         title="Generate Official E-Way Bill via Government NIC API"
                         className="px-2.5 py-1.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-black font-black text-[11px] rounded-xl flex items-center space-x-1 shadow transition flex-shrink-0"
                       >
@@ -5845,11 +5939,19 @@ export default function BillerPortalPage() {
                       />
                     </div>
 
-                    {/* Rate (₹ / Unit) - Two-Way Auto-Calculated */}
+                    {/* Rate (₹ / Unit) - ML Predicted + User Editable */}
                     <div className="sm:col-span-2">
                       <label className="text-[11px] font-bold text-sky-400 flex items-center justify-between mb-1">
                         <span>Rate (₹ / {lineUnit}) *</span>
-                        <span className="text-[10px] text-sky-400 font-semibold">Value ÷ Qty</span>
+                        <button
+                          type="button"
+                          onClick={() => runBillerMlPrediction({ forceApplyRate: true })}
+                          className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/40 text-indigo-300 border border-indigo-400/40 font-black flex items-center gap-0.5 cursor-pointer"
+                          title="Predict Rate from Past Bills, Container, Marka & Vehicle"
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          <span>{mlTaxableBusy ? '...' : 'ML Rate'}</span>
+                        </button>
                       </label>
                       <input
                         type="number"
@@ -5859,12 +5961,28 @@ export default function BillerPortalPage() {
                         placeholder="e.g. 46.56"
                         className="w-full px-3 py-2 bg-slate-900 border border-sky-500/50 rounded-xl text-xs text-sky-300 font-black focus:outline-none focus:ring-2 focus:ring-sky-500 font-mono"
                       />
+                      {mlSuggestedRate > 0 && (
+                        <div className="mt-1 flex items-center justify-between gap-1 text-[9px] text-indigo-300">
+                          <span className="truncate" title={mlRateNote}>
+                            🤖 ML Past: ₹{mlSuggestedRate} ({mlConfidencePct}% conf.)
+                          </span>
+                          {isRateManuallyOverridden && Number(lineRate) !== mlSuggestedRate && (
+                            <button
+                              type="button"
+                              onClick={() => runBillerMlPrediction({ forceApplyRate: true })}
+                              className="underline text-amber-300 shrink-0 cursor-pointer"
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
 
-                    {/* Total Value / Amount - Two-Way Auto-Calculated */}
+                    {/* Total Value / Taxable Amount - Two-Way Auto-Calculated */}
                     <div className="sm:col-span-2">
                       <label className="text-[11px] font-bold text-emerald-400 flex items-center justify-between mb-1">
-                        <span>Total Value (₹)</span>
+                        <span>Taxable Value (₹)</span>
                         <span className="text-[10px] text-emerald-400 font-semibold">Qty × Rate</span>
                       </label>
                       <input
@@ -5875,6 +5993,11 @@ export default function BillerPortalPage() {
                         placeholder="e.g. 52800"
                         className="w-full px-3 py-2 bg-slate-900 border border-emerald-500/50 rounded-xl text-xs text-emerald-300 font-black focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
                       />
+                      {mlVehicleLabel && (
+                        <div className="mt-1 text-[9px] text-emerald-300/80 truncate">
+                          🚛 {mlVehicleLabel}
+                        </div>
+                      )}
                     </div>
 
                     {/* Proportional CBM Reference Card (Reference Only - Excluded from Printed Bill) */}

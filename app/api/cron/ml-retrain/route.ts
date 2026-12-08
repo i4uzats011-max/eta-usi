@@ -74,16 +74,22 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
         { $set: { liveRegulationSignals: newsRes.liveRegulationSummary } }
       ).catch(() => null);
     }
-    const driftStatus: any = await Promise.race([
-      detectFeatureDriftAndAutoRetrain({
-        autoRetrainIfNeeded: true,
-        forceRetrain: forceParam,
-        triggerSource: forceParam ? 'scheduled_30m_night_cron' : 'scheduled_cron',
-      }),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('ML 30m night retrain exceeded 42s serverless time budget')), 42000)
-      ),
-    ]);
+    const driftStatus: any = !isVercelEnv
+      ? await detectFeatureDriftAndAutoRetrain({
+          autoRetrainIfNeeded: true,
+          forceRetrain: forceParam,
+          triggerSource: forceParam ? 'local_24x7_all_models' : 'scheduled_cron',
+        })
+      : await Promise.race([
+          detectFeatureDriftAndAutoRetrain({
+            autoRetrainIfNeeded: true,
+            forceRetrain: forceParam,
+            triggerSource: forceParam ? 'scheduled_30m_night_cron' : 'scheduled_cron',
+          }),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('ML 30m night retrain exceeded 42s serverless time budget')), 42000)
+          ),
+        ]);
 
     let pythonTrained = false;
     let pythonTrainError = '';
