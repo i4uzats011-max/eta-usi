@@ -46,6 +46,7 @@ export interface EWayBillEntryPayload {
   fromAddr2: string;
   fromPlace: string;
   actualFromStateCode: number; // e.g. 7 for Delhi
+  actFromStateCode?: number;
   fromPincode: number; // e.g. 110042
   fromStateCode: number; // e.g. 7 for Delhi
   toGstin: string; // 'URP' for unregistered or 15-digit GSTIN
@@ -55,6 +56,7 @@ export interface EWayBillEntryPayload {
   toPlace: string;
   toPincode: number; // e.g. 110036
   actualToStateCode: number; // e.g. 7 for Delhi
+  actToStateCode?: number;
   toStateCode: number; // e.g. 7 for Delhi
   totalValue: number; // Total Taxable Value
   cgstValue: number;
@@ -436,6 +438,7 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
     fromAddr2: String(resolvedFromPincode),
     fromPlace: '',
     actualFromStateCode: fromStateCode,
+    actFromStateCode: fromStateCode,
     fromPincode: resolvedFromPincode,
     fromStateCode,
     toGstin,
@@ -445,6 +448,7 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
     toPlace: '',
     toPincode,
     actualToStateCode: toStateCode,
+    actToStateCode: toStateCode,
     toStateCode,
     totalValue: Number(totalTaxable.toFixed(2)),
     cgstValue: cgstVal,
@@ -608,6 +612,7 @@ export function normalizeSingleEwayJsonEntry(raw: Record<string, any>): Record<s
     fromPincode: Number(e.fromPincode) || 110006,
     fromStateCode,
     actualFromStateCode,
+    actFromStateCode: Number(e.actFromStateCode || actualFromStateCode || fromStateCode),
     toGstin: String(e.toGstin || 'URP').trim().toUpperCase(),
     toTrdName: String(e.toTrdName || 'Consignee').trim().slice(0, 100),
     toAddr1: String(e.toAddr1 || 'Delivery Address').trim().slice(0, 120),
@@ -615,6 +620,7 @@ export function normalizeSingleEwayJsonEntry(raw: Record<string, any>): Record<s
     toPincode: Number(e.toPincode) || 110006,
     toStateCode,
     actualToStateCode,
+    actToStateCode: Number(e.actToStateCode || actualToStateCode || toStateCode),
     totalValue,
     cgstValue,
     sgstValue,

@@ -210,11 +210,17 @@ export async function validateEwayBillPayload(payload: Record<string, any>): Pro
     if (!payload.transMode) {
       payload.transMode = '1';
     }
-    if (payload.actualFromStateCode === undefined && payload.fromStateCode !== undefined) {
-      payload.actualFromStateCode = Number(payload.fromStateCode) || 7;
+    if (!payload.actFromStateCode) {
+      payload.actFromStateCode = Number(payload.actualFromStateCode || payload.fromStateCode || 7) || 7;
     }
-    if (payload.actualToStateCode === undefined && payload.toStateCode !== undefined) {
-      payload.actualToStateCode = Number(payload.toStateCode) || 7;
+    if (!payload.actualFromStateCode) {
+      payload.actualFromStateCode = payload.actFromStateCode;
+    }
+    if (!payload.actToStateCode) {
+      payload.actToStateCode = Number(payload.actualToStateCode || payload.toStateCode || 7) || 7;
+    }
+    if (!payload.actualToStateCode) {
+      payload.actualToStateCode = payload.actToStateCode;
     }
 
     const res = await fetch(`${GSTIN_API_BASE}/v1/ewaybill/validate`, {
@@ -304,6 +310,14 @@ export async function generateEwayBill(params: IGenerateEwayBillParams): Promise
   }
   payload.transactionType = Number(payload.transactionType || payload.transType || 1) || 1;
   payload.transType = payload.transactionType;
+  if (!payload.actFromStateCode) {
+    payload.actFromStateCode = Number(payload.actualFromStateCode || payload.fromStateCode || 7) || 7;
+  }
+  if (!payload.actualFromStateCode) payload.actualFromStateCode = payload.actFromStateCode;
+  if (!payload.actToStateCode) {
+    payload.actToStateCode = Number(payload.actualToStateCode || payload.toStateCode || 7) || 7;
+  }
+  if (!payload.actualToStateCode) payload.actualToStateCode = payload.actToStateCode;
 
   // Pre-validate first for free (0 credits) to protect user's balance
   if (!test_mode) {
