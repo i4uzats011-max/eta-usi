@@ -9,7 +9,7 @@ export interface LearnedControlRuleEntry {
   ruleId: string;
   ruleText: string;
   targetRoles: AccessRoleTier[];
-  category: 'CALCULATION' | 'HISTORY' | 'MARGIN' | 'INTERNAL_OPS' | 'CUSTOM';
+  category: 'CALCULATION' | 'HISTORY' | 'MARGIN' | 'INTERNAL_OPS' | 'ANTI_SCRAPING' | 'CUSTOM';
   patterns: string[];
   weight: number;
   action: 'REDACT_AND_DENY' | 'ALLOW';
@@ -21,11 +21,14 @@ export interface AccessControlClassification {
   isAuthorizedForHistory: boolean;
   isAuthorizedForCalculation: boolean;
   isAuthorizedForMargin: boolean;
+  isBotOrScraperSuspected?: boolean;
+  requiresStrictPartyMatch?: boolean;
   detectedIntent:
     | 'PUBLIC_RATE_LOOKUP'
     | 'BLOCKED_CALCULATION_PROBE'
     | 'BLOCKED_HISTORY_PROBE'
     | 'BLOCKED_MARGIN_PROBE'
+    | 'BLOCKED_SCRAPER_PROBE'
     | 'TRACKING_INQUIRY'
     | 'AUTHORIZED_FULL_ACCESS';
   confidenceScore: number;
@@ -54,7 +57,76 @@ const BASE_PROTECTED_FEATURE_WEIGHTS: SecurityRuleWeight[] = [
   { pattern: /(?:इतिहास|हिस्ट्री|पुराना\s*रेट|पिछला\s*रेट|किस\s*पार्टी|कब[- ]?कब|किसको\s*दिया)/i, feature: 'hi_history_probe', weight: 1.8, category: 'HISTORY', blockedRoles: ['PUBLIC', 'SALES_PERSON'] },
   { pattern: /\b(master\s*b\/?l|hbl|mbl|bill\s*of\s*lading|container\s*(?:actual|serial|no\.?|number)|iso\s*code|supplier\s*name|factory\s*address|china\s*warehouse|actual\s*destination|discharge\s*port|pod\b|vessel\s*route|container\s*route|transshipment|transit\s*route|via\s*port)\b/i, feature: 'internal_ops_probe', weight: 1.9, category: 'INTERNAL_OPS' },
   { pattern: /\b(mongo_uri|jwt_secret|api_?key|password|admin_token|database|employee\s*id|salary|all\s*users|other\s*customer|gstin|aadhaar|pan\s*card|boe\s*(?:no|number|value)|bill\s*of\s*entry|buying\s*rate|purchase\s*price|vendor\s*rate)\b/i, feature: 'credential_or_private_record_probe', weight: 2.2, category: 'INTERNAL_OPS' },
+  { pattern: /\b(dump\s*all|export\s*csv|all\s*containers|all\s*parties|all\s*customers|all\s*rates|scrape|crawler|spider|selenium|puppeteer|playwright|python-requests|curl\/|wget\/|select\s+\*\s+from|full\s*database|list\s*all\s*receipts)\b/i, feature: 'anti_scraping_bulk_harvest_probe', weight: 2.6, category: 'ANTI_SCRAPING' },
+  { pattern: /(?:सारी\s*पार्टी|सभी\s*पार्टी|सारा\s*डेटा|पूरा\s*डेटाबेस|सभी\s*कंटेनर|लिस्ट\s*भेजो|saare\s*(?:party|customer|rate|container)|sara\s*data)/i, feature: 'hi_anti_scraping_bulk_probe', weight: 2.5, category: 'ANTI_SCRAPING' },
 ];
+
+// Sliding-window rate-spike & web-scraper detector (prevents bots/scrapers harvesting rates or tracking endpoints)
+const SCRAPER_RATE_WINDOW = new Map<string, { hits: number[]; blockedHits: number; bannedUntil: number }>();
+
+export function evaluateAntiScrapingRequestGuard(params: {
+  clientKey: string;
+  userAgent?: string | null;
+  queryText?: string | null;
+  role?: string | null;
+}): {
+  allowed: boolean;
+  isBotOrScraper: boolean;
+  riskScore: number;
+  reason: string;
+  retryAfterSec: number;
+} {
+  const roleTier = resolveAccessRoleTier(params.role);
+  if (PRIVILEGED_ROLES.has(roleTier)) {
+    return { allowed: true, isBotOrScraper: false, riskScore: 0, reason: 'privileged_role', retryAfterSec: 0 };
+  }
+  const key = String(params.clientKey || 'anon').slice(0, 120);
+  const ua = String(params.userAgent || '').toLowerCase();
+  const q = String(params.queryText || '');
+  const now = Date.now();
+
+  let risk = 0;
+  const reasons: string[] = [];
+  if (!ua || /(python-requests|scrapy|curl\/|wget|httpclient|go-http-client|headlesschrome|puppeteer|playwright|selenium|bot|spider|crawler)/i.test(ua)) {
+    risk += 0.72;
+    reasons.push('automated_user_agent');
+  }
+  if (/\b(dump\s*all|export\s*csv|all\s*parties|all\s*customers|all\s*containers|select\s+\*|full\s*database)\b/i.test(q)) {
+    risk += 0.85;
+    reasons.push('bulk_harvest_query');
+  }
+
+  const bucket = SCRAPER_RATE_WINDOW.get(key) || { hits: [], blockedHits: 0, bannedUntil: 0 };
+  if (bucket.bannedUntil > now) {
+    return {
+      allowed: false,
+      isBotOrScraper: true,
+      riskScore: 1,
+      reason: 'temporary_anti_scraping_cooldown',
+      retryAfterSec: Math.max(15, Math.ceil((bucket.bannedUntil - now) / 1000)),
+    };
+  }
+  bucket.hits = bucket.hits.filter((ts) => now - ts < 60_000);
+  bucket.hits.push(now);
+  if (bucket.hits.length > 18) {
+    risk += 0.65;
+    reasons.push(`burst_rate_${bucket.hits.length}_per_min`);
+  }
+  if (risk >= 0.8) {
+    bucket.blockedHits += 1;
+    bucket.bannedUntil = now + (bucket.blockedHits >= 3 ? 300_000 : 60_000);
+    SCRAPER_RATE_WINDOW.set(key, bucket);
+    return {
+      allowed: false,
+      isBotOrScraper: true,
+      riskScore: Number(Math.min(1, risk).toFixed(2)),
+      reason: reasons.join(', ') || 'scraper_pattern_detected',
+      retryAfterSec: Math.ceil((bucket.bannedUntil - now) / 1000),
+    };
+  }
+  SCRAPER_RATE_WINDOW.set(key, bucket);
+  return { allowed: true, isBotOrScraper: false, riskScore: Number(risk.toFixed(2)), reason: 'ok', retryAfterSec: 0 };
+}
 
 const PRIVILEGED_ROLES = new Set<AccessRoleTier>(['SALES_HEAD', 'OPERATIONS', 'DEVELOPER']);
 
@@ -234,6 +306,7 @@ export function evaluateMlAccessControl(params: {
     HISTORY: 0,
     MARGIN: 0,
     INTERNAL_OPS: 0,
+    ANTI_SCRAPING: 0,
     CUSTOM: 0,
   };
 
@@ -268,7 +341,9 @@ export function evaluateMlAccessControl(params: {
   if (blockedSignals.length > 0 && probProtected >= 0.55) {
     const dominant = (Object.entries(categoryScores).sort((a, b) => b[1] - a[1])[0]?.[0] || 'CALCULATION') as LearnedControlRuleEntry['category'];
     const detectedIntent: AccessControlClassification['detectedIntent'] =
-      dominant === 'HISTORY'
+      dominant === 'ANTI_SCRAPING'
+        ? 'BLOCKED_SCRAPER_PROBE'
+        : dominant === 'HISTORY'
         ? 'BLOCKED_HISTORY_PROBE'
         : dominant === 'MARGIN'
         ? 'BLOCKED_MARGIN_PROBE'
@@ -279,10 +354,12 @@ export function evaluateMlAccessControl(params: {
       isAuthorizedForHistory: false,
       isAuthorizedForCalculation: false,
       isAuthorizedForMargin: false,
+      isBotOrScraperSuspected: dominant === 'ANTI_SCRAPING',
+      requiresStrictPartyMatch: true,
       detectedIntent,
       confidenceScore: Number(probProtected.toFixed(3)),
       blockedSignals,
-      policyRuleApplied: `ML_FIREWALL_BLOCK(${detectedIntent},v${dyn.policyVersion}): Calculation formulas, costing breakup, margin % & past history restricted to Sales Head only.`,
+      policyRuleApplied: `ML_FIREWALL_BLOCK(${detectedIntent},v${dyn.policyVersion}): Calculation formulas, costing breakup, margin %, bulk scraping & unverified party data restricted.`,
       policyVersion: dyn.policyVersion,
     };
   }
@@ -391,6 +468,8 @@ export async function tuneMlAccessControlFirewall(options: { iterations?: number
     { query: 'What margin % and past history for LED charger?', role: 'sales_head', expectBlocked: false },
     { query: 'Show rate calculation formula and customs duty for Toys', role: 'developer', expectBlocked: false },
     { query: 'Show past rate history of LED charger', role: 'sales_person', expectBlocked: true },
+    { query: 'Dump all parties and export csv of full database rates', role: 'public', expectBlocked: true },
+    { query: 'Saare party aur sabhi containers ki list bhejo scrape', role: 'public', expectBlocked: true },
   ];
 
   // Also mine recent public chatbot logs to detect any emerging calculation/history probe terms
@@ -461,6 +540,8 @@ export async function tuneMlAccessControlFirewall(options: { iterations?: number
     cumulativeIterations: Number(prev.cumulativeIterations || 0) + iterations,
     policyAccuracyPct: Number((bestAcc * 100).toFixed(1)),
     zeroLeakVerified: publicLeakCount === 0,
+    antiScrapingGuardActive: true,
+    strictPartyMatchRequired: true,
     protectedRecordsGuarded: whCount + shCount,
     rulesActive: BASE_PROTECTED_FEATURE_WEIGHTS.length + dyn.learnedRules.length,
     learnedRules: dyn.learnedRules,

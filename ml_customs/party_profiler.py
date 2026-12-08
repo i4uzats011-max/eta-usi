@@ -133,6 +133,35 @@ def compute_and_sync_party_profiles(sync_mongo: bool = True) -> Dict[str, Any]:
         "english": 1, "commodity": 1, "quantity": 1, "loadedQuantity": 1, "remainingQuantity": 1,
         "status": 1, "stockstatus": 1, "isDelivered": 1,
     }))
+    bill_docs = list(db["bills"].find({}, {
+        "billNumber": 1, "receipt": 1, "mainMarka": 1, "customerName": 1, "consigneeName": 1, "phone": 1,
+    }).limit(2500))
+    wa_docs = list(db["whatsappqavectors"].find({}, {
+        "chatKey": 1, "senderName": 1, "phoneNumber": 1, "questionText": 1, "matchedReceipt": 1,
+        "extractedMarkas": 1, "extractedReceipts": 1, "extractedContainers": 1, "createdAt": 1,
+    }).sort("createdAt", -1).limit(3000))
+
+    wa_by_phone: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    wa_by_marka: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    wa_by_receipt: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for wd in wa_docs:
+        wph = re.sub(r"\D", "", str(wd.get("phoneNumber") or wd.get("chatKey") or ""))[-10:]
+        if len(wph) >= 8:
+            wa_by_phone[wph].append(wd)
+        for mr in (wd.get("extractedMarkas") or []):
+            m_clean = _norm_mark(mr)
+            if m_clean:
+                wa_by_marka[m_clean].append(wd)
+        for rc_w in ([wd.get("matchedReceipt")] + list(wd.get("extractedReceipts") or [])):
+            rc_s = str(rc_w or "").strip()
+            if rc_s:
+                wa_by_receipt[rc_s].append(wd)
+
+    bills_by_marka: Dict[str, int] = Counter()
+    for bd in bill_docs:
+        bm = _norm_mark(bd.get("mainMarka"))
+        if bm:
+            bills_by_marka[bm] += 1
 
     # Map receipt -> shipment summary
     sh_by_rec: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -423,6 +452,39 @@ def compute_and_sync_party_profiles(sync_mongo: bool = True) -> Dict[str, Any]:
         active_non_delivered = sorted(non_deliv_map.values(), key=lambda x: x["date"], reverse=True)[:40]
         delivered_history = sorted(deliv_map.values(), key=lambda x: x["date"], reverse=True)[:40]
 
+        # Fuse verified WhatsApp Chat Vectors + Billing counts into customer profile
+        clus_phones = sorted({r["phone"] for r in recs if r.get("phone")})
+        matched_wa_msgs: List[Dict[str, Any]] = []
+        seen_wa_ids: Set[str] = set()
+        for ph in clus_phones:
+            for wd in wa_by_phone.get(ph, []):
+                wid = str(wd.get("_id") or wd.get("questionText", "")[:40])
+                if wid not in seen_wa_ids:
+                    seen_wa_ids.add(wid)
+                    matched_wa_msgs.append(wd)
+        for rc in rcs:
+            for wd in wa_by_receipt.get(rc, []):
+                wid = str(wd.get("_id") or wd.get("questionText", "")[:40])
+                if wid not in seen_wa_ids:
+                    seen_wa_ids.add(wid)
+                    matched_wa_msgs.append(wd)
+        for mk in top_marks:
+            m_norm = _norm_mark(mk)
+            for wd in wa_by_marka.get(m_norm, []):
+                wid = str(wd.get("_id") or wd.get("questionText", "")[:40])
+                if wid not in seen_wa_ids:
+                    seen_wa_ids.add(wid)
+                    matched_wa_msgs.append(wd)
+
+        wa_verified_phones = sorted({
+            wph for wph in (
+                [re.sub(r"\D", "", str(wd.get("phoneNumber") or wd.get("chatKey") or ""))[-10:] for wd in matched_wa_msgs] + clus_phones
+            ) if len(wph) >= 8
+        })
+        pref_chat_key = str(matched_wa_msgs[0].get("chatKey") or "") if matched_wa_msgs else (wa_verified_phones[0] if wa_verified_phones else "")
+        last_wa_q = str(matched_wa_msgs[0].get("questionText") or "")[:180] if matched_wa_msgs else ""
+        linked_bills_cnt = sum(bills_by_marka.get(_norm_mark(mk), 0) for mk in top_marks)
+
         details = {
             "partyProfileId": party_id,
             "resolvedPartyLabel": resolved_label,
@@ -439,6 +501,11 @@ def compute_and_sync_party_profiles(sync_mongo: bool = True) -> Dict[str, Any]:
             "confidence": confidence,
             "markasUsed": top_marks,
             "subMarkasUsed": top_subs,
+            "verifiedWhatsappPhones": wa_verified_phones,
+            "preferredWhatsappChatKey": pref_chat_key,
+            "whatsappChatsCount": len(matched_wa_msgs),
+            "lastWhatsappQuestion": last_wa_q,
+            "linkedBillsCount": linked_bills_cnt,
             "lastContainer": last_container,
             "lastShipmentDate": last_date,
             "lastCommodity": last_goods,

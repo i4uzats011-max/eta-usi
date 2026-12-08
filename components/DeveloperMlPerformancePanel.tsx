@@ -444,6 +444,83 @@ export default function DeveloperMlPerformancePanel() {
         </div>
       )}
 
+      {/* IMPORTANT MESSAGE: Overfitting & Sufficient Learning Stop Alert */}
+      {(() => {
+        const localMeta = data?.envTelemetry?.latestLocalMetrics || {};
+        const hsnGapPct = Number((Number(localMeta?.hsnOverfitGap ?? 0) * 100).toFixed(1));
+        const excGapPct = Number(exc?.overfitGapPct ?? 0);
+        const hubGapPct = Number(hub?.metaOverfitGapPct ?? 0);
+        const isPaused = Boolean(data?.envTelemetry?.daemonStopRequested);
+        const isOverfit = Boolean(data?.envTelemetry?.overfitAlertTriggered) || hsnGapPct >= 8 || excGapPct >= 5 || hubGapPct >= 5;
+        return (
+          <div
+            className={`p-4 rounded-2xl border-2 space-y-2 ${
+              isOverfit
+                ? 'bg-rose-950/50 border-rose-500/70 text-rose-100'
+                : 'bg-amber-950/35 border-amber-500/50 text-amber-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-black tracking-wide">
+                <AlertTriangle className={`w-4 h-4 shrink-0 ${isOverfit ? 'text-rose-400 animate-pulse' : 'text-amber-400'}`} />
+                <span>
+                  IMPORTANT MESSAGE — {isOverfit ? '🚨 OVERFITTING / LEARNING SUFFICIENT ALERT' : 'ML OVERFITTING & DAEMON GUARD'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${isPaused ? 'bg-slate-800 text-slate-300 border border-slate-600' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'}`}>
+                  {isPaused ? 'PAUSED BY DEVELOPER' : 'AUTO-WATCH ACTIVE'}
+                </span>
+                <button
+                  type="button"
+                  disabled={tuningTarget !== null}
+                  onClick={async () => {
+                    setTuningTarget('local_daemon_control');
+                    try {
+                      const res = await fetch('/api/admin/ml-models', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          target: 'local_daemon_control',
+                          action: isPaused ? 'resume' : 'pause',
+                        }),
+                      });
+                      const json = await res.json();
+                      setBannerMsg({
+                        type: res.ok ? 'ok' : 'err',
+                        text: json?.result?.message || json?.error || 'Daemon state updated',
+                      });
+                      await fetchMetrics();
+                    } finally {
+                      setTuningTarget(null);
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition ${
+                    isPaused
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                      : 'bg-rose-600 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  {isPaused ? '▶️ Resume 24×7 ML Daemon' : '⏸️ अब मशीन लर्निंग रोक दो (Pause Daemon)'}
+                </button>
+              </div>
+            </div>
+            <div className="text-xs leading-relaxed">
+              {isOverfit ? (
+                <span>
+                  <strong className="text-rose-300">अब मशीन लर्निंग रोक दो — इतनी लर्निंग पर्याप्त है।</strong>{' '}
+                  Train vs CV gap ({Math.max(hsnGapPct, excGapPct, hubGapPct).toFixed(1)}%) या स्थिर CV स्कोर (~{((Number(localMeta?.hsnCvAcc ?? 0.7478)) * 100).toFixed(1)}%) दिखाता है कि मौजूदा डेटा से मॉडल पूरी तरह सीख चुका है। बिना नए फ़ोल्डर/डेटा के बार-बार चलाना सिर्फ़ ओवरफिटिंग बढ़ाता है।
+                </span>
+              ) : (
+                <span>
+                  HSN Overfit Gap: <strong className="font-mono">{hsnGapPct}%</strong> · Hub Gap: <strong className="font-mono">{hubGapPct}%</strong> · Unstructured Docs Vectorized: <strong className="font-mono">{localMeta?.unstructuredDocs ?? 0}</strong>। अब डेमन तभी retrain करेगा जब नया डेटा आएगा; फिर भी ओवरफिटिंग दिखे तो ऊपर दिए बटन से ML रोक दें।
+                </span>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Vercel Cloud vs Local 24x7 Machine Training Monitor */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div className="p-4 rounded-2xl bg-slate-900 border border-indigo-500/30 space-y-1.5">

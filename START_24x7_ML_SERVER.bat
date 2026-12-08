@@ -1,17 +1,34 @@
 @echo off
 title USI 24x7 Autonomous ML Learning ^& Sync Server
 cd /d "%~dp0"
+set "REPO_ROOT_DIR=%CD%"
 color 0B
 
 echo ============================================================================
 echo   US INTERNATIONAL LOGISTICS - 24/7 LOCAL AUTONOMOUS ML SERVER
 echo   1-Click Auto-Update from GitHub + Auto-Build + 24/7 ML + Employee WhatsApp
+echo   REPO_ROOT_DIR = %REPO_ROOT_DIR%
 echo ============================================================================
 echo.
 
 REM 0. Automatic 1-Click GitHub Pull & Production Rebuild (unless --skip-update or ML_SKIP_BAT_UPDATE=1)
 if /i "%~1"=="--skip-update" goto SKIP_AUTO_UPDATE
 if "%ML_SKIP_BAT_UPDATE%"=="1" goto SKIP_AUTO_UPDATE
+
+where git >nul 2>nul && (
+  if exist ".git" (
+    echo [GIT] Cleaning runtime cache locks and syncing latest updates from GitHub...
+    git checkout -- ml_customs/data/*.json tsconfig.tsbuildinfo >nul 2>nul
+    git fetch origin main >nul 2>nul
+    git pull --rebase --autostash origin main
+    if errorlevel 1 (
+      echo [GIT] Rebase had a local conflict; cleanly resetting runtime branch to origin/main...
+      git rebase --abort >nul 2>nul
+      git reset --hard origin/main
+    )
+  )
+)
+
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\auto_update.ps1"
 if "%ERRORLEVEL%"=="42" (
   echo [INFO] Updated batch/code loaded - launching refreshed START_24x7_ML_SERVER.bat...

@@ -11,7 +11,46 @@ import {
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
 
-const CONFIDENCE_THRESHOLD = 0.72;
+const CONFIDENCE_THRESHOLD = 0.50;
+
+export function extractWhatsappPhoneDigits(raw?: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length >= 10) return digits.slice(-10);
+  return '';
+}
+
+export function extractWhatsappStructuredEntities(text: string) {
+  const s = String(text || '');
+  const receipts = Array.from(
+    new Set(
+      (s.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/gi) || []).map((x) =>
+        x.trim().toUpperCase()
+      )
+    )
+  ).slice(0, 10);
+  const containers = Array.from(
+    new Set(
+      (s.match(/\b((?:USSI|USI|MM)[-_ ]?\d{1,5}|[A-Z]{4}\d{7})\b/gi) || []).map((x) =>
+        x.trim().toUpperCase().replace(/\s+/g, '-')
+      )
+    )
+  ).slice(0, 10);
+  const markas = Array.from(
+    new Set(
+      (s.match(/\b([A-Z]{1,4}\d{0,3}[-/]?[A-Z0-9]{1,5})\b/g) || [])
+        .map((x) => x.trim().toUpperCase())
+        .filter((x) => x.length >= 2 && !/^(RS|AS|YW|USSI|USI|ETA|CBM|CTN|KG|INR|USD|OK|HI|SIR)$/.test(x))
+    )
+  ).slice(0, 10);
+  const vehicles = Array.from(
+    new Set(
+      (s.match(/\b([A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{3,4})\b/gi) || []).map((x) =>
+        x.replace(/[^A-Z0-9]/gi, '').toUpperCase()
+      )
+    )
+  ).slice(0, 5);
+  return { receipts, containers, markas, vehicles };
+}
 
 /**
  * STRICT WHATSAPP CUSTOMER PRIVACY GUARD:
@@ -56,13 +95,145 @@ function isWhatsappPrivateTopicQuery(queryText: string): { blocked: boolean; rea
   if (/\b(rate|price|freight|cost|costing|quote|charges|bhav|kitna\s*paise|per\s*kg|per\s*cbm|margin|duty|cha)\b/i.test(s) || /रेट|भाव|कॉस्ट|ड्यूटी|खर्च/.test(s)) {
     return { blocked: true, reason: 'rate_or_cost_query_silent_on_whatsapp' };
   }
-  if (/\b(bl|b\/l|hbl|mbl|bill\s*of\s*lading|container\s*(?:no|number|actual|detail)|cont\.?\s*no|uss?i[-_ ]?\d+|[A-Z]{4}\d{7})\b/i.test(s) || /कंटेनर\s*नंबर|बीएल|बिल\s*ऑफ\s*लेडिंग/.test(s)) {
-    return { blocked: true, reason: 'bl_or_container_actual_query_silent_on_whatsapp' };
+  if (/\b(bl|b\/l|hbl|mbl|bill\s*of\s*lading|buying\s*rate|actual\s*cost)\b/i.test(s) || /बीएल|बिल\s*ऑफ\s*लेडिंग/.test(s)) {
+    return { blocked: true, reason: 'bl_or_buying_cost_query_silent_on_whatsapp' };
   }
   if (/\b(destination|icd|port|nhava|mundra|tkd|route|rut|via|transship|vessel|ship\s*name|carrier|line|kaise\s*aa\s*raha|kis\s*raste)\b/i.test(s) || /डेस्टिनेशन|रूट|रास्ता|किस\s*पोर्ट|कहाँ\s*उतरेगा/.test(s)) {
     return { blocked: true, reason: 'destination_or_route_query_silent_on_whatsapp' };
   }
   return { blocked: false, reason: '' };
+}
+
+/**
+ * STRICT 100% PARTY MATCHING GUARD:
+ * Before replying with receipt/container ETA, documents, or rate notifications,
+ * verifies that the WhatsApp chat identity (phone/sender/linked vectors) belongs 100%
+ * unambiguously to the party owning those shipments/markas (zero cross-party leaks).
+ */
+export async function verifyStrictWhatsappPartyMatch(params: {
+  chatKey: string;
+  senderName?: string;
+  phoneNumber?: string;
+  receipt?: string;
+  container?: string;
+  marka?: string;
+  isSandboxPreview?: boolean;
+}): Promise<{
+  matched100Pct: boolean;
+  reason: string;
+  partyProfileId?: string;
+  partyLabel?: string;
+  matchedPhone?: string;
+}> {
+  if (params.isSandboxPreview) {
+    return { matched100Pct: true, reason: 'employee_sandbox_preview', partyLabel: params.senderName || 'Sandbox' };
+  }
+
+  const chatPhone = extractWhatsappPhoneDigits(params.phoneNumber || params.chatKey || params.senderName || '');
+  const mongoose = await import('mongoose');
+  const db = mongoose.connection?.db;
+
+  const targetRec = String(params.receipt || '').trim();
+  const targetCont = String(params.container || '').trim();
+  const targetMarka = String(params.marka || '').trim().toUpperCase();
+
+  // Check linked historical phone <-> marka/receipt profile
+  const shFilter: any = {};
+  if (targetRec) shFilter.receipt = new RegExp(`^${targetRec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  else if (targetCont) shFilter.container = new RegExp(`^${targetCont.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  else if (targetMarka) shFilter.$or = [{ mainMarka: targetMarka }, { subMarka: targetMarka }];
+
+  const docs: any[] = Object.keys(shFilter).length > 0
+    ? await Shipment.find(shFilter)
+        .select('receipt container mainMarka subMarka party partyPhone phone partyProfileTag partyProfileDetails')
+        .limit(10)
+        .lean()
+        .catch(() => [])
+    : [];
+
+  if (docs.length === 0) {
+    return { matched100Pct: false, reason: 'no_matching_shipment_record' };
+  }
+
+  // Gather owning Phones & Party Profile IDs across matched records
+  const ownerPhones = new Set<string>();
+  const ownerProfileIds = new Set<string>();
+  const ownerMarkas = new Set<string>();
+  for (const d of docs) {
+    const p1 = extractWhatsappPhoneDigits(d.partyPhone || d.phone);
+    if (p1) ownerPhones.add(p1);
+    const pid = String(d.partyProfileDetails?.partyProfileId || '').trim();
+    if (pid) ownerProfileIds.add(pid);
+    if (d.mainMarka) ownerMarkas.add(String(d.mainMarka).trim().toUpperCase());
+    if (d.subMarka) ownerMarkas.add(String(d.subMarka).trim().toUpperCase());
+    if (d.party) ownerMarkas.add(String(d.party).trim().toUpperCase());
+  }
+
+  // Ambiguous multi-party container with no party ownership filter is blocked
+  if (!targetRec && targetCont && ownerProfileIds.size > 1 && !chatPhone) {
+    return { matched100Pct: false, reason: 'multi_party_container_without_phone_verification' };
+  }
+
+  // Exact Phone Verification (preferred 100% match)
+  if (chatPhone) {
+    if (ownerPhones.has(chatPhone)) {
+      return {
+        matched100Pct: true,
+        reason: 'exact_100pct_phone_match',
+        partyProfileId: Array.from(ownerProfileIds)[0] || '',
+        partyLabel: docs[0]?.party || Array.from(ownerMarkas)[0] || '',
+        matchedPhone: chatPhone,
+      };
+    }
+
+    // Check Mongo customs_ml_party_profiles + historical verified WhatsApp vectors for this phone
+    if (db) {
+      const prof = await db.collection('customs_ml_party_profiles').findOne({
+        $or: [{ verifiedWhatsappPhones: chatPhone }, { phones: chatPhone }],
+      }).catch(() => null);
+      if (prof && (ownerProfileIds.size === 0 || ownerProfileIds.has(String(prof.partyProfileId || '')))) {
+        return {
+          matched100Pct: true,
+          reason: 'exact_100pct_profile_phone_match',
+          partyProfileId: String(prof.partyProfileId || ''),
+          partyLabel: String(prof.resolvedPartyLabel || docs[0]?.party || ''),
+          matchedPhone: chatPhone,
+        };
+      }
+    }
+  }
+
+  // Exact ChatKey / Marka match when customer already verified earlier in vector history
+  const cleanChatUpper = String(params.chatKey || '').trim().toUpperCase();
+  if (cleanChatUpper && ownerMarkas.size > 0 && Array.from(ownerMarkas).some((mk) => mk.length >= 3 && cleanChatUpper.includes(mk))) {
+    return {
+      matched100Pct: true,
+      reason: 'exact_100pct_chat_marka_match',
+      partyProfileId: Array.from(ownerProfileIds)[0] || '',
+      partyLabel: docs[0]?.party || Array.from(ownerMarkas)[0] || '',
+    };
+  }
+
+  // Verified historical WhatsApp link between this chatKey and any owning receipt/marka
+  const prevLinked = await WhatsappQaVector.findOne({
+    chatKey: params.chatKey,
+    partyVerifiedMatch: true,
+    $or: [
+      ...(targetRec ? [{ extractedReceipts: targetRec }] : []),
+      ...(Array.from(ownerProfileIds).length > 0 ? [{ partyProfileId: { $in: Array.from(ownerProfileIds) } }] : []),
+    ],
+  }).select('partyProfileId').lean().catch(() => null);
+
+  if (prevLinked) {
+    return {
+      matched100Pct: true,
+      reason: 'verified_vector_profile_link',
+      partyProfileId: String((prevLinked as any).partyProfileId || ''),
+      partyLabel: docs[0]?.party || '',
+    };
+  }
+
+  return { matched100Pct: false, reason: 'party_identity_not_100pct_verified' };
 }
 
 function tokenizeForVector(text: string): string[] {
@@ -327,51 +498,107 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   let matchedReceipt = '';
 
   // 1. Check explicit Receipt Number (RS-21-..., AS-14-..., YW-..., or 6-10 digits) in DB
-  // NOTE: Share ONLY high-level cargo receipt/transit/delivery status — ZERO container no., BL, destination, route, cost, or rate!
+  // Enforce 100% Strict Party Matching before sharing receipt documents/ETA!
+  const entities = extractWhatsappStructuredEntities(combinedQuery);
+  const senderPhone = extractWhatsappPhoneDigits(params.chatKey || params.senderName);
   const receiptMatch = combinedQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
   if (receiptMatch) {
     const cleanRec = receiptMatch[1].trim();
-    const rx = new RegExp(`^${cleanRec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-    const [shDocs, whDocs] = await Promise.all([
-      Shipment.find({ receipt: rx }).select('receipt english commodity quantity cbm volume status eta deliveryDate isDelivered').limit(3).lean(),
-      WarehouseReceipt.find({ receipt: rx }).select('receipt english commodity quantity volume status date').limit(3).lean(),
-    ]);
+    const partyCheck = await verifyStrictWhatsappPartyMatch({
+      chatKey: params.chatKey,
+      senderName: params.senderName,
+      phoneNumber: senderPhone,
+      receipt: cleanRec,
+      isSandboxPreview: params.chatKey === 'employee_sandbox_test',
+    });
 
-    if ((shDocs as any[]).length > 0) {
-      const s = (shDocs as any[])[0];
-      matchedReceipt = s.receipt;
-      const delivered = Boolean(s.isDelivered || /deliver/i.test(String(s.status || '')));
-      candidateConf = 0.94;
-      candidateSource = 'ML_DB_MATCH';
-      const itemLabel = s.english || s.commodity || 'Cargo';
-      candidateReply =
-        userLang === 'hindi'
-          ? `जी सर, रसीद #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) प्रोसेस में है। स्थिति: ${delivered ? `डिलीवर हो चुका (${s.deliveryDate || 'Completed'})` : `ट्रांजिट में है (अपेक्षित समय: ${s.eta || 'जल्द'})`}।`
-          : userLang === 'hinglish'
-          ? `Ji sir, Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) update: ${delivered ? `Delivered (${s.deliveryDate || 'Done'})` : `In Transit (Expected around ${s.eta || 'soon'})`}.`
-          : `Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) status: ${delivered ? `Delivered (${s.deliveryDate || 'Completed'})` : `In Transit (Expected ${s.eta || 'upcoming schedule'})`}.`;
-    } else if ((whDocs as any[]).length > 0) {
-      const w = (whDocs as any[])[0];
-      matchedReceipt = w.receipt;
-      candidateConf = 0.92;
-      candidateSource = 'ML_DB_MATCH';
-      candidateReply =
-        userLang === 'hindi'
-          ? `जी सर, रसीद #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) हमारे वेयरहाउस में सुरक्षित प्राप्त है और आगे के डिस्पैच की प्रक्रिया में है।`
-          : userLang === 'hinglish'
-          ? `Ji sir, Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) warehouse mein safe received hai aur dispatch queue mein hai.`
-          : `Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) is safely received in our warehouse and queued for dispatch.`;
+    if (!partyCheck.matched100Pct) {
+      // Unverified / wrong-party request: stay 100% silent & build internal assist for human verification
+      candidateConf = 0.25;
+    } else {
+      const rx = new RegExp(`^${cleanRec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      const [shDocs, whDocs] = await Promise.all([
+        Shipment.find({ receipt: rx }).select('receipt english commodity quantity cbm volume status eta deliveryDate isDelivered').limit(3).lean(),
+        WarehouseReceipt.find({ receipt: rx }).select('receipt english commodity quantity volume status date').limit(3).lean(),
+      ]);
+
+      if ((shDocs as any[]).length > 0) {
+        const s = (shDocs as any[])[0];
+        matchedReceipt = s.receipt;
+        const delivered = Boolean(s.isDelivered || /deliver/i.test(String(s.status || '')));
+        candidateConf = 0.94;
+        candidateSource = 'ML_DB_MATCH';
+        const itemLabel = s.english || s.commodity || 'Cargo';
+        candidateReply =
+          userLang === 'hindi'
+            ? `जी सर (${partyCheck.partyLabel || 'Verified Client'}), रसीद #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) अपडेट: ${delivered ? `डिलीवर हो चुका (${s.deliveryDate || 'Completed'})` : `ट्रांजिट में है (अपेक्षित ETA: ${s.eta || 'जल्द'})`}।`
+            : userLang === 'hinglish'
+            ? `Ji sir (${partyCheck.partyLabel || 'Verified Client'}), Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN) update: ${delivered ? `Delivered (${s.deliveryDate || 'Done'})` : `In Transit (Expected ETA: ${s.eta || 'soon'})`}.`
+            : `Verified update (${partyCheck.partyLabel || 'Client'}) — Receipt #${s.receipt} (${itemLabel}, ${s.quantity || 0} CTN): ${delivered ? `Delivered (${s.deliveryDate || 'Completed'})` : `In Transit (ETA: ${s.eta || 'upcoming'})`}.`;
+      } else if ((whDocs as any[]).length > 0) {
+        const w = (whDocs as any[])[0];
+        matchedReceipt = w.receipt;
+        candidateConf = 0.92;
+        candidateSource = 'ML_DB_MATCH';
+        candidateReply =
+          userLang === 'hindi'
+            ? `जी सर, रसीद #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) हमारे वेयरहाउस में सुरक्षित प्राप्त है और डिस्पैच की प्रक्रिया में है।`
+            : userLang === 'hinglish'
+            ? `Ji sir, Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) warehouse mein safe received hai aur dispatch queue mein hai.`
+            : `Receipt #${w.receipt} (${w.english || w.commodity || 'Cargo'}, ${w.quantity || 0} CTN, ${w.volume || 0} CBM) is safely received in our warehouse and queued for dispatch.`;
+      }
     }
   }
 
-  // 2. Check Learned Human Q&A Vector Memory (similarity >= 0.78 -> respond ONLY if safe & zero private leak)
+  // 1b. Verified-Party Container ETA lookup (>= 50% confidence allowed, STRICT 100% party match required; zero B/L, port or cost leaked)
+  const containerMatch = combinedQuery.match(/\b((?:USSI|USI|MM)[-_ ]?\d{1,5})\b/i);
+  if (candidateConf < CONFIDENCE_THRESHOLD && containerMatch) {
+    const cleanCont = containerMatch[1].trim().toUpperCase().replace(/\s+/g, '-');
+    const partyCheck = await verifyStrictWhatsappPartyMatch({
+      chatKey: params.chatKey,
+      senderName: params.senderName,
+      phoneNumber: senderPhone,
+      container: cleanCont,
+      isSandboxPreview: params.chatKey === 'employee_sandbox_test',
+    });
+
+    if (partyCheck.matched100Pct) {
+      const rxCont = new RegExp(`^${cleanCont.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      const [contDoc, shList] = await Promise.all([
+        Container.findOne({ container: rxCont }).select('container eta status isDelivered loadingDate').lean().catch(() => null),
+        Shipment.find({
+          container: rxCont,
+          ...(partyCheck.partyLabel ? { $or: [{ party: partyCheck.partyLabel }, { mainMarka: partyCheck.partyLabel }] } : {}),
+        })
+          .select('receipt english commodity quantity eta status isDelivered')
+          .limit(3)
+          .lean()
+          .catch(() => []),
+      ]);
+      const cEta = String((contDoc as any)?.eta || (shList as any[])[0]?.eta || '').trim();
+      const cDelivered = Boolean((contDoc as any)?.isDelivered || /deliver/i.test(String((contDoc as any)?.status || '')));
+      if (cEta || cDelivered) {
+        candidateConf = 0.88;
+        candidateSource = 'ML_DB_MATCH';
+        const recSummary = (shList as any[]).map((x) => x.receipt).filter(Boolean).slice(0, 3).join(', ');
+        candidateReply =
+          userLang === 'hindi'
+            ? `जी सर (${partyCheck.partyLabel || 'Verified Client'}), आपकी लोडिंग${recSummary ? ` (रसीद: ${recSummary})` : ''} का अपडेट: ${cDelivered ? 'डिलीवरी पूर्ण हो चुकी है।' : `ट्रांजिट में है, अपेक्षित डिलीवरी ETA: ${cEta}।`}`
+            : userLang === 'hinglish'
+            ? `Ji sir (${partyCheck.partyLabel || 'Verified Client'}), aapke cargo${recSummary ? ` (Receipt: ${recSummary})` : ''} ka update: ${cDelivered ? 'Delivered ho chuka hai.' : `In transit hai, expected ETA: ${cEta}.`}`
+            : `Verified update${recSummary ? ` (Receipt ${recSummary})` : ''}: ${cDelivered ? 'Cargo delivered.' : `In transit, expected ETA: ${cEta}.`}`;
+      }
+    }
+  }
+
+  // 2. Check Learned Human Q&A Vector Memory (similarity >= 0.50 -> respond ONLY if safe & zero private leak)
   if (candidateConf < CONFIDENCE_THRESHOLD) {
     const pastLearned = await WhatsappQaVector.find({
       learnedFromHuman: true,
       replyText: { $ne: '' },
     })
       .sort({ createdAt: -1 })
-      .limit(180)
+      .limit(220)
       .select('questionText replyText vectorWeights confidenceScore')
       .lean();
 
@@ -385,7 +612,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         bestDoc = doc;
       }
     }
-    if (bestDoc && bestSim >= 0.78) {
+    if (bestDoc && bestSim >= CONFIDENCE_THRESHOLD) {
       candidateConf = bestSim;
       candidateSource = 'ML_VECTOR_MEMORY';
       candidateReply = bestDoc.replyText;
@@ -403,6 +630,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     await WhatsappQaVector.create({
       chatKey: params.chatKey,
       senderName: params.senderName || '',
+      phoneNumber: senderPhone,
+      messageType: params.imageBase64 ? 'image' : 'text',
       questionText: rawText || `[Image] ${imageSummary}`,
       imageSummary,
       normalizedTokens: tokens,
@@ -413,6 +642,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       wasRepliedByBot: shouldReply,
       learnedFromHuman: false,
       matchedReceipt,
+      extractedReceipts: entities.receipts,
+      extractedContainers: entities.containers,
+      extractedMarkas: entities.markas,
+      partyVerifiedMatch: shouldReply && Boolean(matchedReceipt),
     }).catch(() => {});
   }
 
@@ -528,4 +761,321 @@ export async function tuneWhatsappVectorMlModel(options: { iterations?: number; 
   }
 
   return summary;
+}
+
+/**
+ * Full Post-QR-Login Chat History Vectorizer:
+ * Ingests all historical multi-format WhatsApp messages (text, image/doc captions, voice notes),
+ * extracts entities (phone, receipt, container, marka), deduplicates, and stores into MongoDB vector store
+ * so customer profiling & ML Q&A immediately benefit from full past WhatsApp context.
+ */
+export async function ingestWhatsappChatHistory(params: {
+  items: Array<{
+    chatKey: string;
+    senderName?: string;
+    phoneNumber?: string;
+    messageText: string;
+    replyText?: string;
+    messageType?: 'text' | 'image' | 'document' | 'voice' | 'chat_history_sync';
+  }>;
+}) {
+  const items = Array.isArray(params.items) ? params.items.slice(0, 300) : [];
+  let stored = 0;
+  let skippedDup = 0;
+
+  for (const item of items) {
+    const chatKey = String(item.chatKey || '').trim();
+    const qText = String(item.messageText || '').trim();
+    if (!chatKey || !qText) continue;
+
+    const existing = await WhatsappQaVector.findOne({
+      chatKey,
+      questionText: qText,
+    })
+      .select('_id')
+      .lean()
+      .catch(() => null);
+    if (existing) {
+      skippedDup++;
+      continue;
+    }
+
+    const combined = `${chatKey} ${qText} ${item.replyText || ''}`;
+    const entities = extractWhatsappStructuredEntities(combined);
+    const phone = extractWhatsappPhoneDigits(item.phoneNumber || chatKey || item.senderName);
+    const tokens = tokenizeForVector(combined);
+    const vec = buildSparseTfVector(combined);
+
+    const safeReply = item.replyText
+      ? containsWhatsappCustomerPrivateData(item.replyText).isPrivate
+        ? ''
+        : sanitizePublicChatbotOutput(item.replyText)
+      : '';
+
+    await WhatsappQaVector.create({
+      chatKey,
+      senderName: String(item.senderName || chatKey),
+      phoneNumber: phone,
+      messageType: item.messageType || 'chat_history_sync',
+      questionText: qText,
+      normalizedTokens: tokens,
+      vectorWeights: vec,
+      replyText: safeReply,
+      replySource: safeReply ? 'HUMAN_OPERATOR' : 'ML_VECTOR_MEMORY',
+      confidenceScore: safeReply ? 0.9 : 0.7,
+      wasRepliedByBot: false,
+      learnedFromHuman: Boolean(safeReply),
+      matchedReceipt: entities.receipts[0] || '',
+      extractedReceipts: entities.receipts,
+      extractedContainers: entities.containers,
+      extractedMarkas: entities.markas,
+      partyVerifiedMatch: Boolean(phone && (entities.markas.length > 0 || entities.receipts.length > 0)),
+    }).catch(() => {});
+    stored++;
+  }
+
+  return { stored, skippedDup, totalProcessed: items.length };
+}
+
+/**
+ * 100%-Party-Matched Sales Head Rate Notification Queuing:
+ * Triggered whenever Sales Head saves/updates a receipt rate.
+ * Enforces STRICT 100% Party Identity Verification before queuing WhatsApp notifications,
+ * and spaces out `notBeforeTs` using non-uniform human jitter so messages never burst simultaneously.
+ */
+export async function enqueuePartyRateNotifications(params: {
+  entries: Array<{
+    receipt: string;
+    salesRate: string;
+    updatedBy?: string;
+  }>;
+}) {
+  if (process.env.VERCEL === '1') {
+    return { queued: 0, skippedUnverified: params.entries.length, note: 'local_only_queue' };
+  }
+  const fs = await import('fs');
+  const path = await import('path');
+  const queuePath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_notification_queue.json');
+  fs.mkdirSync(path.dirname(queuePath), { recursive: true });
+
+  let existingQueue: any[] = [];
+  try {
+    if (fs.existsSync(queuePath)) {
+      existingQueue = JSON.parse(fs.readFileSync(queuePath, 'utf-8'));
+      if (!Array.isArray(existingQueue)) existingQueue = [];
+    }
+  } catch {
+    existingQueue = [];
+  }
+
+  const mongoose = await import('mongoose');
+  const db = mongoose.connection?.db;
+  let queued = 0;
+  let skippedUnverified = 0;
+  let cumulativeJitterSec = 20 + Math.floor(Math.random() * 35);
+
+  for (const entry of params.entries) {
+    const cleanRec = String(entry.receipt || '').trim();
+    const cleanRate = String(entry.salesRate || '').trim();
+    if (!cleanRec || !cleanRate || cleanRate === '-') continue;
+
+    const rx = new RegExp(`^${cleanRec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    const sh: any = await Shipment.findOne({ receipt: rx })
+      .select('receipt party mainMarka subMarka partyPhone phone english commodity quantity volume eta partyProfileDetails')
+      .lean()
+      .catch(() => null);
+    const wh: any = !sh
+      ? await WarehouseReceipt.findOne({ receipt: rx })
+          .select('receipt party mainMarka subMarka partyPhone phone english commodity quantity volume')
+          .lean()
+          .catch(() => null)
+      : null;
+    const recDoc = sh || wh;
+    if (!recDoc) {
+      skippedUnverified++;
+      continue;
+    }
+
+    // Strict 100% Party Matching Check: require exact single verified WhatsApp chatKey / phone!
+    let targetPhone = extractWhatsappPhoneDigits(recDoc.partyPhone || recDoc.phone);
+    let targetChatKey = '';
+    const profileId = String(recDoc.partyProfileDetails?.partyProfileId || '').trim();
+
+    if (!targetPhone && db && profileId) {
+      const prof = await db.collection('customs_ml_party_profiles').findOne({ partyProfileId: profileId }).catch(() => null);
+      const profPhones: string[] = Array.isArray(prof?.verifiedWhatsappPhones) ? prof.verifiedWhatsappPhones : [];
+      if (profPhones.length === 1) {
+        targetPhone = profPhones[0];
+      }
+      if (typeof prof?.preferredWhatsappChatKey === 'string') {
+        targetChatKey = prof.preferredWhatsappChatKey;
+      }
+    }
+
+    if (!targetChatKey && targetPhone) {
+      const vecChat: any = await WhatsappQaVector.findOne({
+        $or: [{ phoneNumber: targetPhone }, { chatKey: new RegExp(targetPhone + '$') }],
+      })
+        .sort({ createdAt: -1 })
+        .select('chatKey')
+        .lean()
+        .catch(() => null);
+      if (vecChat?.chatKey) targetChatKey = String(vecChat.chatKey);
+    }
+
+    if (!targetPhone && !targetChatKey) {
+      // Strictly do NOT notify unverified or ambiguous chats!
+      skippedUnverified++;
+      continue;
+    }
+
+    const recipientKey = targetChatKey || targetPhone;
+    const itemDesc = recDoc.english || recDoc.commodity || 'Cargo';
+    const markaLabel = recDoc.mainMarka || recDoc.subMarka || recDoc.party || 'Valued Party';
+    const messageText = `Namaste (${markaLabel}), Receipt #${cleanRec} (${itemDesc}, ${recDoc.quantity || 0} CTN) ke liye updated freight rate: ${cleanRate}${recDoc.eta ? ` | Expected ETA: ${recDoc.eta}` : ''}.`;
+
+    const alreadyQueued = existingQueue.some(
+      (q) => q.receipt === cleanRec && q.salesRate === cleanRate && q.chatKey === recipientKey
+    );
+    if (alreadyQueued) continue;
+
+    // Non-uniform variable gap between notifications (30s..180s or occasional 4..10min)
+    const longPause = Math.random() < 0.25 ? 180 + Math.floor(Math.random() * 240) : 25 + Math.floor(Math.random() * 95);
+    cumulativeJitterSec += longPause;
+
+    existingQueue.push({
+      id: `notif_${cleanRec}_${Date.now()}_${queued}`,
+      receipt: cleanRec,
+      salesRate: cleanRate,
+      partyProfileId: profileId,
+      partyLabel: markaLabel,
+      verifiedPhone: targetPhone,
+      chatKey: recipientKey,
+      messageText,
+      partyVerified100Pct: true,
+      notBeforeTs: Math.floor(Date.now() / 1000) + cumulativeJitterSec,
+      createdAt: new Date().toISOString(),
+    });
+    queued++;
+  }
+
+  fs.writeFileSync(queuePath, JSON.stringify(existingQueue.slice(-300), null, 2), 'utf-8');
+  return { queued, skippedUnverified };
+}
+
+/**
+ * Dispatcher WhatsApp Auto-Bill & E-Way Hook:
+ * Parses dispatcher WhatsApp messages (text + vehicle number plate photo via Gemini Vision)
+ * containing (Container No + Marka + Cartons / Pallets + Vehicle No),
+ * routes pallets automatically into Custom Unit 'PLT' (otherwise 'CTN'),
+ * runs billingAutofillMlModel to produce an automatic Bill Draft + E-Way Requirement & Payload!
+ */
+export async function parseDispatcherWhatsappToAutoBill(params: {
+  chatKey: string;
+  senderName?: string;
+  messageText: string;
+  imageBase64?: string;
+  autoSaveBill?: boolean;
+}) {
+  let enrichedText = String(params.messageText || '').trim();
+  let visionNote = '';
+
+  if (params.imageBase64) {
+    try {
+      const geminiKey =
+        process.env.GEMINI_API_KEY ||
+        (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
+      if (geminiKey) {
+        const cleanB64 = params.imageBase64.replace(/^data:image\/\w+;base64,/, '').trim();
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`;
+        const resp = await axios.post(
+          url,
+          {
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `Read this dispatcher WhatsApp photo (truck/vehicle number plate, cargo slip, or carton/pallet label). Return a concise line extracting ONLY: Vehicle Number (Indian plate like DL01AB1234), Container Number (like USSI-317), Marka, Carton/Pallet count. Caption: "${enrichedText}".`,
+                  },
+                  { inlineData: { mimeType: 'image/jpeg', data: cleanB64 } },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 140 },
+          },
+          { headers: { 'Content-Type': 'application/json' }, timeout: 9000 }
+        );
+        visionNote = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+        if (visionNote) enrichedText = `${enrichedText} ${visionNote}`.trim();
+      }
+    } catch {
+      // non-fatal; continue with text parse
+    }
+  }
+
+  const { containers, markas, vehicles } = extractWhatsappStructuredEntities(enrichedText);
+  const isPallet = /\b(?:pallet|pallets|plt)\b|पैलेट|पैलेट्स/i.test(enrichedText);
+  const unit: 'PLT' | 'CTN' = isPallet ? 'PLT' : 'CTN';
+
+  const qtyMatch = enrichedText.match(/\b(\d{1,5})\s*(?:ctn|cartons?|pallets?|plt|pcs|boxes?|कार्टन|पैलेट)\b/i);
+  const parsedQuantity = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : undefined;
+
+  if (vehicles.length === 0 && !parsedQuantity && containers.length === 0) {
+    return { matched: false, containers, markas, vehicles, unit, visionNote };
+  }
+  if (vehicles.length === 0 || (containers.length === 0 && markas.length === 0)) {
+    return { matched: false, containers, markas, vehicles, unit, parsedQuantity, visionNote };
+  }
+
+  const { predictBillingAndEwayAutofill } = await import('@/lib/billingAutofillMlModel');
+  const prediction = await predictBillingAndEwayAutofill({
+    container: containers[0] || '',
+    marka: markas[0] || 'ALL',
+    quantity: parsedQuantity,
+    unit,
+    vehicleNumber: vehicles[0],
+  });
+
+  const billDraft: any = (prediction as any)?.billDraft || null;
+  const ewayPayload: any = (prediction as any)?.ewayReadyPayload || null;
+  const totalInv = Number(billDraft?.totalAmount || billDraft?.taxableValue || 0);
+  const sameStateDelhi = String(ewayPayload?.fromStateCode || '07') === String(ewayPayload?.toStateCode || '07') && String(ewayPayload?.fromStateCode || '07') === '07';
+  const ewayThreshold = sameStateDelhi ? 100000 : 50000;
+  const ewayRequired = totalInv >= ewayThreshold;
+
+  let savedBillId = '';
+  if (params.autoSaveBill && billDraft && billDraft.billNumber) {
+    try {
+      const Bill = (await import('@/models/Bill')).default;
+      const created: any = await Bill.create({
+        ...billDraft,
+        createdBy: `whatsapp_dispatcher:${params.senderName || params.chatKey}`,
+      });
+      savedBillId = String(created?._id || '');
+    } catch {
+      // non-fatal if duplicate or schema edge case
+    }
+  }
+
+  const replySummary = `✅ Auto-Bill Ready (${billDraft?.billNumber || 'DRAFT'})\n• Container: ${containers[0] || '-'}\n• Marka: ${markas[0] || '-'}\n• Vehicle: ${vehicles[0]}\n• Qty/Unit: ${parsedQuantity || billDraft?.totalCartons || 1} ${unit}${isPallet ? ' (Custom Unit: Pallet)' : ''}\n• Taxable: ₹${Number(billDraft?.taxableValue || 0).toLocaleString('en-IN')} | Total: ₹${totalInv.toLocaleString('en-IN')}\n• E-Way Bill: ${ewayRequired ? `MANDATORY (>= ₹${ewayThreshold.toLocaleString('en-IN')}) — Payload Ready` : `Optional (< ₹${ewayThreshold.toLocaleString('en-IN')})`}${savedBillId ? `\n• Saved Bill ID: ${savedBillId}` : ''}`;
+
+  return {
+    matched: true,
+    savedBillId,
+    replySummary,
+    extracted: {
+      container: containers[0] || '',
+      marka: markas[0] || '',
+      vehicleNumber: vehicles[0],
+      quantity: parsedQuantity || billDraft?.totalCartons || 1,
+      unit,
+      isPalletCustomUnit: isPallet,
+      visionNote,
+    },
+    ewayRequired,
+    ewayThresholdInr: ewayThreshold,
+    billDraft,
+    ewayReadyPayload: ewayPayload,
+    mlMeta: (prediction as any)?.mlMeta || null,
+  };
 }

@@ -33,6 +33,9 @@ interface WaState {
   confidenceThreshold: number;
   passiveLearnEnabled: boolean;
   antiLeakFirewallAlwaysOn: boolean;
+  antiBanHumanBehaviorActive?: boolean;
+  billingGroupName?: string;
+  pendingNotificationCount?: number;
   qrImageDataUrl: string | null;
   events: Array<{
     ts: string;
@@ -54,6 +57,7 @@ interface WaState {
   totalVectors: number;
   humanLearnedCount: number;
   recentVectors: Array<any>;
+  syncedChats?: Array<any>;
 }
 
 export default function PrivateWhatsappQrPage() {
@@ -319,7 +323,7 @@ export default function PrivateWhatsappQrPage() {
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                ML Rule: <strong className="text-emerald-300">Reply ONLY if safe &amp; known &ge; {Math.round((waState?.confidenceThreshold || 0.72) * 100)}%</strong> · Unsure &amp; Private queries (<strong className="text-rose-300">Cost, Container Actuals, B/L, Destination, Route, Rate</strong>) stay <strong className="text-amber-300">100% SILENT (No Reply)</strong>.
+                ML Rule: <strong className="text-emerald-300">Reply ONLY if safe &amp; known &ge; {Math.round((waState?.confidenceThreshold || 0.50) * 100)}%</strong> · <strong className="text-cyan-300">100% Party Match Guard</strong> · <strong className="text-amber-300">Human Anti-Ban Cadence</strong> ({waState?.pendingNotificationCount ?? 0} queued alerts)
               </p>
             </div>
           </div>
@@ -377,7 +381,7 @@ export default function PrivateWhatsappQrPage() {
                         <span>ML Auto-Reply Mode</span>
                       </div>
                       <p className="text-[11px] text-slate-400">
-                        Reply if confident (&ge;{Math.round((waState?.confidenceThreshold || 0.72) * 100)}%), otherwise NO REPLY
+                        Reply if confident (&ge;{Math.round((waState?.confidenceThreshold || 0.50) * 100)}%) &amp; 100% party matched
                       </p>
                     </div>
                     <button
@@ -390,6 +394,27 @@ export default function PrivateWhatsappQrPage() {
                     >
                       {waState?.mlModeEnabled ? 'ML MODE: ON' : 'MANUAL ONLY'}
                     </button>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                    <label className="block text-[11px] font-bold text-cyan-300">
+                      Dispatcher Auto-Bill Group Name / Keyword (e.g. Bill, Dispatch Billing):
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        defaultValue={waState?.billingGroupName || 'bill'}
+                        onBlur={(e) => {
+                          const v = e.target.value.trim();
+                          if (v && v !== (waState?.billingGroupName || 'bill')) {
+                            handleBotAction('set_config', { billingGroupName: v });
+                          }
+                        }}
+                        placeholder="e.g. Bill, Dispatch Group"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                      />
+                      <span className="text-[10px] text-slate-400 self-center">Auto-detects Vehicle+Container+Marka too</span>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800/80 text-center">
@@ -659,7 +684,7 @@ export default function PrivateWhatsappQrPage() {
                         <div className="text-emerald-300">A: {ev.reply || ev.replyText}</div>
                       ) : (
                         <div className="text-amber-300/90 flex items-center gap-1 text-[11px]">
-                          <EyeOff className="w-3 h-3" /> Unconfident (&lt;72%) — stayed silent (no hallucination / zero leak)
+                          <EyeOff className="w-3 h-3" /> Unconfident (&lt;{Math.round((waState?.confidenceThreshold || 0.50) * 100)}%) or Unverified Party — stayed silent
                         </div>
                       )}
                     </div>
@@ -668,6 +693,43 @@ export default function PrivateWhatsappQrPage() {
                 {!(waState?.events?.length) && !(waState?.recentVectors?.length) && (
                   <div className="py-10 text-center text-xs text-slate-500 font-mono">
                     No WhatsApp queries logged yet. Test a query on the left or scan QR to start live ML monitoring.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Synced Full Chat History & Customer Profiling Viewer */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h2 className="text-sm font-black text-white flex items-center gap-2">
+                  <MessageSquare className="w-4 h-4 text-cyan-400" />
+                  <span>Synced WhatsApp Chats &amp; Vector Profiling ({(waState?.syncedChats || []).length})</span>
+                </h2>
+                <span className="text-[11px] font-mono text-cyan-300">Post-QR Full History Sync</span>
+              </div>
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {(waState?.syncedChats || []).map((sc: any, idx: number) => (
+                  <div key={sc._id || idx} className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-emerald-300">
+                        {sc.chatKey} {sc.phoneNumber ? `(${sc.phoneNumber})` : ''}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {sc.messageType || 'chat'} {sc.partyVerifiedMatch ? '· 100% Party Verified' : ''}
+                      </span>
+                    </div>
+                    <div className="text-slate-300 break-words">{sc.questionText}</div>
+                    {sc.replyText && <div className="text-cyan-300/90 break-words">Reply: {sc.replyText}</div>}
+                    {(sc.extractedMarkas?.length > 0 || sc.extractedReceipts?.length > 0 || sc.extractedContainers?.length > 0) && (
+                      <div className="text-[10px] font-mono text-amber-300/90">
+                        Entities: {[...(sc.extractedMarkas || []), ...(sc.extractedReceipts || []), ...(sc.extractedContainers || [])].join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {!(waState?.syncedChats?.length) && (
+                  <div className="py-6 text-center text-xs text-slate-500 font-mono">
+                    QR स्कैन करने के बाद यहाँ आपकी सभी पुरानी WhatsApp चैट और Customer Profile entities दिखाई देंगी।
                   </div>
                 )}
               </div>

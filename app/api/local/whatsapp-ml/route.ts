@@ -3,7 +3,9 @@ import { isAnyAuthenticated } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
 import {
   analyzeAndRespondWhatsappQuery,
+  ingestWhatsappChatHistory,
   learnWhatsappHumanReply,
+  parseDispatcherWhatsappToAutoBill,
 } from '@/lib/whatsappVectorMlModel';
 
 export const dynamic = 'force-dynamic';
@@ -37,6 +39,25 @@ export async function POST(req: NextRequest) {
     await connectToDatabase();
     const body = await req.json();
     const action = String(body?.action || 'query');
+
+    if (action === 'ingest_chat_history') {
+      const res = await ingestWhatsappChatHistory({
+        items: Array.isArray(body?.items) ? body.items : [],
+      });
+      return NextResponse.json({ success: true, ...res });
+    }
+
+    if (action === 'dispatcher_bill_parse') {
+      const chatKey = String(body?.chatKey || 'dispatcher');
+      const res = await parseDispatcherWhatsappToAutoBill({
+        chatKey,
+        senderName: String(body?.senderName || ''),
+        messageText: String(body?.messageText || ''),
+        imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,
+        autoSaveBill: /\bbill\b/i.test(chatKey),
+      });
+      return NextResponse.json({ success: true, ...res });
+    }
 
     if (action === 'learn_human_reply') {
       const res = await learnWhatsappHumanReply({

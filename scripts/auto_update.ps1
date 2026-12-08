@@ -24,29 +24,43 @@ foreach ($d in @("cost sheets", "data for lerning", "china documents", "predicte
 $updatedCode = $false
 $pendingSha = ""
 
-# Path A: Standard Git pull if Git is installed and working tree is clean
+# Path A: Safe Git pull (auto-cleans/stashes runtime JSON & build caches so pulling never blocks)
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if ($gitCmd -and (Test-Path (Join-Path $Root ".git"))) {
     try {
+        # Discard purely runtime-generated artifacts so Git pull never conflicts
+        git checkout -- ml_customs/data/*.json tsconfig.tsbuildinfo 2>$null
         $dirty = (git status --porcelain 2>$null)
-        if (-not $dirty) {
-            git fetch origin main 2>$null
-            $localH = (git rev-parse HEAD 2>$null).Trim()
-            $remoteH = (git rev-parse origin/main 2>$null).Trim()
-            if ($localH -and $remoteH -and $localH -ne $remoteH) {
-                Write-Host "[AUTO-UPDATE] Pulling latest code from GitHub ($($localH.Substring(0,7)) -> $($remoteH.Substring(0,7)))..." -ForegroundColor Cyan
-                Stop-Process -Name node,python -Force -ErrorAction SilentlyContinue
-                git pull --ff-only origin main
+        $didStash = $false
+        if ($dirty) {
+            Write-Host "[AUTO-UPDATE] Stashing local workspace edits safely before pull..." -ForegroundColor Yellow
+            git stash push -u -m "auto_update_stash" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $didStash = $true }
+        }
+        git fetch origin main 2>$null
+        $localH = (git rev-parse HEAD 2>$null).Trim()
+        $remoteH = (git rev-parse origin/main 2>$null).Trim()
+        if ($localH -and $remoteH -and $localH -ne $remoteH) {
+            Write-Host "[AUTO-UPDATE] Pulling latest code from GitHub ($($localH.Substring(0,7)) -> $($remoteH.Substring(0,7)))..." -ForegroundColor Cyan
+            Stop-Process -Name node,python -Force -ErrorAction SilentlyContinue
+            git pull --rebase --autostash origin main
+            if ($LASTEXITCODE -eq 0) {
+                $updatedCode = $true
+                $pendingSha = $remoteH
+            } else {
+                git rebase --abort 2>$null | Out-Null
+                git reset --hard origin/main
                 if ($LASTEXITCODE -eq 0) {
                     $updatedCode = $true
                     $pendingSha = $remoteH
                 }
             }
-        } else {
-            Write-Host "[INFO] Local dev changes detected in git; skipping overwrite pull." -ForegroundColor Yellow
+        }
+        if ($didStash) {
+            git stash pop 2>$null | Out-Null
         }
     } catch {
-        Write-Host "[INFO] Git sync skipped ($($_.Exception.Message))" -ForegroundColor Yellow
+        Write-Host "[INFO] Git sync note ($($_.Exception.Message))" -ForegroundColor Yellow
     }
 } else {
     # Path B: Zero-Git HTTPS Zip Sync (for deployment PCs like USI where Git is not installed)

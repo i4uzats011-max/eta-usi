@@ -19,6 +19,7 @@ const QR_IMAGE_PATH = path.join(DATA_DIR, 'whatsapp_qr.png');
 const BOT_CONFIG_PATH = path.join(DATA_DIR, 'whatsapp_bot_config.json');
 const BOT_PID_PATH = path.join(DATA_DIR, 'whatsapp_bot.pid');
 const MANUAL_OUTBOX_PATH = path.join(DATA_DIR, 'whatsapp_manual_outbox.json');
+const NOTIFICATION_QUEUE_PATH = path.join(DATA_DIR, 'whatsapp_notification_queue.json');
 const SESSION_DIR = path.join(DATA_DIR, 'whatsapp_session');
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -92,13 +93,19 @@ export async function GET(req: NextRequest) {
   const isVercel = process.env.VERCEL === '1';
 
   await connectToDatabase().catch(() => {});
-  const [totalVectors, humanLearnedCount, recentVectors] = await Promise.all([
+  const [totalVectors, humanLearnedCount, recentVectors, syncedChats] = await Promise.all([
     WhatsappQaVector.countDocuments({}).catch(() => 0),
     WhatsappQaVector.countDocuments({ learnedFromHuman: true }).catch(() => 0),
     WhatsappQaVector.find({})
       .sort({ createdAt: -1 })
-      .limit(15)
-      .select('chatKey questionText replyText replySource confidenceScore wasRepliedByBot learnedFromHuman createdAt')
+      .limit(20)
+      .select('chatKey senderName phoneNumber messageType questionText replyText replySource confidenceScore wasRepliedByBot learnedFromHuman extractedMarkas extractedContainers extractedReceipts partyVerifiedMatch createdAt')
+      .lean()
+      .catch(() => []),
+    WhatsappQaVector.find({ messageType: { $in: ['chat_history_sync', 'text', 'image', 'document', 'voice'] } })
+      .sort({ createdAt: -1 })
+      .limit(60)
+      .select('chatKey senderName phoneNumber messageType questionText replyText extractedReceipts extractedContainers extractedMarkas partyVerifiedMatch createdAt')
       .lean()
       .catch(() => []),
   ]);
@@ -128,9 +135,11 @@ export async function GET(req: NextRequest) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const cfg = readJsonSafe(BOT_CONFIG_PATH, {
     mlModeEnabled: true,
-    confidenceThreshold: 0.72,
+    confidenceThreshold: 0.50,
     passiveLearnEnabled: true,
+    billingGroupName: 'bill',
   });
+  const notifQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
   const qrStatus = readJsonSafe(QR_STATUS_PATH, {
     status: 'stopped',
     detail: 'Click Load / Start WhatsApp QR to launch local Chromium session.',
@@ -173,15 +182,19 @@ export async function GET(req: NextRequest) {
     updatedAt: qrStatus.updatedAt || null,
     botRunning,
     mlModeEnabled: Boolean(cfg.mlModeEnabled),
-    confidenceThreshold: Number(cfg.confidenceThreshold ?? 0.72),
+    confidenceThreshold: Number(cfg.confidenceThreshold ?? 0.50),
     passiveLearnEnabled: Boolean(cfg.passiveLearnEnabled ?? true),
+    billingGroupName: String((cfg as any).billingGroupName ?? 'bill'),
     antiLeakFirewallAlwaysOn: true,
+    antiBanHumanBehaviorActive: true,
+    pendingNotificationCount: Array.isArray(notifQueue) ? notifQueue.length : 0,
     qrImageDataUrl,
     events: Array.isArray(qrStatus.events) ? qrStatus.events : [],
     pendingSilentChats: Array.isArray(qrStatus.pendingSilentChats) ? qrStatus.pendingSilentChats : [],
     totalVectors,
     humanLearnedCount,
     recentVectors,
+    syncedChats,
   });
 }
 
@@ -221,17 +234,20 @@ export async function POST(req: NextRequest) {
     if (action === 'set_config') {
       const prev = readJsonSafe(BOT_CONFIG_PATH, {
         mlModeEnabled: true,
-        confidenceThreshold: 0.72,
+        confidenceThreshold: 0.50,
         passiveLearnEnabled: true,
+        billingGroupName: 'bill',
       });
       const next = {
         mlModeEnabled: body.mlModeEnabled !== undefined ? Boolean(body.mlModeEnabled) : prev.mlModeEnabled,
         confidenceThreshold:
           body.confidenceThreshold !== undefined
-            ? Math.min(0.95, Math.max(0.55, Number(body.confidenceThreshold)))
+            ? Math.min(0.95, Math.max(0.50, Number(body.confidenceThreshold)))
             : prev.confidenceThreshold,
         passiveLearnEnabled:
           body.passiveLearnEnabled !== undefined ? Boolean(body.passiveLearnEnabled) : prev.passiveLearnEnabled,
+        billingGroupName:
+          body.billingGroupName !== undefined ? String(body.billingGroupName).trim() : (prev as any).billingGroupName || 'bill',
       };
       fs.writeFileSync(BOT_CONFIG_PATH, JSON.stringify(next, null, 2), 'utf-8');
       return NextResponse.json({ success: true, config: next });

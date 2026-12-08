@@ -127,7 +127,17 @@ def _ingest_loose_unstructured_file(fpath: str, source_group: str) -> Dict[str, 
             _extract_dispimg_media(fpath, ftag)
             img_idx: Dict[str, str] = {}
             _extract_floating_drawing_images(fpath, ftag, img_idx, max_new_per_file=150)
-            extracted_text = f"Excel master={len(parsed['master_loading_items'])}, supplier={len(parsed['supplier_packing_items'])}, images={len(img_idx)}"
+            m_items = [str(it.get("item_name") or it.get("english") or "") for it in parsed.get("master_loading_items", [])[:25] if it.get("item_name") or it.get("english")]
+            s_items = [str(it.get("item_name") or "") for it in parsed.get("supplier_packing_items", [])[:25] if it.get("item_name")]
+            s_marks = sorted({str(it.get("marka") or "").strip() for it in parsed.get("supplier_packing_items", []) if it.get("marka")})[:12]
+            sample_txt = " | ".join((m_items + s_items)[:30])
+            extracted_text = (
+                f"Excel master={len(parsed['master_loading_items'])}, supplier={len(parsed['supplier_packing_items'])}, images={len(img_idx)}"
+                + (f" | marks={','.join(s_marks)}" if s_marks else "")
+                + (f" | items={sample_txt}" if sample_txt else "")
+            )
+            if not cont_hint:
+                cont_hint = _extract_container_hint(extracted_text)
         except Exception as e:
             extracted_text = f"Excel parse note: {e}"
     elif ext == ".pdf":
@@ -135,11 +145,15 @@ def _ingest_loose_unstructured_file(fpath: str, source_group: str) -> Dict[str, 
             reader = PdfReader(fpath)
             chunks = [p.extract_text() or "" for p in reader.pages[:25]]
             extracted_text = "\n".join(chunks)[:12000]
+            if not cont_hint and extracted_text:
+                cont_hint = _extract_container_hint(extracted_text)
         except Exception as e:
             extracted_text = f"PDF parse note: {e}"
     elif ext in {".txt", ".csv", ".json"}:
         try:
             extracted_text = open(fpath, "r", encoding="utf-8", errors="ignore").read(12000)
+            if not cont_hint and extracted_text:
+                cont_hint = _extract_container_hint(extracted_text)
         except Exception:
             extracted_text = ""
     elif ext in {".png", ".jpg", ".jpeg", ".webp"}:
@@ -236,6 +250,33 @@ def _trigger_central_meta_hub() -> str:
         return f"Local Node hub deferred ({e})"
 
 
+def _is_daemon_stop_requested() -> bool:
+    """Checks MongoDB control flag so Developer Dashboard can safely pause/stop 24x7 ML loop to prevent overfitting."""
+    stop_flag_path = os.path.join(DATA_STORE_DIR, "daemon_stop_requested.flag")
+    if os.path.exists(stop_flag_path):
+        return True
+    client = None
+    try:
+        client, db = get_mongo_db()
+        if db is None:
+            return False
+        ctrl = db["apiusagelogs"].find_one(
+            {"apiName": "ml_local_24x7_daemon_control"},
+            sort=[("createdAt", -1)],
+        )
+        if ctrl and bool((ctrl.get("metadata") or {}).get("stopRequested")):
+            return True
+    except Exception:
+        pass
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return False
+
+
 def _log_local_daemon_telemetry_to_mongo(
     summary: Dict[str, Any], reason: str, new_folders: int, new_files: int, paired_invoices: int, duration_ms: int
 ) -> None:
@@ -247,6 +288,19 @@ def _log_local_daemon_telemetry_to_mongo(
             return
         m = summary.get("metrics", {})
         ds = summary.get("dataset", {})
+        hsn_train = float(m.get("hsn_8digit_train_accuracy", 0) or 0)
+        hsn_cv = float(m.get("hsn_8digit_cv_accuracy", 0) or 0)
+        hsn_gap = float(m.get("hsn_overfit_gap", max(0.0, hsn_train - hsn_cv)) or 0)
+        bcd_gap = float(m.get("bcd_overfit_gap", 0) or 0)
+        unstruct_count = 0
+        try:
+            c = get_conn(DB_PATH)
+            unstruct_count = int(c.execute("SELECT COUNT(*) FROM unstructured_learning_docs").fetchone()[0])
+            c.close()
+        except Exception:
+            unstruct_count = 0
+
+        overfit_alert = bool(hsn_gap >= 0.08 or bcd_gap >= 0.08 or (hsn_cv >= 0.74 and new_folders == 0 and new_files == 0))
         db["apiusagelogs"].insert_one(
             {
                 "apiName": "ml_local_24x7_daemon",
@@ -259,7 +313,12 @@ def _log_local_daemon_telemetry_to_mongo(
                 "metadata": {
                     "runtimeEnv": "local_24x7_server",
                     "shipments": ds.get("shipments", 0),
-                    "hsnCvAcc": m.get("hsn_8digit_cv_accuracy", 0),
+                    "unstructuredDocs": unstruct_count,
+                    "hsnTrainAcc": round(hsn_train, 4),
+                    "hsnCvAcc": round(hsn_cv, 4),
+                    "hsnOverfitGap": round(hsn_gap, 4),
+                    "bcdOverfitGap": round(bcd_gap, 4),
+                    "overfitAlert": overfit_alert,
                     "bisRocAuc": m.get("bis_required_cv_roc_auc", 0),
                     "upliftMae": m.get("valuation_uplift_cv_mae", 0),
                     "newFolders": new_folders,
@@ -345,7 +404,14 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
     tune_interval_sec = max(5, int(os.environ.get("ML_TUNE_CYCLE_MINUTES") or 15)) * 60
     due_periodic_tune = (now_ts - float(state.get("lastFullTuneAt") or 0)) >= tune_interval_sec
 
-    if new_folders > 0 or new_files > 0 or due_periodic_tune or force_tune:
+    if not force_tune and _is_daemon_stop_requested():
+        _log("Daemon tuning PAUSED by Developer Control Flag (Learning Sufficient / Overfit Guard active).")
+        _save_state(state)
+        return {"ranTune": False, "paused": True, "newFolders": new_folders, "newFiles": new_files}
+
+    # Skip redundant deterministic retraining when zero new folders/files arrived on periodic tick unless ML_ALLOW_IDLE_RETUNE=1
+    allow_idle_retune = os.environ.get("ML_ALLOW_IDLE_RETUNE", "0").strip() == "1"
+    if new_folders > 0 or new_files > 0 or force_tune or (due_periodic_tune and allow_idle_retune):
         t0 = time.time()
         reason = "new_data_detected" if (new_folders > 0 or new_files > 0) else "periodic_24x7_tune"
         _log(f"Starting inter-model learning cycle ({reason}): new_folders={new_folders}, new_files={new_files}")
@@ -404,7 +470,8 @@ def _auto_pull_github_updates() -> bool:
             remote_h = subprocess.run(["git", "rev-parse", "origin/main"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
             if local_h and remote_h and local_h != remote_h:
                 diff_res = subprocess.run(["git", "diff", "--name-only", local_h, remote_h], cwd=repo_root, capture_output=True, text=True)
-                res = subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=30)
+                subprocess.run(["git", "checkout", "--", "tsconfig.tsbuildinfo"], cwd=repo_root, capture_output=True, text=True)
+                res = subprocess.run(["git", "pull", "--rebase", "--autostash", "origin", "main"], cwd=repo_root, capture_output=True, text=True, timeout=30)
                 if res.returncode == 0:
                     _log(f"[AUTO-SYNC] Pulled new update from GitHub ({local_h[:7]} -> {remote_h[:7]})")
                     changed = diff_res.stdout or ""

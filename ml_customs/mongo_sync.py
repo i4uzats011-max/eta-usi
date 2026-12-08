@@ -47,6 +47,8 @@ def sync_vectors_to_mongodb(
     load_vecs: Any,
     ship_vecs: Any,
     vector_dim: int,
+    unstruct_rows: Optional[List[Dict[str, Any]]] = None,
+    unstruct_vecs: Any = None,
 ) -> Dict[str, Any]:
     """Persist shipment records and dense vector embeddings into MongoDB Atlas."""
     client = None
@@ -140,11 +142,41 @@ def sync_vectors_to_mongodb(
         for i in range(0, len(vec_ops), batch_size):
             vec_col.bulk_write(vec_ops[i : i + batch_size], ordered=False)
 
+        unstruct_synced = 0
+        if unstruct_rows:
+            unstruct_col = db["customs_ml_unstructured_vectors"]
+            u_ops = []
+            for idx, ur in enumerate(unstruct_rows):
+                ukey = f"unstruct:{ur.get('source_group','')}:{ur.get('file_name','')}:{ur.get('id', idx)}"
+                u_ops.append(
+                    UpdateOne(
+                        {"vectorKey": ukey},
+                        {
+                            "$set": {
+                                "vectorKey": ukey,
+                                "source_group": ur.get("source_group", ""),
+                                "file_name": ur.get("file_name", ""),
+                                "container_hint": ur.get("container_hint", ""),
+                                "summary_text": (ur.get("summary_text") or "")[:2000],
+                                "vector": unstruct_vecs[idx].tolist() if unstruct_vecs is not None and idx < len(unstruct_vecs) else [],
+                                "vectorDim": vector_dim,
+                                "syncedAt": now,
+                            }
+                        },
+                        upsert=True,
+                    )
+                )
+            unstruct_col.create_index("vectorKey", unique=True)
+            for i in range(0, len(u_ops), batch_size):
+                unstruct_col.bulk_write(u_ops[i : i + batch_size], ordered=False)
+            unstruct_synced = len(u_ops)
+
         return {
             "mongo_synced": True,
             "mongo_db": db.name,
             "shipments_upserted": len(ship_rows),
             "item_vectors_upserted": len(vec_ops),
+            "unstructured_vectors_upserted": unstruct_synced,
         }
     except Exception as e:
         return {"mongo_synced": False, "error": str(e)}

@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import random
+import re
 import signal
 import time
 import urllib.request
@@ -35,6 +36,9 @@ QR_IMAGE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_qr.png")
 BOT_CONFIG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot_config.json")
 BOT_PID_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot.pid")
 MANUAL_OUTBOX_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_manual_outbox.json")
+NOTIFICATION_QUEUE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_notification_queue.json")
+ANTI_BAN_HOURLY_CAP = 18
+ANTI_BAN_DAILY_CAP = 85
 
 
 def _ensure_sqlite_wa_table() -> None:
@@ -55,6 +59,18 @@ def _ensure_sqlite_wa_table() -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS whatsapp_chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_key TEXT NOT NULL,
+            direction TEXT,
+            message_type TEXT,
+            message_text TEXT,
+            synced_at TEXT
+        )
+        """
+    )
     conn.commit()
     conn.close()
 
@@ -62,16 +78,18 @@ def _ensure_sqlite_wa_table() -> None:
 def _load_bot_config() -> Dict[str, Any]:
     cfg = {
         "mlModeEnabled": True,
-        "confidenceThreshold": 0.72,
+        "confidenceThreshold": 0.50,
         "passiveLearnEnabled": True,
+        "billingGroupName": "bill",
     }
     if os.path.exists(BOT_CONFIG_PATH):
         try:
             loaded = json.load(open(BOT_CONFIG_PATH, "r", encoding="utf-8"))
             if isinstance(loaded, dict):
                 cfg["mlModeEnabled"] = bool(loaded.get("mlModeEnabled", True))
-                cfg["confidenceThreshold"] = float(loaded.get("confidenceThreshold", 0.72))
+                cfg["confidenceThreshold"] = float(loaded.get("confidenceThreshold", 0.50))
                 cfg["passiveLearnEnabled"] = bool(loaded.get("passiveLearnEnabled", True))
+                cfg["billingGroupName"] = str(loaded.get("billingGroupName", "bill") or "bill").strip()
         except Exception:
             pass
     return cfg
@@ -190,21 +208,70 @@ def _locate_message_composer(page: Any) -> Any:
     return None
 
 
+def _next_human_variable_gap_sec() -> float:
+    """Non-uniform anti-ban delay distribution (short burst, medium pause, or longer human break)."""
+    r = random.random()
+    if r < 0.55:
+        return random.uniform(25.0, 58.0)
+    if r < 0.85:
+        return random.uniform(62.0, 180.0)
+    return random.uniform(210.0, 540.0)
+
+
+def _can_send_under_antiban_quota(state: Dict[str, Any]) -> bool:
+    now = time.time()
+    ts_list = [float(t) for t in state.get("sent_timestamps", []) if now - float(t) < 86400]
+    state["sent_timestamps"] = ts_list
+    last_hour = [t for t in ts_list if now - t < 3600]
+    return len(last_hour) < ANTI_BAN_HOURLY_CAP and len(ts_list) < ANTI_BAN_DAILY_CAP
+
+
+def _record_sent_timestamp(state: Dict[str, Any]) -> None:
+    ts_list = [float(t) for t in state.get("sent_timestamps", []) if time.time() - float(t) < 86400]
+    ts_list.append(time.time())
+    state["sent_timestamps"] = ts_list
+
+
+def _human_mouse_hover(page: Any, box: Any) -> None:
+    try:
+        bb = box.bounding_box()
+        if bb:
+            tx = bb["x"] + bb["width"] * random.uniform(0.2, 0.75)
+            ty = bb["y"] + bb["height"] * random.uniform(0.25, 0.75)
+            page.mouse.move(tx, ty, steps=random.randint(6, 14))
+            time.sleep(random.uniform(0.25, 0.65))
+    except Exception:
+        pass
+
+
 def _human_type_and_send(page: Any, text: str) -> bool:
-    """Types character-by-character with randomized human intervals so WhatsApp stays 100% natural."""
+    """Human-like anti-ban typing: cursor movement, variable speed, natural pauses & occasional typo correction."""
     box = _locate_message_composer(page)
     if box is None:
         return False
+    _human_mouse_hover(page, box)
     box.click()
-    time.sleep(random.uniform(0.4, 0.85))
+    time.sleep(random.uniform(0.55, 1.35))
+    typo_used = False
     for ch in text:
         if ch == "\n":
             page.keyboard.press("Shift+Enter")
-        else:
-            page.keyboard.type(ch, delay=random.randint(45, 110))
-        if ch in (".", ",", "?", "।"):
-            time.sleep(random.uniform(0.16, 0.4))
-    time.sleep(random.uniform(0.4, 1.0))
+            time.sleep(random.uniform(0.15, 0.35))
+            continue
+        if not typo_used and ch.isalpha() and ch.isascii() and random.random() < 0.08:
+            # Realistic brief typo + backspace human behavior
+            typo_used = True
+            wrong = random.choice("aeiourstn")
+            page.keyboard.type(wrong, delay=random.randint(55, 115))
+            time.sleep(random.uniform(0.18, 0.42))
+            page.keyboard.press("Backspace")
+            time.sleep(random.uniform(0.12, 0.28))
+        page.keyboard.type(ch, delay=random.randint(42, 125))
+        if ch in (".", ",", "?", "।", "!"):
+            time.sleep(random.uniform(0.18, 0.48))
+        elif ch == " " and random.random() < 0.14:
+            time.sleep(random.uniform(0.12, 0.32))
+    time.sleep(random.uniform(0.55, 1.35))
     page.keyboard.press("Enter")
     time.sleep(0.6)
     # Fallback: if text still sits in composer, click visible Send button
@@ -213,6 +280,7 @@ def _human_type_and_send(page: Any, text: str) -> bool:
         if remaining:
             send_btn = page.locator('footer button[aria-label*="Send" i], footer span[data-icon="send"]').first
             if send_btn.count() > 0:
+                _human_mouse_hover(page, send_btn)
                 send_btn.click()
                 time.sleep(0.5)
     except Exception:
@@ -420,12 +488,48 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
     })
     state.setdefault("replied_sigs", {})[msg_sig] = time.time()
     conf_score = float(res.get("confidenceScore", 0))
-    min_conf = float(cfg.get("confidenceThreshold", 0.72))
+    min_conf = float(cfg.get("confidenceThreshold", 0.50))
+
+    # Dispatcher Auto-Bill & E-Way Hook (Group name match OR content-based Vehicle+Container/Marka+Carton/Pallet detection)
+    billing_kw_list = [k.strip().lower() for k in str(cfg.get("billingGroupName") or "bill").split(",") if k.strip()]
+    group_name_matched = any(k in header_title.lower() for k in billing_kw_list)
+    looks_like_dispatcher_payload = bool(
+        (img_b64 and re.search(r"\b(?:ussi|usi|mm|ctn|carton|pallet|plt|marka)\b", q_text, re.I))
+        or (
+            re.search(r"\b[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{3,4}\b", q_text, re.I)
+            and re.search(r"\b(?:ussi|usi|mm)[-_ ]?\d{1,5}|\d{1,5}\s*(?:ctn|carton|pallet|plt)\b", q_text, re.I)
+        )
+    )
+    if (group_name_matched or looks_like_dispatcher_payload) and (q_text or img_b64):
+        try:
+            bill_res = _call_local_whatsapp_ml({
+                "action": "dispatcher_bill_parse",
+                "chatKey": header_title,
+                "senderName": header_title,
+                "messageText": q_text,
+                "imageBase64": img_b64,
+            })
+            if bill_res.get("matched") and bill_res.get("replySummary"):
+                state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+                if _can_send_under_antiban_quota(state):
+                    time.sleep(random.uniform(2.8, 6.2))
+                    if _human_type_and_send(page, bill_res["replySummary"]):
+                        _record_sent_timestamp(state)
+                        state.setdefault("last_reply_ts", {})[header_title] = time.time()
+                        events = _append_event(events, "DISPATCHER_AUTOBILL", header_title, q_text or "[Vehicle Image]", bill_res["replySummary"], 0.98, "BILL_GROUP_ML")
+                        _save_bot_state(state)
+                        return True
+        except Exception:
+            pass
 
     if cfg["mlModeEnabled"] and res.get("shouldReply") and res.get("replyText") and conf_score >= min_conf:
-        delay_s = min(8.5, max(2.5, float(res.get("humanDelayMs", 4000)) / 1000.0))
+        if not _can_send_under_antiban_quota(state):
+            print("[ANTI-BAN QUOTA] Hourly/Daily cap reached; deferring automatic reply safely.", flush=True)
+            return False
+        delay_s = min(9.5, max(2.8, float(res.get("humanDelayMs", 4200)) / 1000.0))
         time.sleep(delay_s)
         if _human_type_and_send(page, res["replyText"]):
+            _record_sent_timestamp(state)
             state.setdefault("last_reply_ts", {})[header_title] = time.time()
             _save_local_qa_log(
                 header_title, header_title, q_text, res["replyText"],
@@ -460,6 +564,160 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
     _save_bot_state(state)
     _write_qr_status("connected", "Connected · ML Mode Active", events=events, pending_human=state.get("pending_human"))
     return True
+
+
+def _sync_all_chat_history_once_after_login(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+    """
+    Runs once after QR login becomes connected (with human-like delays):
+    reads visible sidebar chats + message history, stores readable transcript in SQLite
+    and vectorizes them into MongoDB via `/api/local/whatsapp-ml` for Customer Profiling.
+    """
+    if state.get("initial_history_synced"):
+        return
+    try:
+        rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
+        total_scan = min(22, rows.count())
+        if total_scan <= 0:
+            return
+        _ensure_sqlite_wa_table()
+        conn = get_conn(DB_PATH)
+        history_batch: List[Dict[str, Any]] = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for idx in range(total_scan):
+            try:
+                item = rows.nth(idx)
+                _human_mouse_hover(page, item)
+                item.click()
+                time.sleep(random.uniform(1.1, 2.2))
+                header_title = _extract_open_chat_title(page)
+                if not header_title or header_title == "WhatsApp Client":
+                    continue
+                msg_nodes = page.locator("div.message-in, div.message-out")
+                cnt = msg_nodes.count()
+                start_i = max(0, cnt - 18)
+                in_buf: List[str] = []
+                out_buf: List[str] = []
+                for mi in range(start_i, cnt):
+                    node = msg_nodes.nth(mi)
+                    cls = node.get_attribute("class") or ""
+                    direction = "out" if "message-out" in cls else "in"
+                    txt = node.locator("span.selectable-text").inner_text().strip() if node.locator("span.selectable-text").count() > 0 else ""
+                    if not txt:
+                        if node.locator("img[src^='blob:']").count() > 0:
+                            txt = "[Image Attachment]"
+                        elif node.locator("button[aria-label*='Play voice' i], span[data-icon*='audio' i]").count() > 0:
+                            txt = "[Voice Note]"
+                    if not txt:
+                        continue
+                    conn.execute(
+                        "INSERT INTO whatsapp_chat_history (chat_key, direction, message_type, message_text, synced_at) VALUES (?, ?, ?, ?, ?)",
+                        (header_title, direction, "text", txt[:600], now_iso),
+                    )
+                    if direction == "in":
+                        in_buf.append(txt)
+                    else:
+                        out_buf.append(txt)
+                if in_buf:
+                    history_batch.append({
+                        "chatKey": header_title,
+                        "senderName": header_title,
+                        "messageText": " | ".join(in_buf[-4:]),
+                        "replyText": " | ".join(out_buf[-2:]) if out_buf else "",
+                        "messageType": "chat_history_sync",
+                    })
+            except Exception:
+                continue
+
+        conn.commit()
+        conn.close()
+
+        if history_batch:
+            # Pattern-based Billing Group Auto-Detection: detect groups where dispatcher Vehicle+Container+Marka bursts arrive
+            best_group = ""
+            best_hits = 0
+            for item in history_batch:
+                txt_b = item.get("messageText", "") + " " + item.get("replyText", "")
+                hits = len(re.findall(r"\b(?:[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{3,4}|(?:ussi|usi|mm)[-_ ]?\d{1,5}|\d{1,4}\s*(?:ctn|carton|pallet|plt))\b", txt_b, re.I))
+                if hits > best_hits:
+                    best_hits = hits
+                    best_group = str(item.get("chatKey") or "").strip()
+            if best_group and best_hits >= 2:
+                try:
+                    cur_cfg = _load_bot_config()
+                    prev_names = [x.strip() for x in str(cur_cfg.get("billingGroupName") or "bill").split(",") if x.strip()]
+                    if best_group not in prev_names:
+                        prev_names.append(best_group)
+                        cur_cfg["billingGroupName"] = ", ".join(prev_names)
+                        with open(BOT_CONFIG_PATH, "w", encoding="utf-8") as cfp:
+                            json.dump(cur_cfg, cfp, indent=2, ensure_ascii=False)
+                        print(f"[WHATSAPP-ML] Auto-detected Billing Group by Pattern: {best_group} (pattern hits={best_hits})", flush=True)
+                except Exception:
+                    pass
+
+            sync_res = _call_local_whatsapp_ml({"action": "ingest_chat_history", "items": history_batch})
+            events = _append_event(
+                events,
+                "HISTORY_SYNCED",
+                "WhatsApp Account",
+                f"Synced {len(history_batch)} chats",
+                f"Stored {sync_res.get('stored', 0)} vectors",
+                1.0,
+                "QR_HISTORY_SYNC",
+            )
+            print(f"[WHATSAPP-ML] Initial Chat History Synced -> {len(history_batch)} chats ({sync_res})", flush=True)
+        state["initial_history_synced"] = True
+        state["last_history_sync_ts"] = time.time()
+        _save_bot_state(state)
+    except Exception as exc:
+        print(f"[WHATSAPP-ML History Sync Note]: {exc}", flush=True)
+
+
+def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+    """Drains 100%-Party-Matched Sales Rate Notifications one at a time using variable non-uniform human delays."""
+    if not os.path.exists(NOTIFICATION_QUEUE_PATH):
+        return
+    now = time.time()
+    if now < float(state.get("next_notif_allowed_ts", 0)):
+        return
+    if not _can_send_under_antiban_quota(state):
+        return
+    try:
+        queue = json.load(open(NOTIFICATION_QUEUE_PATH, "r", encoding="utf-8"))
+        if not isinstance(queue, list) or len(queue) == 0:
+            return
+    except Exception:
+        return
+
+    sent_idx = -1
+    for i, job in enumerate(queue):
+        if not job.get("partyVerified100Pct"):
+            continue
+        if float(job.get("notBeforeTs", 0)) <= now:
+            target_chat = str(job.get("chatKey") or "").strip()
+            msg_text = str(job.get("messageText") or "").strip()
+            if target_chat and msg_text and _open_chat_by_name(page, target_chat):
+                time.sleep(random.uniform(2.0, 4.5))
+                if _human_type_and_send(page, msg_text):
+                    _record_sent_timestamp(state)
+                    state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
+                    events = _append_event(
+                        events,
+                        "PARTY_RATE_NOTIFIED",
+                        target_chat,
+                        f"Receipt #{job.get('receipt', '')} Rate Update",
+                        msg_text,
+                        1.0,
+                        "SALES_HEAD_100PCT_PARTY_MATCH",
+                    )
+                    sent_idx = i
+                    _save_bot_state(state)
+                    break
+
+    if sent_idx >= 0:
+        queue.pop(sent_idx)
+        with open(NOTIFICATION_QUEUE_PATH, "w", encoding="utf-8") as fp:
+            json.dump(queue, fp, ensure_ascii=False, indent=2)
 
 
 def run_whatsapp_qr_bot() -> None:
@@ -534,8 +792,10 @@ def run_whatsapp_qr_bot() -> None:
                         pending_human=state.get("pending_human"),
                     )
 
-                    # 0. Send any manual employee replies queued from /whatsapp Reply System UI
+                    # 0. One-time post-QR-login full chat history sync + 100%-party notification queue (variable human intervals)
+                    _sync_all_chat_history_once_after_login(page, state, events)
                     _process_manual_outbox(page, state, events)
+                    _process_notification_queue(page, state, events)
 
                     # 1. Check unread badges in WhatsApp sidebar (all common selectors across WA versions)
                     unread_badges = page.locator(

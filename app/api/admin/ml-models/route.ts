@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import fs from 'fs';
+import path from 'path';
 import { connectToDatabase } from '@/lib/mongodb';
 import { isDeveloperAuthenticated, isSuperAdminAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
@@ -54,6 +56,7 @@ export async function GET(req: NextRequest) {
       recentAgentLogs,
       recentEditTraces,
       quota,
+      daemonControlDoc,
     ] = await Promise.all([
       getExceptionMlModelState().catch(() => null),
       getChinaSyncMlState().catch(() => null),
@@ -98,6 +101,7 @@ export async function GET(req: NextRequest) {
         .lean()
         .catch(() => []),
       checkVercelFree40PctQuota(clock).catch(() => null),
+      ApiUsageLog.findOne({ apiName: 'ml_local_24x7_daemon_control' }).sort({ createdAt: -1 }).lean().catch(() => null),
     ]);
 
     const localLogs = (recentMlLogs as any[]).filter(
@@ -107,6 +111,20 @@ export async function GET(req: NextRequest) {
       (l) => l.apiName !== 'ml_local_24x7_daemon' && l?.metadata?.runtimeEnv !== 'local_24x7_server'
     );
 
+    const stopFlagPath = path.join(process.cwd(), 'ml_customs', 'data', 'daemon_stop_requested.flag');
+    const localStopFileExists = process.env.VERCEL !== '1' && fs.existsSync(stopFlagPath);
+    const daemonStopRequested = Boolean((daemonControlDoc as any)?.metadata?.stopRequested) || localStopFileExists;
+
+    const latestLocalMeta = localLogs[0]?.metadata || {};
+    const hsnOverfitGap = Number(latestLocalMeta?.hsnOverfitGap ?? 0);
+    const excGap = Number((excState as any)?.overfitGapPct ?? 0);
+    const hubGap = Number((hubState as any)?.metaOverfitGapPct ?? 0);
+    const overfitAlertTriggered =
+      Boolean(latestLocalMeta?.overfitAlert) ||
+      hsnOverfitGap >= 0.08 ||
+      excGap >= 5 ||
+      hubGap >= 5;
+
     const envTelemetry = {
       isRunningOnVercel: process.env.VERCEL === '1',
       vercelRunsCount: vercelLogs.length,
@@ -114,6 +132,11 @@ export async function GET(req: NextRequest) {
       lastVercelRunAt: vercelLogs[0]?.createdAt || null,
       lastLocalRunAt: localLogs[0]?.createdAt || null,
       latestLocalMetrics: localLogs[0]?.metadata || null,
+      daemonStopRequested,
+      overfitAlertTriggered,
+      recommendedStopMessage: overfitAlertTriggered
+        ? 'अब मशीन लर्निंग रोक दो — इतनी लर्निंग पर्याप्त है (Overfitting Alert / Learning Sufficient)'
+        : 'मॉडल अभी सुरक्षित सीमा में सीख रहा है; नया डेटा न होने पर अनावश्यक Retraining से बचें।',
       quotaProtectedOnVercel: true,
     };
 
@@ -277,6 +300,33 @@ export async function POST(req: NextRequest) {
         iterations: Math.max(1, Math.min(50, customIters || 10)),
         triggerSource: 'developer_manual_hub_sync',
       });
+    } else if (target === 'local_daemon_control') {
+      const pause = body?.action !== 'resume';
+      const stopFlagPath = path.join(process.cwd(), 'ml_customs', 'data', 'daemon_stop_requested.flag');
+      if (process.env.VERCEL !== '1') {
+        fs.mkdirSync(path.dirname(stopFlagPath), { recursive: true });
+        if (pause) {
+          fs.writeFileSync(stopFlagPath, JSON.stringify({ pausedBy: user.username, at: new Date().toISOString() }), 'utf-8');
+        } else if (fs.existsSync(stopFlagPath)) {
+          fs.unlinkSync(stopFlagPath);
+        }
+      }
+      await ApiUsageLog.create({
+        apiName: 'ml_local_24x7_daemon_control',
+        action: pause ? 'pause_24x7_ml' : 'resume_24x7_ml',
+        endpoint: '/api/admin/ml-models',
+        model: 'customs_24x7_ensemble',
+        status: 'success',
+        itemCount: 0,
+        latencyMs: 1,
+        metadata: { stopRequested: pause, updatedBy: user.username },
+      });
+      result = {
+        stopRequested: pause,
+        message: pause
+          ? 'Local 24x7 ML Daemon PAUSED safely (अब मशीन लर्निंग रुक गई है).'
+          : 'Local 24x7 ML Daemon RESUMED.',
+      };
     } else if (target === 'ALL') {
       result = await runNightlyInterModelSynchronization('developer_manual_full_retune');
     } else {

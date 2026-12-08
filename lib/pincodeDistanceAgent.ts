@@ -205,6 +205,82 @@ function haversineDistanceKm(lat1: number, lon1: number, lat2: number, lon2: num
   return R * c;
 }
 
+const LIVE_GEOCODE_CACHE = new Map<string, { lat: number; lon: number; name: string; ts: number }>();
+
+async function geocodeIndianPincodeFree(pincode: string): Promise<{ lat: number; lon: number; name: string } | null> {
+  const cached = LIVE_GEOCODE_CACHE.get(pincode);
+  if (cached && Date.now() - cached.ts < 86_400_000) {
+    return { lat: cached.lat, lon: cached.lon, name: cached.name };
+  }
+
+  let areaLabel = `PIN ${pincode}`;
+  try {
+    const postalRes = await fetch(`https://api.postalpincode.in/pincode/${pincode}`, {
+      signal: AbortSignal.timeout(3500),
+      cache: 'force-cache',
+    });
+    if (postalRes.ok) {
+      const pData = await postalRes.json();
+      const po = pData?.[0]?.PostOffice?.[0];
+      if (po?.District || po?.State) {
+        areaLabel = [po.Name, po.District, po.State].filter(Boolean).join(', ');
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  const queries = [
+    `https://nominatim.openstreetmap.org/search?postalcode=${encodeURIComponent(pincode)}&country=India&format=json&limit=1`,
+    areaLabel !== `PIN ${pincode}`
+      ? `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(areaLabel + ', India')}&format=json&limit=1`
+      : '',
+  ].filter(Boolean);
+
+  for (const url of queries) {
+    try {
+      const nomRes = await fetch(url, {
+        headers: { 'User-Agent': 'CargoLogisticsPro-EWay/1.0' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!nomRes.ok) continue;
+      const items = await nomRes.json();
+      if (Array.isArray(items) && items[0]?.lat && items[0]?.lon) {
+        const hit = {
+          lat: Number(items[0].lat),
+          lon: Number(items[0].lon),
+          name: areaLabel,
+          ts: Date.now(),
+        };
+        LIVE_GEOCODE_CACHE.set(pincode, hit);
+        return { lat: hit.lat, lon: hit.lon, name: hit.name };
+      }
+    } catch {
+      // continue to next query
+    }
+  }
+  return null;
+}
+
+async function fetchOsrmDrivingKm(
+  fromCoord: { lat: number; lon: number },
+  toCoord: { lat: number; lon: number }
+): Promise<number | null> {
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${fromCoord.lon},${fromCoord.lat};${toCoord.lon},${toCoord.lat}?overview=false`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(4500) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const distMeters = Number(data?.routes?.[0]?.distance || 0);
+    if (distMeters > 0) {
+      return Math.max(10, Math.round(distMeters / 1000));
+    }
+  } catch {
+    // fallback to Haversine
+  }
+  return null;
+}
+
 /**
  * Resolve Coordinates from a 6-digit PIN code using Agent Geo-Matrix
  */
@@ -331,11 +407,30 @@ export async function calculatePinToPinDistance(params: {
     }
   }
 
-  // 4. Agent Geo-Matrix Haversine Calculation with Road Detour Factor
-  const fromCoord = resolvePincodeCoordinates(fromClean);
-  const toCoord = resolvePincodeCoordinates(toClean);
+  // 4. Live Free Geocoding (Nominatim + India Post) & OSRM Road Routing, then Geo-Matrix Fallback
+  const [liveFrom, liveTo] = await Promise.all([
+    geocodeIndianPincodeFree(fromClean),
+    geocodeIndianPincodeFree(toClean),
+  ]);
+
+  const fromCoord = liveFrom || resolvePincodeCoordinates(fromClean);
+  const toCoord = liveTo || resolvePincodeCoordinates(toClean);
 
   if (fromCoord && toCoord) {
+    const osrmKm = await fetchOsrmDrivingKm(fromCoord, toCoord);
+    if (osrmKm && osrmKm > 0) {
+      return {
+        distanceKm: osrmKm,
+        source: 'agent_geo_matrix',
+        confidence: 'high',
+        fromPincode: fromClean,
+        toPincode: toClean,
+        fromArea: fromCoord.name,
+        toArea: toCoord.name,
+        note: `Real road route distance (${fromCoord.name} ➔ ${toCoord.name}: ${osrmKm} km, 0 paid API credits).`,
+      };
+    }
+
     const aerialKm = haversineDistanceKm(fromCoord.lat, fromCoord.lon, toCoord.lat, toCoord.lon);
     // Indian road winding / detour multiplier: highway routes are ~1.28x aerial straight line
     const detourFactor = aerialKm < 100 ? 1.35 : 1.26;
@@ -345,7 +440,7 @@ export async function calculatePinToPinDistance(params: {
     return {
       distanceKm: finalKm,
       source: 'agent_geo_matrix',
-      confidence: 'high',
+      confidence: liveFrom && liveTo ? 'high' : 'medium',
       fromPincode: fromClean,
       toPincode: toClean,
       fromArea: fromCoord.name,
@@ -354,7 +449,19 @@ export async function calculatePinToPinDistance(params: {
     };
   }
 
-  // 5. Free External Postal API Fallback (0 Paid API Credits consumed)
+  // 5. Same 3-digit sorting prefix fallback (~28 km intra-district estimate)
+  if (fromClean.slice(0, 3) === toClean.slice(0, 3)) {
+    return {
+      distanceKm: 28,
+      source: 'agent_free_postal_api',
+      confidence: 'medium',
+      fromPincode: fromClean,
+      toPincode: toClean,
+      note: `Both PINs share sorting district prefix ${fromClean.slice(0, 3)} (28 km).`,
+    };
+  }
+
+  // 6. Free External Postal API Fallback (0 Paid API Credits consumed)
   try {
     const [fromRes, toRes] = await Promise.allSettled([
       fetch(`https://api.postalpincode.in/pincode/${fromClean}`, { cache: 'force-cache' }),

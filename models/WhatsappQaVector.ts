@@ -3,6 +3,8 @@ import mongoose, { Schema, Document } from 'mongoose';
 export interface IWhatsappQaVector extends Document {
   chatKey: string;
   senderName?: string;
+  phoneNumber?: string;
+  messageType?: 'text' | 'image' | 'document' | 'voice' | 'chat_history_sync' | 'notification';
   questionText: string;
   imageSummary?: string;
   normalizedTokens: string[];
@@ -13,6 +15,11 @@ export interface IWhatsappQaVector extends Document {
   wasRepliedByBot: boolean;
   learnedFromHuman: boolean;
   matchedReceipt?: string;
+  extractedMarkas?: string[];
+  extractedContainers?: string[];
+  extractedReceipts?: string[];
+  partyProfileId?: string;
+  partyVerifiedMatch?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -21,6 +28,12 @@ const WhatsappQaVectorSchema = new Schema<IWhatsappQaVector>(
   {
     chatKey: { type: String, required: true, index: true },
     senderName: { type: String, default: '' },
+    phoneNumber: { type: String, default: '', index: true },
+    messageType: {
+      type: String,
+      enum: ['text', 'image', 'document', 'voice', 'chat_history_sync', 'notification'],
+      default: 'text',
+    },
     questionText: { type: String, required: true },
     imageSummary: { type: String, default: '' },
     normalizedTokens: { type: [String], default: [], index: true },
@@ -35,6 +48,11 @@ const WhatsappQaVectorSchema = new Schema<IWhatsappQaVector>(
     wasRepliedByBot: { type: Boolean, default: false, index: true },
     learnedFromHuman: { type: Boolean, default: false, index: true },
     matchedReceipt: { type: String, default: '' },
+    extractedMarkas: { type: [String], default: [] },
+    extractedContainers: { type: [String], default: [] },
+    extractedReceipts: { type: [String], default: [] },
+    partyProfileId: { type: String, default: '', index: true },
+    partyVerifiedMatch: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

@@ -106,7 +106,7 @@ def resolve_learning_paths_from_env() -> Dict[str, List[str]]:
 
 
 def _iter_shipment_dirs(learn_dir: str = DEFAULT_LEARN_DIR, extra_dirs: Optional[List[str]] = None) -> List[Tuple[str, str]]:
-    """Collect unique `(shipment_id, folder_path)` across local `data for lerning`, UNC archives, and env learning paths."""
+    """Collect unique `(shipment_id, folder_path)` across local `data for lerning`, UNC archives, and nested env learning paths."""
     env_paths = resolve_learning_paths_from_env()["all"]
     roots = [learn_dir] + (extra_dirs if extra_dirs is not None else [DEFAULT_UNC_LEARN_DIR]) + env_paths
     roots = list(dict.fromkeys([r for r in roots if r]))
@@ -115,28 +115,29 @@ def _iter_shipment_dirs(learn_dir: str = DEFAULT_LEARN_DIR, extra_dirs: Optional
     for root_dir in roots:
         if not root_dir or not os.path.isdir(root_dir):
             continue
+        base_depth = root_dir.rstrip("\\/").count(os.sep)
         try:
-            entries = sorted(os.listdir(root_dir))
+            for dp, dirnames, filenames in os.walk(root_dir):
+                rel_depth = dp.rstrip("\\/").count(os.sep) - base_depth
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not d.startswith(".") and d.upper().strip() not in {"GENERATED_PL_CI", "__PYCACHE__", "NODE_MODULES"}
+                )
+                if rel_depth > 4:
+                    dirnames[:] = []
+                    continue
+                if dp == root_dir:
+                    continue
+                folder_name = os.path.basename(dp)
+                up = folder_name.upper().strip()
+                if up in skip_names or up == "MM":
+                    continue
+                has_doc = any(fn.lower().endswith((".xlsx", ".xlsm", ".xls", ".pdf")) for fn in filenames)
+                if rel_depth == 1 or has_doc:
+                    if folder_name not in seen:
+                        seen[folder_name] = dp
         except Exception:
             continue
-        for entry in entries:
-            full = os.path.join(root_dir, entry)
-            if not os.path.isdir(full):
-                continue
-            up = entry.upper().strip()
-            if up in skip_names:
-                continue
-            if up == "MM":
-                try:
-                    for sub in sorted(os.listdir(full)):
-                        subp = os.path.join(full, sub)
-                        if os.path.isdir(subp) and sub not in seen:
-                            seen[sub] = subp
-                except Exception:
-                    pass
-                continue
-            if entry not in seen:
-                seen[entry] = full
     return sorted(seen.items(), key=lambda x: x[0])
 IMAGE_INDEX_PATH = os.path.join(DATA_STORE_DIR, "item_image_index.json")
 EXPANSION_RULES_PATH = os.path.join(DATA_STORE_DIR, "packing_expansion_rules.json")

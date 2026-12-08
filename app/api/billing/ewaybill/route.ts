@@ -334,7 +334,15 @@ export async function POST(req: NextRequest) {
           payload.vehicleNo = sanitizeVehicleNumber(customVehicle);
         }
         if (transDistance && (!payload.transDistance || Number(payload.transDistance) <= 0)) {
-          payload.transDistance = Number(transDistance) || 50;
+          payload.transDistance = Number(transDistance) || 0;
+        }
+        if (!payload.transDistance || Number(payload.transDistance) <= 0) {
+          const { calculatePinToPinDistance } = await import('@/lib/pincodeDistanceAgent');
+          const calcDist = await calculatePinToPinDistance({
+            fromPincode: payload.fromPincode || fromPincode,
+            toPincode: payload.toPincode || '110006',
+          });
+          payload.transDistance = calcDist.distanceKm || 50;
         }
       }
       if (!payload && billDoc) {
@@ -382,8 +390,18 @@ export async function POST(req: NextRequest) {
               },
             ];
 
-        // Format to Destination Pincode
-        const toPincodeRaw = String(billDoc.consigneeAddress || billDoc.buyerAddress || '').match(/\b\d{6}\b/)?.[0] || '110001';
+        // Format to Destination Pincode & compute true Pin-to-Pin Distance when missing
+        const fromPinNum = Number(String(billDoc.sellerPincode || fromPincode).replace(/\D/g, '').slice(0, 6)) || 110006;
+        const toPincodeRaw = String(billDoc.consigneePincode || billDoc.purchaserPincode || billDoc.consigneeAddress || billDoc.buyerAddress || '').match(/\b\d{6}\b/)?.[0] || '110001';
+        let resolvedDistance = Number(transDistance || billDoc.distance || 0);
+        if (!resolvedDistance || resolvedDistance <= 0) {
+          const { calculatePinToPinDistance } = await import('@/lib/pincodeDistanceAgent');
+          const distInfo = await calculatePinToPinDistance({
+            fromPincode: String(fromPinNum),
+            toPincode: toPincodeRaw,
+          });
+          resolvedDistance = distInfo.distanceKm || 50;
+        }
 
         payload = {
           supplyType: 'O', // Outward
@@ -395,7 +413,7 @@ export async function POST(req: NextRequest) {
           fromTrdName: billDoc.sellerName || 'Consignor Company',
           fromAddr1: billDoc.sellerAddress || 'Warehouse Address',
           fromPlace: billDoc.sellerCity || fromPlace,
-          fromPincode: Number(billDoc.sellerPincode || fromPincode) || 110006,
+          fromPincode: fromPinNum,
           fromStateCode: sellerStateCodeNum,
           actFromStateCode: sellerStateCodeNum,
           toGstin: (billDoc.consigneeGstin || billDoc.buyerGstin || 'URP').toUpperCase(),
@@ -406,7 +424,7 @@ export async function POST(req: NextRequest) {
           toStateCode: buyerStateCodeNum,
           actToStateCode: buyerStateCodeNum,
           transactionType: 1, // Regular
-          transDistance: Number(transDistance || 50),
+          transDistance: resolvedDistance,
           totalValue: taxableVal,
           cgstValue: cgstVal,
           sgstValue: sgstVal,
@@ -535,6 +553,20 @@ export async function POST(req: NextRequest) {
 
         if (savedPdfBase64) {
           targetBill.eWayBillPdfBase64 = savedPdfBase64;
+        }
+
+        // DEFAULT POLICY: Auto-cancel every generated E-Way Bill within 20 hours (before 24h expiry)
+        // UNLESS explicitly instructed to retain (`disableAutoCancel: true` or `keepActive: true`)
+        const retainActive = Boolean(body?.disableAutoCancel || body?.keepActive || body?.skipDefaultAutoCancel);
+        if (retainActive) {
+          targetBill.autoCancelScheduledAt = undefined;
+          targetBill.autoCancelExecuted = false;
+          targetBill.autoCancelRemarks = 'Explicitly retained active by operator (auto-cancel disabled)';
+        } else if (!targetBill.autoCancelScheduledAt) {
+          targetBill.autoCancelScheduledAt = new Date(Date.now() + 20 * 60 * 60 * 1000);
+          targetBill.autoCancelReasonCode = String(body?.autoCancelReasonCode || '2');
+          targetBill.autoCancelRemarks = 'Default 20-hour pre-expiry auto-cancel policy';
+          targetBill.autoCancelExecuted = false;
         }
 
         await targetBill.save();
@@ -811,6 +843,30 @@ export async function POST(req: NextRequest) {
       }
 
       return NextResponse.json(extendResult);
+    }
+
+    // ----------------------------------------------------
+    // Action 9: Explicitly Disable Auto-Cancel (Keep E-Way Active)
+    // ----------------------------------------------------
+    if (action === 'disable_auto_cancel' || action === 'keep_active') {
+      const { billId, ewaybill_no } = body;
+      const filter: any = billId ? { _id: billId } : ewaybill_no ? { eWayBillNo: ewaybill_no } : null;
+      if (!filter) {
+        return NextResponse.json({ error: 'billId or ewaybill_no required' }, { status: 400 });
+      }
+      await Bill.updateMany(filter, {
+        $unset: { autoCancelScheduledAt: '' },
+        $set: {
+          autoCancelExecuted: false,
+          autoCancelRemarks: 'Explicitly retained active by operator (auto-cancel disabled)',
+          lastModifiedBy: authUser.username,
+          lastModifiedByRole: authUser.role,
+        },
+      });
+      return NextResponse.json({
+        success: true,
+        message: 'Default 20-hour auto-cancel disabled for this E-Way Bill — it will remain active.',
+      });
     }
 
     return NextResponse.json({ error: `Unsupported action: ${action}` }, { status: 400 });

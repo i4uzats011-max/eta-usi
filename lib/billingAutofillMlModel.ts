@@ -312,13 +312,14 @@ export async function predictBillingAndEwayAutofill(params: {
   const receiptList = shipArr.map((s) => s.receipt).filter(Boolean);
   const billNo = `ML-${(containerClean || 'INV').replace(/[^A-Z0-9]/gi, '').slice(-5)}-${String(Date.now()).slice(-4)}`;
 
+  const cleanBillHsn = String(mlVal.defaultHsn || primaryHsn || '9997').replace(/\D/g, '').slice(0, 8) || '9997';
   const billDraft = {
     billNumber: billNo,
     receipt: receiptList[0] || `${containerClean || 'CNT'}-${markaClean || 'MK'}`,
     container: containerClean || (containerDoc as any)?.container || '',
     mainMarka: markaClean,
     commodity: primaryItemName,
-    hsnCode: mlVal.defaultHsn,
+    hsnCode: cleanBillHsn,
     igst: igstRate,
     billingUnit: mlVal.unitHint,
     totalCartons: unitNorm === 'CTN' ? qtyInDisplayUnit : Math.round(chosenQty),

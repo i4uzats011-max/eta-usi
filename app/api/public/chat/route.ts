@@ -10,6 +10,7 @@ import { callGeminiForChat } from '@/lib/geminiChatFallback';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import {
   buildAccessDeniedCalculationReply,
+  evaluateAntiScrapingRequestGuard,
   evaluateMlAccessControlAsync,
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
@@ -243,6 +244,24 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { messages = [], token, receiptNo, contextReceipts, trackingName } = body;
+    const latestMsgText = Array.isArray(messages) && messages.length > 0 ? String(messages[messages.length - 1]?.content || '') : '';
+    const clientIp = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'public_anon';
+    const scraperCheck = evaluateAntiScrapingRequestGuard({
+      clientKey: `${clientIp}:${String(token || '')}`,
+      userAgent: req.headers.get('user-agent'),
+      queryText: latestMsgText,
+      role: 'public',
+    });
+    if (!scraperCheck.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Automated scraping / bulk data extraction blocked (${scraperCheck.reason}).`,
+          retryAfterSec: scraperCheck.retryAfterSec,
+        },
+        { status: 429 }
+      );
+    }
 
     if (!Array.isArray(messages) || messages.length === 0) {
       return NextResponse.json(

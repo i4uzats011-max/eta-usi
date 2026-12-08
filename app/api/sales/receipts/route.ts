@@ -18,6 +18,7 @@ import { syncRecentChinaUpdatesIfStale } from '@/lib/chinaSyncEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { getAsOnTodayCostContext, validateSalesRateAgainstTodayCost } from '@/lib/salesRateCostMlModel';
 import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
+import { enqueuePartyRateNotifications } from '@/lib/whatsappVectorMlModel';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -734,6 +735,14 @@ export async function PATCH(req: NextRequest) {
         await recordSalesHeadRemarkMlFeedback(mlFeedbackEntries).catch(() => null);
       }
 
+      // Queue 100%-Party-Matched WhatsApp Rate Notifications with human-like variable delays
+      const rateNotifEntries = results
+        .filter((r) => r?.updates?.salesRate)
+        .map((r) => ({ receipt: r.receipt, salesRate: r.updates.salesRate, updatedBy: currentUser.username }));
+      if (rateNotifEntries.length > 0) {
+        await enqueuePartyRateNotifications({ entries: rateNotifEntries }).catch(() => null);
+      }
+
       await recordEditLog(req, {
         username: currentUser.username,
         role: currentUser.role,
@@ -922,6 +931,12 @@ export async function PATCH(req: NextRequest) {
       { receipt: new RegExp(`^${cleanReceipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
       { $set: updates }
     );
+
+    if (updates.salesRate) {
+      await enqueuePartyRateNotifications({
+        entries: [{ receipt: cleanReceipt, salesRate: updates.salesRate, updatedBy: currentUser.username }],
+      }).catch(() => null);
+    }
 
     // Record audit log
     await recordEditLog(req, {

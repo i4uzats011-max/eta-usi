@@ -502,12 +502,25 @@ def build_vector_index(db_path: str = DB_PATH, sync_mongo: bool = True) -> Dict[
     load_rows = [dict(r) for r in conn.execute("SELECT * FROM loading_items ORDER BY id")]
     ship_rows = [dict(r) for r in conn.execute("SELECT * FROM shipments ORDER BY shipment_id")]
     cat_rows = [dict(r) for r in conn.execute("SELECT * FROM stock_catalog ORDER BY item_name")]
+    try:
+        unstruct_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, source_group, file_name, container_hint, summary_text FROM unstructured_learning_docs WHERE COALESCE(summary_text, '') != '' ORDER BY id"
+            )
+        ]
+    except Exception:
+        unstruct_rows = []
     conn.close()
 
     all_texts = (
         [r["item_name"] or "" for r in boe_rows]
         + [r["item_name"] or "" for r in load_rows]
         + [r["item_name"] or "" for r in cat_rows]
+        + [
+            f"{r.get('source_group','')} {r.get('container_hint','')} {r.get('file_name','')} {(r.get('summary_text') or '')[:900]}"
+            for r in unstruct_rows
+        ]
     )
     if not all_texts:
         return {"status": "empty", "vector_dim": 0}
@@ -524,9 +537,11 @@ def build_vector_index(db_path: str = DB_PATH, sync_mongo: bool = True) -> Dict[
 
     nb = len(boe_rows)
     nl = len(load_rows)
+    nc = len(cat_rows)
     boe_vecs = X_dense[:nb]
     load_vecs = X_dense[nb : nb + nl]
-    cat_vecs = X_dense[nb + nl :]
+    cat_vecs = X_dense[nb + nl : nb + nl + nc]
+    unstruct_vecs = X_dense[nb + nl + nc :]
 
     # Shipment vectors: mean BOE/loading embedding + normalized shipment metrics
     ship_vecs_list = []
@@ -577,6 +592,7 @@ def build_vector_index(db_path: str = DB_PATH, sync_mongo: bool = True) -> Dict[
         boe_vecs=boe_vecs,
         load_vecs=load_vecs,
         cat_vecs=cat_vecs,
+        unstruct_vecs=unstruct_vecs,
         ship_vecs=ship_vecs,
     )
     meta = {
@@ -616,6 +632,16 @@ def build_vector_index(db_path: str = DB_PATH, sync_mongo: bool = True) -> Dict[
             for r in load_rows
         ],
         "catalog_items": cat_rows,
+        "unstructured_docs": [
+            {
+                "id": r["id"],
+                "source_group": r.get("source_group") or "",
+                "file_name": r.get("file_name") or "",
+                "container_hint": r.get("container_hint") or "",
+                "summary_preview": (r.get("summary_text") or "")[:300],
+            }
+            for r in unstruct_rows
+        ],
         "shipments": [
             {
                 "shipment_id": sr["shipment_id"],
@@ -648,6 +674,8 @@ def build_vector_index(db_path: str = DB_PATH, sync_mongo: bool = True) -> Dict[
             load_vecs=load_vecs,
             ship_vecs=ship_vecs,
             vector_dim=n_comp,
+            unstruct_rows=unstruct_rows,
+            unstruct_vecs=unstruct_vecs,
         )
 
     return {
@@ -656,6 +684,7 @@ def build_vector_index(db_path: str = DB_PATH, sync_mongo: bool = True) -> Dict[
         "boe_vectors": len(boe_rows),
         "loading_vectors": len(load_rows),
         "catalog_vectors": len(cat_rows),
+        "unstructured_doc_vectors": len(unstruct_rows),
         "shipment_vectors": len(ship_rows),
         "mongo": mongo_res,
     }
@@ -693,4 +722,5 @@ def query_similar_items(query_text: str, top_k: int = 5) -> Dict[str, Any]:
         "boe_matches": _top(npz["boe_vecs"], meta["boe_items"]),
         "loading_matches": _top(npz["load_vecs"], meta["loading_items"]),
         "catalog_matches": _top(npz["cat_vecs"], meta["catalog_items"]),
+        "unstructured_matches": _top(npz["unstruct_vecs"], meta.get("unstructured_docs", [])) if "unstruct_vecs" in npz else [],
     }
