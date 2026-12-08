@@ -30,8 +30,13 @@ from .parsers import parse_temp_plan_workbook_fast
 from .predict_engine import CustomsDecisionEngine
 from .tag_shipments_db import compute_and_sync_cost_tags
 
-DEFAULT_TEMP_DIR = os.environ.get("ML_TEMP_PLANS_DIR") or r"C:\Users\USER\Desktop\desktops temp -last\temp\1"
-DEFAULT_LEARN_DIR = os.path.join(os.path.dirname(BASE_DIR), "data for lerning")
+REPO_ROOT_DIR = os.path.dirname(BASE_DIR)
+_LEGACY_TEMP_DIR = r"C:\Users\USER\Desktop\desktops temp -last\temp\1"
+DEFAULT_TEMP_DIR = (
+    os.environ.get("ML_TEMP_PLANS_DIR")
+    or (_LEGACY_TEMP_DIR if os.path.isdir(_LEGACY_TEMP_DIR) else os.path.join(REPO_ROOT_DIR, "temp plans"))
+)
+DEFAULT_LEARN_DIR = os.path.join(REPO_ROOT_DIR, "data for lerning")
 DEFAULT_UNC_LEARN_DIR = r"\\usi1\F\data\e drive\SERVER\UTRAKSHI BILLS DEATILS\UKC\infinitylines\Utrakshi Invoice\USI NEW"
 IMAGES_DIR = os.path.join(DATA_STORE_DIR, "product_images")
 
@@ -72,8 +77,19 @@ def resolve_learning_paths_from_env() -> Dict[str, List[str]]:
         or os.environ.get("LEARNING_PATH_INVOICE")
     )
     cost_sheet_paths = _split_paths(os.environ.get("ML_COST_SHEETS_PATH") or os.environ.get("LEARNING_PATH_COST_SHEETS"))
-    primary_cost_dir = os.path.join(os.path.dirname(BASE_DIR), "cost sheets")
-    legacy_cost_dir = os.path.join(os.path.dirname(BASE_DIR), "data for lerning", "actual_cost_sheets")
+
+    # Always include built-in repo root folders automatically on every machine (RAMA / USI F:\rama\anti)
+    for lst, folder_name in (
+        (other_paths, "other learning"),
+        (china_paths, "china documents"),
+        (pred_inv_paths, "predicted invoices"),
+    ):
+        d = os.path.join(REPO_ROOT_DIR, folder_name)
+        if d not in lst:
+            lst.append(d)
+
+    primary_cost_dir = os.path.join(REPO_ROOT_DIR, "cost sheets")
+    legacy_cost_dir = os.path.join(REPO_ROOT_DIR, "data for lerning", "actual_cost_sheets")
     for cdir in (primary_cost_dir, legacy_cost_dir):
         if cdir not in cost_sheet_paths:
             cost_sheet_paths.append(cdir)

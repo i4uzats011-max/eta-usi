@@ -10,7 +10,10 @@ echo   Auto-installs Python, Node.js ^& ML dependencies if missing on this PC.
 echo ============================================================================
 echo.
 
-REM 1. Ensure .env.local or .env exists
+REM 1. Ensure .env.local or .env exists & create built-in ML learning folders automatically
+for %%D in ("cost sheets" "data for lerning" "china documents" "predicted invoices" "other learning" "temp plans") do (
+  if not exist "%%~D" mkdir "%%~D" >nul 2>nul
+)
 if not exist ".env.local" (
   if not exist ".env" (
     if exist ".env.example" (
