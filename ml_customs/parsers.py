@@ -749,9 +749,9 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                 nm = s.attrib["name"]
                 rid = s.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
                 if rid in rid_map:
-                    tgt = rid_map[rid]
+                    tgt = rid_map[rid].lstrip("/")
                     if not tgt.startswith("xl/"):
-                        tgt = "xl/" + tgt.lstrip("/")
+                        tgt = "xl/" + tgt
                     sheets.append((nm, tgt))
 
         for s_idx, (sname, spath) in enumerate(sheets):
@@ -764,29 +764,47 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
             hdr_rn = -1
             hdr_map: Dict[str, int] = {}
             is_supplier_pl = False
-            for rn in sorted_rns[:20]:
+            for rn in sorted_rns[:22]:
                 rd = rows[rn]
                 up_cells = {cidx: re.sub(r"\s+", " ", str(val or "")).strip().upper() for cidx, val in rd.items()}
                 vals_joined = " | ".join(up_cells.values())
-                if ("英文品名" in vals_joined or "ENGLISH" in vals_joined or "USE FOR" in vals_joined or "MODEL NO" in vals_joined or "产品名称" in vals_joined) and ("CTN" in vals_joined or "CBM" in vals_joined or "件数" in vals_joined or "QTY" in vals_joined):
+                has_desc_col = any(
+                    k in vals_joined
+                    for k in [
+                        "英文品名", "ENGLISH", "USE FOR", "MODEL NO", "产品名称",
+                        "DESCRIPTION", "品名/描述", "品名规格", "款号名称", "ITEM", "GOODS",
+                    ]
+                ) or ("MODEL" in vals_joined and ("QUANTITY" in vals_joined or "CTNS" in vals_joined))
+                has_qty_col = any(
+                    k in vals_joined
+                    for k in ["CTN", "CBM", "件数", "QTY", "CARTON", "数量", "G.W", "WT."]
+                )
+                is_master_sheet = (
+                    ("WAREHOUSE" in vals_joined or "入仓单" in vals_joined or "仓库" in vals_joined)
+                    and ("RECEIPT" in vals_joined or "收货单" in vals_joined)
+                )
+                if has_desc_col and has_qty_col and not is_master_sheet:
                     is_supplier_pl = True
                     hdr_rn = rn
-                    # Merge bilingual row above if present (row rn-1 often holds Chinese headers like 入仓号/英文品名/材料/用途)
+                    # Merge bilingual row above if present (row rn-1 often holds Chinese headers)
                     prev_rd = rows.get(rn - 1, {})
                     combined_cols: Dict[int, str] = {}
                     for cidx in set(up_cells.keys()) | set(prev_rd.keys()):
                         combined_cols[cidx] = f"{up_cells.get(cidx, '')} {str(prev_rd.get(cidx, '') or '').upper()}".strip()
                     for cidx, hv in combined_cols.items():
-                        if "英文品名" in hv or ("DESCRIPTION" in hv and "english_name" not in hdr_map) or "产品名称" in hv:
-                            hdr_map["english_name"] = cidx
-                        elif "中文品名" in hv or ("DESCRIPTION" in hv and "english_name" in hdr_map and "chinese_name" not in hdr_map):
-                            hdr_map["chinese_name"] = cidx
+                        if "英文品名" in hv or "DESCRIPTION" in hv or "产品名称" in hv or "品名规格" in hv or "款号名称" in hv or "GOODS" in hv:
+                            hdr_map.setdefault("english_name", cidx)
+                        elif "中文品名" in hv or "品名" in hv:
+                            if "english_name" not in hdr_map:
+                                hdr_map["english_name"] = cidx
+                            else:
+                                hdr_map.setdefault("chinese_name", cidx)
                         elif "入仓号" in hv or "S/O NUMBER" in hv or "RECEIPT" in hv:
                             hdr_map["receipt"] = cidx
                         elif "SUPPLIER" in hv or "发货人" in hv:
                             if "TEL" not in hv and "电话" not in hv:
                                 hdr_map["supplier"] = cidx
-                        elif "MATERIAL" in hv or "材料" in hv or "材质" in hv:
+                        elif "MATERIAL" in hv or "材料" in hv or "材质" in hv or "SPECIFICATION" in hv:
                             hdr_map["material"] = cidx
                         elif "MODEL" in hv or "产品型号" in hv:
                             hdr_map["model_no"] = cidx
@@ -800,13 +818,13 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                             hdr_map["battery"] = cidx
                         elif "LOGO" in hv or "商标" in hv:
                             hdr_map["logo"] = cidx
-                        elif "MARK" in hv or "唛头" in hv:
-                            hdr_map["mark_ctn"] = cidx
-                        elif hv in ("CTN", "件数 CTN", "CTN 件数") or "TOTAL CTN" in hv or "TOTAL BOX" in hv or "件数" in hv:
+                        elif "MARK" in hv or "唛头" in hv or "箱号" in hv:
+                            hdr_map.setdefault("mark_ctn", cidx)
+                        elif hv in ("CTN", "CTNS", "CARTON", "件数 CTN", "CTN 件数") or "TOTAL CTN" in hv or "TOTAL BOX" in hv or "PACKING CTN" in hv or "件数" in hv or "总包装件数" in hv:
                             hdr_map.setdefault("ctn", cidx)
-                        elif "QTY/CTN" in hv or "装箱数" in hv or "QTY/BOX" in hv:
+                        elif "QTY/CTN" in hv or "装箱数" in hv or "QTY/BOX" in hv or "PCS/CTN" in hv or "每箱" in hv:
                             hdr_map["qty_per_ctn"] = cidx
-                        elif hv.startswith("QTY") or "总数量" in hv or "TOTAL QTY" in hv:
+                        elif hv.startswith("QTY") or "ORDER QTY" in hv or "QUANTITY" in hv or "总数量" in hv or "TOTAL QTY" in hv or "数量" in hv:
                             if "qty_per_ctn" not in hdr_map or hdr_map.get("qty_per_ctn") != cidx:
                                 hdr_map.setdefault("qty", cidx)
                         elif "UNIT" in hv or "单位" in hv:
@@ -815,15 +833,15 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                             hdr_map["unit_price"] = cidx
                         elif "AMOUNT" in hv or "金额" in hv:
                             hdr_map["amount"] = cidx
-                        elif "CBM" in hv or "体积" in hv:
-                            hdr_map["cbm"] = cidx
-                        elif "K.G" in hv or "KG" in hv or "重量" in hv or "WEIGHT" in hv or "G.W" in hv:
-                            hdr_map["gross_wt"] = cidx
+                        elif "CBM" in hv or "体积" in hv or "立方" in hv:
+                            hdr_map.setdefault("cbm", cidx)
+                        elif "K.G" in hv or "KG" in hv or "重量" in hv or "WEIGHT" in hv or "G.W" in hv or "WT." in hv or "毛重" in hv:
+                            hdr_map.setdefault("gross_wt", cidx)
                     break
-                if ("WAREHOUSE" in vals_joined or "入仓单" in vals_joined) and ("RECEIPT" in vals_joined or "收货单" in vals_joined):
+                if is_master_sheet:
                     hdr_rn = rn
                     for cidx, hv in up_cells.items():
-                        if hv in ("WAREHOUSE ENTRY", "入仓单"):
+                        if hv in ("WAREHOUSE ENTRY", "入仓单") or (hv in ("WAREHOUSE", "仓库") and "warehouse" not in hdr_map):
                             hdr_map["warehouse"] = cidx
                         elif hv in ("RECEIPT", "收货单"):
                             hdr_map["receipt"] = cidx
@@ -841,6 +859,13 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                             hdr_map["cargo_type"] = cidx
                         elif hv in ("CONTAINER NO.", "出仓数量"):
                             hdr_map.setdefault("container_no", cidx)
+                    # Handle dynamic warehouse entry column like column D (`363`) holding AS-14/RS-21 when named with container number
+                    if "warehouse" in hdr_map:
+                        next_rd = rows.get(sorted_rns[min(len(sorted_rns) - 1, sorted_rns.index(rn) + 1)], {})
+                        for cidx_n, val_n in next_rd.items():
+                            if re.match(r"^(AS-?14|YW-?55|RS-?21|GZ)$", str(val_n or "").strip(), re.I):
+                                hdr_map["warehouse"] = cidx_n
+                                break
                     break
 
             if hdr_rn < 0:
@@ -882,6 +907,14 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                 else:
                     eng = str(rd.get(hdr_map.get("english_name", -1), "") or "").strip()
                     cn = str(rd.get(hdr_map.get("chinese_name", -1), "") or "").strip()
+                    if not eng and not cn:
+                        eng = str(rd.get(hdr_map.get("model_no", -1), "") or "").strip()
+                        if not eng:
+                            for fb_c in (1, 2, 3):
+                                fb_v = str(rd.get(fb_c, "") or "").strip()
+                                if re.search(r"[A-Za-z\u4e00-\u9fff]{2,}", fb_v) and "DISPIMG" not in fb_v.upper():
+                                    eng = fb_v
+                                    break
                     if not eng and not cn:
                         continue
                     if "TOTAL" in eng.upper() or "TOTAL" in str(rd.get(0, "")).upper():

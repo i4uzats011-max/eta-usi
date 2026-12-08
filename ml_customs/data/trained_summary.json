@@ -1,6 +1,6 @@
 {
-  "trainedAt": "2026-12-08T02:17:30.897549+00:00",
-  "triggerSource": "full_learn_dir_and_150x_tune",
+  "trainedAt": "2026-12-08T02:35:03.392715+00:00",
+  "triggerSource": "rama_and_learn_dir_150x_tune",
   "dataset": {
     "shipments": 157,
     "shipmentsWithBoe": 131,
@@ -31,7 +31,7 @@
     "fine_risk_cv_roc_auc": 0.6481,
     "fined_shipments_pct": 20.6,
     "loading_to_customs_mappings_learned": 1525,
-    "supplier_packing_items_learned": 1123,
+    "supplier_packing_items_learned": 856,
     "tuning_iterations_completed": 150,
     "tuned_150_low_duty_val_acc": 0.8757,
     "tuned_150_uplift_val_mae": 0.0825

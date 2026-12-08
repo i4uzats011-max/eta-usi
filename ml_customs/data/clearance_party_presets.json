@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T02:04:39.365522+00:00",
+  "generatedAt": "2026-12-08T02:30:19.495470+00:00",
   "shippers": [
     {
       "id": "SHP_ADDRESSRM13UNITA12FPHASE1KAI",
@@ -56,12 +56,6 @@
       "source": "USI-222/USI-222 - Copy.xlsx"
     },
     {
-      "id": "SHP_SHENZHENHIGHTECHVISIONTECHNO",
-      "name": "Shenzhen High-Tech Vision Technology CO.,Limited",
-      "text": "EXPORTER: Shenzhen High-Tech Vision Technology CO.,Limited",
-      "source": "RS-21 USI 367PLAN-564CTNS-OOCU9069020 (1).xlsx"
-    },
-    {
       "id": "SHP_UNIBESTGZINTLLOGISTICSCOLTD",
       "name": "UNIBEST (GZ) INT'L LOGISTICS CO.,LTD",
       "text": "EXPORTER: 广州优联国际物流有限公司 \nUNIBEST (GZ) INT'L LOGISTICS CO.,LTD\nADD:UNIT 501-503 , 5TH FLOOR , \nPACIFIC FINANCE CENTER , \nNO.32 HUAXIA ROAD , TIANHE \nDISTRICT, GUANGZHOU, CHINA.",
@@ -78,12 +72,6 @@
       "name": "ZHEJIANG JIAERCHENG AUTO PARTS CO., LTD.",
       "text": "EXPORTER: 浙江嘉尔成汽车零部件有限公司\nZHEJIANG JIAERCHENG AUTO PARTS CO., LTD.\nADD: NO.118, YONGQING ROAD, DAQIAO\nTOWN, NANHU ,DISTRICT, JIAXING,\nZHEJIANG, CHINA",
       "source": "USI-224/USI-224 - Copy.xlsx"
-    },
-    {
-      "id": "SHP_ZHENGHEYIINTERNATIONALSUPPLY",
-      "name": "ZHENGHEYI INTERNATIONAL SUPPLY LIMITED",
-      "text": "EXPORTER: ZHENGHEYI INTERNATIONAL SUPPLY LIMITED",
-      "source": "RS-21 USI 368PLAN-1128CTNS-OOCU5314237.xlsx"
     }
   ],
   "consignees": [
