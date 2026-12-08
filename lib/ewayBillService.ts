@@ -198,12 +198,23 @@ export async function validateEwayBillPayload(payload: Record<string, any>): Pro
   try {
     const apiKey = getGstinApiKey();
 
-    // Auto-sanitize vehicle number if provided
+    // Auto-sanitize vehicle number and mandatory NIC transactionType / transMode fields
     if (payload.vehicleNo) {
       payload.vehicleNo = sanitizeVehicleNumber(payload.vehicleNo);
     }
     if (!payload.vehicleType && payload.vehicleNo) {
       payload.vehicleType = 'R'; // Regular cargo
+    }
+    payload.transactionType = Number(payload.transactionType || payload.transType || 1) || 1;
+    payload.transType = payload.transactionType;
+    if (!payload.transMode) {
+      payload.transMode = '1';
+    }
+    if (payload.actualFromStateCode === undefined && payload.fromStateCode !== undefined) {
+      payload.actualFromStateCode = Number(payload.fromStateCode) || 7;
+    }
+    if (payload.actualToStateCode === undefined && payload.toStateCode !== undefined) {
+      payload.actualToStateCode = Number(payload.toStateCode) || 7;
     }
 
     const res = await fetch(`${GSTIN_API_BASE}/v1/ewaybill/validate`, {
@@ -281,7 +292,7 @@ export async function generateEwayBill(params: IGenerateEwayBillParams): Promise
     };
   }
 
-  // Sanitize vehicle number in payload
+  // Sanitize vehicle number & mandatory NIC transactionType in payload
   if (payload.vehicleNo) {
     payload.vehicleNo = sanitizeVehicleNumber(payload.vehicleNo);
   }
@@ -291,6 +302,8 @@ export async function generateEwayBill(params: IGenerateEwayBillParams): Promise
   if (payload.vehicleNo && !payload.transMode) {
     payload.transMode = '1'; // 1: Road (mandatory by NIC specs when vehicleNo is provided)
   }
+  payload.transactionType = Number(payload.transactionType || payload.transType || 1) || 1;
+  payload.transType = payload.transactionType;
 
   // Pre-validate first for free (0 credits) to protect user's balance
   if (!test_mode) {

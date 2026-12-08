@@ -671,7 +671,12 @@ export default function EWayBillGeneratorModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'validate',
-          payload: payloadToValidate,
+          payload: {
+            ...payloadToValidate,
+            transactionType: Number(payloadToValidate.transactionType || payloadToValidate.transType || 1) || 1,
+            transType: Number(payloadToValidate.transactionType || payloadToValidate.transType || 1) || 1,
+            transDistance: Number(transDistance) || Number(payloadToValidate.transDistance) || 50,
+          },
         }),
       });
 

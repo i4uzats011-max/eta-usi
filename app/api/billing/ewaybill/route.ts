@@ -260,7 +260,8 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Payload is required for validation' }, { status: 400 });
       }
 
-      const result = await validateEwayBillPayload(payload);
+      const normalized = normalizeSingleEwayJsonEntry(payload);
+      const result = await validateEwayBillPayload(normalized);
       return NextResponse.json(result);
     }
 
