@@ -331,6 +331,13 @@ export async function POST(req: NextRequest) {
       // 3. Construct or Normalize Payload (handles ALL uploaded/pasted NIC E-Way types: O/I, INV/BOE/CHL, 1..4)
       let payload = body.payload ? normalizeSingleEwayJsonEntry(body.payload) : null;
       if (payload) {
+        payload.userGstin = gstin;
+        if (payload.supplyType === 'O' && (!payload.fromGstin || payload.fromGstin === 'URP')) {
+          payload.fromGstin = gstin;
+        }
+        if (payload.supplyType === 'I' && (!payload.toGstin || payload.toGstin === 'URP')) {
+          payload.toGstin = gstin;
+        }
         if (!payload.vehicleNo && customVehicle) {
           payload.vehicleNo = sanitizeVehicleNumber(customVehicle);
         }

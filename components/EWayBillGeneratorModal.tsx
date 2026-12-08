@@ -1427,6 +1427,36 @@ export default function EWayBillGeneratorModal({
                       <strong className="text-emerald-400 font-mono">₹{Number(parsedJsonPayload.totInvValue || parsedJsonPayload.totalValue || 0).toLocaleString('en-IN')}</strong>
                     </div>
                   </div>
+                  {gstin && (
+                    (parsedJsonPayload.supplyType === 'I' && String(parsedJsonPayload.toGstin || '').toUpperCase() !== gstin.trim().toUpperCase()) ||
+                    (parsedJsonPayload.supplyType !== 'I' && String(parsedJsonPayload.fromGstin || '').toUpperCase() !== gstin.trim().toUpperCase()) ||
+                    String(parsedJsonPayload.userGstin || '').toUpperCase() !== gstin.trim().toUpperCase()
+                  ) && (
+                    <div className="mt-2 pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-amber-300">
+                        ⚠️ JSON GSTIN differs from selected profile (<strong className="font-mono">{gstin}</strong>). Align copy in memory before generating?
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const g = gstin.trim().toUpperCase();
+                          const isInward = parsedJsonPayload.supplyType === 'I';
+                          const updated = {
+                            ...parsedJsonPayload,
+                            userGstin: g,
+                            ...(isInward ? { toGstin: g } : { fromGstin: g }),
+                          };
+                          setParsedJsonPayload(updated);
+                          if (parsedJsonList.length > 0) {
+                            setParsedJsonList((prev) => prev.map((it, i) => (i === selectedJsonIndex ? updated : it)));
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 font-bold text-[10px] cursor-pointer"
+                      >
+                        🔄 Align JSON GSTIN with Profile ({gstin})
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

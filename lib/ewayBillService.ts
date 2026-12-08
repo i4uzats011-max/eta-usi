@@ -50,7 +50,24 @@ export async function resolveEwayCredentials(params: {
     }
   }
 
-  // Fallback to active seller if not provided
+  // 1b. Match by explicit GSTIN when caller passed gstin without sellerId (never pair GSTIN A with Seller B's username!)
+  if (gstin && (!gstin_username || !password)) {
+    const matchedSeller = await Seller.findOne({
+      gstin,
+      ewayApiUsername: { $exists: true, $ne: '' },
+      ewayApiPassword: { $exists: true, $ne: '' },
+    }).lean().catch(() => null) as any;
+    if (matchedSeller) {
+      sellerName = sellerName || matchedSeller.name;
+      gstin_username = gstin_username || matchedSeller.ewayApiUsername || '';
+      password = password || matchedSeller.ewayApiPassword || '';
+      fromPlace = fromPlace || matchedSeller.dispatchCity || matchedSeller.city || 'Delhi';
+      fromPincode = fromPincode || matchedSeller.dispatchPincode || matchedSeller.pincode || '';
+      fromStateCode = fromStateCode || matchedSeller.dispatchStateCode || matchedSeller.stateCode || '07';
+    }
+  }
+
+  // Fallback to active seller only if still missing credentials
   if (!gstin || !gstin_username || !password) {
     const activeSeller = await Seller.findOne({
       ewayApiUsername: { $exists: true, $ne: '' },
@@ -345,7 +362,7 @@ export async function generateEwayBill(params: IGenerateEwayBillParams): Promise
       reqBody.test_mode = true;
     }
 
-    const res = await fetch(`${GSTIN_API_BASE}/v1/ewaybill`, {
+    let res = await fetch(`${GSTIN_API_BASE}/v1/ewaybill`, {
       method: 'POST',
       headers: {
         'x-api-key': apiKey,
@@ -355,7 +372,24 @@ export async function generateEwayBill(params: IGenerateEwayBillParams): Promise
       cache: 'no-store',
     });
 
-    const data = await res.json();
+    let data = await res.json();
+
+    // Auto-heal NIC pincode distance tolerance error ("The distance between the pincodes given is too high or low"):
+    // Retrying with transDistance = 0 lets NIC portal auto-calculate the exact allowed road distance!
+    const rawErr = String(data?.error || data?.message || '');
+    if ((!res.ok || !data.success) && /distance\s+between\s+the\s+pincodes|too\s+high\s+or\s+low/i.test(rawErr) && Number(payload.transDistance) !== 0) {
+      reqBody.payload = { ...payload, transDistance: 0 };
+      res = await fetch(`${GSTIN_API_BASE}/v1/ewaybill`, {
+        method: 'POST',
+        headers: {
+          'x-api-key': apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(reqBody),
+        cache: 'no-store',
+      });
+      data = await res.json();
+    }
 
     if (!res.ok || !data.success) {
       const errMsg =

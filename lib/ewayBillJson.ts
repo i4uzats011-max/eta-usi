@@ -541,10 +541,15 @@ export function normalizeSingleEwayJsonEntry(raw: Record<string, any>): Record<s
 
   const fromStateCode = Number(e.fromStateCode || e.actualFromStateCode || 7) || 7;
   const toStateCode = Number(e.toStateCode || e.actualToStateCode || fromStateCode || 7) || 7;
-  const actualFromStateCode = Number(e.actualFromStateCode || fromStateCode);
-  const actualToStateCode = Number(e.actualToStateCode || toStateCode);
+  const actualFromStateCode = Number(e.actualFromStateCode || e.actFromStateCode || (fromStateCode === 99 ? toStateCode : fromStateCode));
+  const actualToStateCode = Number(e.actualToStateCode || e.actToStateCode || (toStateCode === 99 ? fromStateCode : toStateCode));
 
-  const transactionType = Number(e.transactionType || e.transType || 1) || 1;
+  let transactionType = Number(e.transactionType || e.transType || 1) || 1;
+  // Import Purchase (supplyType='I', subSupplyType=2, fromStateCode=99, actFromStateCode=Indian Port State):
+  // NIC error 643 rejects Regular (1) when fromStateCode != actFromStateCode; Dispatch From Port (3) passes cleanly!
+  if (fromStateCode === 99 && actualFromStateCode !== 99 && transactionType === 1) {
+    transactionType = toStateCode !== actualToStateCode ? 4 : 3;
+  }
   const cleanVehicle = sanitizeVehicleNumber(e.vehicleNo || e.vehicleNumber || '');
   const transMode = String(e.transMode || (cleanVehicle ? '1' : '1'));
 
