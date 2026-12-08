@@ -136,6 +136,13 @@ const ALL_MODELS_AND_AGENTS: ModelCardDef[] = [
     defaultIters: 50,
   },
   {
+    id: 'warehouse_entry_anomaly_ml',
+    name: 'Wrong Warehouse Entry & Packing Anomaly ML',
+    subtitle: 'Compares Item Name + Weight + CBM against finalized container plans & flags >=4.5% packing list mismatches',
+    schedule: 'Real-time Warehouse/Sales Load + Nightly 50x Calibration',
+    defaultIters: 50,
+  },
+  {
     id: 'eta_tracking_agent',
     name: 'ETA & Live Container Tracking Agent',
     subtitle: 'Permanent MongoDB snapshot + LDB Railway & Carrier ETA reconciliation',
@@ -415,6 +422,44 @@ export default function DeveloperMlPerformancePanel() {
           <span>{bannerMsg.text}</span>
         </div>
       )}
+
+      {/* Vercel Cloud vs Local 24x7 Machine Training Monitor */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="p-4 rounded-2xl bg-slate-900 border border-indigo-500/30 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-black font-mono text-indigo-300">☁️ VERCEL CLOUD TRAINING (QUOTA SAFE)</span>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+              {data?.quota?.usage?.monthCpuPctUsed ?? 0}% / 40% Cap
+            </span>
+          </div>
+          <div className="text-[11px] font-mono text-slate-300">
+            Recent Cloud Cron Runs: <strong className="text-white">{data?.envTelemetry?.vercelRunsCount ?? 0}</strong> · Last Run: <strong className="text-cyan-300">{formatIst(data?.envTelemetry?.lastVercelRunAt)}</strong>
+          </div>
+          <div className="text-[10px] text-slate-400">
+            24/7 loop strictly disabled on Vercel — runs once nightly only to protect serverless quota.
+          </div>
+        </div>
+
+        <div className="p-4 rounded-2xl bg-slate-900 border border-emerald-500/40 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-black font-mono text-emerald-300">🖥️ LOCAL 24×7 ML TRAINING SERVER</span>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+              {(data?.envTelemetry?.local24x7RunsCount ?? 0) > 0 ? 'SYNCED TO MONGODB' : 'READY FOR DEPLOY'}
+            </span>
+          </div>
+          <div className="text-[11px] font-mono text-slate-300">
+            Logged Local Cycles: <strong className="text-white">{data?.envTelemetry?.local24x7RunsCount ?? 0}</strong> · Last Heartbeat: <strong className="text-emerald-300">{formatIst(data?.envTelemetry?.lastLocalRunAt)}</strong>
+          </div>
+          <div className="text-[10px] text-slate-400">
+            Watches <span className="text-amber-300 font-mono">ML_OTHER_LEARNING_PATH</span>, <span className="text-amber-300 font-mono">ML_CHINA_DOCUMENTS_PATH</span> &amp; <span className="text-amber-300 font-mono">ML_PREDICTED_INVOICE_PATH</span> continuously.
+            {data?.envTelemetry?.latestLocalMetrics?.hsnCvAcc ? (
+              <span className="ml-1 text-emerald-300 font-mono font-bold">
+                (HSN Acc: {(Number(data.envTelemetry.latestLocalMetrics.hsnCvAcc) * 100).toFixed(1)}%)
+              </span>
+            ) : null}
+          </div>
+        </div>
+      </div>
 
       {/* Top KPI Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">

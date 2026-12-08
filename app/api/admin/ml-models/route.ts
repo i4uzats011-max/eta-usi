@@ -17,6 +17,7 @@ import { detectFeatureDriftAndAutoRetrain } from '@/lib/loadingPlanMlEngine';
 import { tuneClearanceRiskMlModel } from '@/lib/salesClearanceRemarkEngine';
 import { tuneSalesRateCostMlModel } from '@/lib/salesRateCostMlModel';
 import { tuneMlAccessControlFirewall, registerDynamicAccessControlRule } from '@/lib/mlAccessControlFirewall';
+import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
 import { tuneAiGatewayBalancerModel } from '@/lib/aiGatewayBalancer';
 import { tuneContainerStatusGuardModel } from '@/lib/containerStatusMlModel';
 import { tunePublicReplyAccuracyModel, tuneAuditLogLearningModel } from '@/lib/auditLogLearningModel';
@@ -68,11 +69,12 @@ export async function GET(req: NextRequest) {
             'ml_china_sync_process',
             'ml_multisite_eta_tracker',
             'cron_12am_routine',
+            'ml_local_24x7_daemon',
           ],
         },
       })
         .sort({ createdAt: -1 })
-        .limit(40)
+        .limit(50)
         .lean()
         .catch(() => []),
       ApiUsageLog.find({
@@ -95,6 +97,23 @@ export async function GET(req: NextRequest) {
       checkVercelFree40PctQuota(clock).catch(() => null),
     ]);
 
+    const localLogs = (recentMlLogs as any[]).filter(
+      (l) => l.apiName === 'ml_local_24x7_daemon' || l?.metadata?.runtimeEnv === 'local_24x7_server'
+    );
+    const vercelLogs = (recentMlLogs as any[]).filter(
+      (l) => l.apiName !== 'ml_local_24x7_daemon' && l?.metadata?.runtimeEnv !== 'local_24x7_server'
+    );
+
+    const envTelemetry = {
+      isRunningOnVercel: process.env.VERCEL === '1',
+      vercelRunsCount: vercelLogs.length,
+      local24x7RunsCount: localLogs.length,
+      lastVercelRunAt: vercelLogs[0]?.createdAt || null,
+      lastLocalRunAt: localLogs[0]?.createdAt || null,
+      latestLocalMetrics: localLogs[0]?.metadata || null,
+      quotaProtectedOnVercel: true,
+    };
+
     return NextResponse.json({
       success: true,
       istClock: {
@@ -109,6 +128,7 @@ export async function GET(req: NextRequest) {
         chinaWarehouseApi: '10:00 AM – 08:00 AM IST (Hourly Sync + Fetch Process ML Verification)',
       },
       quota,
+      envTelemetry,
       models: {
         exceptionReportMl: excState,
         chinaSyncMl: chinaMlState,
@@ -187,6 +207,11 @@ export async function POST(req: NextRequest) {
       });
     } else if (target === 'ml_access_control_firewall') {
       result = await tuneMlAccessControlFirewall({
+        iterations: Math.max(1, Math.min(200, customIters || 50)),
+        triggerSource: 'developer_manual_retune',
+      });
+    } else if (target === 'warehouse_entry_anomaly_ml') {
+      result = await tuneWarehouseEntryMlModel({
         iterations: Math.max(1, Math.min(200, customIters || 50)),
         triggerSource: 'developer_manual_retune',
       });

@@ -17,6 +17,7 @@ import { fetchAndStoreTradeNews } from '@/lib/tradeNewsService';
 import { syncRecentChinaUpdatesIfStale } from '@/lib/chinaSyncEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { getAsOnTodayCostContext, validateSalesRateAgainstTodayCost } from '@/lib/salesRateCostMlModel';
+import { evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -131,6 +132,8 @@ export async function GET(req: NextRequest) {
         if (cd.containerNumber) cDocMap.set(cd.containerNumber.toLowerCase(), cd);
       });
 
+      const todayCostCtx = await getAsOnTodayCostContext();
+
       rawReceipts = shipments.map((s: any) => {
         const wh = whMap.get(s.receipt) || {};
         const cDoc = cDocMap.get((s.container || '').toLowerCase()) || cDocMap.get((s.containerNumber || '').toLowerCase());
@@ -219,6 +222,43 @@ export async function GET(req: NextRequest) {
           });
         }
 
+        const shRateDisplay = (s as any)['Overall / Receipt Freight Rate'] || s.salesRate || s.rate || (wh as any)['Overall / Receipt Freight Rate'] || wh.salesRate || wh.rate || '';
+        const existingShColor = s.rateCostColor || wh.rateCostColor || '';
+        const needsShRateVal = Boolean(shRateDisplay && !existingShColor);
+        const liveShRateVal = needsShRateVal
+          ? validateSalesRateAgainstTodayCost({
+              rateText: shRateDisplay,
+              receipt: s.receipt,
+              commodity: s.english || s.commodity || wh.english || wh.commodity || '',
+              mainMarka: s.mainMarka || wh.mainMarka || '',
+              warehouse: s.warehouse || wh.warehouse || '',
+              date: s.date || wh.date || '',
+              weight: s.weight || wh.weight || '',
+              volume: s.volume || wh.volume || '',
+              existingCostTagDetails: s.costTagDetails || wh.costTagDetails,
+              hsnCode: finalAiDetails?.hsnCode,
+              todayCtx: todayCostCtx,
+            })
+          : null;
+
+        if (liveShRateVal && liveShRateVal.rateCostColor) {
+          autoSaveShOps.push({
+            updateOne: {
+              filter: { _id: s._id },
+              update: { $set: { ...liveShRateVal, rateValidatedAt: nowAuto } },
+            },
+          });
+        }
+
+        const warehouseEntryAnomaly = evaluateWarehouseEntryAnomaly({
+          english: s.english || wh.english,
+          commodity: s.commodity || wh.commodity,
+          weight: s.weight || wh.weight,
+          volume: s.volume || wh.volume,
+          quantity: s.quantity || wh.quantity,
+          hsnCode: finalAiDetails?.hsnCode,
+        });
+
         return {
           _id: s._id,
           receipt: s.receipt,
@@ -235,25 +275,26 @@ export async function GET(req: NextRequest) {
           volume: s.volume || wh.volume || '',
           weight: s.weight || wh.weight || '',
           quantity: s.quantity || wh.quantity || 0,
-          rate: (s as any)['Overall / Receipt Freight Rate'] || s.salesRate || s.rate || (wh as any)['Overall / Receipt Freight Rate'] || wh.salesRate || wh.rate || '',
+          rate: shRateDisplay,
           salesPerson: s.salesPerson || wh.salesPerson || '',
           salesPersonUsername: s.salesPersonUsername || wh.salesPersonUsername || '',
           salesRemarks: manualSalesRemark,
           salesRemarksUpdatedBy: isLockedBySalesHead ? (s.salesRemarksUpdatedBy || wh.salesRemarksUpdatedBy || '') : '',
           salesRemarksLockedBySalesHead: isLockedBySalesHead,
-          rateCostColor: s.rateCostColor || wh.rateCostColor || '',
-          rateCostStatus: s.rateCostStatus || wh.rateCostStatus || '',
-          rateCostUnit: s.rateCostUnit || wh.rateCostUnit || '',
-          rateEnteredVal: s.rateEnteredVal ?? wh.rateEnteredVal ?? 0,
-          rateEstimatedCostVal: s.rateEstimatedCostVal ?? wh.rateEstimatedCostVal ?? 0,
-          rateDiffPct: s.rateDiffPct ?? wh.rateDiffPct ?? 0,
-          rateCostAsOfDate: s.rateCostAsOfDate || wh.rateCostAsOfDate || '',
-          rateCostTag: s.rateCostTag || wh.rateCostTag || '',
-          rateCostReason: s.rateCostReason || wh.rateCostReason || '',
-          rateMinHistVal: s.rateMinHistVal ?? wh.rateMinHistVal ?? 0,
-          rateAvgHistVal: s.rateAvgHistVal ?? wh.rateAvgHistVal ?? 0,
-          rateMaxHistVal: s.rateMaxHistVal ?? wh.rateMaxHistVal ?? 0,
-          rateValidatedAt: s.rateValidatedAt || wh.rateValidatedAt || null,
+          rateCostColor: liveShRateVal?.rateCostColor || existingShColor,
+          rateCostStatus: liveShRateVal?.rateCostStatus || s.rateCostStatus || wh.rateCostStatus || '',
+          rateCostUnit: liveShRateVal?.rateCostUnit || s.rateCostUnit || wh.rateCostUnit || '',
+          rateEnteredVal: liveShRateVal?.rateEnteredVal ?? s.rateEnteredVal ?? wh.rateEnteredVal ?? 0,
+          rateEstimatedCostVal: liveShRateVal?.rateEstimatedCostVal ?? s.rateEstimatedCostVal ?? wh.rateEstimatedCostVal ?? 0,
+          rateDiffPct: liveShRateVal?.rateDiffPct ?? s.rateDiffPct ?? wh.rateDiffPct ?? 0,
+          rateCostAsOfDate: liveShRateVal?.rateCostAsOfDate || s.rateCostAsOfDate || wh.rateCostAsOfDate || '',
+          rateCostTag: liveShRateVal?.rateCostTag || s.rateCostTag || wh.rateCostTag || '',
+          rateCostReason: liveShRateVal?.rateCostReason || s.rateCostReason || wh.rateCostReason || '',
+          rateMinHistVal: liveShRateVal?.rateMinHistVal ?? s.rateMinHistVal ?? wh.rateMinHistVal ?? 0,
+          rateAvgHistVal: liveShRateVal?.rateAvgHistVal ?? s.rateAvgHistVal ?? wh.rateAvgHistVal ?? 0,
+          rateMaxHistVal: liveShRateVal?.rateMaxHistVal ?? s.rateMaxHistVal ?? wh.rateMaxHistVal ?? 0,
+          rateValidatedAt: liveShRateVal ? nowAuto : (s.rateValidatedAt || wh.rateValidatedAt || null),
+          warehouseEntryAnomaly,
           aiClearanceSummary: finalAiSummary,
           aiClearanceDetails: finalAiDetails,
           clearanceRiskPct: finalRiskPct,
@@ -350,6 +391,8 @@ export async function GET(req: NextRequest) {
         }
       });
 
+      const todayCostCtx = await getAsOnTodayCostContext();
+
       rawReceipts = receipts.map((r: any) => {
         const cInfo = containerInfoMap.get(r.receipt);
         const cStage = containerStageMap.get(r.receipt);
@@ -413,6 +456,47 @@ export async function GET(req: NextRequest) {
           });
         }
 
+        const rateDisplay = (r as any)['Overall / Receipt Freight Rate'] || r.salesRate || r.rate || '';
+        const needsRateEval = Boolean(rateDisplay && (!r.rateCostColor || r.rateValidatedAt === null || r.rateValidatedAt === undefined));
+        const liveRateVal = needsRateEval
+          ? validateSalesRateAgainstTodayCost({
+              rateText: rateDisplay,
+              receipt: r.receipt,
+              commodity: r.english || r.commodity || '',
+              mainMarka: r.mainMarka || '',
+              warehouse: r.warehouse || '',
+              date: r.date || '',
+              weight: r.weight || '',
+              volume: r.volume || '',
+              existingCostTagDetails: r.costTagDetails,
+              hsnCode: comp.details?.hsnCode,
+              todayCtx: todayCostCtx,
+            })
+          : null;
+
+        if (liveRateVal && liveRateVal.rateCostColor) {
+          autoSaveWhOps.push({
+            updateOne: {
+              filter: { _id: r._id },
+              update: {
+                $set: {
+                  ...liveRateVal,
+                  rateValidatedAt: nowAuto,
+                },
+              },
+            },
+          });
+        }
+
+        const warehouseEntryAnomaly = evaluateWarehouseEntryAnomaly({
+          english: r.english,
+          commodity: r.commodity,
+          weight: r.weight,
+          volume: r.volume,
+          quantity: r.quantity,
+          hsnCode: comp.details?.hsnCode,
+        });
+
         return {
           _id: r._id,
           receipt: r.receipt,
@@ -431,25 +515,26 @@ export async function GET(req: NextRequest) {
           quantity: r.quantity || 0,
           loadedQuantity: r.loadedQuantity || 0,
           remainingQuantity: remQtyVal,
-          rate: (r as any)['Overall / Receipt Freight Rate'] || r.salesRate || r.rate || '',
+          rate: rateDisplay,
           salesPerson: r.salesPerson || '',
           salesPersonUsername: r.salesPersonUsername || '',
           salesRemarks: manualSalesRemark,
           salesRemarksUpdatedBy: isLockedBySalesHead ? (r.salesRemarksUpdatedBy || '') : '',
           salesRemarksLockedBySalesHead: isLockedBySalesHead,
-          rateCostColor: r.rateCostColor || '',
-          rateCostStatus: r.rateCostStatus || '',
-          rateCostUnit: r.rateCostUnit || '',
-          rateEnteredVal: r.rateEnteredVal ?? 0,
-          rateEstimatedCostVal: r.rateEstimatedCostVal ?? 0,
-          rateDiffPct: r.rateDiffPct ?? 0,
-          rateCostAsOfDate: r.rateCostAsOfDate || '',
-          rateCostTag: r.rateCostTag || '',
-          rateCostReason: r.rateCostReason || '',
-          rateMinHistVal: r.rateMinHistVal ?? 0,
-          rateAvgHistVal: r.rateAvgHistVal ?? 0,
-          rateMaxHistVal: r.rateMaxHistVal ?? 0,
-          rateValidatedAt: r.rateValidatedAt || null,
+          rateCostColor: liveRateVal?.rateCostColor || r.rateCostColor || '',
+          rateCostStatus: liveRateVal?.rateCostStatus || r.rateCostStatus || '',
+          rateCostUnit: liveRateVal?.rateCostUnit || r.rateCostUnit || '',
+          rateEnteredVal: liveRateVal?.rateEnteredVal ?? r.rateEnteredVal ?? 0,
+          rateEstimatedCostVal: liveRateVal?.rateEstimatedCostVal ?? r.rateEstimatedCostVal ?? 0,
+          rateDiffPct: liveRateVal?.rateDiffPct ?? r.rateDiffPct ?? 0,
+          rateCostAsOfDate: liveRateVal?.rateCostAsOfDate || r.rateCostAsOfDate || '',
+          rateCostTag: liveRateVal?.rateCostTag || r.rateCostTag || '',
+          rateCostReason: liveRateVal?.rateCostReason || r.rateCostReason || '',
+          rateMinHistVal: liveRateVal?.rateMinHistVal ?? r.rateMinHistVal ?? 0,
+          rateAvgHistVal: liveRateVal?.rateAvgHistVal ?? r.rateAvgHistVal ?? 0,
+          rateMaxHistVal: liveRateVal?.rateMaxHistVal ?? r.rateMaxHistVal ?? 0,
+          rateValidatedAt: liveRateVal ? nowAuto : (r.rateValidatedAt || null),
+          warehouseEntryAnomaly,
           aiClearanceSummary: comp.remark,
           aiClearanceDetails: comp.details,
           clearanceRiskPct: comp.riskPct,

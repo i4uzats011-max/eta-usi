@@ -122,7 +122,7 @@ export default function SalesPortalPage() {
     tab: 'location' | 'risk' | 'bis' | 'movement' | 'all' | 'present' | 'history';
   } | null>(null);
 
-  // Exclusive Sales Head Customs, China Export Tax & Rate/Buffer AI Chat Drawer
+  // Exclusive Sales Head Conversational AI Advisor (Rates, History Timeline, Receipt/Container, Packing Check & Online Search)
   const [aiAdvisorOpen, setAiAdvisorOpen] = useState(false);
   const [aiAdvisorQuery, setAiAdvisorQuery] = useState('');
   const [aiAdvisorHsn, setAiAdvisorHsn] = useState('');
@@ -130,11 +130,22 @@ export default function SalesPortalPage() {
   const [aiAdvisorLoading, setAiAdvisorLoading] = useState(false);
   const [aiAdvisorResult, setAiAdvisorResult] = useState<any | null>(null);
   const [aiAdvisorError, setAiAdvisorError] = useState<string | null>(null);
+  const [aiAdvisorMessages, setAiAdvisorMessages] = useState<Array<{
+    id: string;
+    role: 'user' | 'assistant';
+    text: string;
+    result?: any;
+  }>>([]);
 
   const handleAskCustomsAi = async (overrideQuery?: string, overrideHsn?: string) => {
     const q = (overrideQuery ?? aiAdvisorQuery).trim();
     const hsn = (overrideHsn ?? aiAdvisorHsn).trim();
     if (!q && !hsn) return;
+    setAiAdvisorMessages((prev) => [
+      ...prev.slice(-14),
+      { id: `u_${Date.now()}`, role: 'user', text: q },
+    ]);
+    if (!overrideQuery) setAiAdvisorQuery('');
     setAiAdvisorLoading(true);
     setAiAdvisorError(null);
     try {
@@ -145,13 +156,18 @@ export default function SalesPortalPage() {
           query: q || `Check HSN ${hsn}`,
           hsnCode: hsn,
           referenceDate: aiAdvisorDate.trim() || undefined,
+          history: aiAdvisorMessages.slice(-6).map((m) => ({ role: m.role, content: m.text })),
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to consult Customs & Rate AI');
+      if (!res.ok) throw new Error(data.error || 'Failed to consult Sales Head AI');
       setAiAdvisorResult(data);
+      setAiAdvisorMessages((prev) => [
+        ...prev,
+        { id: `a_${Date.now()}`, role: 'assistant', text: data.answer || 'Analysis ready.', result: data },
+      ]);
     } catch (err: any) {
-      setAiAdvisorError(err?.message || 'Error querying Customs & Rate AI');
+      setAiAdvisorError(err?.message || 'Error querying Sales Head AI');
     } finally {
       setAiAdvisorLoading(false);
     }
@@ -444,6 +460,20 @@ export default function SalesPortalPage() {
 
       const data = await res.json();
       if (data.success) {
+        if (field === 'rate') {
+          setSheetEdits((prev) => {
+            if (!prev[receiptNo]) return prev;
+            const copy = { ...prev };
+            const rowCopy = { ...copy[receiptNo] };
+            delete rowCopy.rate;
+            if (rowCopy.salesPerson === undefined && rowCopy.remarks === undefined) {
+              delete copy[receiptNo];
+            } else {
+              copy[receiptNo] = rowCopy;
+            }
+            return copy;
+          });
+        }
         setReceipts((prev) =>
           prev.map((r) => {
             if (r.receipt === receiptNo) {
@@ -2219,6 +2249,11 @@ export default function SalesPortalPage() {
                                   type="text"
                                   value={sheetEdits[row.receipt]?.rate !== undefined ? sheetEdits[row.receipt].rate : (row.rate || '')}
                                   onChange={(e) => handleSheetRateChange(row.receipt, row.warehouse, e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.currentTarget.blur();
+                                    }
+                                  }}
                                   onBlur={(e) => {
                                     handleCellSave(row.receipt, row.warehouse, 'rate', e.target.value);
                                   }}
@@ -2231,7 +2266,7 @@ export default function SalesPortalPage() {
                                       : row.rateCostColor === 'RED'
                                       ? 'border-rose-500 bg-rose-50/40 text-rose-900 focus:ring-rose-500'
                                       : row.rateCostColor === 'NORMAL'
-                                      ? 'border-sky-500 bg-sky-50/40 text-sky-900 focus:ring-sky-500'
+                                      ? 'border-yellow-500 bg-yellow-50/60 text-yellow-900 focus:ring-yellow-500'
                                       : 'border-slate-300 text-emerald-800 focus:ring-emerald-500'
                                   }`}
                                 />
@@ -2240,7 +2275,13 @@ export default function SalesPortalPage() {
                                     type="button"
                                     onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
                                     title={row.rateCostReason || row.rateCostTag}
-                                    className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[10px] font-black shrink-0 shadow-2xs"
+                                    className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border text-[10px] font-black shrink-0 shadow-2xs ${
+                                      row.rateCostColor === 'GREEN'
+                                        ? 'bg-emerald-50 border-emerald-300'
+                                        : row.rateCostColor === 'RED'
+                                        ? 'bg-rose-50 border-rose-300'
+                                        : 'bg-yellow-50 border-yellow-400'
+                                    }`}
                                   >
                                     <span
                                       className={`w-2 h-2 rounded-full ${
@@ -2248,7 +2289,7 @@ export default function SalesPortalPage() {
                                           ? 'bg-emerald-500'
                                           : row.rateCostColor === 'RED'
                                           ? 'bg-rose-500'
-                                          : 'bg-sky-500'
+                                          : 'bg-yellow-500'
                                       }`}
                                     />
                                     <span
@@ -2257,7 +2298,7 @@ export default function SalesPortalPage() {
                                           ? 'text-emerald-700'
                                           : row.rateCostColor === 'RED'
                                           ? 'text-rose-700'
-                                          : 'text-sky-700'
+                                          : 'text-yellow-800'
                                       }
                                     >
                                       {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
@@ -2275,8 +2316,8 @@ export default function SalesPortalPage() {
                                     title={row.rateCostReason || row.rateCostTag}
                                     className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[10px] font-black"
                                   >
-                                    <span className={`w-2 h-2 rounded-full ${row.rateCostColor === 'GREEN' ? 'bg-emerald-500' : row.rateCostColor === 'RED' ? 'bg-rose-500' : 'bg-sky-500'}`} />
-                                    <span className={row.rateCostColor === 'GREEN' ? 'text-emerald-700' : row.rateCostColor === 'RED' ? 'text-rose-700' : 'text-sky-700'}>
+                                    <span className={`w-2 h-2 rounded-full ${row.rateCostColor === 'GREEN' ? 'bg-emerald-500' : row.rateCostColor === 'RED' ? 'bg-rose-500' : 'bg-yellow-500'}`} />
+                                    <span className={row.rateCostColor === 'GREEN' ? 'text-emerald-700' : row.rateCostColor === 'RED' ? 'text-rose-700' : 'text-yellow-800'}>
                                       {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
                                     </span>
                                   </span>
@@ -2710,6 +2751,11 @@ export default function SalesPortalPage() {
                                     type="text"
                                     value={sheetEdits[row.receipt]?.rate !== undefined ? sheetEdits[row.receipt].rate : (row.rate || '')}
                                     onChange={(e) => handleSheetRateChange(row.receipt, row.warehouse, e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.currentTarget.blur();
+                                      }
+                                    }}
                                     onBlur={(e) => {
                                       handleCellSave(row.receipt, row.warehouse, 'rate', e.target.value);
                                     }}
@@ -2722,18 +2768,24 @@ export default function SalesPortalPage() {
                                         : row.rateCostColor === 'RED'
                                         ? 'bg-rose-50/70 border-rose-500 text-rose-900 focus:ring-rose-500'
                                         : row.rateCostColor === 'NORMAL'
-                                        ? 'bg-sky-50/70 border-sky-500 text-sky-900 focus:ring-sky-500'
+                                        ? 'bg-yellow-50/90 border-yellow-500 text-yellow-900 focus:ring-yellow-500'
                                         : 'bg-white border-slate-300 text-emerald-800 focus:ring-emerald-500'
                                     }`}
                                   />
                                   {sheetEdits[row.receipt]?.rate !== undefined ? (
-                                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" title="Unsaved — save to DB for Green/Red validation" />
+                                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" title="Unsaved — save to DB for Green/Yellow/Red margin" />
                                   ) : row.rateCostColor ? (
                                     <button
                                       type="button"
                                       onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
                                       title={row.rateCostReason || row.rateCostTag}
-                                      className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[9.5px] font-black shrink-0 hover:shadow-xs cursor-pointer"
+                                      className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border text-[10px] font-black shrink-0 hover:shadow-xs cursor-pointer ${
+                                        row.rateCostColor === 'GREEN'
+                                          ? 'bg-emerald-50 border-emerald-300'
+                                          : row.rateCostColor === 'RED'
+                                          ? 'bg-rose-50 border-rose-300'
+                                          : 'bg-yellow-50 border-yellow-400'
+                                      }`}
                                     >
                                       <span
                                         className={`w-2 h-2 rounded-full ${
@@ -2741,7 +2793,7 @@ export default function SalesPortalPage() {
                                             ? 'bg-emerald-500'
                                             : row.rateCostColor === 'RED'
                                             ? 'bg-rose-500'
-                                            : 'bg-sky-500'
+                                            : 'bg-yellow-500'
                                         }`}
                                       />
                                       <span
@@ -2750,7 +2802,7 @@ export default function SalesPortalPage() {
                                             ? 'text-emerald-700'
                                             : row.rateCostColor === 'RED'
                                             ? 'text-rose-700'
-                                            : 'text-sky-700'
+                                            : 'text-yellow-800'
                                         }
                                       >
                                         {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
@@ -2775,8 +2827,8 @@ export default function SalesPortalPage() {
                                         title={row.rateCostReason || row.rateCostTag}
                                         className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-full border bg-white text-[9.5px] font-black"
                                       >
-                                        <span className={`w-2 h-2 rounded-full ${row.rateCostColor === 'GREEN' ? 'bg-emerald-500' : row.rateCostColor === 'RED' ? 'bg-rose-500' : 'bg-sky-500'}`} />
-                                        <span className={row.rateCostColor === 'GREEN' ? 'text-emerald-700' : row.rateCostColor === 'RED' ? 'text-rose-700' : 'text-sky-700'}>
+                                        <span className={`w-2 h-2 rounded-full ${row.rateCostColor === 'GREEN' ? 'bg-emerald-500' : row.rateCostColor === 'RED' ? 'bg-rose-500' : 'bg-yellow-500'}`} />
+                                        <span className={row.rateCostColor === 'GREEN' ? 'text-emerald-700' : row.rateCostColor === 'RED' ? 'text-rose-700' : 'text-yellow-800'}>
                                           {row.rateDiffPct > 0 ? `+${row.rateDiffPct}%` : `${row.rateDiffPct || 0}%`}
                                         </span>
                                       </span>
@@ -3302,19 +3354,44 @@ export default function SalesPortalPage() {
                       ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
                       : activeFlagInfo.row.rateCostColor === 'RED'
                       ? 'bg-rose-50 border-rose-300 text-rose-950'
-                      : 'bg-sky-50 border-sky-300 text-sky-950'
+                      : 'bg-yellow-50 border-yellow-400 text-yellow-950'
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 font-black text-xs">
                     <span className="flex items-center space-x-1.5">
-                      <span className={`w-2.5 h-2.5 rounded-full ${activeFlagInfo.row.rateCostColor === 'GREEN' ? 'bg-emerald-600' : activeFlagInfo.row.rateCostColor === 'RED' ? 'bg-rose-600' : 'bg-sky-600'}`} />
-                      <span>DB-Saved Rate vs As-On-Today Est. Cost ({activeFlagInfo.row.rateCostColor})</span>
+                      <span className={`w-2.5 h-2.5 rounded-full ${activeFlagInfo.row.rateCostColor === 'GREEN' ? 'bg-emerald-600' : activeFlagInfo.row.rateCostColor === 'RED' ? 'bg-rose-600' : 'bg-yellow-500'}`} />
+                      <span>
+                        DB-Saved Rate vs As-On-Today Est. Cost ({activeFlagInfo.row.rateCostColor === 'NORMAL' ? 'YELLOW / MATCH' : activeFlagInfo.row.rateCostColor})
+                      </span>
                     </span>
                     <span className="px-2 py-0.5 rounded bg-white border text-[11px] font-mono font-black">
                       Margin: {activeFlagInfo.row.rateDiffPct > 0 ? `+${activeFlagInfo.row.rateDiffPct}%` : `${activeFlagInfo.row.rateDiffPct || 0}%`}
                     </span>
                   </div>
                   <div className="text-[11px] leading-snug">{activeFlagInfo.row.rateCostReason}</div>
+                </div>
+              )}
+
+              {activeFlagInfo.row.warehouseEntryAnomaly && activeFlagInfo.row.warehouseEntryAnomaly.entryStatus !== 'INSUFFICIENT_DATA' && (
+                <div
+                  className={`p-3 rounded-xl border space-y-1 ${
+                    activeFlagInfo.row.warehouseEntryAnomaly.isPackingAnomaly
+                      ? 'bg-amber-50 border-amber-400 text-amber-950'
+                      : 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-black text-xs">
+                    <span>
+                      {activeFlagInfo.row.warehouseEntryAnomaly.isPackingAnomaly
+                        ? '⚠️ Wrong Warehouse Entry / Packing List गड़बड़ी Alert'
+                        : '✓ Warehouse Weight & CBM Verified by ML'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white border text-[10px] font-mono font-black">
+                      Expected: ~{activeFlagInfo.row.warehouseEntryAnomaly.expectedWeightKg} kg · {activeFlagInfo.row.warehouseEntryAnomaly.expectedCbm} CBM
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-semibold">{activeFlagInfo.row.warehouseEntryAnomaly.hindiAlertLabel}</div>
+                  <div className="text-[10.5px] opacity-90">{activeFlagInfo.row.warehouseEntryAnomaly.reasonSummary}</div>
                 </div>
               )}
 
@@ -3467,23 +3544,50 @@ export default function SalesPortalPage() {
             </div>
 
             <div className="p-4 space-y-3 overflow-y-auto text-xs text-slate-800">
-              {/* Query Form — Item Name Only (ML auto-resolves HS Code, Costing, History Timeline & Online Search) */}
+              {/* Multi-Turn Conversational Sales Head AI Thread */}
+              {aiAdvisorMessages.length > 0 && (
+                <div className="bg-slate-950 text-slate-100 rounded-xl p-3 space-y-2 max-h-56 overflow-y-auto border border-slate-800">
+                  {aiAdvisorMessages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                    >
+                      <div
+                        className={`max-w-[88%] rounded-xl px-3 py-2 text-[11px] whitespace-pre-wrap leading-relaxed ${
+                          msg.role === 'user'
+                            ? 'bg-indigo-600 text-white font-semibold'
+                            : 'bg-slate-900 border border-slate-700 text-slate-100'
+                        }`}
+                      >
+                        {msg.text}
+                      </div>
+                    </div>
+                  ))}
+                  {aiAdvisorLoading && (
+                    <div className="text-[11px] text-amber-300 font-mono animate-pulse">
+                      Searching ML models, DB history, receipts &amp; live web...
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Query Form — Open Multi-Query Sales Head Chatbot (Items, Receipts, Containers, Parties, Packing Weight/CBM & Customs) */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
                 <div className="flex flex-col sm:flex-row gap-2">
                   <div className="flex-1">
                     <label className="block text-[10px] font-bold uppercase text-slate-600 mb-1">
-                      Item Name / Short Note * (No HS Code needed — ML + Online Search Auto-Resolves)
+                      Ask Anything (Item Name, Receipt No, Container USSI-..., Party/Marka, Customs Rule or Packing Check)
                     </label>
                     <input
                       type="text"
                       value={aiAdvisorQuery}
                       onChange={(e) => setAiAdvisorQuery(e.target.value)}
                       onKeyDown={(e) => { if (e.key === 'Enter') handleAskCustomsAi(); }}
-                      placeholder="Type item name only (e.g. Solar panel, LED charger 18kg, Kids plastic toys, Power bank)..."
+                      placeholder="Ask: 'Solar panel rate', 'USSI-317 status', 'RS-21-1045 margin', or 'Toys BIS risk'..."
                       className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
-                  <div className="flex items-end">
+                  <div className="flex items-end space-x-1.5">
                     <button
                       type="button"
                       disabled={aiAdvisorLoading || !aiAdvisorQuery.trim()}
@@ -3491,14 +3595,14 @@ export default function SalesPortalPage() {
                       className="w-full sm:w-auto px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center space-x-1.5 cursor-pointer"
                     >
                       {aiAdvisorLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                      <span>{aiAdvisorLoading ? 'Searching ML, DB History & Web...' : 'Search Rate & History'}</span>
+                      <span>{aiAdvisorLoading ? 'Thinking...' : 'Ask AI'}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-[10px] font-bold text-slate-500 uppercase mr-1">Quick Items:</span>
-                  {['Solar Panel', 'Lithium Power Bank', 'Kids Plastic Toys', 'Men Sports Shoes', 'LED Adapter Charger'].map((itemLabel) => (
+                  <span className="text-[10px] font-bold text-slate-500 uppercase mr-1">Quick Ask:</span>
+                  {['Solar Panel', 'Lithium Power Bank', 'Kids Plastic Toys', 'LED Adapter Charger', 'Show high margin items', 'Any BIS update today?'].map((itemLabel) => (
                     <button
                       key={itemLabel}
                       type="button"

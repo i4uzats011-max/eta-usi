@@ -10,6 +10,16 @@ interface RemarkTagsStripProps {
     costTagDetails?: ICostTagDetails | null;
     partyProfileTag?: string;
     partyProfileDetails?: IPartyProfileDetails | null;
+    warehouseEntryAnomaly?: {
+      entryStatus?: string;
+      isPackingAnomaly?: boolean;
+      deviationPct?: number;
+      expectedWeightKg?: number;
+      expectedCbm?: number;
+      shortTag?: string;
+      hindiAlertLabel?: string;
+      reasonSummary?: string;
+    } | null;
   };
   onOpenModal: (tab: 'all' | 'present' | 'history') => void;
 }
@@ -71,6 +81,16 @@ export default function RemarkTagsStrip({ row, onOpenModal }: RemarkTagsStripPro
                 History: {historyDoneCount > 0 ? `${historyDoneCount} Done` : 'No Record Found'}
               </button>
             </>
+          )}
+          {row.warehouseEntryAnomaly?.isPackingAnomaly && (
+            <button
+              type="button"
+              onClick={() => onOpenModal('all')}
+              title={row.warehouseEntryAnomaly.reasonSummary || row.warehouseEntryAnomaly.hindiAlertLabel}
+              className="px-1.5 py-0.5 rounded font-black border cursor-pointer bg-amber-100 text-amber-950 border-amber-400 hover:bg-amber-200 animate-pulse"
+            >
+              {row.warehouseEntryAnomaly.shortTag || `⚠️ PL Gadbadi (${row.warehouseEntryAnomaly.deviationPct}%)`}
+            </button>
           )}
         </div>
       )}

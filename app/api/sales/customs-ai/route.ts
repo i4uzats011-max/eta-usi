@@ -22,8 +22,9 @@ import {
   getAsOnTodayCostContext,
 } from '@/lib/salesRateCostMlModel';
 import { evaluateMlAccessControlAsync } from '@/lib/mlAccessControlFirewall';
-import { parseQuotedSamplesForHistory } from '@/lib/publicRateEstimator';
+import { computePublicItemRateEstimate, parseQuotedSamplesForHistory } from '@/lib/publicRateEstimator';
 import { TradeNewsModel } from '@/lib/tradeNewsService';
+import Container from '@/models/Container';
 import ApiUsageLog from '@/models/ApiUsageLog';
 
 export const dynamic = 'force-dynamic';
@@ -114,15 +115,43 @@ export async function POST(req: NextRequest) {
     const explicitHsn = String(body?.hsnCode || '').replace(/\D/g, '').slice(0, 8);
     const referenceDate = String(body?.referenceDate || '').trim();
     const warehouseHint = String(body?.warehouse || 'RS-21').trim();
+    const chatHistory = Array.isArray(body?.history) ? body.history.slice(-6) : [];
 
     if (!rawQuery && !explicitHsn) {
       return NextResponse.json(
-        { error: 'Please enter an Item Name (e.g. Solar Panel, LED Charger, Kids Plastic Toys).' },
+        { error: 'Please ask any question or enter an Item Name / Receipt / Container / Party.' },
         { status: 400 }
       );
     }
 
     await connectToDatabase();
+
+    // Check if Sales Head is asking about a specific Receipt, Container, Party/Marka, or general summary
+    const receiptTokenMatch = rawQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
+    const containerTokenMatch = rawQuery.match(/\b((?:USSI|USI)[-_ ]?\d{1,4}|[A-Z]{4}\d{7})\b/i);
+    let operationalRecordsContext: any = null;
+    if (receiptTokenMatch || containerTokenMatch) {
+      const recPat = receiptTokenMatch ? new RegExp(receiptTokenMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null;
+      const contPat = containerTokenMatch ? new RegExp(containerTokenMatch[1].replace(/[-_ ]/g, '[-_ ]?'), 'i') : null;
+      const [recMatches, contMatches] = await Promise.all([
+        recPat
+          ? WarehouseReceipt.find({ receipt: recPat })
+              .select('receipt warehouse english commodity party mainMarka quantity weight volume salesRate rate rateCostColor rateDiffPct salesPerson date')
+              .limit(6)
+              .lean()
+          : Promise.resolve([]),
+        contPat
+          ? Container.find({ $or: [{ container: contPat }, { containerNumber: contPat }] })
+              .select('container containerNumber status eta deliveryDate loadingDate shippedTo totalCbm totalWeight')
+              .limit(5)
+              .lean()
+          : Promise.resolve([]),
+      ]);
+      operationalRecordsContext = {
+        matchedReceipts: recMatches,
+        matchedContainers: contMatches,
+      };
+    }
 
     // Enforce inbuilt ML Role Access Control Firewall:
     // History & Internal Costing/Margin breakdown permitted ONLY for Sales Head, Operations Head & Developer.
@@ -334,6 +363,7 @@ export async function POST(req: NextRequest) {
         summary: onlineSearch.summary,
         sources: mergedSources,
       },
+      operationalRecordsContext,
       pricingAdvisor: {
         matchedQuotesCount: allQuotes.length,
         dominantUnit,
@@ -379,15 +409,12 @@ export async function POST(req: NextRequest) {
     try {
       const promptRes = await Promise.race([
         executeDualAiCompletion({
-          systemPrompt: `You are the Sales Head Exclusive Pricing Decision, ML Costing & Customs Intelligence Advisor.
+          systemPrompt: `You are the Sales Head's All-Round Conversational AI Assistant & Pricing Advisor for US International Logistics.
 Rules:
-1. Sales Head ONLY typed Item Name/short phrase — do not ask them for HS code.
-2. Base EVERY number strictly on the Verified ML Costing, Timeline Rate History, and Live Online Search Context given below. NEVER fabricate past rates or BIS dates.
-3. Highlight:
-   - Today's ML Costing Range vs Recommended Safe Selling Rate (KG & CBM separately)
-   - When & at what rates this item was quoted historically (timeline highlights — only if roleAuthorizedForHistory is true)
-   - Key India BIS / China Export Tax / Risk alerts from ML + Online Search so the Sales Head takes a confident rate decision fast.`,
-          userPrompt: `Item Query: ${rawQuery}\n\nVerified Context:\n${JSON.stringify(structuredBrief, null, 2)}`,
+1. Answer ANY question the Sales Head asks naturally (item rates, costing vs margin, rate history timelines, specific receipts/containers/parties, BIS QCO, China export taxes, container splits, or general logistics operations). Mirror Hindi/Hinglish/English naturally if asked in that language.
+2. Base numbers strictly on Verified Context & Live Online Search below (never invent fake quotes, dates, or containers).
+3. When giving a rate suggestion, clearly distinguish Today's ML Costing vs Recommended Selling Rate (Per KG <₹1000 vs Per CBM >=₹1000), highlight recent customer quote history (if authorized), and include live Customs/Online alerts.`,
+          userPrompt: `${chatHistory.length ? `Recent Conversation:\n${JSON.stringify(chatHistory)}\n\n` : ''}Current Query: ${rawQuery}\n\nVerified Context:\n${JSON.stringify(structuredBrief, null, 2)}`,
           temperature: 0.15,
           maxTokens: 900,
           actionContext: 'sales_head_customs_advisor',

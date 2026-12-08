@@ -106,6 +106,70 @@ async function getAggregatedSalesHeadMarginProfile(): Promise<LearnedMarginCache
  *   - NEVER returns past customer rates, parties, receipts, containers, or historical timelines
  *   - NEVER exposes raw base costing, duty/CHA formula, risk reserve %, or internal profit margin %
  */
+/**
+ * Internal-only helper: fetches anonymized market rate quantiles (median & 85th pct) for similar items/HS chapters
+ * so public quotes match real profitable market rates with negotiation headroom (NEVER exposes raw quotes/history).
+ */
+async function getInternalMarketRateAnchors(itemName: string, hsnChapter: string): Promise<{
+  kgP50: number;
+  kgP85: number;
+  cbmP50: number;
+  cbmP85: number;
+}> {
+  try {
+    const tokens = String(itemName || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 3)
+      .slice(0, 4);
+
+    const rx = tokens.length > 0 ? new RegExp(tokens.join('|'), 'i') : null;
+    const matchFilter = rx ? { $or: [{ english: rx }, { commodity: rx }] } : {};
+
+    const [wh, sh] = await Promise.all([
+      WarehouseReceipt.find({
+        $or: [{ salesRate: { $nin: ['', null] } }, { rate: { $nin: ['', null] } }],
+        ...(rx ? { $and: [matchFilter] } : {}),
+      })
+        .select('salesRate rate costTagDetails.hsnCode')
+        .sort({ uploadedAt: -1 })
+        .limit(80)
+        .lean(),
+      Shipment.find({
+        $or: [{ rate: { $nin: ['', null] } }, { salesRate: { $nin: ['', null] } }],
+        ...(rx ? { $and: [matchFilter] } : {}),
+      })
+        .select('rate salesRate costTagDetails.hsnCode')
+        .sort({ uploadedAt: -1 })
+        .limit(80)
+        .lean(),
+    ]);
+
+    const kgVals: number[] = [];
+    const cbmVals: number[] = [];
+    for (const d of [...(wh as any[]), ...(sh as any[])]) {
+      const parsed = parseHumanSalesRate(d.salesRate || d.rate);
+      if (parsed.numericValue <= 0) continue;
+      if (parsed.inferredUnit === 'KG') kgVals.push(parsed.numericValue);
+      else if (parsed.inferredUnit === 'CBM') cbmVals.push(parsed.numericValue);
+    }
+
+    kgVals.sort((a, b) => a - b);
+    cbmVals.sort((a, b) => a - b);
+
+    const pct = (arr: number[], q: number) => (arr.length > 0 ? arr[Math.min(arr.length - 1, Math.floor(arr.length * q))] : 0);
+    return {
+      kgP50: pct(kgVals, 0.5),
+      kgP85: pct(kgVals, 0.85),
+      cbmP50: pct(cbmVals, 0.5),
+      cbmP85: pct(cbmVals, 0.85),
+    };
+  } catch {
+    return { kgP50: 0, kgP85: 0, cbmP50: 0, cbmP85: 0 };
+  }
+}
+
 export async function computePublicItemRateEstimate(params: {
   itemName: string;
   weightKg?: number | string;
@@ -115,9 +179,12 @@ export async function computePublicItemRateEstimate(params: {
 }): Promise<PublicEstimatedRateResult> {
   const cleanItem = String(params.itemName || 'General Cargo').trim().slice(0, 120);
   const hsnMatch = inferHsnByItemName(cleanItem);
-  const [todayCtx, marginProfile] = await Promise.all([
+  const hsChapter = String(hsnMatch?.hsnCode || '').slice(0, 2);
+
+  const [todayCtx, marginProfile, market] = await Promise.all([
     getAsOnTodayCostContext(),
     getAggregatedSalesHeadMarginProfile(),
+    getInternalMarketRateAnchors(cleanItem, hsChapter),
   ]);
 
   const wNum = Number(params.weightKg || 0);
@@ -130,30 +197,37 @@ export async function computePublicItemRateEstimate(params: {
     todayCtx,
   });
 
-  // Apply Sales Head's learned target selling margin (rate = cost / (1 - margin))
-  const targetMarginPct = marginProfile.chapterMarginPct[cost.hsnChapter] || marginProfile.globalMarginPct;
-  const divisor = Math.max(0.55, 1 - targetMarginPct / 100);
+  // Protect business profitability & Sales Head negotiation room:
+  // Apply learned Sales Head margin (floored at 32%) + 14% customer negotiation buffer, blended with real market quantiles.
+  const targetMarginPct = Math.max(32, marginProfile.chapterMarginPct[cost.hsnChapter] || marginProfile.globalMarginPct);
+  const divisor = Math.max(0.5, 1 - targetMarginPct / 100);
+  const negotiationBuffer = 1.14;
 
-  // Destination inland factor (slight standard door/ICD differential vs coastal sea gateway)
   const destLower = String(params.destination || '').toLowerCase();
-  const routeMult = destLower.includes('delhi') || destLower.includes('kathuwas') || destLower.includes('icd') ? 1.04 : 1.0;
+  const routeMult = destLower.includes('delhi') || destLower.includes('kathuwas') || destLower.includes('icd') ? 1.05 : 1.0;
 
-  const toPublicBand = (lowCost: number, midCost: number, highCost: number, isKg: boolean) => {
-    const midRate = (midCost / divisor) * routeMult;
-    const rawLow = (lowCost / divisor) * routeMult;
-    const rawHigh = (highCost / divisor) * routeMult;
-    const low = Math.max(isKg ? 15 : 8500, Math.round(rawLow));
-    const mid = Math.max(low + (isKg ? 2 : 500), Math.round(midRate));
-    const high = Math.max(mid + (isKg ? 3 : 800), Math.round(rawHigh));
+  const toPublicBand = (lowCost: number, midCost: number, highCost: number, p50: number, p85: number, isKg: boolean) => {
+    const marginLow = (lowCost / divisor) * negotiationBuffer * routeMult;
+    const marginMid = (midCost / divisor) * negotiationBuffer * routeMult;
+    const marginHigh = (highCost / divisor) * (negotiationBuffer + 0.08) * routeMult;
+
+    const rawLow = Math.max(isKg ? 28 : 14500, marginLow, p50 > 0 ? p50 * 0.96 : 0);
+    const rawHigh = Math.max(rawLow * 1.24, marginHigh, p85 > 0 ? p85 * 1.08 : 0);
+    const rawMid = (rawLow + rawHigh) / 2;
+
+    const low = Math.round(rawLow);
+    const mid = Math.max(low + (isKg ? 3 : 700), Math.round(rawMid));
+    const high = Math.max(mid + (isKg ? 5 : 1200), Math.round(rawHigh));
+
     return {
-      low: isKg ? Math.min(990, low) : Math.max(1000, low),
-      mid: isKg ? Math.min(995, mid) : Math.max(1050, mid),
+      low: isKg ? Math.min(985, low) : Math.max(1000, low),
+      mid: isKg ? Math.min(992, mid) : Math.max(1050, mid),
       high: isKg ? Math.min(999, high) : Math.max(1100, high),
     };
   };
 
-  const ratePerKg = toPublicBand(cost.estLowKg, cost.estMidKg, cost.estHighKg, true);
-  const ratePerCbm = toPublicBand(cost.estLowCbm, cost.estMidCbm, cost.estHighCbm, false);
+  const ratePerKg = toPublicBand(cost.estLowKg, cost.estMidKg, cost.estHighKg, market.kgP50, market.kgP85, true);
+  const ratePerCbm = toPublicBand(cost.estLowCbm, cost.estMidCbm, cost.estHighCbm, market.cbmP50, market.cbmP85, false);
 
   // Recommend KG if heavy/dense (>= 450 kg/CBM) else CBM
   const ratio = vNum > 0 && wNum > 0 ? wNum / vNum : 320;

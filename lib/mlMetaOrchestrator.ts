@@ -17,6 +17,7 @@ import { buildHistoricalCarrierStats } from '@/lib/etaPredictionModel';
 import { detectFeatureDriftAndAutoRetrain } from '@/lib/loadingPlanMlEngine';
 import { tuneSalesRateCostMlModel } from '@/lib/salesRateCostMlModel';
 import { tuneMlAccessControlFirewall } from '@/lib/mlAccessControlFirewall';
+import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
 
 export interface IRegisteredMlModel {
   modelId: string;
@@ -264,6 +265,7 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
             'sales_head_customs_rate_ai',
             'sales_rate_cost_ml',
             'ml_access_control_firewall',
+            'warehouse_entry_anomaly_ml',
             'ai_gateway_balancer_model',
           ].includes(m.modelId)
       )
@@ -377,6 +379,22 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
         zeroLeakVerified: Boolean((lpState as any)?.featureWeights?.accessControlMlState?.zeroLeakVerified ?? true),
         rulesActive: Number((lpState as any)?.featureWeights?.accessControlMlState?.rulesActive || 9),
         protectedRecordsGuarded: Number((lpState as any)?.featureWeights?.accessControlMlState?.protectedRecordsGuarded || 0),
+      },
+    },
+    {
+      modelId: 'warehouse_entry_anomaly_ml',
+      name: 'Wrong Warehouse Entry & Packing List Anomaly ML',
+      collectionName: 'warehousereceipts / shipments / loadingplanmodelstates',
+      role: 'Analyzes Item Name + Weight + CBM vs finalized loading plans; predicts Expected WT/CBM and flags >=4.5% packing discrepancies',
+      schedule: 'Real-time on Warehouse & Sales Load + 50x Nightly Calibration',
+      version: 'wh-entry-ml-v1.0',
+      fusionWeight: Number((weights[2] || 0.12).toFixed(4)),
+      healthScore: 91,
+      lastSyncedAt: new Date(),
+      exportedSignals: {
+        itemBaselinesCount: Number((lpState as any)?.featureWeights?.warehouseEntryMlState?.itemBaselinesCount || 0),
+        flaggedAnomaliesCount: Number((lpState as any)?.featureWeights?.warehouseEntryMlState?.flaggedAnomaliesCount || 0),
+        thresholdPct: Number((lpState as any)?.featureWeights?.warehouseEntryMlState?.thresholdPct || 4.5),
       },
     },
     {
@@ -496,6 +514,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
   const clearanceRes = await tuneClearanceRiskMlModel({ iterations: 150, triggerSource }).catch(() => null);
   const salesRateMlRes = await tuneSalesRateCostMlModel({ iterations: 50, triggerSource, backfillDb: true }).catch(() => null);
   const accessControlMlRes = await tuneMlAccessControlFirewall({ iterations: 50, triggerSource }).catch(() => null);
+  const warehouseEntryMlRes = await tuneWarehouseEntryMlModel({ iterations: 50, triggerSource }).catch(() => null);
   const aiBalancerRes = await tuneAiGatewayBalancerModel({ iterations: 50, triggerSource }).catch(() => null);
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
@@ -512,6 +531,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
     clearanceRes,
     salesRateMlRes,
     accessControlMlRes,
+    warehouseEntryMlRes,
     aiBalancerRes,
     statusGuardRes,
     replyVerifierRes,

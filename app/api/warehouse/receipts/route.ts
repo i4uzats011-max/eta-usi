@@ -25,6 +25,7 @@ import {
   syncRecentChinaUpdatesIfStale,
 } from '@/lib/chinaSyncEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
+import { evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -244,6 +245,13 @@ export async function GET(req: NextRequest) {
         ...(bal.loadedItems.length > 0 ? { loadedItems: bal.loadedItems } : {}),
         isDelivered,
         status,
+        warehouseEntryAnomaly: evaluateWarehouseEntryAnomaly({
+          english: r.english,
+          commodity: r.commodity,
+          weight: r.weight,
+          volume: r.volume,
+          quantity: r.quantity,
+        }),
         ...resolveRowCostTag({
           receipt: r.receipt,
           commodity: r.english || r.commodity || '',

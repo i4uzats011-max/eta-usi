@@ -30,15 +30,63 @@ from .parsers import parse_temp_plan_workbook_fast
 from .predict_engine import CustomsDecisionEngine
 from .tag_shipments_db import compute_and_sync_cost_tags
 
-DEFAULT_TEMP_DIR = r"C:\Users\USER\Desktop\desktops temp -last\temp\1"
+DEFAULT_TEMP_DIR = os.environ.get("ML_TEMP_PLANS_DIR") or r"C:\Users\USER\Desktop\desktops temp -last\temp\1"
 DEFAULT_LEARN_DIR = os.path.join(os.path.dirname(BASE_DIR), "data for lerning")
 DEFAULT_UNC_LEARN_DIR = r"\\usi1\F\data\e drive\SERVER\UTRAKSHI BILLS DEATILS\UKC\infinitylines\Utrakshi Invoice\USI NEW"
 IMAGES_DIR = os.path.join(DATA_STORE_DIR, "product_images")
 
 
+def resolve_learning_paths_from_env() -> Dict[str, List[str]]:
+    """
+    Parse user-configured learning environment variables:
+      - ML_OTHER_LEARNING_PATH: Any unstructured clearance data / custom files / ground-truth pairs
+      - ML_CHINA_DOCUMENTS_PATH: Packing lists, invoices & post-loading docs coming from China
+      - ML_PREDICTED_INVOICE_PATH: Predicted invoices / resources (compared with Other & China docs)
+      - ML_INVOICE_RESOURCES_PATH / ML_LEARNING_PATHS: Optional extra aliases / directories
+    """
+    def _split_paths(raw: Optional[str]) -> List[str]:
+        if not raw:
+            return []
+        out: List[str] = []
+        for token in re.split(r"[;\n,]+", raw):
+            p = token.strip().strip('"').strip("'")
+            if not p:
+                continue
+            if os.path.isfile(p) and p.lower().endswith(".txt"):
+                try:
+                    for line in open(p, "r", encoding="utf-8", errors="ignore"):
+                        lp = line.strip().strip('"').strip("'")
+                        if lp and not lp.startswith("#"):
+                            out.append(lp)
+                except Exception:
+                    pass
+            else:
+                out.append(p)
+        return list(dict.fromkeys(out))
+
+    other_paths = _split_paths(os.environ.get("ML_OTHER_LEARNING_PATH") or os.environ.get("LEARNING_PATH_OTHER"))
+    china_paths = _split_paths(os.environ.get("ML_CHINA_DOCUMENTS_PATH") or os.environ.get("LEARNING_PATH_CHINA"))
+    pred_inv_paths = _split_paths(
+        os.environ.get("ML_PREDICTED_INVOICE_PATH")
+        or os.environ.get("ML_INVOICE_RESOURCES_PATH")
+        or os.environ.get("LEARNING_PATH_INVOICE")
+    )
+    extra_paths = _split_paths(os.environ.get("ML_LEARNING_PATHS") or os.environ.get("LEARNING_PATH_FILE"))
+    return {
+        "other": other_paths,
+        "china_documents": china_paths,
+        "predicted_invoices": pred_inv_paths,
+        "invoice_resources": pred_inv_paths,
+        "extra": extra_paths,
+        "all": list(dict.fromkeys(other_paths + china_paths + pred_inv_paths + extra_paths)),
+    }
+
+
 def _iter_shipment_dirs(learn_dir: str = DEFAULT_LEARN_DIR, extra_dirs: Optional[List[str]] = None) -> List[Tuple[str, str]]:
-    """Collect unique `(shipment_id, folder_path)` across local `data for lerning` and accessible UNC server archives."""
-    roots = [learn_dir] + (extra_dirs if extra_dirs is not None else [DEFAULT_UNC_LEARN_DIR])
+    """Collect unique `(shipment_id, folder_path)` across local `data for lerning`, UNC archives, and env learning paths."""
+    env_paths = resolve_learning_paths_from_env()["all"]
+    roots = [learn_dir] + (extra_dirs if extra_dirs is not None else [DEFAULT_UNC_LEARN_DIR]) + env_paths
+    roots = list(dict.fromkeys([r for r in roots if r]))
     skip_names = {"USI", "USI NEW", "NEW FOLDER", "NEW FOLDER (2)", "NEW FOLDER (3)", "DAILY WORK", "GENERATED_PL_CI"}
     seen: Dict[str, str] = {}
     for root_dir in roots:

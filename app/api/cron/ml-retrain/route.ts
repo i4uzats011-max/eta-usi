@@ -47,7 +47,10 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
   try {
     await connectToDatabase();
     const forceParam = req.nextUrl?.searchParams?.get('force') === '1';
-    const schedule = await checkMlAutoTuneSchedule({ bypass: isAdmin && forceParam });
+    const isVercelEnv = process.env.VERCEL === '1';
+    // Strict safety rule: 24/7 forced tuning runs ONLY on local 24x7 worker or explicit Admin click — NEVER runs unscheduled 24/7 on Vercel
+    const allowBypass = (isAdmin && forceParam) || (!isVercelEnv && isCronAuthorized && forceParam);
+    const schedule = await checkMlAutoTuneSchedule({ bypass: allowBypass });
     if (!schedule.allowed) {
       return NextResponse.json({
         success: true,
@@ -116,6 +119,7 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
         latencyMs: durationMs,
         errorMessage: pythonTrainError ? `TS retrained OK; Python note: ${pythonTrainError.slice(0, 180)}` : '',
         metadata: {
+          runtimeEnv: isVercelEnv ? 'vercel_serverless' : 'local_24x7_server',
           autoRetrainTriggered: Boolean(driftStatus?.autoRetrainTriggered),
           driftScore: Number((driftStatus as any)?.driftScore || 0),
           pythonTrained,
