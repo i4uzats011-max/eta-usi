@@ -87,11 +87,8 @@ where npm >nul 2>nul && (
   timeout /t 4 /nobreak >nul
 )
 
-REM 4b. Launch Local WhatsApp QR-Link Vector Bot Browser Window (unless WHATSAPP_BOT_ENABLED=0)
-if not "%WHATSAPP_BOT_ENABLED%"=="0" (
-  echo [OK] Opening Local WhatsApp QR Browser Session ^(Text + Image ML Vector Bot^)...
-  start "USI_WhatsApp_ML_Bot" cmd /c "%PY_CMD% -m whatsapp_bot.whatsapp_qr_bot"
-)
+REM 4b. WhatsApp QR Bot stays STRICTLY locked until an Employee logs into http://127.0.0.1:3099/whatsapp
+echo [OK] WhatsApp QR ^& ML Portal runs strictly after Employee Login at http://127.0.0.1:3099/whatsapp
 
 REM 5. Infinite Self-Healing 24/7 Local Learning Loop
 :DAEMON_LOOP

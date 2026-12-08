@@ -498,12 +498,18 @@ def run_whatsapp_qr_bot() -> None:
 
     try:
         with sync_playwright() as p:
-            headless_mode = os.environ.get("WHATSAPP_HEADLESS", "0") == "1"
+            headless_mode = os.environ.get("WHATSAPP_HEADLESS", "1") != "0"
+            launch_args = ["--disable-blink-features=AutomationControlled"]
+            if headless_mode:
+                launch_args.append("--headless=new")
+            else:
+                launch_args.append("--start-maximized")
             context = p.chromium.launch_persistent_context(
                 user_data_dir=SESSION_DIR,
                 headless=headless_mode,
-                args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
-                viewport=None if not headless_mode else {"width": 1280, "height": 860},
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                args=launch_args,
+                viewport={"width": 1280, "height": 860} if headless_mode else None,
             )
             page = context.pages[0] if context.pages else context.new_page()
             _write_qr_status("loading", "Loading https://web.whatsapp.com ...", events=events, pending_human=state.get("pending_human"))

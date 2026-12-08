@@ -304,9 +304,10 @@ export async function POST(req: NextRequest) {
           cwd: process.cwd(),
           detached: true,
           stdio: 'ignore',
-          windowsHide: false,
+          windowsHide: true,
           env: {
             ...process.env,
+            WHATSAPP_HEADLESS: process.env.WHATSAPP_HEADLESS || '1',
             LOCAL_APP_URL: process.env.LOCAL_APP_URL || `http://127.0.0.1:${port}`,
           },
         });
