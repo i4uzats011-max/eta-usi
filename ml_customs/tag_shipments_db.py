@@ -1,6 +1,7 @@
 """
-Computes Item-Level & Container-Level Cost Tags (ACTUAL BOE vs ESTIMATED ML)
+Computes Item-Level & Container-Level ML Estimated Cost Tags (NEVER exposes ACTUAL BOE externally)
 including:
+  - Delivered receipts/shipments ALWAYS display ESTIMATED ML cost (never actual cost)
   - Historical AVG (and avgSampleCount: out of how many records)
   - Historical MIN + minTouchCount (how many times MIN was touched)
   - Historical MAX + maxTouchCount (how many times MAX was touched)
@@ -38,8 +39,64 @@ def _canon_container(c: str) -> str:
     return s
 
 
-def _compute_touch_stats(values: List[float], tol_rel: float = 0.03) -> Dict[str, Any]:
-    clean = [float(v) for v in values if v is not None and v > 0 and np.isfinite(v)]
+SHIPPING_LINE_BASE_CHARGES_INR = {
+    "MSC": (34000.0, 68000.0),
+    "MAERSK": (35000.0, 70000.0),
+    "CMA": (37000.0, 72000.0),
+    "COSCO": (36500.0, 71000.0),
+    "ONE": (35500.0, 69000.0),
+    "HAPAG": (38000.0, 74000.0),
+    "EVERGREEN": (35500.0, 70000.0),
+    "WAN HAI": (34500.0, 68000.0),
+    "OOCL": (36500.0, 71000.0),
+    "YANG MING": (35000.0, 69000.0),
+}
+CHA_CHARGE_RANGE_INR = (50000.0, 65000.0, 80000.0)  # Min (50-60k), Avg, Max (70-80k)
+
+
+def _compute_other_cost_profile(shipping_line: str = "", shipped_to: str = "", cont_cbm: float = 0.0, cont_gw: float = 0.0) -> Dict[str, Any]:
+    sl_up = str(shipping_line or "").upper()
+    dest_up = str(shipped_to or "").upper()
+    is_icd = any(k in dest_up for k in ("KATHUWAS", "GARHI", "TKD", "DADRI", "PATLI", "ICD", "DELHI", "SONEPAT", "PIYALA", "LUDHIANA"))
+    base_sea, base_icd = (36000.0, 70000.0)
+    matched_line = "STD LINE"
+    for k, vals in SHIPPING_LINE_BASE_CHARGES_INR.items():
+        if k in sl_up:
+            base_sea, base_icd = vals
+            matched_line = k
+            break
+    line_raw = base_icd if is_icd else base_sea
+    line_actual_12 = round(line_raw * 1.2, 2)  # User rule: multiply internet shipping line charge by 1.2x
+    cha_min, cha_avg, cha_max = CHA_CHARGE_RANGE_INR
+    eff_cbm = cont_cbm if 25.0 <= cont_cbm <= 76.0 else 65.0
+    eff_gw = cont_gw if 5000.0 <= cont_gw <= 32000.0 else 18500.0
+
+    tot_other_min = cha_min + line_actual_12
+    tot_other_avg = cha_avg + line_actual_12
+    tot_other_max = cha_max + line_actual_12
+
+    return {
+        "shippingLine": matched_line,
+        "routeMode": "ICD" if is_icd else "SEA",
+        "shippingLineBaseInr": line_raw,
+        "shippingLineActual12Inr": line_actual_12,
+        "chaMinInr": cha_min,
+        "chaAvgInr": cha_avg,
+        "chaMaxInr": cha_max,
+        "otherMinContainerInr": round(tot_other_min, 2),
+        "otherAvgContainerInr": round(tot_other_avg, 2),
+        "otherMaxContainerInr": round(tot_other_max, 2),
+        "otherMinPerCbm": round(tot_other_min / eff_cbm, 2),
+        "otherAvgPerCbm": round(tot_other_avg / eff_cbm, 2),
+        "otherMaxPerCbm": round(tot_other_max / eff_cbm, 2),
+        "otherMinPerKg": round(tot_other_min / eff_gw, 2),
+        "otherAvgPerKg": round(tot_other_avg / eff_gw, 2),
+        "otherMaxPerKg": round(tot_other_max / eff_gw, 2),
+    }
+
+
+def _compute_touch_stats(values: List[float], tol_rel: float = 0.03, filter_outliers: bool = False) -> Dict[str, Any]:
+    clean = sorted([float(v) for v in values if v is not None and v > 0 and np.isfinite(v)])
     if not clean:
         return {
             "avg": 0.0,
@@ -50,6 +107,21 @@ def _compute_touch_stats(values: List[float], tol_rel: float = 0.03) -> Dict[str
             "maxTouchCount": 0,
         }
     arr = np.array(clean, dtype=float)
+    if filter_outliers and len(arr) >= 4:
+        med = float(np.median(arr))
+        q1, q3 = float(np.percentile(arr, 25)), float(np.percentile(arr, 75))
+        iqr = max(med * 0.4, q3 - q1)
+        upper = min(max(q3 + 2.5 * iqr, med * 3.5), 450.0 if med < 150.0 else med * 3.5)
+        lower = max(0.5, med * 0.12)
+        inliers = arr[(arr >= lower) & (arr <= upper)]
+        if len(inliers) >= 2:
+            arr = inliers
+    elif filter_outliers and len(arr) >= 2:
+        med = float(np.median(arr))
+        inliers = arr[arr <= max(med * 4.0, 250.0)]
+        if len(inliers) >= 1:
+            arr = inliers
+
     vmin = float(np.min(arr))
     vmax = float(np.max(arr))
     vavg = float(np.mean(arr))
@@ -59,12 +131,67 @@ def _compute_touch_stats(values: List[float], tol_rel: float = 0.03) -> Dict[str
     max_touches = int(np.sum(np.abs(arr - vmax) <= max_tol))
     return {
         "avg": round(vavg, 2),
-        "avgSampleCount": len(clean),
+        "avgSampleCount": int(len(arr)),
         "min": round(vmin, 2),
         "minTouchCount": min_touches,
         "max": round(vmax, 2),
         "maxTouchCount": max_touches,
     }
+
+
+def _resolve_true_boe_kg(b: Dict[str, Any], sr: Dict[str, Any]) -> Tuple[float, str]:
+    """
+    Recover true item weight (KG) for a BOE row, guarding against shifted v2.xlsm columns
+    (where `qty_kgs` accidentally holds unit_price_usd like 0.52 or qty_pcs holds KG).
+    """
+    uqc = str(b.get("uqc") or "").strip().upper()
+    q_col = float(b.get("qty") or 0)
+    q_pcs = float(b.get("qty_pcs") or 0)
+    q_kgs = float(b.get("qty_kgs") or 0)
+    up = float(b.get("unit_price_usd") or 0)
+    av = float(b.get("assess_val") or 0)
+    td = float(b.get("total_duty") or 0)
+
+    ship_gw = float(sr.get("total_loading_gw") or sr.get("bl_gw") or 0)
+    ship_av = float(sr.get("tot_ass_val") or 0)
+    pro_rata_kg = (av / ship_av * ship_gw) if (ship_av > 0 and ship_gw > 10 and av > 0) else 0.0
+
+    chosen = q_kgs
+    basis = "boe_qty_kgs"
+
+    # Guard 1: qty_kgs literally equals unit_price_usd (column shift in USI-229 / USI-232)
+    if (chosen <= 0 or (up > 0 and abs(chosen - up) <= 0.03 and (q_col > 5 or q_pcs > 5))):
+        if uqc == "KGS" and q_col > 2:
+            chosen = q_col
+            basis = "v2_qty_kgs_col"
+        elif q_pcs > 5 and chosen <= 2:
+            chosen = q_pcs
+            basis = "v2_qty_pcs_recovered"
+
+    # Guard 2: tiny weight yielding > ₹350/kg when UOM=KGS or container pro-rata share is much higher
+    if chosen > 0 and td > 0 and (td / chosen) > 350.0:
+        if uqc == "KGS" and q_col > chosen * 3:
+            chosen = q_col
+            basis = "v2_qty_col_fallback"
+        elif pro_rata_kg > chosen * 3:
+            chosen = pro_rata_kg
+            basis = "container_prorata_gw"
+        elif q_pcs > chosen * 3 and (td / q_pcs) <= 350.0:
+            chosen = q_pcs
+            basis = "v2_pcs_weight_recovered"
+
+    if chosen <= 0:
+        if uqc == "KGS" and q_col > 0:
+            chosen = q_col
+            basis = "v2_qty_col"
+        elif pro_rata_kg > 0:
+            chosen = pro_rata_kg
+            basis = "container_prorata_gw"
+        elif q_pcs > 0:
+            chosen = q_pcs
+            basis = "qty_pcs_fallback"
+
+    return chosen, basis
 
 
 def _fetch_trade_news_alerts(db) -> List[str]:
@@ -100,7 +227,7 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
         if float(li.get("gross_wt") or 0) > 0:
             ship_gw_map[sid] = ship_gw_map.get(sid, 0.0) or float(li["gross_wt"])
 
-    # Build historical cost/kg, cost/CBM & duty% distributions per HSN
+    # Build historical cost/kg, cost/CBM & duty% distributions per HSN (with shifted-column & outlier guard)
     hsn_costs_kg: Dict[str, List[float]] = {}
     hsn_costs_cbm: Dict[str, List[float]] = {}
     hsn_duty_pcts: Dict[str, List[float]] = {}
@@ -111,17 +238,20 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
         hsn = str(b.get("hsn_code") or "").strip()
         av = float(b.get("assess_val") or 0)
         td = float(b.get("total_duty") or 0)
-        kg = float(b.get("qty_kgs") or 0) or float(b.get("qty_pcs") or 0)
+        sr = ship_rows.get(sid, {})
+        kg, _ = _resolve_true_boe_kg(b, sr)
         if hsn and av > 0 and td > 0:
             hsn_duty_pcts.setdefault(hsn, []).append(td / av * 100.0)
             if kg > 0:
                 cost_kg = td / kg
-                hsn_costs_kg.setdefault(hsn, []).append(cost_kg)
-                s_cbm = ship_cbm_map.get(sid, 0.0)
-                s_gw = ship_gw_map.get(sid, 0.0)
-                dens = (s_gw / s_cbm) if (s_cbm > 0 and s_gw > 10) else 245.0
-                dens = max(60.0, min(950.0, dens))
-                hsn_costs_cbm.setdefault(hsn, []).append(cost_kg * dens)
+                # Reject corrupted unrecoverable rows (> ₹500/kg for general cargo)
+                if cost_kg <= 500.0:
+                    hsn_costs_kg.setdefault(hsn, []).append(cost_kg)
+                    s_cbm = ship_cbm_map.get(sid, 0.0)
+                    s_gw = ship_gw_map.get(sid, 0.0)
+                    dens = (s_gw / s_cbm) if (s_cbm > 0 and s_gw > 10) else 245.0
+                    dens = max(80.0, min(650.0, dens))
+                    hsn_costs_cbm.setdefault(hsn, []).append(cost_kg * dens)
 
     client, db = get_mongo_db() if sync_mongo else (None, None)
     news_headlines = _fetch_trade_news_alerts(db)
@@ -133,7 +263,7 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
     party_counts: Dict[str, int] = {}
 
     if db is not None:
-        for c in db["containers"].find({}, {"container": 1, "containerNumber": 1, "isDelivered": 1, "status": 1}):
+        for c in db["containers"].find({}, {"container": 1, "containerNumber": 1, "isDelivered": 1, "status": 1, "shippingLine": 1, "shippedTo": 1, "totalVolume": 1, "totalWeight": 1}):
             k1 = _canon_container(c.get("container", ""))
             if k1:
                 mongo_containers[k1] = c
@@ -208,11 +338,15 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             cnt_key = _canon_container(doc.get("container", ""))
             cnt_num = str(doc.get("containerNumber") or "").upper().strip()
             cnt_doc = mongo_containers.get(cnt_key) or mongo_containers.get(cnt_num) or {}
-            is_delivered = bool(doc.get("isDelivered") or cnt_doc.get("isDelivered"))
-
-            # Check if we have an ACTUAL BOE in our 157 folders for this container
+            # Check if container is delivered; BOE records are used STRICTLY internally for ML calibration.
+            # NEVER expose actual BOE / actual bill cost externally — always output ESTIMATED_ML.
+            is_delivered = bool(
+                doc.get("isDelivered")
+                or cnt_doc.get("isDelivered")
+                or str(doc.get("status") or "").strip().lower() == "delivered"
+                or str(cnt_doc.get("status") or "").strip().lower() == "delivered"
+            )
             boe_ship = ship_rows.get(cnt_key)
-            has_actual_boe = bool(boe_ship and float(boe_ship.get("total_duty") or 0) > 0 and (is_delivered or src_kind == "shipment"))
 
             # Vector neighbor historical stats (top 15 similar BOE items)
             hist_duty_kg = []
@@ -245,13 +379,16 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             wt_kg = float(re.sub(r"[^\d.]", "", str(doc.get("weight") or "0")) or 0)
             vol_cbm = float(re.sub(r"[^\d.]", "", str(doc.get("volume") or "0")) or 0)
             ctn = float(re.sub(r"[^\d.]", "", str(doc.get("quantity") or "0")) or 0)
-            item_density = max(60.0, min(950.0, wt_kg / vol_cbm)) if (wt_kg > 0 and vol_cbm > 0.01) else 245.0
+            has_live_density = bool(wt_kg > 1 and vol_cbm > 0.05)
+            raw_density = (wt_kg / vol_cbm) if has_live_density else 245.0
+            item_density = max(80.0, min(650.0, raw_density))
+            density_src = f"{wt_kg:g}kg/{vol_cbm:g}m3" if has_live_density else "std 245 kg/m3"
             if not hist_duty_cbm:
                 hist_duty_cbm = [k * item_density for k in hist_duty_kg]
 
-            touch_kg = _compute_touch_stats(hist_duty_kg)
-            touch_cbm = _compute_touch_stats(hist_duty_cbm)
-            touch_pct = _compute_touch_stats(hist_duty_pct or [35.0])
+            touch_kg = _compute_touch_stats(hist_duty_kg, filter_outliers=True)
+            touch_cbm = _compute_touch_stats(hist_duty_cbm, filter_outliers=True)
+            touch_pct = _compute_touch_stats(hist_duty_pct or [35.0], filter_outliers=True)
 
             bcd_r = float(bcd_preds[idx])
             sws_r = 10.0 if int(sws_preds[idx]) == 1 else 0.0
@@ -260,24 +397,20 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             est_uplift = float(np.median(hist_uplifts)) if hist_uplifts else 1.085
             est_eff_pct = ((1 + bcd_r / 100.0 * (1 + sws_r / 100.0) + caidc_r / 100.0) * (1 + igst_r / 100.0) - 1.0) * 100.0
 
-            today_est_kg = round(touch_kg["avg"] * (est_eff_pct / max(touch_pct["avg"], 1.0)) * (est_uplift / 1.085), 2)
-            if today_est_kg <= 0:
-                today_est_kg = round(0.75 * exchange_rate * est_uplift * (est_eff_pct / 100.0), 2)
+            rate_factor = max(0.5, min(2.2, est_eff_pct / max(touch_pct["avg"], 10.0)))
+            uplift_factor_rel = max(0.85, min(1.35, est_uplift / 1.085))
+            today_est_kg = round(touch_kg["avg"] * rate_factor * uplift_factor_rel, 2)
+            if today_est_kg <= 0 or today_est_kg > 500.0:
+                hstat = eng.models.get("hsn_stats_map", {}).get(hsn, {})
+                med_usd = min(8.0, float(hstat.get("median_unit_usd") or 0.75))
+                today_est_kg = round(med_usd * exchange_rate * est_uplift * (est_eff_pct / 100.0), 2)
             today_est_cbm = round(today_est_kg * item_density, 2)
 
-            mode = "ACTUAL_BOE" if has_actual_boe else "ESTIMATED_ML"
-            actual_duty_kg = 0.0
-            actual_duty_cbm = 0.0
-            if has_actual_boe and boe_ship:
-                mode = "ACTUAL_BOE"
-                s_gw = float(boe_ship.get("total_loading_gw") or boe_ship.get("bl_gw") or 0)
-                s_cbm = float(boe_ship.get("total_loading_cbm") or 0)
-                s_duty = float(boe_ship.get("total_duty") or 0)
-                if s_gw > 0 and s_duty > 0:
-                    actual_duty_kg = round(s_duty / s_gw, 2)
-                if s_cbm > 0 and s_duty > 0:
-                    actual_duty_cbm = round(s_duty / s_cbm, 2)
-                # Use exact BOE item match if available
+            # Strictly use ESTIMATED_ML for BOTH delivered and active receipts/shipments (never expose actual BOE cost)
+            mode = "ESTIMATED_ML"
+            delivery_status = "DELIVERED" if is_delivered else "ACTIVE"
+            if boe_ship:
+                # Calibrate HSN & tax percentages internally without exposing raw BOE total_duty
                 for bi in boe_by_ship.get(cnt_key, []):
                     if any(w in str(bi.get("item_name", "")).upper() for w in txt.upper().split()[:2]):
                         bcd_r = float(bi.get("bcd_rate") or bcd_r)
@@ -285,39 +418,90 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
                         igst_r = float(bi.get("igst_rate") or igst_r)
                         hsn = str(bi.get("hsn_code") or hsn)
                         est_uplift = float(bi.get("uplift_factor") or est_uplift)
-                        bk = float(bi.get("qty_kgs") or 0)
-                        if bk > 0 and float(bi.get("total_duty") or 0) > 0:
-                            actual_duty_kg = round(float(bi["total_duty"]) / bk, 2)
-                            actual_duty_cbm = round(actual_duty_kg * item_density, 2)
                         break
 
-            display_cost_kg = actual_duty_kg if (mode == "ACTUAL_BOE" and actual_duty_kg > 0) else today_est_kg
-            display_cost_cbm = actual_duty_cbm if (mode == "ACTUAL_BOE" and actual_duty_cbm > 0) else round(display_cost_kg * item_density, 2)
+            display_cost_kg = today_est_kg
+            display_cost_cbm = round(display_cost_kg * item_density, 2)
             avg_kg = touch_kg["avg"] if touch_kg["avg"] > 0 else display_cost_kg
             avg_cbm = touch_cbm["avg"] if touch_cbm["avg"] > 0 else display_cost_cbm
             ratio_vs_avg = round(display_cost_kg / avg_kg, 2) if avg_kg > 0 else 1.0
             ratio_vs_avg_cbm = round(display_cost_cbm / avg_cbm, 2) if avg_cbm > 0 else 1.0
             delta_pct = round((ratio_vs_avg - 1.0) * 100.0, 1)
 
-            # Total Amounts (KG-wise * weight AND CBM-wise * volume) for MIN, AVG, MAX, & Today/Actual
-            min_total_kg = round(touch_kg["min"] * wt_kg, 2) if wt_kg > 0 else 0.0
-            avg_total_kg = round(avg_kg * wt_kg, 2) if wt_kg > 0 else 0.0
-            max_total_kg = round(touch_kg["max"] * wt_kg, 2) if wt_kg > 0 else 0.0
-            today_total_kg = round(display_cost_kg * wt_kg, 2) if wt_kg > 0 else 0.0
+            # Separate Duty vs Other (CHA ₹50k-₹80k + Shipping Line × 1.2) = Total Cost (MIN/AVG/MAX for CBM & KG)
+            cont_cbm_val = float(re.sub(r"[^\d.]", "", str(cnt_doc.get("totalVolume") or "0")) or 0)
+            cont_gw_val = float(re.sub(r"[^\d.]", "", str(cnt_doc.get("totalWeight") or "0")) or 0)
+            other_prof = _compute_other_cost_profile(
+                shipping_line=str(cnt_doc.get("shippingLine") or doc.get("shippingLine") or "MSC"),
+                shipped_to=str(cnt_doc.get("shippedTo") or ""),
+                cont_cbm=cont_cbm_val,
+                cont_gw=cont_gw_val,
+            )
 
-            min_total_cbm = round(touch_cbm["min"] * vol_cbm, 2) if vol_cbm > 0 else 0.0
-            avg_total_cbm = round(avg_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
-            max_total_cbm = round(touch_cbm["max"] * vol_cbm, 2) if vol_cbm > 0 else 0.0
-            today_total_cbm = round(display_cost_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
+            other_cbm_min = other_prof["otherMinPerCbm"]
+            other_cbm_avg = other_prof["otherAvgPerCbm"]
+            other_cbm_max = other_prof["otherMaxPerCbm"]
+            other_kg_min = other_prof["otherMinPerKg"]
+            other_kg_avg = other_prof["otherAvgPerKg"]
+            other_kg_max = other_prof["otherMaxPerKg"]
 
-            # Reasons why Today's Estimated changed / costing explanation
+            total_est_cbm = round(display_cost_cbm + other_cbm_avg, 2)
+            total_min_cbm = round(touch_cbm["min"] + other_cbm_min, 2)
+            total_avg_cbm = round(avg_cbm + other_cbm_avg, 2)
+            total_max_cbm = round(touch_cbm["max"] + other_cbm_max, 2)
+
+            total_est_kg = round(display_cost_kg + other_kg_avg, 2)
+            total_min_kg = round(touch_kg["min"] + other_kg_min, 2)
+            total_avg_kg = round(avg_kg + other_kg_avg, 2)
+            total_max_kg = round(touch_kg["max"] + other_kg_max, 2)
+
+            above_std_15k = bool(total_est_cbm > 15000.0)
+
+            # Total Amounts (KG-wise * weight AND CBM-wise * volume) for MIN, AVG, MAX, & Today/Est Total
+            min_total_kg = round(total_min_kg * wt_kg, 2) if wt_kg > 0 else 0.0
+            avg_total_kg = round(total_avg_kg * wt_kg, 2) if wt_kg > 0 else 0.0
+            max_total_kg = round(total_max_kg * wt_kg, 2) if wt_kg > 0 else 0.0
+            today_total_kg = round(total_est_kg * wt_kg, 2) if wt_kg > 0 else 0.0
+
+            min_total_cbm = round(total_min_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
+            avg_total_cbm = round(total_avg_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
+            max_total_cbm = round(total_max_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
+            today_total_cbm = round(total_est_cbm * vol_cbm, 2) if vol_cbm > 0 else 0.0
+
+            # Transparent Calculation Base & Costing Explanation (Duty + Other -> Total CBM & KG + >₹12k-₹15k Alert)
+            implied_cif_kg = round(display_cost_kg / max(est_eff_pct / 100.0, 0.05), 2)
             reasons: List[str] = []
-            reasons.append(f"BCD {bcd_r:g}% + SWS {sws_r:g}%{' + CAIDC 5%' if caidc_r > 0 else ''} + IGST {igst_r:g}% (HSN {hsn})")
+            reasons.append(
+                f"Duty Base: HSN {hsn} clean AVG ₹{touch_kg['avg']}/kg ({touch_kg['avgSampleCount']}x BOE) -> Eff Duty {est_eff_pct:.1f}% (BCD {bcd_r:g}%+SWS {sws_r:g}%{'+CAIDC 5%' if caidc_r > 0 else ''}+IGST {igst_r:g}%) on ~₹{implied_cif_kg}/kg CIF = ₹{display_cost_kg}/kg (Duty ₹{display_cost_cbm:,.0f}/CBM)"
+            )
+            reasons.append(
+                f"Other Base ({other_prof['shippingLine']} {other_prof['routeMode']}): CHA ₹50k-80k (Avg ₹65k) + Line ₹{other_prof['shippingLineBaseInr']:,.0f}×1.2 (₹{other_prof['shippingLineActual12Inr']:,.0f}) = ₹{other_prof['otherAvgContainerInr']:,.0f}/ctr -> Other ₹{other_cbm_avg:,.0f}/CBM & ₹{other_kg_avg}/kg"
+            )
+            reasons.append(
+                f"Total CBM: Duty ₹{display_cost_cbm:,.0f} + Other ₹{other_cbm_avg:,.0f} = ₹{total_est_cbm:,.0f}/CBM (Min ₹{total_min_cbm:,.0f} / Max ₹{total_max_cbm:,.0f}) | Total KG: ₹{total_est_kg}/kg (Min ₹{total_min_kg} / Max ₹{total_max_kg})"
+            )
+            if total_est_cbm > 15000.0:
+                hi_reasons = []
+                if item_density > 260:
+                    hi_reasons.append(f"Heavy Cargo Density ({item_density:.0f} kg/m³ vs std 245)")
+                if est_eff_pct >= 32.0:
+                    hi_reasons.append(f"High Tax Slab ({est_eff_pct:.1f}%)")
+                if est_uplift >= 1.08:
+                    hi_reasons.append(f"Customs Valuation Uplift +{(est_uplift - 1.0) * 100:.0f}%")
+                if other_cbm_avg >= 1800:
+                    hi_reasons.append(f"CHA+Line×1.2 Other ₹{other_cbm_avg:,.0f}/CBM ({other_prof['routeMode']})")
+                if touch_kg["avg"] > 55.0:
+                    hi_reasons.append(f"HSN {hsn} Hist Avg ₹{touch_kg['avg']}/kg")
+                if not hi_reasons:
+                    hi_reasons.append(f"HSN {hsn} Duty + Density Base")
+                reasons.append(f"Above Std ₹12k-₹15k/CBM Alert (₹{total_est_cbm:,.0f}/CBM): {', '.join(hi_reasons)}")
+            else:
+                reasons.append(f"Within Std Benchmark (₹12k-₹15k/CBM): Total ₹{total_est_cbm:,.0f}/CBM")
             if est_uplift > 1.02:
                 reasons.append(f"Customs Valuation Uplift +{(est_uplift - 1.0) * 100:.1f}%")
             pt = str(doc.get("party") or "").strip().upper()
             if pt and party_counts.get(pt, 0) <= 2:
-                reasons.append("New/Low-Frequency Customer Gain (Risk/Rate Buffer)")
+                reasons.append("New/Low-Frequency Customer (Rate Buffer Applied)")
             elif pt and party_counts.get(pt, 0) > 10:
                 reasons.append(f"Repeat Customer ({party_counts[pt]}x shipments)")
             if bis_probs[idx] >= 0.50:
@@ -329,16 +513,17 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             if news_headlines:
                 reasons.append(f"Market/Law Sync: {news_headlines[0][:65]}")
 
+            deliv_badge = " · DELIVERED EST" if is_delivered else ""
             tag_str = (
-                f"[{mode}] ₹{display_cost_kg}/kg · ₹{display_cost_cbm}/CBM | "
-                f"BCD {bcd_r:g}%{'+CAIDC5%' if caidc_r > 0 else ''} IGST {igst_r:g}% | "
-                f"KG AVG ₹{avg_kg} ({touch_kg['avgSampleCount']}x) MIN ₹{touch_kg['min']} ({touch_kg['minTouchCount']}x) MAX ₹{touch_kg['max']} ({touch_kg['maxTouchCount']}x) | "
-                f"CBM AVG ₹{avg_cbm} ({touch_cbm['avgSampleCount']}x) MIN ₹{touch_cbm['min']} MAX ₹{touch_cbm['max']} | "
-                f"Today {ratio_vs_avg}x ({'+' if delta_pct >= 0 else ''}{delta_pct}%)"
+                f"[ESTIMATED_ML{deliv_badge}] Total ₹{total_est_kg}/kg (Duty ₹{display_cost_kg}+Other ₹{other_kg_avg}) · "
+                f"Total ₹{total_est_cbm:,.0f}/CBM (Duty ₹{display_cost_cbm:,.0f}+Other ₹{other_cbm_avg:,.0f}) | "
+                f"CBM MIN ₹{total_min_cbm:,.0f} AVG ₹{total_avg_cbm:,.0f} MAX ₹{total_max_cbm:,.0f} | "
+                f"KG MIN ₹{total_min_kg} AVG ₹{total_avg_kg} MAX ₹{total_max_kg}"
             )
 
             details = {
                 "mode": mode,
+                "deliveryStatus": delivery_status,
                 "hsnCode": hsn,
                 "bcdRate": bcd_r,
                 "swsRate": sws_r,
@@ -346,12 +531,37 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
                 "igstRate": igst_r,
                 "upliftPct": round((est_uplift - 1.0) * 100.0, 2),
                 "densityKgPerCbm": round(item_density, 1),
-                "displayCostPerKg": display_cost_kg,
-                "todayEstimatedPerKg": today_est_kg,
-                "actualBoePerKg": actual_duty_kg,
-                "displayCostPerCbm": display_cost_cbm,
-                "todayEstimatedPerCbm": today_est_cbm,
-                "actualBoePerCbm": actual_duty_cbm,
+                "displayCostPerKg": total_est_kg,
+                "todayEstimatedPerKg": total_est_kg,
+                "displayCostPerCbm": total_est_cbm,
+                "todayEstimatedPerCbm": total_est_cbm,
+                "dutyPerKg": display_cost_kg,
+                "dutyMinPerKg": touch_kg["min"],
+                "dutyAvgPerKg": avg_kg,
+                "dutyMaxPerKg": touch_kg["max"],
+                "dutyPerCbm": display_cost_cbm,
+                "dutyMinPerCbm": touch_cbm["min"],
+                "dutyAvgPerCbm": avg_cbm,
+                "dutyMaxPerCbm": touch_cbm["max"],
+                "otherPerKg": other_kg_avg,
+                "otherMinPerKg": other_kg_min,
+                "otherAvgPerKg": other_kg_avg,
+                "otherMaxPerKg": other_kg_max,
+                "otherPerCbm": other_cbm_avg,
+                "otherMinPerCbm": other_cbm_min,
+                "otherAvgPerCbm": other_cbm_avg,
+                "otherMaxPerCbm": other_cbm_max,
+                "otherContainerBreakdown": other_prof,
+                "totalEstPerKg": total_est_kg,
+                "totalMinPerKg": total_min_kg,
+                "totalAvgPerKg": total_avg_kg,
+                "totalMaxPerKg": total_max_kg,
+                "totalEstPerCbm": total_est_cbm,
+                "totalMinPerCbm": total_min_cbm,
+                "totalAvgPerCbm": total_avg_cbm,
+                "totalMaxPerCbm": total_max_cbm,
+                "aboveStd15kCbm": above_std_15k,
+                "stdBenchmarkBand": "12000-15000",
                 "estimatedTotalDutyInr": today_total_kg if today_total_kg > 0 else today_total_cbm,
                 "minTotalKgInr": min_total_kg,
                 "avgTotalKgInr": avg_total_kg,
@@ -362,17 +572,17 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
                 "todayTotalCbmInr": today_total_cbm,
                 "itemWeightKg": round(wt_kg, 2),
                 "itemVolumeCbm": round(vol_cbm, 3),
-                "pastAvgPerKg": avg_kg,
+                "pastAvgPerKg": total_avg_kg,
                 "avgSampleCount": touch_kg["avgSampleCount"],
-                "pastMinPerKg": touch_kg["min"],
+                "pastMinPerKg": total_min_kg,
                 "minTouchCount": touch_kg["minTouchCount"],
-                "pastMaxPerKg": touch_kg["max"],
+                "pastMaxPerKg": total_max_kg,
                 "maxTouchCount": touch_kg["maxTouchCount"],
-                "pastAvgPerCbm": avg_cbm,
+                "pastAvgPerCbm": total_avg_cbm,
                 "avgCbmSampleCount": touch_cbm["avgSampleCount"],
-                "pastMinPerCbm": touch_cbm["min"],
+                "pastMinPerCbm": total_min_cbm,
                 "minCbmTouchCount": touch_cbm["minTouchCount"],
-                "pastMaxPerCbm": touch_cbm["max"],
+                "pastMaxPerCbm": total_max_cbm,
                 "maxCbmTouchCount": touch_cbm["maxTouchCount"],
                 "todayVsAvgRatio": ratio_vs_avg,
                 "todayVsAvgCbmRatio": ratio_vs_avg_cbm,
@@ -407,13 +617,13 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             for i in range(0, len(tag_ops), 500):
                 db["customs_ml_cost_tags"].bulk_write(tag_ops[i : i + 500], ordered=False)
 
-    # Also store HSN-level KG & CBM touch benchmarks for fallback on brand-new receipts
+    # Also store HSN-level KG & CBM touch benchmarks (outlier-filtered) for fallback on brand-new receipts
     hsn_benchmarks: Dict[str, Any] = {}
     hsn_cbm_benchmarks: Dict[str, Any] = {}
     for hsn, vals in hsn_costs_kg.items():
-        hsn_benchmarks[hsn] = _compute_touch_stats(vals)
+        hsn_benchmarks[hsn] = _compute_touch_stats(vals, filter_outliers=True)
     for hsn, vals in hsn_costs_cbm.items():
-        hsn_cbm_benchmarks[hsn] = _compute_touch_stats(vals)
+        hsn_cbm_benchmarks[hsn] = _compute_touch_stats(vals, filter_outliers=True)
 
     payload = {
         "generatedAt": datetime.now(timezone.utc).isoformat(),

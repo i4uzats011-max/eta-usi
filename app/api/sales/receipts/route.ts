@@ -263,6 +263,7 @@ export async function GET(req: NextRequest) {
             existingPartyProfileTag: s.partyProfileTag || wh.partyProfileTag,
             existingPartyProfileDetails: s.partyProfileDetails || wh.partyProfileDetails,
             hsnCode: finalAiDetails?.hsnCode,
+            isDelivered: resolvedDelivered,
           }),
         };
       });
@@ -445,6 +446,7 @@ export async function GET(req: NextRequest) {
             existingPartyProfileTag: r.partyProfileTag,
             existingPartyProfileDetails: r.partyProfileDetails,
             hsnCode: comp.details?.hsnCode,
+            isDelivered: resolvedDelivered,
           }),
         };
       });

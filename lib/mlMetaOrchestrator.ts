@@ -13,6 +13,8 @@ import { tuneClearanceRiskMlModel } from '@/lib/salesClearanceRemarkEngine';
 import { callAiFromMlPipeline, getAiGatewayStatusSnapshot, tuneAiGatewayBalancerModel } from '@/lib/aiGatewayBalancer';
 import { tunePublicReplyAccuracyModel, tuneAuditLogLearningModel, auditAndRepairPublicTrackingReplies } from '@/lib/auditLogLearningModel';
 import { reconcileContainerStatusesAndFutureEtas, tuneContainerStatusGuardModel } from '@/lib/containerStatusMlModel';
+import { buildHistoricalCarrierStats } from '@/lib/etaPredictionModel';
+import { detectFeatureDriftAndAutoRetrain } from '@/lib/loadingPlanMlEngine';
 
 export interface IRegisteredMlModel {
   modelId: string;
@@ -445,10 +447,16 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
 export async function runNightlyInterModelSynchronization(triggerSource = 'nightly_4x_sync') {
   const statusGuardReconcile = await reconcileContainerStatusesAndFutureEtas({ triggeredBy: 'nightly_meta_sync' }).catch(() => null);
   const replyRepairRes = await auditAndRepairPublicTrackingReplies().catch(() => null);
+  const etaEnsembleRes = await buildHistoricalCarrierStats({ forceRetrain: true }).catch(() => null);
+  const loadingPlanRes = await detectFeatureDriftAndAutoRetrain({
+    autoRetrainIfNeeded: true,
+    forceRetrain: true,
+    triggerSource,
+  }).catch(() => null);
   const exceptionMlRes = await tuneExceptionReportMlModel({ iterations: 25, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
   const chinaSyncMlRes = await tuneChinaSyncProcessMlModel({ iterations: 10, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
   const multiSiteEtaMlRes = await tuneMultiSiteEtaTrackingMlModel({ iterations: 15, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
-  const clearanceRes = await tuneClearanceRiskMlModel({ iterations: 10, triggerSource }).catch(() => null);
+  const clearanceRes = await tuneClearanceRiskMlModel({ iterations: 150, triggerSource }).catch(() => null);
   const aiBalancerRes = await tuneAiGatewayBalancerModel({ iterations: 50, triggerSource }).catch(() => null);
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
@@ -457,6 +465,8 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
   return {
     statusGuardReconcile,
     replyRepairRes,
+    etaEnsemble: etaEnsembleRes ? { telemetry: etaEnsembleRes.telemetry, driftMonitor: etaEnsembleRes.driftMonitor } : null,
+    loadingPlanOptimizer: loadingPlanRes ? { status: loadingPlanRes.status, overallDriftPct: loadingPlanRes.overallDriftPct, triggerSource: loadingPlanRes.triggerSource } : null,
     exceptionMlRes,
     chinaSyncMlRes,
     multiSiteEtaMlRes,

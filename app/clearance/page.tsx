@@ -2,24 +2,37 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { FileSpreadsheet, Stamp, Layers, Truck, Sparkles, Download, Plus, Trash2, Save, LogOut } from 'lucide-react';
+import { FileSpreadsheet, Stamp, Layers, Truck, Sparkles, Download, Plus, Trash2, Save, LogOut, Split, RotateCcw } from 'lucide-react';
 import { verifyOrRestoreAuthSession, clearMobileSession } from '@/lib/mobileBridge';
 import { useRouter } from 'next/navigation';
+import MlLoadingPlanPredictor from '@/components/MlLoadingPlanPredictor';
 
 type LineItem = {
   sno: number;
   receipt?: string;
   mark: string;
+  originalDescription?: string;
   description: string;
+  chineseName?: string;
+  material?: string;
+  modelNo?: string;
+  useFor?: string;
+  cargoType?: string;
+  splitLabel?: string;
+  suggestedCustomsName?: string;
+  suggestedSplitParts?: string[];
+  suggestedSubItems?: any[];
   hsnCode: string;
   uqc: string;
   ctn: number;
+  qtyPerCtn?: number;
   qty: number;
   netWtKg: number;
   grossWtKg: number;
   cbm: number;
   unitPriceUsd: number;
   bisRNumber: string;
+  imageDataUrl?: string;
   costTagDetails?: any;
   partyProfileDetails?: any;
 };
@@ -33,6 +46,8 @@ export default function ClearanceDashboardPage() {
 
   // Presets & Containers
   const [presets, setPresets] = useState<any[]>([]);
+  const [shipperOptions, setShipperOptions] = useState<any[]>([]);
+  const [consigneeOptions, setConsigneeOptions] = useState<any[]>([]);
   const [savedTemplates, setSavedTemplates] = useState<any[]>([]);
   const [recentContainers, setRecentContainers] = useState<any[]>([]);
   const [selectedContainer, setSelectedContainer] = useState('');
@@ -56,8 +71,9 @@ export default function ClearanceDashboardPage() {
   const [currencyLabel, setCurrencyLabel] = useState('IN $ (USD)');
   const [exchangeRate, setExchangeRate] = useState(95.9);
 
-  // Auto-Stamp config
+  // Auto-Stamp & Receipt Mapping config
   const [autoStamp, setAutoStamp] = useState(true);
+  const [includeReceiptMappingSheet, setIncludeReceiptMappingSheet] = useState(true);
   const [stampTitle, setStampTitle] = useState('PRECISE SOLUTIONS (HK) LIMITED');
   const [stampSubtitle, setStampSubtitle] = useState('AUTHORIZED CHOP & SIGNATURE');
   const [stampColorHex, setStampColorHex] = useState('#C81E1E');
@@ -67,6 +83,7 @@ export default function ClearanceDashboardPage() {
     {
       sno: 1,
       mark: 'S2A-EBC',
+      originalDescription: 'LED OFFICE LIGHT R-41256226',
       description: 'LED OFFICE LIGHT R-41256226',
       hsnCode: '94054290',
       uqc: 'PCS',
@@ -86,6 +103,7 @@ export default function ClearanceDashboardPage() {
 
   // ML Loading Plan & Cost Estimator state
   const [mlGroup, setMlGroup] = useState<'ALL' | 'YIWU_GROUP' | 'GUANGZHOU_GROUP'>('ALL');
+  const [mlContainersCount, setMlContainersCount] = useState<number>(2);
   const [mlPlanBusy, setMlPlanBusy] = useState(false);
   const [mlPlans, setMlPlans] = useState<any[]>([]);
   const [customsPredBusy, setCustomsPredBusy] = useState(false);
@@ -111,6 +129,8 @@ export default function ClearanceDashboardPage() {
       if (data.success) {
         const allP = [...(data.savedTemplates || []), ...(data.builtinPresets || [])];
         setPresets(data.builtinPresets || []);
+        setShipperOptions(data.shipperOptions || []);
+        setConsigneeOptions(data.consigneeOptions || []);
         setSavedTemplates(data.savedTemplates || []);
         setRecentContainers(data.recentContainers || []);
         if (allP.length > 0) applyPreset(allP[0]);
@@ -208,53 +228,182 @@ export default function ClearanceDashboardPage() {
     }
   }
 
-  async function handleGenerateXlsx() {
+  async function downloadSingleXlsx(withImages: boolean) {
+    const res = await fetch('/api/clearance', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'generate_xlsx',
+        formatId,
+        invoiceNo,
+        invoiceDate,
+        containerNo,
+        blNo,
+        vessel,
+        exporterText,
+        consigneeText,
+        portOfDischarge,
+        finalDestination,
+        paymentTerms,
+        preCarriageBy,
+        currencyLabel,
+        exchangeRate,
+        autoStamp,
+        withImages,
+        includeReceiptMappingSheet,
+        stampTitle,
+        stampSubtitle,
+        stampColorHex,
+        items,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || 'Failed to generate Excel');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `PL_CI_${invoiceNo}_${withImages ? 'WITH_IMAGE' : 'NORMAL'}.xlsx`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleGenerateXlsx(mode: 'normal' | 'with_image' | 'both' = 'normal') {
     setGenerating(true);
     setStatusMsg('');
     try {
-      const res = await fetch('/api/clearance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'generate_xlsx',
-          formatId,
-          invoiceNo,
-          invoiceDate,
-          containerNo,
-          blNo,
-          vessel,
-          exporterText,
-          consigneeText,
-          portOfDischarge,
-          finalDestination,
-          paymentTerms,
-          preCarriageBy,
-          currencyLabel,
-          exchangeRate,
-          autoStamp,
-          stampTitle,
-          stampSubtitle,
-          stampColorHex,
-          items,
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to generate Excel');
+      if (mode === 'both') {
+        await downloadSingleXlsx(false);
+        await downloadSingleXlsx(true);
+        setStatusMsg(`Generated & downloaded BOTH Normal + With-Image Packing Lists & Invoices (${items.length} items).`);
+      } else {
+        const useImg = mode === 'with_image';
+        await downloadSingleXlsx(useImg);
+        setStatusMsg(`Generated & downloaded ${useImg ? 'With-Image' : 'Normal'} Auto-Stamped PL & CI (${items.length} items).`);
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `PL_CI_${invoiceNo}_${formatId}.xlsx`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setStatusMsg(`Generated & downloaded Auto-Stamped ${formatId} Excel (${items.length} items).`);
     } catch (e: any) {
       setStatusMsg(`Error: ${e.message}`);
     } finally {
       setGenerating(false);
     }
+  }
+
+  function handleExpandGroupsFromMl() {
+    setItems((prev) => {
+      const expanded: LineItem[] = [];
+      let expandCount = 0;
+      for (const it of prev) {
+        const subs = Array.isArray(it.suggestedSubItems) ? it.suggestedSubItems : [];
+        if (subs.length >= 2) {
+          expandCount++;
+          const parts = subs.slice(0, Math.min(6, subs.length));
+          const lockedOrig = it.originalDescription || it.description;
+          let remCtn = Math.max(1, Number(it.ctn || 1));
+          let remQty = Math.max(1, Number(it.qty || 1));
+          let remNw = Number(it.netWtKg || 0);
+          let remGw = Number(it.grossWtKg || 0);
+          let remCbm = Number(it.cbm || 0);
+          parts.forEach((sub: any, pIdx: number) => {
+            const isLast = pIdx === parts.length - 1;
+            const ctnP = isLast ? remCtn : Math.max(1, Math.floor(Number(it.ctn || 1) / parts.length));
+            const ratio = Number(it.ctn || 1) > 0 ? ctnP / Number(it.ctn || 1) : 1 / parts.length;
+            const qtyP = isLast ? remQty : Math.max(1, Math.round(Number(it.qty || 1) * ratio));
+            const nwP = isLast ? Number(remNw.toFixed(2)) : Number((Number(it.netWtKg || 0) * ratio).toFixed(2));
+            const gwP = isLast ? Number(remGw.toFixed(2)) : Number((Number(it.grossWtKg || 0) * ratio).toFixed(2));
+            const cbmP = isLast ? Number(remCbm.toFixed(3)) : Number((Number(it.cbm || 0) * ratio).toFixed(3));
+            remCtn = Math.max(0, remCtn - ctnP);
+            remQty = Math.max(0, remQty - qtyP);
+            remNw = Math.max(0, remNw - nwP);
+            remGw = Math.max(0, remGw - gwP);
+            remCbm = Math.max(0, remCbm - cbmP);
+            expanded.push({
+              ...it,
+              originalDescription: lockedOrig,
+              description: sub.englishName || it.description,
+              chineseName: sub.chineseName || it.chineseName,
+              material: sub.material || it.material,
+              modelNo: sub.modelNo || it.modelNo,
+              useFor: sub.useFor || it.useFor,
+              uqc: sub.unit || it.uqc,
+              unitPriceUsd: sub.unitPriceUsd > 0 ? Number(sub.unitPriceUsd) : it.unitPriceUsd,
+              qtyPerCtn: sub.qtyPerCtn || it.qtyPerCtn,
+              splitLabel: `ML Expand ${pIdx + 1}/${parts.length}`,
+              ctn: ctnP,
+              qty: qtyP,
+              netWtKg: Math.max(0, nwP),
+              grossWtKg: Math.max(0, gwP),
+              cbm: Math.max(0, cbmP),
+            });
+          });
+        } else {
+          expanded.push(it);
+        }
+      }
+      setStatusMsg(
+        expandCount > 0
+          ? `Expanded ${expandCount} short Loading List item(s) into ${expanded.length} detailed Packing List rows (Original Receipt Names kept locked).`
+          : 'No multi-subitem pattern found for current rows; use 2×/3× Split on any row to divide manually.'
+      );
+      return expanded.map((x, idx) => ({ ...x, sno: idx + 1 }));
+    });
+  }
+
+  function handleSplitLineItem(idx: number, partsCount = 2) {
+    setItems((prev) => {
+      const src = prev[idx];
+      if (!src || partsCount < 2) return prev;
+      const lockedOriginal = src.originalDescription || src.description;
+      const totalCtn = Math.max(1, Number(src.ctn || 1));
+      const totalQty = Math.max(1, Number(src.qty || 1));
+      const totalNet = Number(src.netWtKg || 0);
+      const totalGross = Number(src.grossWtKg || 0);
+      const totalCbm = Number(src.cbm || 0);
+      const mlParts = Array.isArray(src.suggestedSplitParts) ? src.suggestedSplitParts : [];
+
+      const children: LineItem[] = [];
+      let remCtn = totalCtn;
+      let remQty = totalQty;
+      let remNet = totalNet;
+      let remGross = totalGross;
+      let remCbm = totalCbm;
+
+      for (let p = 0; p < partsCount; p++) {
+        const isLast = p === partsCount - 1;
+        const ctnPart = isLast ? remCtn : Math.max(0, Math.floor(totalCtn / partsCount));
+        const ratio = totalCtn > 0 ? ctnPart / totalCtn : 1 / partsCount;
+        const qtyPart = isLast ? remQty : Math.max(0, Math.round(totalQty * ratio));
+        const netPart = isLast ? Number(remNet.toFixed(2)) : Number((totalNet * ratio).toFixed(2));
+        const grossPart = isLast ? Number(remGross.toFixed(2)) : Number((totalGross * ratio).toFixed(2));
+        const cbmPart = isLast ? Number(remCbm.toFixed(3)) : Number((totalCbm * ratio).toFixed(3));
+        remCtn -= ctnPart;
+        remQty -= qtyPart;
+        remNet -= netPart;
+        remGross -= grossPart;
+        remCbm -= cbmPart;
+
+        const suggestedNm = mlParts[p] || (p === 0 ? src.description : `${src.description} (PART ${p + 1})`);
+        children.push({
+          ...src,
+          originalDescription: lockedOriginal,
+          description: suggestedNm,
+          splitLabel: `Split ${p + 1}/${partsCount}`,
+          ctn: ctnPart,
+          qty: qtyPart,
+          netWtKg: Math.max(0, netPart),
+          grossWtKg: Math.max(0, grossPart),
+          cbm: Math.max(0, cbmPart),
+        });
+      }
+
+      const next = [...prev.slice(0, idx), ...children, ...prev.slice(idx + 1)].map((r, i) => ({
+        ...r,
+        sno: i + 1,
+      }));
+      return next;
+    });
+    setStatusMsg(`Split item #${idx + 1} into ${partsCount} Packing List / Invoice lines while keeping Original Receipt Name locked.`);
   }
 
   async function handleRunCustomsMl() {
@@ -263,6 +412,7 @@ export default function ClearanceDashboardPage() {
       const payload = {
         items: items.map((it) => ({
           item_name: it.description,
+          original_item_name: it.originalDescription || it.description,
           ctn: it.ctn,
           qty: it.qty,
           cbm: it.cbm,
@@ -284,12 +434,15 @@ export default function ClearanceDashboardPage() {
         setItems((prev) =>
           prev.map((it, idx) => ({
             ...it,
+            originalDescription: it.originalDescription || it.description,
+            suggestedCustomsName: data.items[idx]?.suggested_customs_name || it.suggestedCustomsName,
+            suggestedSplitParts: data.items[idx]?.suggested_split_parts || it.suggestedSplitParts,
             hsnCode: data.items[idx]?.predicted_hsn || it.hsnCode,
             uqc: data.items[idx]?.uqc || it.uqc,
             bisRNumber: data.items[idx]?.compliance?.suggested_r_number || it.bisRNumber,
           }))
         );
-        setStatusMsg('ML auto-filled 8-digit HSN codes, UQC, BIS R-numbers & calculated customs duty!');
+        setStatusMsg('ML auto-filled 8-digit HSN codes, UQC, BIS R-numbers, Customs Name suggestions & duty calculation!');
       }
     } finally {
       setCustomsPredBusy(false);
@@ -306,7 +459,7 @@ export default function ClearanceDashboardPage() {
           action: 'predict',
           warehouseGroup: mlGroup,
           bestLoadingPlanAutopilot: true,
-          containersPerGroup: 1,
+          containersPerGroup: mlContainersCount,
         }),
       });
       const data = await res.json();
@@ -499,7 +652,29 @@ export default function ClearanceDashboardPage() {
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Shipper / Seller / Exporter (Pre-Filled)</label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] text-slate-400">Shipper / Seller / Exporter ({shipperOptions.length} options learned)</label>
+                    {shipperOptions.length > 0 && (
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          const hit = shipperOptions.find((s) => s.id === e.target.value);
+                          if (hit) {
+                            setExporterText(hit.text);
+                            setStampTitle(hit.name);
+                          }
+                        }}
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-cyan-300 max-w-[240px]"
+                      >
+                        <option value="">Select Shipper...</option>
+                        {shipperOptions.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                   <textarea
                     rows={3}
                     value={exporterText}
@@ -508,7 +683,26 @@ export default function ClearanceDashboardPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Purchaser / Consignee / Buyer (Pre-Filled)</label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] text-slate-400">Purchaser / Consignee / Buyer ({consigneeOptions.length} options learned)</label>
+                    {consigneeOptions.length > 0 && (
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          const hit = consigneeOptions.find((c) => c.id === e.target.value);
+                          if (hit) setConsigneeText(hit.text);
+                        }}
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-0.5 text-[11px] text-emerald-300 max-w-[240px]"
+                      >
+                        <option value="">Select Consignee...</option>
+                        {consigneeOptions.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                   <textarea
                     rows={3}
                     value={consigneeText}
@@ -550,6 +744,14 @@ export default function ClearanceDashboardPage() {
                 <label className="flex items-center gap-2 font-semibold text-emerald-300">
                   <input type="checkbox" checked={autoStamp} onChange={(e) => setAutoStamp(e.target.checked)} />
                   <span>Auto-Embed Company Stamp / Seal in Excel</span>
+                </label>
+                <label className="flex items-center gap-2 font-semibold text-cyan-300" title="Includes Receipt No. + Locked Original Name vs Customs Declared Name mapping tab">
+                  <input
+                    type="checkbox"
+                    checked={includeReceiptMappingSheet}
+                    onChange={(e) => setIncludeReceiptMappingSheet(e.target.checked)}
+                  />
+                  <span>Include Receipt &amp; Original Name Mapping Tab</span>
                 </label>
                 <input
                   value={stampTitle}
@@ -593,6 +795,7 @@ export default function ClearanceDashboardPage() {
                         {
                           sno: prev.length + 1,
                           mark: '',
+                          originalDescription: '',
                           description: '',
                           hsnCode: '',
                           uqc: 'PCS',
@@ -613,21 +816,48 @@ export default function ClearanceDashboardPage() {
                   </button>
                   <button
                     type="button"
+                    onClick={handleExpandGroupsFromMl}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600/35 text-xs font-semibold flex items-center gap-1"
+                    title="Expands short loading-list group names into detailed multi-line Customs Packing List items using learned rules"
+                  >
+                    <Split className="w-3.5 h-3.5" />
+                    <span>ML Expand Group ➔ Multi-Line</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleRunCustomsMl}
                     disabled={customsPredBusy}
                     className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold flex items-center gap-1"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    <span>{customsPredBusy ? 'Running ML...' : 'Auto-Predict HSN / BIS / Duties (ML)'}</span>
+                    <span>{customsPredBusy ? 'Running ML...' : 'Auto-Predict HSN / $ / BIS (ML)'}</span>
                   </button>
                   <button
                     type="button"
-                    onClick={handleGenerateXlsx}
+                    onClick={() => handleGenerateXlsx('normal')}
                     disabled={generating}
-                    className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1.5"
+                    className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-xs font-bold text-white flex items-center gap-1"
                   >
-                    <Download className="w-4 h-4" />
-                    <span>{generating ? 'Generating...' : 'Download Auto-Stamped PL & CI (.xlsx)'}</span>
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{generating ? '...' : 'Normal PL & CI'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateXlsx('with_image')}
+                    disabled={generating}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-bold text-white flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>With-Image PL & CI</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateXlsx('both')}
+                    disabled={generating}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-xs font-black text-slate-950 flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download Both (.xlsx)</span>
                   </button>
                 </div>
               </div>
@@ -636,9 +866,9 @@ export default function ClearanceDashboardPage() {
                 <table className="w-full text-xs text-left">
                   <thead className="text-slate-400 border-b border-slate-800">
                     <tr>
-                      <th className="py-2 pr-2">#</th>
+                      <th className="py-2 pr-2"># / Receipt</th>
                       <th className="py-2 pr-2">Mark / Party Profile</th>
-                      <th className="py-2 pr-2">Description</th>
+                      <th className="py-2 pr-2">Customs PL/CI Name &amp; Locked Original Receipt Name</th>
                       <th className="py-2 pr-2">HSN</th>
                       <th className="py-2 pr-2">UQC</th>
                       <th className="py-2 pr-2">CTN</th>
@@ -648,13 +878,23 @@ export default function ClearanceDashboardPage() {
                       <th className="py-2 pr-2">CBM</th>
                       <th className="py-2 pr-2">Rate $</th>
                       <th className="py-2 pr-2">BIS R-No</th>
-                      <th className="py-2"></th>
+                      <th className="py-2">Split / Del</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/80">
                     {items.map((it, idx) => (
-                      <tr key={idx}>
-                        <td className="py-1.5 pr-2 text-slate-400">{idx + 1}</td>
+                      <tr key={idx} className="align-top">
+                        <td className="py-1.5 pr-2 text-slate-400">
+                          <div>{idx + 1}</div>
+                          {it.receipt && (
+                            <div className="text-[10px] font-mono text-cyan-400 mt-0.5">#{it.receipt}</div>
+                          )}
+                          {it.splitLabel && (
+                            <span className="inline-block mt-0.5 px-1 py-0.5 rounded bg-amber-900/60 text-amber-300 text-[9px] font-bold">
+                              {it.splitLabel}
+                            </span>
+                          )}
+                        </td>
                         <td className="py-1.5 pr-2">
                           <input
                             value={it.mark}
@@ -667,12 +907,117 @@ export default function ClearanceDashboardPage() {
                             </div>
                           )}
                         </td>
-                        <td className="py-1.5 pr-2">
+                        <td className="py-1.5 pr-2 min-w-[230px]">
                           <input
                             value={it.description}
-                            onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, description: e.target.value } : x)))}
-                            className="w-48 bg-slate-950 border border-slate-800 rounded px-1.5 py-1"
+                            onChange={(e) =>
+                              setItems((p) =>
+                                p.map((x, i) =>
+                                  i === idx
+                                    ? {
+                                        ...x,
+                                        originalDescription: x.originalDescription || x.description,
+                                        description: e.target.value,
+                                      }
+                                    : x
+                                )
+                              )
+                            }
+                            placeholder="Customs PL / Invoice Item Name"
+                            className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-1 font-semibold text-white"
                           />
+                          <div className="grid grid-cols-3 gap-1 mt-1">
+                            <input
+                              value={it.material || ''}
+                              onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, material: e.target.value } : x)))}
+                              placeholder="Material"
+                              className="bg-slate-950 border border-slate-800 rounded px-1 py-0.5 text-[10px]"
+                            />
+                            <input
+                              value={it.modelNo || ''}
+                              onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, modelNo: e.target.value } : x)))}
+                              placeholder="Model"
+                              className="bg-slate-950 border border-slate-800 rounded px-1 py-0.5 text-[10px]"
+                            />
+                            <input
+                              value={it.useFor || ''}
+                              onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, useFor: e.target.value } : x)))}
+                              placeholder="Use For"
+                              className="bg-slate-950 border border-slate-800 rounded px-1 py-0.5 text-[10px]"
+                            />
+                          </div>
+                          <div className="mt-1 flex items-center gap-2 text-[10px]">
+                            {it.imageDataUrl && (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img src={it.imageDataUrl} alt="" className="w-7 h-7 object-cover rounded border border-slate-700" />
+                            )}
+                            <label className="cursor-pointer px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[9px]">
+                              <span>{it.imageDataUrl ? 'Change Img' : '+ Photo'}</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (!f) return;
+                                  const reader = new FileReader();
+                                  reader.onload = () => {
+                                    const dataUrl = String(reader.result || '');
+                                    setItems((p) => p.map((x, i) => (i === idx ? { ...x, imageDataUrl: dataUrl } : x)));
+                                  };
+                                  reader.readAsDataURL(f);
+                                }}
+                              />
+                            </label>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span
+                              className="text-slate-400 bg-slate-950/90 border border-slate-800 px-1.5 py-0.5 rounded"
+                              title="Locked Original Warehouse Receipt Item Name for receipt tracking"
+                            >
+                              Orig: <strong className="text-slate-300">{it.originalDescription || it.description || '—'}</strong>
+                            </span>
+                            {it.description !== (it.originalDescription || it.description) && it.originalDescription && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setItems((p) =>
+                                    p.map((x, i) =>
+                                      i === idx ? { ...x, description: x.originalDescription || x.description } : x
+                                    )
+                                  )
+                                }
+                                className="inline-flex items-center gap-0.5 text-slate-400 hover:text-white"
+                                title="Revert to Original Receipt Name"
+                              >
+                                <RotateCcw className="w-2.5 h-2.5" />
+                                <span>Reset</span>
+                              </button>
+                            )}
+                            {it.suggestedCustomsName &&
+                              it.suggestedCustomsName.toUpperCase() !== it.description.toUpperCase() && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setItems((p) =>
+                                      p.map((x, i) =>
+                                        i === idx
+                                          ? {
+                                              ...x,
+                                              originalDescription: x.originalDescription || x.description,
+                                              description: x.suggestedCustomsName || x.description,
+                                            }
+                                          : x
+                                      )
+                                    )
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-indigo-900/70 border border-indigo-500/40 text-indigo-200 hover:bg-indigo-800"
+                                  title="Apply ML-learned Customs PL/CI Item Name (Original Name stays locked)"
+                                >
+                                  ✨ ML Name: {it.suggestedCustomsName}
+                                </button>
+                              )}
+                          </div>
                         </td>
                         <td className="py-1.5 pr-2">
                           <input
@@ -700,9 +1045,33 @@ export default function ClearanceDashboardPage() {
                         <td className="py-1.5 pr-2"><input type="number" step="0.01" value={it.unitPriceUsd} onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, unitPriceUsd: Number(e.target.value) } : x)))} className="w-16 bg-slate-950 border border-slate-800 rounded px-1.5 py-1" /></td>
                         <td className="py-1.5 pr-2"><input value={it.bisRNumber} onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, bisRNumber: e.target.value } : x)))} className="w-24 bg-slate-950 border border-slate-800 rounded px-1.5 py-1" /></td>
                         <td className="py-1.5">
-                          <button type="button" onClick={() => setItems((p) => p.filter((_, i) => i !== idx))} className="text-rose-400 hover:text-rose-300">
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleSplitLineItem(idx, 2)}
+                              title="Split this item into 2 rows (keeps Original Name & Receipt # locked)"
+                              className="px-1.5 py-1 rounded bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600/35 text-[10px] font-semibold inline-flex items-center gap-0.5"
+                            >
+                              <Split className="w-3 h-3" />
+                              <span>2×</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSplitLineItem(idx, 3)}
+                              title="Split this item into 3 rows"
+                              className="px-1.5 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700 text-[10px] font-semibold"
+                            >
+                              3×
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setItems((p) => p.filter((_, i) => i !== idx))}
+                              className="text-rose-400 hover:text-rose-300 p-1"
+                              title="Delete row"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -714,68 +1083,46 @@ export default function ClearanceDashboardPage() {
         )}
 
         {activeTab === 'loading' && (
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="bg-slate-50 text-slate-900 border border-slate-700 rounded-2xl p-3 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
               <div>
-                <h2 className="text-lg font-semibold text-white">ML Container Loading List Generator</h2>
-                <p className="text-xs text-slate-400">Generates optimized container loading plans using Warehouse Stock, Risk &amp; Cost Tags.</p>
-              </div>
-              <div className="flex items-center gap-2">
-                <select value={mlGroup} onChange={(e) => setMlGroup(e.target.value as any)} className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs">
-                  <option value="ALL">All Warehouses</option>
-                  <option value="YIWU_GROUP">Yiwu Cluster (AS-14 + YW-55)</option>
-                  <option value="GUANGZHOU_GROUP">Guangzhou Cluster (RS-21)</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={handleGenerateLoadingPlan}
-                  disabled={mlPlanBusy}
-                  className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white"
-                >
-                  {mlPlanBusy ? 'Optimizing...' : 'Generate Best ML Loading Plan'}
-                </button>
+                <h2 className="text-base font-black text-slate-900">
+                  ML Container Loading Plan Studio (P1..Pn + Warehouse-Wise OP1..OPm)
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Same Admin ML Loading Table, Historical Benchmarks, Compulsory Receipt Search &amp; Single-Sheet Warehouse Excel Export. Click <strong>Send to PL/CI →</strong> on any predicted container to lock receipts and auto-fill Tab 1.
+                </p>
               </div>
             </div>
-
-            {mlPlans.length > 0 && (
-              <div className="space-y-4">
-                {mlPlans.map((plan: any, pIdx: number) => (
-                  <div key={pIdx} className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
-                    <div className="flex flex-wrap justify-between items-center gap-2">
-                      <span className="font-bold text-cyan-300">
-                        {plan.warehouseGroup} · {plan.predictedTotals?.totalCbm} CBM ({plan.predictedTotals?.cbmUtilizationPct}%) · {plan.predictedTotals?.totalPayloadKg} kg · {plan.items?.length || 0} items
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const mapped: LineItem[] = (plan.items || []).map((it: any, idx: number) => ({
-                            sno: idx + 1,
-                            receipt: it.receipt,
-                            mark: it.mainMarka || it.subMarka || '',
-                            description: it.english || it.commodity || 'CARGO',
-                            hsnCode: it.hsnCode || '',
-                            uqc: 'PCS',
-                            ctn: Number(it.plannedQty || 1),
-                            qty: Number(it.plannedQty || 1),
-                            netWtKg: Number((Number(it.plannedWeightKg || 10) * 0.91).toFixed(2)),
-                            grossWtKg: Number(it.plannedWeightKg || 10),
-                            cbm: Number(it.plannedCbm || 0.5),
-                            unitPriceUsd: 1.0,
-                            bisRNumber: '',
-                          }));
-                          setItems(mapped);
-                          setActiveTab('docs');
-                          setStatusMsg(`Imported ${mapped.length} items from ML Loading Plan into PL/CI Auto-Generator!`);
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
-                      >
-                        Send Loading List to PL / Invoice Generator →
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+            <MlLoadingPlanPredictor
+              readOnly={userRole === 'clearance_user'}
+              onSendPlanToClearance={(plan: any) => {
+                const mapped: LineItem[] = (plan?.items || []).map((it: any, idx: number) => {
+                  const origDesc = it.english || it.commodity || 'CARGO';
+                  return {
+                    sno: idx + 1,
+                    receipt: it.receipt || '',
+                    mark: it.mainMarka || it.subMarka || '',
+                    originalDescription: origDesc,
+                    description: origDesc,
+                    hsnCode: it.hsnCode || '',
+                    uqc: 'PCS',
+                    ctn: Number(it.plannedQty || 1),
+                    qty: Number(it.plannedQty || 1),
+                    netWtKg: Number((Number(it.plannedWeightKg || 10) * 0.91).toFixed(2)),
+                    grossWtKg: Number(it.plannedWeightKg || 10),
+                    cbm: Number(it.plannedCbm || 0.5),
+                    unitPriceUsd: 1.0,
+                    bisRNumber: '',
+                  };
+                });
+                setItems(mapped);
+                setActiveTab('docs');
+                setStatusMsg(
+                  `Imported ${mapped.length} items from ${plan?.optionKey || plan?.suggestedPlanAlias || 'ML Plan'} into PL/CI Generator (Original Receipt Names & Receipt # locked for tracking).`
+                );
+              }}
+            />
           </div>
         )}
 

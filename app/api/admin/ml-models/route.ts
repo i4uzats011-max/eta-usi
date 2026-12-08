@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
-import { isDeveloperAuthenticated, getAuthenticatedUser } from '@/lib/auth';
+import { isDeveloperAuthenticated, isSuperAdminAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import TrackingAgentSnapshot from '@/models/TrackingAgentSnapshot';
 import ApiUsageLog from '@/models/ApiUsageLog';
@@ -26,9 +26,9 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
-  if (!isDeveloperAuthenticated(req)) {
+  if (!isDeveloperAuthenticated(req) && !isSuperAdminAuthenticated(req)) {
     return NextResponse.json(
-      { error: 'Forbidden: ML Model Performance & Re-Tuning is strictly restricted to Developer Console.' },
+      { error: 'Forbidden: ML Model Performance & Re-Tuning requires Admin or Developer access.' },
       { status: 403 }
     );
   }
@@ -126,9 +126,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isDeveloperAuthenticated(req)) {
+  if (!isDeveloperAuthenticated(req) && !isSuperAdminAuthenticated(req)) {
     return NextResponse.json(
-      { error: 'Forbidden: Only Developer accounts can manually re-tune ML models or agents.' },
+      { error: 'Forbidden: Only Admin or Developer accounts can manually re-tune ML models or agents.' },
       { status: 403 }
     );
   }
@@ -174,8 +174,8 @@ export async function POST(req: NextRequest) {
       });
     } else if (target === 'clearance_hs_tax_model') {
       result = await tuneClearanceRiskMlModel({
-        iterations: Math.max(1, Math.min(50, customIters || 10)),
-        triggerSource: 'developer_manual_retune',
+        iterations: Math.max(1, Math.min(250, customIters || 150)),
+        triggerSource: 'developer_manual_retune_150x',
       });
     } else if (target === 'ai_gateway_balancer_model') {
       result = await tuneAiGatewayBalancerModel({

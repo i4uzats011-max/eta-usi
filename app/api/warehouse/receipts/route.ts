@@ -24,6 +24,7 @@ import {
   fetchSingleReceiptFromChina,
   syncRecentChinaUpdatesIfStale,
 } from '@/lib/chinaSyncEngine';
+import { resolveRowCostTag } from '@/lib/costTagLookup';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -93,7 +94,7 @@ export async function GET(req: NextRequest) {
       WarehouseReceipt.countDocuments(query),
       WarehouseReceipt.find(query)
         .select(
-          'receipt party warehouse warehouseEntry date quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume commodity chinese english packaging mainMarka subMarka items status stockstatus deliveryDate isDelivered notes remarks isLabblerGoods rate rateFixed totalCost cost goodsItems uploadedAt phone'
+          'receipt party warehouse warehouseEntry date quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume commodity chinese english packaging mainMarka subMarka items status stockstatus deliveryDate isDelivered notes remarks isLabblerGoods rate rateFixed totalCost cost goodsItems uploadedAt phone costTag costTagDetails partyProfileTag partyProfileDetails aiClearanceDetails'
         )
         .sort({ uploadedAt: -1 })
         .skip(skip)
@@ -243,6 +244,21 @@ export async function GET(req: NextRequest) {
         ...(bal.loadedItems.length > 0 ? { loadedItems: bal.loadedItems } : {}),
         isDelivered,
         status,
+        ...resolveRowCostTag({
+          receipt: r.receipt,
+          commodity: r.english || r.commodity || '',
+          mainMarka: r.mainMarka || '',
+          warehouse: r.warehouse || '',
+          date: r.date || '',
+          weight: r.weight || '',
+          volume: r.volume || '',
+          existingCostTag: r.costTag,
+          existingCostTagDetails: r.costTagDetails,
+          existingPartyProfileTag: r.partyProfileTag,
+          existingPartyProfileDetails: r.partyProfileDetails,
+          hsnCode: r.aiClearanceDetails?.hsnCode,
+          isDelivered,
+        }),
         containers: containers.map((c) => ({
           container: c.container,
           containerNumber: c.containerNumber,

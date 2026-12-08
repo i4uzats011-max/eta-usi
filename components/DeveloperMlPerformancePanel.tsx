@@ -88,10 +88,10 @@ const ALL_MODELS_AND_AGENTS: ModelCardDef[] = [
   },
   {
     id: 'clearance_hs_tax_model',
-    name: 'Customs Law, BIS & Export Tax ML',
-    subtitle: 'Predicts Risk %, BIS dates, HS tariff & China export tax flags',
-    schedule: '12:00 AM – 08:00 AM IST',
-    defaultIters: 10,
+    name: 'Customs Law, Invoicing, PL & Export Tax ML',
+    subtitle: 'Predicts Risk %, BIS dates, HS tariff, Dual PL/CI & China export tax (150x)',
+    schedule: '12:00 AM – 08:00 AM IST + 150x Tune',
+    defaultIters: 150,
   },
   {
     id: 'ai_gateway_balancer_model',
@@ -380,10 +380,11 @@ export default function DeveloperMlPerformancePanel() {
             type="button"
             disabled={Boolean(tuningTarget)}
             onClick={() => handleRetune('ALL')}
-            className="px-3 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 shadow-lg transition cursor-pointer"
+            title="Unified Master Button: Simultaneously trains & syncs ETA Ensemble, Loading Plan Optimizer, Customs/Risk ML, Exception ML, China Fetch ML, Status Guard, Reply Verifier, Audit Learner, AI Gateway & Meta Hub"
           >
             <Zap className={`w-3.5 h-3.5 ${tuningTarget === 'ALL' ? 'animate-spin' : ''}`} />
-            <span>Re-Tune ALL &amp; Sync Hub</span>
+            <span>{tuningTarget === 'ALL' ? 'Training & Tuning ALL Models...' : 'Train & Tune ALL Models Together'}</span>
           </button>
         </div>
       </div>
@@ -526,6 +527,10 @@ export default function DeveloperMlPerformancePanel() {
             } else if (m.id === 'loading_plan_optimizer' && lp) {
               lastRan = lp.trainedAt || lp.updatedAt;
               extraLine = `Containers: ${lp.historicalContainersAnalyzed || 0} • Acc: ${Math.round((lp.metrics?.selectionAccuracy || 0) * 100)}%`;
+            } else if (m.id === 'clearance_hs_tax_model' && lp?.featureWeights?.clearanceCvMetrics) {
+              const cc = lp.featureWeights.clearanceCvMetrics;
+              lastRan = cc.trainedAt || lp.updatedAt;
+              extraLine = `${cc.iterationsCompleted || 0}x (${cc.cumulativeIterations || 0} total) • Val MAE: ${cc.avgValMaePct ?? 0}% • Gap: ${cc.overfitGapPct ?? 0}%`;
             } else if (m.id === 'master_ml_hub' && hub) {
               lastRan = hub.lastNightlySyncAt || hub.updatedAt;
               extraLine = `Models: ${hub.registeredModels?.length || 0} • Overfit Gap: ${hub.metaOverfitGapPct ?? 0}%`;

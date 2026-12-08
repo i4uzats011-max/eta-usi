@@ -11,9 +11,8 @@ For both **Weight (`KG`)** and **Volume (`CBM`)**, the engine computes across ma
 - **Minimum Rate & Touch Count**: `pastMinPerKg` (`minTouchCount`), `pastMinPerCbm` (`minCbmTouchCount`)
 - **Average Rate & Sample Count**: `pastAvgPerKg` (`avgSampleCount`), `pastAvgPerCbm` (`avgCbmSampleCount`)
 - **Maximum Rate & Touch Count**: `pastMaxPerKg` (`maxTouchCount`), `pastMaxPerCbm` (`maxCbmTouchCount`)
-- **Today Estimated / Actual BOE Rate**:
-  - Delivered containers with BOE -> `ACTUAL_BOE` (`displayCostPerKg`, `displayCostPerCbm`)
-  - Undelivered containers & Warehouse receipts -> `ESTIMATED_ML` (`todayEstimatedPerKg`, `todayEstimatedPerCbm`)
+- **Estimated ML Rate (Always Shown — Never Expose Actual BOE Externally)**:
+  - Both Delivered containers/receipts AND Undelivered warehouse receipts display `ESTIMATED_ML` (`todayEstimatedPerKg`, `todayEstimatedPerCbm`, `estimatedTotalDutyInr`), with `deliveryStatus: "DELIVERED"` when delivered. Historical BOE duty records stay strictly internal for ML training.
 
 ## 3. Total Amount Calculation (MIN, AVG, MAX Multiplied by Weight & CBM)
 For each receipt/item with weight `W_kg` and volume `V_cbm`:

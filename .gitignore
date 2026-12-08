@@ -41,5 +41,6 @@ scratch/
 # raw 7.7GB training archive & temporary uploads (stored in MongoDB + ml_customs/data vectors)
 data for lerning/
 ml_customs/data/zip_uploads/
+ml_customs/data/product_images/
 ml_customs/__pycache__/
 **/__pycache__/

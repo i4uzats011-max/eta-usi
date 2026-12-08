@@ -136,7 +136,60 @@ export async function GET(req: NextRequest) {
     await connectToDatabase();
     const { searchParams } = new URL(req.url);
     const trainedContainer = searchParams.get('trainedContainer')?.trim();
+    const lookupReceipt = searchParams.get('lookupReceipt')?.trim();
     const trainedHistory = searchParams.get('trainedHistory') === '1';
+
+    // Direct Compulsory Receipt Number Lookup across WarehouseReceipts
+    if (lookupReceipt) {
+      const escaped = lookupReceipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      const foundDocs = await WarehouseReceipt.find({ receipt: regex })
+        .select('receipt receiptId warehouse date party chinese english commodity packaging quantity remainingQuantity weight volume mainMarka subMarka type remarks status')
+        .sort({ date: -1 })
+        .limit(30)
+        .lean();
+      const receipts = (foundDocs as any[]).map((r) => {
+        const remQ = parseInt(String(r.remainingQuantity ?? ''), 10);
+        const totQ = parseInt(String(r.quantity || '1'), 10) || 1;
+        const availQty = !Number.isNaN(remQ) && remQ > 0 ? remQ : totQ;
+        const totWt = parseMetricNumber(r.weight);
+        const totCbm = parseMetricNumber(r.volume);
+        const ratio = totQ > 0 ? availQty / totQ : 1;
+        const evalRes = evaluateItemCustomsRisk({
+          commodity: r.commodity,
+          english: r.english,
+          chinese: r.chinese,
+          remarks: r.remarks,
+          type: r.type,
+          mainMarka: r.mainMarka,
+          warehouse: r.warehouse,
+          remainingQuantity: availQty,
+          quantity: totQ,
+        });
+        return {
+          receiptId: String(r._id || r.receiptId || r.receipt),
+          receipt: r.receipt,
+          warehouse: canonicalizeMlWarehouseName(r.warehouse || ''),
+          warehouseGroup: resolveWarehouseGroup(r.warehouse || '').groupKey,
+          date: r.date || '',
+          party: r.party || '',
+          chinese: r.chinese || '',
+          english: r.english || r.commodity || '',
+          packaging: r.packaging || 'Carton',
+          availableQty: availQty,
+          dbRemainingQty: Number.isNaN(remQ) ? totQ : remQ,
+          availableWeightKg: Math.round(totWt * ratio * 100) / 100,
+          availableCbm: Math.round(totCbm * ratio * 1000) / 1000,
+          mainMarka: r.mainMarka || '',
+          subMarka: r.subMarka || '',
+          riskLevel: evalRes.riskLevel || 'LOW',
+          riskScore: evalRes.riskScore ?? 15,
+          cargoType: evalRes.cargoType || 'normal',
+          status: r.status || '',
+        };
+      });
+      return NextResponse.json({ success: true, receipts });
+    }
 
     // On-demand full manifest review/download for a specific historical trained loading plan
     if (trainedContainer) {

@@ -41,6 +41,7 @@ interface MlLoadingPlanPredictorProps {
   onPlanApplied?: () => void;
   onOpenPlansTab?: () => void;
   onOpenAnalyticsTab?: (section?: PredictorAnalyticsSection) => void;
+  onSendPlanToClearance?: (plan: any) => void;
 }
 
 async function safeParseJson(res: Response): Promise<any> {
@@ -331,7 +332,7 @@ function HistoricalParameterScaleCard({
   );
 }
 
-export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied, onOpenPlansTab, onOpenAnalyticsTab }: MlLoadingPlanPredictorProps) {
+export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied, onOpenPlansTab, onOpenAnalyticsTab, onSendPlanToClearance }: MlLoadingPlanPredictorProps) {
   const [loading, setLoading] = useState(true);
   const [training, setTraining] = useState(false);
   const [predicting, setPredicting] = useState(false);
@@ -384,6 +385,8 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
   >({});
   const [partySearch, setPartySearch] = useState<string>('');
   const [receiptSearch, setReceiptSearch] = useState<string>('');
+  const [dbSearchedReceipts, setDbSearchedReceipts] = useState<any[]>([]);
+  const [searchingReceiptDb, setSearchingReceiptDb] = useState<boolean>(false);
   const [compulsoryTab, setCompulsoryTab] = useState<'receipts' | 'customers'>('receipts');
   const hasAppliedHistDefaultsRef = useRef<boolean>(false);
 
@@ -608,6 +611,31 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
     fetchStatus();
   }, []);
 
+  // Direct DB lookup when user searches a Receipt # in Compulsory Receipt Search (>=2 chars)
+  useEffect(() => {
+    const q = receiptSearch.trim();
+    if (q.length < 2) {
+      setDbSearchedReceipts([]);
+      setSearchingReceiptDb(false);
+      return;
+    }
+    const t = setTimeout(async () => {
+      setSearchingReceiptDb(true);
+      try {
+        const res = await fetch(`/api/ml/loading-plan?lookupReceipt=${encodeURIComponent(q)}`);
+        const data = await safeParseJson(res);
+        if (res.ok && Array.isArray(data.receipts)) {
+          setDbSearchedReceipts(data.receipts);
+        }
+      } catch {
+        // non-fatal
+      } finally {
+        setSearchingReceiptDb(false);
+      }
+    }, 280);
+    return () => clearTimeout(t);
+  }, [receiptSearch]);
+
   const activePrediction = useMemo(() => {
     if (!predictions.length) return null;
     return predictions.find((p) => p._id === selectedPredictionId) || predictions[0];
@@ -662,10 +690,8 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       } else {
         await fetchStatus(false);
       }
-      // Auto-download Excel sheet right when freezing ("फिर मैं फ्रीज़ करूँ, वो प्लानिंग डाउनलोड हो जाए")
-      if (frozenTargets.length === 1) {
-        await handleDownloadPredictionExcel(frozenTargets[0], 'container_list');
-      } else if (frozenTargets.length > 1) {
+      // Auto-download Consolidated Multi-Sheet Workbook right when freezing (All Warehouse Stock + P1/P2... tabs + Summary)
+      if (frozenTargets.length >= 1) {
         await handleDownloadCombinedBalancePlanExcel();
       }
       setBannerMsg({
@@ -678,6 +704,55 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
     } finally {
       setFreezing(false);
     }
+  };
+
+  const handleMoveItemInPlan = (planId: string, receiptId: string, direction: 'up' | 'down') => {
+    setPredictions((prev) =>
+      prev.map((p) => {
+        if (p._id !== planId || !Array.isArray(p.items)) return p;
+        const idx = p.items.findIndex((it: any) => String(it.receiptId) === String(receiptId));
+        if (idx < 0) return p;
+        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (targetIdx < 0 || targetIdx >= p.items.length) return p;
+        const copy = p.items.slice();
+        const [moved] = copy.splice(idx, 1);
+        copy.splice(targetIdx, 0, moved);
+        return { ...p, items: copy };
+      })
+    );
+  };
+
+  const handleReassignItemPlan = (sourcePlanId: string, item: any, targetPlanIdOrUnalloc: string) => {
+    if (targetPlanIdOrUnalloc === sourcePlanId) return;
+    if (targetPlanIdOrUnalloc === 'UNALLOCATED') {
+      const k = `${sourcePlanId}_${item.receiptId}`;
+      setEditedQtyMap((prev) => ({ ...prev, [k]: 0 }));
+      setBannerMsg({ type: 'info', text: `Moved #${item.receipt} to Unallocated (Remaining Warehouse Stock).` });
+      return;
+    }
+    setPredictions((prev) => {
+      let movedItem: any = null;
+      const srcRemoved = prev.map((p) => {
+        if (p._id !== sourcePlanId) return p;
+        const kept = (p.items || []).filter((it: any) => {
+          if (String(it.receiptId) === String(item.receiptId)) {
+            movedItem = { ...it, selectionReason: `Manually moved to ${planTagById.get(targetPlanIdOrUnalloc) || 'Target Plan'}` };
+            return false;
+          }
+          return true;
+        });
+        return { ...p, items: kept };
+      });
+      if (!movedItem) return prev;
+      return srcRemoved.map((p) => {
+        if (p._id !== targetPlanIdOrUnalloc) return p;
+        const existing = (p.items || []).some((it: any) => String(it.receiptId) === String(movedItem.receiptId));
+        if (existing) return p;
+        return { ...p, items: [...(p.items || []), movedItem] };
+      });
+    });
+    const tgtTag = planTagById.get(targetPlanIdOrUnalloc) || 'Target Plan';
+    setBannerMsg({ type: 'success', text: `Moved #${item.receipt} to ${tgtTag}. Download Excel to export updated ${tgtTag} sheet.` });
   };
 
   const handleCalibrateFrozenAndClear = async (predictionIds?: string[]) => {
@@ -1087,6 +1162,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
 
   const CONTAINER_LIST_HEADERS = [
     'Container Number',
+    'Allocation Status',
     'Shipping Line',
     'Receipt / Bill No',
     'Receipt Date',
@@ -1101,6 +1177,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
     'Sub Marka',
     'Warehouse Origin',
     'Risk Level',
+    'Include / Exclude Reason',
   ];
 
   const getRiskExcelStyle = (riskLevelRaw?: string, riskScoreRaw?: number, isAllocated?: boolean) => {
@@ -1127,7 +1204,19 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       riskScore?: number;
     }>,
     sheetName: string,
-    filename: string
+    filename: string,
+    extraWorkbookData?: {
+      perPlanTabs?: Array<{
+        tag: string;
+        alias: string;
+        warehouseGroup: string;
+        warehouses: string[];
+        analytics: Array<[string, string | number]>;
+        items: Array<{ riskLevel?: string; riskScore?: number; row: Record<string, any> }>;
+        totals: { ctn: number; wt: number; cbm: number };
+      }>;
+      summaryComparisonRows?: Array<Record<string, any>>;
+    }
   ) => {
     const wb = new ExcelJS.Workbook();
     wb.creator = 'ML Loading Plan Predictor';
@@ -1137,7 +1226,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       views: [{ state: 'frozen', ySplit: 1 }],
     });
 
-    const widths = [16, 14, 18, 14, 20, 26, 28, 13, 17, 13, 13, 15, 14, 16, 16];
+    const widths = [16, 20, 12, 18, 13, 20, 26, 28, 12, 16, 13, 13, 15, 14, 15, 18, 46];
     ws.columns = CONTAINER_LIST_HEADERS.map((h, i) => ({
       header: h,
       key: h,
@@ -1161,8 +1250,9 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
     for (const rec of rowsData) {
       const vals = CONTAINER_LIST_HEADERS.map((h) => rec.row[h] ?? '');
       const addedRow = ws.addRow(vals);
-      addedRow.height = 20;
-      const isAllocated = Boolean(String(rec.row['Container Number'] || '').trim());
+      addedRow.height = 22;
+      const ctnMarker = String(rec.row['Container Number'] || '').trim();
+      const isAllocated = Boolean(ctnMarker && ctnMarker !== 'NOT LOADED');
       const st = getRiskExcelStyle(rec.riskLevel, rec.riskScore, isAllocated);
 
       addedRow.eachCell((cell, colNumber) => {
@@ -1175,7 +1265,8 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         };
         cell.alignment = {
           vertical: 'middle',
-          horizontal: colNumber === 9 || colNumber === 10 || colNumber === 11 ? 'right' : 'left',
+          horizontal: colNumber === 10 || colNumber === 11 || colNumber === 12 ? 'right' : 'left',
+          wrapText: colNumber === 17,
         };
         cell.border = {
           top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
@@ -1191,6 +1282,128 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         from: { row: 1, column: 1 },
         to: { row: rowsData.length + 1, column: CONTAINER_LIST_HEADERS.length },
       };
+    }
+
+    // Individual Per-Container Tabs (P1_Sheet, P2_Sheet, P3_Sheet, ...) with Analytics + Item Manifest
+    const PLAN_SHEET_HEADERS = [
+      'S.No',
+      'Receipt No',
+      'Receipt Date',
+      'FIFO Age (Days)',
+      'Party / Client',
+      'Item Name (EN)',
+      'Chinese Name',
+      'Packaging',
+      'Quantity (CTN)',
+      'Weight (KG)',
+      'Volume (CBM)',
+      'Density (kg/m3)',
+      'Main Marka',
+      'Sub Marka',
+      'Warehouse',
+      'Risk Level',
+      'Why Included Reason',
+    ];
+    for (const pTab of extraWorkbookData?.perPlanTabs || []) {
+      const pWs = wb.addWorksheet(`${pTab.tag}_Sheet`.slice(0, 31));
+      const titleRow = pWs.addRow([`${pTab.tag} Container Loading Plan & Analytics — ${pTab.alias} (${pTab.warehouseGroup}: ${pTab.warehouses.join(', ')})`]);
+      titleRow.font = { bold: true, size: 12, color: { argb: 'FFFFFFFF' } };
+      pWs.mergeCells(1, 1, 1, PLAN_SHEET_HEADERS.length);
+      titleRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+      titleRow.height = 24;
+
+      // Top Analytics Summary Block (pairs across columns)
+      for (const [metricLabel, metricVal] of pTab.analytics) {
+        const aRow = pWs.addRow([metricLabel, metricVal]);
+        aRow.getCell(1).font = { bold: true, size: 10, color: { argb: 'FF1E293B' } };
+        aRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+        aRow.getCell(2).font = { bold: true, size: 10, color: { argb: 'FF0F766E' } };
+      }
+      pWs.addRow([]);
+
+      const hdr = pWs.addRow(PLAN_SHEET_HEADERS);
+      hdr.height = 24;
+      hdr.eachCell((cell) => {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      });
+
+      pTab.items.forEach((rec, i) => {
+        const rowVals = PLAN_SHEET_HEADERS.map((h) => (h === 'S.No' ? i + 1 : rec.row[h] ?? ''));
+        const dr = pWs.addRow(rowVals);
+        const st = getRiskExcelStyle(rec.riskLevel, rec.riskScore, true);
+        dr.eachCell((cell, colNo) => {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: st.fill } };
+          cell.font = { bold: st.bold, color: { argb: st.font }, size: 10 };
+          if (colNo === 9 || colNo === 10 || colNo === 11 || colNo === 12) {
+            cell.alignment = { horizontal: 'right', vertical: 'middle' };
+          }
+          cell.border = {
+            top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+            bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+            left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+            right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+          };
+        });
+      });
+
+      const totRow = pWs.addRow([
+        'TOTAL',
+        `${pTab.items.length} Items`,
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        pTab.totals.ctn,
+        pTab.totals.wt,
+        pTab.totals.cbm,
+        pTab.totals.cbm > 0 ? Math.round(pTab.totals.wt / pTab.totals.cbm) : 0,
+        '',
+        '',
+        '',
+        '',
+        `${pTab.tag} Plan Total`,
+      ]);
+      totRow.font = { bold: true, size: 10 };
+      const pWidths = [8, 16, 13, 12, 20, 28, 22, 12, 14, 13, 13, 14, 15, 14, 13, 18, 42];
+      pWidths.forEach((w, idx) => { pWs.getColumn(idx + 1).width = w; });
+    }
+
+    // Side-by-Side Analytics Summary Sheet across P1, P2... and Unallocated Warehouse Balance
+    if (extraWorkbookData?.summaryComparisonRows && extraWorkbookData.summaryComparisonRows.length > 0) {
+      const sumWs = wb.addWorksheet('Summary_Analytics');
+      const sumHeaders = Object.keys(extraWorkbookData.summaryComparisonRows[0]);
+      sumWs.columns = sumHeaders.map((h) => ({ header: h, key: h, width: 20 }));
+      const shRow = sumWs.getRow(1);
+      shRow.height = 25;
+      shRow.eachCell((c) => {
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+        c.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      });
+      for (const sRec of extraWorkbookData.summaryComparisonRows) {
+        const added = sumWs.addRow(sumHeaders.map((h) => sRec[h] ?? ''));
+        const bucketStr = String(sRec['Plan / Bucket'] || '');
+        const isPrimary = /^P\d+/i.test(bucketStr);
+        const isOverflow = /^OP\d+/i.test(bucketStr);
+        added.eachCell((c) => {
+          c.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: isPrimary ? 'FFE8F8EC' : isOverflow ? 'FFE0F2FE' : 'FFF8FAFC' },
+          };
+          c.font = { bold: true, size: 10, color: { argb: 'FF0F172A' } };
+          c.border = {
+            top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+            bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+            left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+            right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+          };
+        });
+      }
     }
 
     // Add color-coding legend sheet
@@ -1308,6 +1521,50 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         return `${l} (${s}) • ${t}`;
       };
 
+      const buildExcludedReason = (item: any, isRemainder: boolean, remQtyVal = 0, remCbmVal = 0, packedTagsStr = '') => {
+        if (isRemainder) {
+          return `Partial Split Remainder (${remQtyVal} CTN / ${remCbmVal} m³ left in WH after packing ${packedTagsStr || 'plan'}) — kept balanced per Risk/CBM Cap`;
+        }
+        const st = String(item.salesStatus || '').trim();
+        if (st && !/^normal$/i.test(st)) {
+          return `Not Included: Held / Exception status in Sales (${st})`;
+        }
+        const rs = Number(item.riskScore ?? 15);
+        const rl = String(item.riskLevel || 'LOW').toUpperCase();
+        const ct = String(item.cargoType || 'normal').toUpperCase();
+        if (rl === 'CRITICAL' || ct === 'BATTERY' || rs >= 80) {
+          return `Not Included: Very High / Battery Customs Risk (${ct}, Score ${rs}/100) — deferred to keep risky CBM cap safe`;
+        }
+        if (rl === 'HIGH' || ct === 'COPY' || ct === 'CUSTOM' || rs >= 60) {
+          return `Not Included: High Customs Risk (${ct}, Score ${rs}/100) — container Risky CBM Cap reached`;
+        }
+        return `Not Included: Container ${plansToMark.map((_, i) => `P${i + 1}`).join('/')} capacity filled by higher-FIFO/optimal-density cargo`;
+      };
+
+      // Build OP1, OP2, OP3... overflow plans warehouse-wise across all remaining balance stock
+      const opPlans = computeOverflowContainersWarehouseWise(
+        plansToMark,
+        editedQtyMap,
+        Array.from(targetWarehousesSet),
+        targetCbm || 67.7,
+        hardMaxPayloadKg || 28750,
+        Math.max(0.25, maxRiskyCbmRatio || 0.35)
+      );
+      const opByKey = new Map<string, Array<{ opTag: string; cluster: string; qty: number; wt: number; cbm: number; item: any }>>();
+      for (const op of opPlans) {
+        for (const it of op.items) {
+          const idK = `id:${String(it.receiptId)}`;
+          const rwK = `rw:${String(it.receipt || '').trim().toUpperCase()}__${String(it.warehouse || '').trim().toUpperCase()}`;
+          const payload = { opTag: op.tag, cluster: op.cluster, qty: it.remQty, wt: it.remWt, cbm: it.remCbm, item: it };
+          if (!opByKey.has(idK)) opByKey.set(idK, []);
+          opByKey.get(idK)!.push(payload);
+          if (!opByKey.has(rwK)) opByKey.set(rwK, []);
+          opByKey.get(rwK)!.push(payload);
+        }
+      }
+
+      let unallocatedStats = { items: 0, ctn: 0, wt: 0, cbm: 0 };
+
       for (const b of filteredBalance) {
         const idAllocs = allocByKey.get(`id:${String(b.receiptId)}`) || [];
         const rwAllocs =
@@ -1321,30 +1578,73 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         const bCargoType = b.cargoType || rwAllocs[0]?.item?.cargoType || 'normal';
 
         if (rwAllocs.length === 0) {
-          rowRecords.push({
-            sortMs,
-            tagOrder: 999,
-            receipt: String(b.receipt || ''),
-            riskLevel: bRiskLevel,
-            riskScore: bRiskScore,
-            row: {
-              'Container Number': '',
-              'Shipping Line': '',
-              'Receipt / Bill No': b.receipt || '',
-              'Receipt Date': b.date || '',
-              'Party / Client': b.party || '',
-              'Chinese Commodity (中文品名)': b.chinese || '',
-              'Item Description': b.english || '',
-              'Packaging': b.packaging || 'Carton',
-              'Quantity (Cartons)': b.availableQty || 0,
-              'Weight (KG)': Math.round(Number(b.availableWeightKg || 0) * 100) / 100,
-              'Volume (CBM)': Math.round(Number(b.availableCbm || 0) * 1000) / 1000,
-              'Main Marka': b.mainMarka || '',
-              'Sub Marka': b.subMarka || '',
-              'Warehouse Origin': b.warehouse || '',
-              'Risk Level': formatRiskCol(bRiskLevel, bRiskScore, bCargoType),
-            },
-          });
+          const opAllocs =
+            opByKey.get(`id:${String(b.receiptId)}`) ||
+            opByKey.get(`rw:${String(b.receipt || '').trim().toUpperCase()}__${String(b.warehouse || '').trim().toUpperCase()}`) ||
+            [];
+          if (opAllocs.length > 0) {
+            for (const opA of opAllocs) {
+              const opNum = parseInt(opA.opTag.replace(/\D/g, ''), 10) || 1;
+              rowRecords.push({
+                sortMs,
+                tagOrder: 100 + opNum,
+                receipt: String(b.receipt || ''),
+                riskLevel: bRiskLevel,
+                riskScore: bRiskScore,
+                row: {
+                  'Container Number': opA.opTag,
+                  'Allocation Status': `OTHER ML PLAN (${opA.opTag})`,
+                  'Shipping Line': 'OPT-WAREHOUSE',
+                  'Receipt / Bill No': b.receipt || '',
+                  'Receipt Date': b.date || '',
+                  'Party / Client': b.party || '',
+                  'Chinese Commodity (中文品名)': b.chinese || '',
+                  'Item Description': b.english || '',
+                  'Packaging': b.packaging || 'Carton',
+                  'Quantity (Cartons)': opA.qty,
+                  'Weight (KG)': Math.round(opA.wt * 100) / 100,
+                  'Volume (CBM)': Math.round(opA.cbm * 1000) / 1000,
+                  'Main Marka': b.mainMarka || '',
+                  'Sub Marka': b.subMarka || '',
+                  'Warehouse Origin': b.warehouse || '',
+                  'Risk Level': formatRiskCol(bRiskLevel, bRiskScore, bCargoType),
+                  'Include / Exclude Reason': `Packed in ${opA.opTag} (${opA.cluster}): Remaining WH balance after filling ${plansToMark.map((_, i) => `P${i + 1}`).join(', ')} (${buildExcludedReason(b, false).replace('Not Included: ', '')})`,
+                },
+              });
+            }
+          } else {
+            const exReason = buildExcludedReason(b, false);
+            unallocatedStats.items += 1;
+            unallocatedStats.ctn += Number(b.availableQty || 0);
+            unallocatedStats.wt += Number(b.availableWeightKg || 0);
+            unallocatedStats.cbm += Number(b.availableCbm || 0);
+            rowRecords.push({
+              sortMs,
+              tagOrder: 999,
+              receipt: String(b.receipt || ''),
+              riskLevel: bRiskLevel,
+              riskScore: bRiskScore,
+              row: {
+                'Container Number': '',
+                'Allocation Status': 'NOT INCLUDED',
+                'Shipping Line': '',
+                'Receipt / Bill No': b.receipt || '',
+                'Receipt Date': b.date || '',
+                'Party / Client': b.party || '',
+                'Chinese Commodity (中文品名)': b.chinese || '',
+                'Item Description': b.english || '',
+                'Packaging': b.packaging || 'Carton',
+                'Quantity (Cartons)': b.availableQty || 0,
+                'Weight (KG)': Math.round(Number(b.availableWeightKg || 0) * 100) / 100,
+                'Volume (CBM)': Math.round(Number(b.availableCbm || 0) * 1000) / 1000,
+                'Main Marka': b.mainMarka || '',
+                'Sub Marka': b.subMarka || '',
+                'Warehouse Origin': b.warehouse || '',
+                'Risk Level': formatRiskCol(bRiskLevel, bRiskScore, bCargoType),
+                'Include / Exclude Reason': exReason,
+              },
+            });
+          }
         } else {
           let totalPackedQty = 0;
           let totalPackedWt = 0;
@@ -1359,6 +1659,8 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
             const itRiskLvl = al.item.riskLevel || bRiskLevel;
             const itRiskSc = al.item.riskScore ?? bRiskScore;
             const itCargoType = al.item.cargoType || bCargoType;
+            const isPartial = al.qty < Number(b.availableQty || al.item.availableQty || al.qty);
+            const incReason = `Included in ${al.tag}: ${al.item.selectionReason || `FIFO #${al.item.fifoRank || '-'} (${al.item.fifoAgeDays || 0}d old) | Safe/Optimal Balance`}`;
             rowRecords.push({
               sortMs,
               tagOrder: pNum,
@@ -1367,6 +1669,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
               riskScore: itRiskSc,
               row: {
                 'Container Number': al.tag,
+                'Allocation Status': isPartial ? `PARTIAL SPLIT (${al.tag})` : `INCLUDED (${al.tag})`,
                 'Shipping Line': 'MSC',
                 'Receipt / Bill No': b.receipt || al.item.receipt || '',
                 'Receipt Date': b.date || al.item.date || '',
@@ -1381,6 +1684,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                 'Sub Marka': b.subMarka || al.item.subMarka || '',
                 'Warehouse Origin': b.warehouse || al.item.warehouse || '',
                 'Risk Level': formatRiskCol(itRiskLvl, itRiskSc, itCargoType),
+                'Include / Exclude Reason': incReason,
               },
             });
           }
@@ -1389,30 +1693,73 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
           if (remQty > 0) {
             const remWt = Math.max(0, Math.round((Number(b.availableWeightKg || 0) - totalPackedWt) * 100) / 100);
             const remCbm = Math.max(0, Math.round((Number(b.availableCbm || 0) - totalPackedCbm) * 1000) / 1000);
-            rowRecords.push({
-              sortMs,
-              tagOrder: 999,
-              receipt: String(b.receipt || ''),
-              riskLevel: bRiskLevel,
-              riskScore: bRiskScore,
-              row: {
-                'Container Number': '',
-                'Shipping Line': '',
-                'Receipt / Bill No': b.receipt || '',
-                'Receipt Date': b.date || '',
-                'Party / Client': b.party || '',
-                'Chinese Commodity (中文品名)': b.chinese || '',
-                'Item Description': b.english || '',
-                'Packaging': b.packaging || 'Carton',
-                'Quantity (Cartons)': remQty,
-                'Weight (KG)': remWt,
-                'Volume (CBM)': remCbm,
-                'Main Marka': b.mainMarka || '',
-                'Sub Marka': b.subMarka || '',
-                'Warehouse Origin': b.warehouse || '',
-                'Risk Level': formatRiskCol(bRiskLevel, bRiskScore, bCargoType),
-              },
-            });
+            const packedTagsStr = Array.from(new Set(rwAllocs.map((x) => x.tag))).join('+');
+            const remOpAllocs =
+              opByKey.get(`id:${String(b.receiptId)}`) ||
+              opByKey.get(`rw:${String(b.receipt || '').trim().toUpperCase()}__${String(b.warehouse || '').trim().toUpperCase()}`) ||
+              [];
+            if (remOpAllocs.length > 0) {
+              for (const opA of remOpAllocs) {
+                const opNum = parseInt(opA.opTag.replace(/\D/g, ''), 10) || 1;
+                rowRecords.push({
+                  sortMs,
+                  tagOrder: 100 + opNum,
+                  receipt: String(b.receipt || ''),
+                  riskLevel: bRiskLevel,
+                  riskScore: bRiskScore,
+                  row: {
+                    'Container Number': opA.opTag,
+                    'Allocation Status': `OTHER ML PLAN (${opA.opTag} Split Rem)`,
+                    'Shipping Line': 'OPT-WAREHOUSE',
+                    'Receipt / Bill No': b.receipt || '',
+                    'Receipt Date': b.date || '',
+                    'Party / Client': b.party || '',
+                    'Chinese Commodity (中文品名)': b.chinese || '',
+                    'Item Description': b.english || '',
+                    'Packaging': b.packaging || 'Carton',
+                    'Quantity (Cartons)': opA.qty,
+                    'Weight (KG)': Math.round(opA.wt * 100) / 100,
+                    'Volume (CBM)': Math.round(opA.cbm * 1000) / 1000,
+                    'Main Marka': b.mainMarka || '',
+                    'Sub Marka': b.subMarka || '',
+                    'Warehouse Origin': b.warehouse || '',
+                    'Risk Level': formatRiskCol(bRiskLevel, bRiskScore, bCargoType),
+                    'Include / Exclude Reason': `Packed remainder in ${opA.opTag} (${opA.cluster}) after ${packedTagsStr} partial split`,
+                  },
+                });
+              }
+            } else {
+              unallocatedStats.items += 1;
+              unallocatedStats.ctn += remQty;
+              unallocatedStats.wt += remWt;
+              unallocatedStats.cbm += remCbm;
+              rowRecords.push({
+                sortMs,
+                tagOrder: 999,
+                receipt: String(b.receipt || ''),
+                riskLevel: bRiskLevel,
+                riskScore: bRiskScore,
+                row: {
+                  'Container Number': '',
+                  'Allocation Status': 'NOT INCLUDED (Split Rem)',
+                  'Shipping Line': '',
+                  'Receipt / Bill No': b.receipt || '',
+                  'Receipt Date': b.date || '',
+                  'Party / Client': b.party || '',
+                  'Chinese Commodity (中文品名)': b.chinese || '',
+                  'Item Description': b.english || '',
+                  'Packaging': b.packaging || 'Carton',
+                  'Quantity (Cartons)': remQty,
+                  'Weight (KG)': remWt,
+                  'Volume (CBM)': remCbm,
+                  'Main Marka': b.mainMarka || '',
+                  'Sub Marka': b.subMarka || '',
+                  'Warehouse Origin': b.warehouse || '',
+                  'Risk Level': formatRiskCol(bRiskLevel, bRiskScore, bCargoType),
+                  'Include / Exclude Reason': buildExcludedReason(b, true, remQty, remCbm, packedTagsStr),
+                },
+              });
+            }
           }
         }
       }
@@ -1431,6 +1778,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
             riskScore: al.item.riskScore ?? 15,
             row: {
               'Container Number': al.tag,
+              'Allocation Status': `INCLUDED (${al.tag})`,
               'Shipping Line': 'MSC',
               'Receipt / Bill No': al.item.receipt || '',
               'Receipt Date': al.item.date || '',
@@ -1445,6 +1793,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
               'Sub Marka': al.item.subMarka || '',
               'Warehouse Origin': al.item.warehouse || '',
               'Risk Level': formatRiskCol(al.item.riskLevel, al.item.riskScore, al.item.cargoType),
+              'Include / Exclude Reason': `Included in ${al.tag}: ${al.item.selectionReason || 'ML Selected'}`,
             },
           });
         }
@@ -1457,11 +1806,191 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         return a.receipt.localeCompare(b.receipt);
       });
 
+      // Build Dedicated Sheet Data for Each Plan (P1, P2, P3, P4...) + Summary Comparison Sheet
+      const perPlanTabs = plansToMark.map((pred, idx) => {
+        const tag = pred.optionKey || `P${idx + 1}`;
+        const rm = computePlanRiskMetrics(pred, editedQtyMap);
+        const tare = Number(pred.targetSpecs?.tareWeightKg ?? 3750);
+        const grossKg = Math.round((rm.payloadKg + tare) * 10) / 10;
+        const density = rm.cbm > 0 ? Math.round(rm.payloadKg / rm.cbm) : 0;
+        const cbmUtilPct = Math.round((rm.cbm / Math.max(1, pred.targetSpecs?.targetCbm ?? 67.7)) * 1000) / 10;
+        const wtUtilPct = Math.round((rm.payloadKg / Math.max(1, pred.targetSpecs?.hardMaxPayloadKg ?? 28750)) * 1000) / 10;
+        const pItems: Array<{ riskLevel?: string; riskScore?: number; row: Record<string, any> }> = [];
+        let totCtn = 0, totWt = 0, totCbm = 0, splitCnt = 0, fifoSum = 0;
+
+        for (const it of pred.items || []) {
+          const editKey = `${pred._id}_${it.receiptId}`;
+          const curQty = editedQtyMap[editKey] !== undefined ? editedQtyMap[editKey] : it.plannedQty;
+          if (!curQty || curQty <= 0) continue;
+          const scale = it.plannedQty > 0 ? curQty / it.plannedQty : 0;
+          const curCbm = Math.round((it.plannedCbm || 0) * scale * 1000) / 1000;
+          const curWt = Math.round((it.plannedWeightKg || 0) * scale * 100) / 100;
+          totCtn += curQty;
+          totWt += curWt;
+          totCbm += curCbm;
+          if (curQty < (it.availableQty || curQty) || it.isPartialSplit) splitCnt++;
+          fifoSum += Number(it.fifoAgeDays || 0);
+          const dens = curCbm > 0 ? Math.round(curWt / curCbm) : 0;
+          pItems.push({
+            riskLevel: it.riskLevel || 'LOW',
+            riskScore: it.riskScore ?? 15,
+            row: {
+              'Receipt No': it.receipt || '',
+              'Receipt Date': it.date || '',
+              'FIFO Age (Days)': it.fifoAgeDays || 0,
+              'Party / Client': it.party || '',
+              'Item Name (EN)': it.english || it.commodity || '',
+              'Chinese Name': it.chinese || '',
+              'Packaging': it.packaging || 'Carton',
+              'Quantity (CTN)': curQty,
+              'Weight (KG)': curWt,
+              'Volume (CBM)': curCbm,
+              'Density (kg/m3)': dens,
+              'Main Marka': it.mainMarka || '',
+              'Sub Marka': it.subMarka || '',
+              'Warehouse': it.warehouse || '',
+              'Risk Level': formatRiskCol(it.riskLevel, it.riskScore, it.cargoType),
+              'Why Included Reason': `Included in ${tag}: ${it.selectionReason || 'ML FIFO + Risk Optimal'}`,
+            },
+          });
+        }
+        const avgFifo = pItems.length > 0 ? Math.round((fifoSum / pItems.length) * 10) / 10 : 0;
+        return {
+          tag,
+          alias: pred.suggestedPlanAlias || tag,
+          warehouseGroup: pred.warehouseGroup || '',
+          warehouses: pred.warehouses || [],
+          analytics: [
+            ['Plan / Container Slot', `${tag} (${pred.suggestedPlanAlias || tag})`],
+            ['Total Lots / Total CTN', `${pItems.length} Lots | ${totCtn} CTN (${splitCnt} Split)`],
+            ['Volume & Utilization', `${Math.round(totCbm * 100) / 100} CBM (${cbmUtilPct}% of 67.7 m³)`],
+            ['Payload / Gross Weight', `${Math.round(totWt).toLocaleString()} kg (${wtUtilPct}%) | Gross: ${grossKg.toLocaleString()} kg | Density: ${density} kg/m³`],
+            ['Risk Profile (Safe / Mod / Risky / Very Risky)', `Safe ${rm.safeCbmPct}% | Mod ${rm.modCbmPct}% | Risky ${rm.riskyTierCbmPct}% | Very Risky ${rm.vrCbmPct}%`],
+            ['BIS Lots / Avg FIFO Age / Score', `BIS Lots: ${rm.bisCnt} | Avg FIFO: ${avgFifo}d | Compliance Score: ${pred.predictedTotals?.complianceScore ?? 90}/100`],
+          ] as Array<[string, string | number]>,
+          items: pItems,
+          totals: { ctn: totCtn, wt: Math.round(totWt * 100) / 100, cbm: Math.round(totCbm * 1000) / 1000 },
+          metricsRow: {
+            'Plan / Bucket': `${tag} (${pred.suggestedPlanAlias || tag})`,
+            'Warehouses': (pred.warehouses || []).join(', '),
+            'Items Count': pItems.length,
+            'Total Cartons': totCtn,
+            'Total CBM': Math.round(totCbm * 100) / 100,
+            'CBM Util %': `${cbmUtilPct}%`,
+            'Payload KG': Math.round(totWt),
+            'Gross KG': Math.round(grossKg),
+            'Density (kg/m3)': density,
+            'Safe CBM %': `${rm.safeCbmPct}%`,
+            'Risky+VR CBM %': `${rm.riskyCombinedPct}%`,
+            'BIS Lots': rm.bisCnt,
+            'Partial Splits': splitCnt,
+            'Avg FIFO Days': avgFifo,
+            'Compliance Score': pred.predictedTotals?.complianceScore ?? 90,
+          },
+        };
+      });
+
+      const opPlanTabs = opPlans.slice(0, 18).map((op) => {
+        const capCbmSafe = Math.max(1, targetCbm || 67.7);
+        const capWtSafe = Math.max(1, hardMaxPayloadKg || 28750);
+        const dens = op.totalCbm > 0 ? Math.round(op.totalWt / op.totalCbm) : 0;
+        const cbmUtil = Math.round((op.totalCbm / capCbmSafe) * 1000) / 10;
+        const wtUtil = Math.round((op.totalWt / capWtSafe) * 1000) / 10;
+        const grossKg = Math.round(op.totalWt + (tareWeightKg || 3750));
+        const safePct = op.totalCbm > 0 ? Math.round((op.safeCbm / op.totalCbm) * 1000) / 10 : 100;
+        const riskyPct = op.totalCbm > 0 ? Math.round((op.riskyCbm / op.totalCbm) * 1000) / 10 : 0;
+        let fifoSum = 0;
+        const pItems = op.items.map((it: any) => {
+          fifoSum += Number(it.fifoAgeDays || 0);
+          return {
+            riskLevel: it.riskLevel || 'LOW',
+            riskScore: it.riskScore ?? 15,
+            row: {
+              'Receipt No': it.receipt || '',
+              'Receipt Date': it.date || '',
+              'FIFO Age (Days)': it.fifoAgeDays || 0,
+              'Party / Client': it.party || '',
+              'Item Name (EN)': it.english || it.commodity || '',
+              'Chinese Name': it.chinese || '',
+              'Packaging': it.packaging || 'Carton',
+              'Quantity (CTN)': it.remQty,
+              'Weight (KG)': it.remWt,
+              'Volume (CBM)': it.remCbm,
+              'Density (kg/m3)': it.remCbm > 0 ? Math.round(it.remWt / it.remCbm) : 0,
+              'Main Marka': it.mainMarka || '',
+              'Sub Marka': it.subMarka || '',
+              'Warehouse': it.warehouse || '',
+              'Risk Level': formatRiskCol(it.riskLevel, it.riskScore, it.cargoType),
+              'Why Included Reason': `Overflow ${op.tag} (${op.cluster}): Warehouse-wise ML balanced remaining stock`,
+            },
+          };
+        });
+        const avgFifo = pItems.length > 0 ? Math.round((fifoSum / pItems.length) * 10) / 10 : 0;
+        return {
+          tag: op.tag,
+          alias: `${op.tag} (${op.cluster})`,
+          warehouseGroup: op.cluster,
+          warehouses: op.warehouses,
+          analytics: [
+            ['Plan / Container Slot', `${op.tag} — ${op.cluster}`],
+            ['Total Lots / Total CTN', `${pItems.length} Lots | ${op.totalCtn} CTN`],
+            ['Volume & Utilization', `${op.totalCbm} CBM (${cbmUtil}% of ${capCbmSafe} m³)`],
+            ['Payload / Gross Weight', `${Math.round(op.totalWt).toLocaleString()} kg (${wtUtil}%) | Gross: ${grossKg.toLocaleString()} kg | Density: ${dens} kg/m³`],
+            ['Risk Mix', `Safe ${safePct}% | Risky+Very Risky ${riskyPct}% | BIS Lots: ${op.bisCnt}`],
+          ] as Array<[string, string | number]>,
+          items: pItems,
+          totals: { ctn: op.totalCtn, wt: op.totalWt, cbm: op.totalCbm },
+          metricsRow: {
+            'Plan / Bucket': `${op.tag} (${op.cluster})`,
+            'Warehouses': op.warehouses.join(', '),
+            'Items Count': pItems.length,
+            'Total Cartons': op.totalCtn,
+            'Total CBM': op.totalCbm,
+            'CBM Util %': `${cbmUtil}%`,
+            'Payload KG': Math.round(op.totalWt),
+            'Gross KG': grossKg,
+            'Density (kg/m3)': dens,
+            'Safe CBM %': `${safePct}%`,
+            'Risky+VR CBM %': `${riskyPct}%`,
+            'BIS Lots': op.bisCnt,
+            'Partial Splits': 0,
+            'Avg FIFO Days': avgFifo,
+            'Compliance Score': Math.max(70, Math.round(100 - riskyPct * 0.4)),
+          },
+        };
+      });
+
+      const summaryComparisonRows = [
+        ...perPlanTabs.map((pt) => pt.metricsRow),
+        ...opPlanTabs.map((ot) => ot.metricsRow),
+        {
+          'Plan / Bucket': 'NOT INCLUDED (Deferred / Beyond Cap)',
+          'Warehouses': Array.from(targetWarehousesSet).join(', '),
+          'Items Count': unallocatedStats.items,
+          'Total Cartons': unallocatedStats.ctn,
+          'Total CBM': Math.round(unallocatedStats.cbm * 100) / 100,
+          'CBM Util %': 'Left in WH',
+          'Payload KG': Math.round(unallocatedStats.wt),
+          'Gross KG': '-',
+          'Density (kg/m3)': unallocatedStats.cbm > 0 ? Math.round(unallocatedStats.wt / unallocatedStats.cbm) : 0,
+          'Safe CBM %': '-',
+          'Risky+VR CBM %': '-',
+          'BIS Lots': '-',
+          'Partial Splits': '-',
+          'Avg FIFO Days': '-',
+          'Compliance Score': '-',
+        },
+      ];
+
       const whTag = targetWarehousesSet.size > 0 ? Array.from(targetWarehousesSet).join('_') : 'ALL';
       await exportRiskColoredPlanExcel(
         rowRecords.map((r) => ({ row: r.row, riskLevel: r.riskLevel, riskScore: r.riskScore })),
-        'Predicted_Loading_Plan',
-        `Predicted_Loading_Plan_${whTag}_${new Date().toISOString().slice(0, 10)}.xlsx`
+        'All_Warehouse_Stock',
+        `Predicted_Loading_Plan_${whTag}_${new Date().toISOString().slice(0, 10)}.xlsx`,
+        {
+          perPlanTabs: [...perPlanTabs, ...opPlanTabs],
+          summaryComparisonRows,
+        }
       );
     } catch (err: any) {
       setBannerMsg({ type: 'error', text: err?.message || 'Failed to download combined balance & predicted Excel' });
@@ -1520,6 +2049,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
               riskScore: rSc,
               row: {
                 'Container Number': planTag,
+                'Allocation Status': curQty < (it.availableQty || curQty) ? `PARTIAL SPLIT (${planTag})` : `INCLUDED (${planTag})`,
                 'Shipping Line': 'MSC',
                 'Receipt / Bill No': it.receipt || '',
                 'Receipt Date': it.date || '',
@@ -1536,6 +2066,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                 'Risk Tier': `${rSc >= 80 || rType === 'BATTERY' || rLvl === 'CRITICAL' ? 'VERY RISKY' : rSc >= 60 || rType === 'CUSTOM' || rType === 'COPY' || rLvl === 'HIGH' ? 'RISKY' : rSc >= 35 || rLvl === 'MEDIUM' ? 'MODERATE' : 'SAFE'}`,
                 'Risk Level': `${rLvl} (${rSc}) • ${rType}`,
                 'BIS / Customs Rule': it.indiaCustomsRule || '',
+                'Include / Exclude Reason': `Included in ${planTag}: ${it.selectionReason || 'ML FIFO & Risk Optimal'}`,
               },
             };
           })
@@ -1796,15 +2327,28 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       .sort((a, b) => b.totalCbm - a.totalCbm);
   }, [stockSummary, selectedWarehouses, partySearch]);
 
-  // Searchable Individual Warehouse Receipts (for Compulsory Receipt Lock BEFORE parameters & prediction)
+  // Searchable Individual Warehouse Receipts (local stockSummary + live MongoDB lookup so ANY receipt can be locked compulsorily)
+  const allSearchableReceipts = useMemo(() => {
+    const base: any[] = stockSummary?.balanceStockRows || [];
+    const seen = new Set<string>(base.map((r) => String(r.receipt || '').trim().toUpperCase()));
+    const merged = [...base];
+    for (const d of dbSearchedReceipts) {
+      const rc = String(d.receipt || '').trim().toUpperCase();
+      if (rc && !seen.has(rc)) {
+        seen.add(rc);
+        merged.push(d);
+      }
+    }
+    return merged;
+  }, [stockSummary, dbSearchedReceipts]);
+
   const availableReceiptsForSelection = useMemo(() => {
-    const rows: any[] = stockSummary?.balanceStockRows || [];
     const selWhSet = new Set(selectedWarehouses.map((w) => w.toUpperCase()));
     const q = receiptSearch.trim().toUpperCase();
-    return rows
+    return allSearchableReceipts
       .filter((r) => {
         const whUpper = String(r.warehouse || '').toUpperCase().trim();
-        if (selWhSet.size > 0 && whUpper && !selWhSet.has(whUpper)) return false;
+        if (!q && selWhSet.size > 0 && whUpper && !selWhSet.has(whUpper)) return false;
         if (!q) return true;
         return (
           String(r.receipt || '').toUpperCase().includes(q) ||
@@ -1814,7 +2358,148 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         );
       })
       .slice(0, 60);
-  }, [stockSummary, selectedWarehouses, receiptSearch]);
+  }, [allSearchableReceipts, selectedWarehouses, receiptSearch]);
+
+  // Pack all remaining unallocated balance stock (warehouse-wise) into OP1, OP2, OP3... containers
+  const computeOverflowContainersWarehouseWise = (
+    plansToExclude: any[],
+    editsMap: Record<string, number>,
+    warehousesScope: string[],
+    capCbm = 67.7,
+    capKg = 28750,
+    riskCapRatio = 0.35
+  ) => {
+    const balanceRows: any[] = Array.isArray(stockSummary?.balanceStockRows) ? stockSummary.balanceStockRows : [];
+    const scopeSet = new Set(
+      (warehousesScope.length > 0
+        ? warehousesScope
+        : plansToExclude.flatMap((p) => (p.warehouses || []) as string[])
+      ).map((w) => String(w).trim().toUpperCase())
+    );
+    const allocatedByIdOrRw = new Map<string, number>();
+    for (const pred of plansToExclude) {
+      for (const it of pred.items || []) {
+        const k = `${pred._id}_${it.receiptId}`;
+        const q = editsMap[k] !== undefined ? editsMap[k] : Number(it.plannedQty || 0);
+        if (!q || q <= 0) continue;
+        if (it.receiptId) {
+          const idKey = `id:${String(it.receiptId)}`;
+          allocatedByIdOrRw.set(idKey, (allocatedByIdOrRw.get(idKey) || 0) + q);
+        }
+        const rwKey = `rw:${String(it.receipt || '').trim().toUpperCase()}__${String(it.warehouse || '').trim().toUpperCase()}`;
+        allocatedByIdOrRw.set(rwKey, (allocatedByIdOrRw.get(rwKey) || 0) + q);
+      }
+    }
+
+    const leftovers: any[] = [];
+    for (const b of balanceRows) {
+      const whU = String(b.warehouse || '').trim().toUpperCase();
+      if (scopeSet.size > 0 && whU && !scopeSet.has(whU)) continue;
+      const totQ = Number(b.availableQty || 0);
+      if (totQ <= 0) continue;
+      const packedQ =
+        allocatedByIdOrRw.get(`id:${String(b.receiptId)}`) ??
+        allocatedByIdOrRw.get(`rw:${String(b.receipt || '').trim().toUpperCase()}__${whU}`) ??
+        0;
+      const remQ = Math.max(0, totQ - packedQ);
+      if (remQ <= 0) continue;
+      const scale = remQ / totQ;
+      const cluster = whU === 'RS-21' ? 'GUANGZHOU (RS-21)' : `YIWU (${whU || 'AS-14/YW-55'})`;
+      leftovers.push({
+        ...b,
+        cluster,
+        remQty: remQ,
+        remCbm: Math.round(Number(b.availableCbm || 0) * scale * 1000) / 1000,
+        remWt: Math.round(Number(b.availableWeightKg || 0) * scale * 100) / 100,
+        sortMs: b.effectiveSortDateMs || parseSortableDateMs(b.date),
+      });
+    }
+
+    // Group strictly by warehouse cluster so Yiwu and Guangzhou never mix in OP containers
+    const byCluster = new Map<string, any[]>();
+    for (const row of leftovers) {
+      if (!byCluster.has(row.cluster)) byCluster.set(row.cluster, []);
+      byCluster.get(row.cluster)!.push(row);
+    }
+
+    const opContainers: Array<{
+      tag: string;
+      cluster: string;
+      warehouses: string[];
+      totalCbm: number;
+      totalWt: number;
+      totalCtn: number;
+      safeCbm: number;
+      riskyCbm: number;
+      bisCnt: number;
+      items: any[];
+    }> = [];
+
+    let opIdx = 1;
+    for (const [cluster, clusterRows] of Array.from(byCluster.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+      const sorted = clusterRows.slice().sort((a, b) => {
+        const rA = Number(a.riskScore ?? 15) >= 60 ? 1 : 0;
+        const rB = Number(b.riskScore ?? 15) >= 60 ? 1 : 0;
+        if (rA !== rB) return rA - rB; // Safe/Medium FIFO first, spread risky cleanly
+        if (a.sortMs !== b.sortMs) return a.sortMs - b.sortMs;
+        return String(a.receipt || '').localeCompare(String(b.receipt || ''));
+      });
+
+      const pool = sorted.slice();
+      while (pool.length > 0) {
+        const cont = {
+          tag: `OP${opIdx++}`,
+          cluster,
+          warehouses: Array.from(new Set(pool.map((x) => String(x.warehouse || '').toUpperCase()).filter(Boolean))),
+          totalCbm: 0,
+          totalWt: 0,
+          totalCtn: 0,
+          safeCbm: 0,
+          riskyCbm: 0,
+          bisCnt: 0,
+          items: [] as any[],
+        };
+        const deferred: any[] = [];
+        for (const row of pool) {
+          const isRisky = Number(row.riskScore ?? 15) >= 60 || /copy|custom|battery/i.test(String(row.cargoType || ''));
+          const nextCbm = cont.totalCbm + row.remCbm;
+          const nextWt = cont.totalWt + row.remWt;
+          const nextRisky = cont.riskyCbm + (isRisky ? row.remCbm : 0);
+          const fits = nextCbm <= capCbm + 0.5 && nextWt <= capKg + 50;
+          const riskyOk = !isRisky || cont.items.length === 0 || nextRisky <= capCbm * riskCapRatio + 2;
+          if ((fits && riskyOk) || cont.items.length === 0) {
+            cont.items.push(row);
+            cont.totalCbm = Math.round(nextCbm * 1000) / 1000;
+            cont.totalWt = Math.round(nextWt * 100) / 100;
+            cont.totalCtn += row.remQty;
+            if (isRisky) cont.riskyCbm += row.remCbm;
+            else cont.safeCbm += row.remCbm;
+            if (/BIS|QCO|LED|TOY|SPEAKER|CAMERA/i.test(`${row.english || ''} ${row.chinese || ''}`)) cont.bisCnt += 1;
+          } else {
+            deferred.push(row);
+          }
+        }
+        cont.warehouses = Array.from(new Set(cont.items.map((x) => String(x.warehouse || '').toUpperCase()).filter(Boolean)));
+        opContainers.push(cont);
+        if (deferred.length === pool.length) break;
+        pool.length = 0;
+        pool.push(...deferred);
+      }
+    }
+    return opContainers;
+  };
+
+  const overflowOpPlans = useMemo(() => {
+    if (!activeBatchPlans.length || !stockSummary?.balanceStockRows?.length) return [];
+    return computeOverflowContainersWarehouseWise(
+      activeBatchPlans,
+      editedQtyMap,
+      selectedWarehouses,
+      targetCbm || 67.7,
+      hardMaxPayloadKg || 28750,
+      Math.max(0.25, maxRiskyCbmRatio || 0.35)
+    );
+  }, [activeBatchPlans, editedQtyMap, selectedWarehouses, stockSummary, targetCbm, hardMaxPayloadKg, maxRiskyCbmRatio]);
 
   if (loading && !modelState) {
     return (
@@ -2360,7 +3045,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                   </div>
                   <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
                     {mandatoryReceiptIds.map((rid) => {
-                      const rec = (stockSummary?.balanceStockRows || []).find(
+                      const rec = allSearchableReceipts.find(
                         (r: any) =>
                           String(r.receipt || '').trim() === rid || String(r.receiptId || '').trim() === rid
                       );
@@ -2475,13 +3160,18 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
 
           {compulsoryTab === 'receipts' ? (
             <div className="space-y-2">
-              <input
-                type="text"
-                value={receiptSearch}
-                onChange={(e) => setReceiptSearch(e.target.value)}
-                placeholder="Search Receipt #, commodity, marka, or party to lock compulsorily..."
-                className="w-full sm:w-96 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-900 text-xs text-white placeholder:text-slate-400"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={receiptSearch}
+                  onChange={(e) => setReceiptSearch(e.target.value)}
+                  placeholder="Enter ANY Receipt #, commodity, marka, or party (searches WH + live DB)..."
+                  className="w-full sm:w-96 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-900 text-xs text-white placeholder:text-slate-400"
+                />
+                {searchingReceiptDb && (
+                  <span className="text-[10px] font-mono text-cyan-300 animate-pulse">Searching MongoDB receipts...</span>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pt-1">
                 {availableReceiptsForSelection.map((r: any) => {
                   const rCode = String(r.receipt || r.receiptId || '').trim();
@@ -3164,7 +3854,8 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-600 mt-0.5">
-                  Downloads all balance stock sorted by Receipt Date with <strong>{activeBatchPlans.map((_, idx) => `P${idx + 1}`).join(', ')}</strong> marked &amp; full <strong>Risk Color Coding</strong> (Red/Orange/Yellow/Green).
+                  Multi-sheet Excel: <strong>Sheet 1</strong> = All Warehouse Stock sorted by Date with <strong>{activeBatchPlans.map((_, idx) => `P${idx + 1}`).join(', ')}</strong> &amp; <strong>Include/Exclude Reasons</strong> •{' '}
+                  <strong>{activeBatchPlans.map((_, idx) => `P${idx + 1}_Sheet`).join(', ')}</strong> = Individual Container Analytics &amp; Manifests • <strong>Summary_Analytics</strong>.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -3376,14 +4067,80 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                           {wra?.monthlyClearanceRegime || 'MODERATE'}
                         </strong>
                       </span>
-                      <span className="text-blue-700 font-black flex items-center gap-1 shrink-0">
-                        <Download className="w-3 h-3" />
-                        <span>Download .xlsx</span>
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-blue-700 font-black flex items-center gap-1">
+                          <Download className="w-3 h-3" />
+                          <span>Download .xlsx</span>
+                        </span>
+                        {onSendPlanToClearance && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSendPlanToClearance(p);
+                            }}
+                            className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black transition"
+                          >
+                            Send to PL/CI →
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* Other Warehouse-Wise Auto-Optimized Containers (OP1, OP2, OP3...) for All Remaining Stock */}
+          {overflowOpPlans.length > 0 && (
+            <div className="bg-sky-50/80 border border-sky-200 rounded-2xl p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-black text-sky-950 uppercase tracking-wider flex items-center gap-1.5">
+                    <Boxes className="w-4 h-4 text-sky-600" />
+                    <span>
+                      Other Warehouse-Wise ML Optimized Plans for Remaining Stock ({overflowOpPlans.length}:{' '}
+                      {overflowOpPlans.map((o) => o.tag).join(', ')})
+                    </span>
+                  </h4>
+                  <p className="text-[11px] text-sky-800">
+                    All remaining unloaded warehouse stock packed warehouse-wise (Yiwu vs Guangzhou separated) into balanced 40ft containers — included automatically inside Sheet 1 &amp; Summary_Analytics when you download!
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDownloadCombinedBalancePlanExcel}
+                  className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-black shadow-xs transition flex items-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download All P1..Pn + OP1..OP{overflowOpPlans.length} Sheet (.xlsx)</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                {overflowOpPlans.slice(0, 8).map((op) => (
+                  <div
+                    key={op.tag}
+                    className="rounded-xl bg-white border border-sky-200 p-2.5 text-[11px] space-y-1 shadow-2xs"
+                  >
+                    <div className="flex items-center justify-between font-black text-slate-900">
+                      <span className="px-2 py-0.5 rounded bg-sky-600 text-white font-mono text-[10px]">
+                        {op.tag}
+                      </span>
+                      <span className="text-[10px] text-sky-800 font-mono truncate">{op.cluster}</span>
+                    </div>
+                    <div className="font-mono text-slate-700 flex items-center justify-between">
+                      <span><strong>{op.totalCbm}</strong> m³</span>
+                      <span><strong>{Math.round(op.totalWt).toLocaleString()}</strong> kg</span>
+                      <span><strong>{op.totalCtn}</strong> CTN</span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                      <span>{op.items.length} lots • WH: {op.warehouses.join(', ')}</span>
+                      <span>BIS: {op.bisCnt}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -3869,6 +4626,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-100 text-slate-600 font-bold text-[11px] uppercase">
                     <tr>
+                      <th className="p-3">Move / Plan</th>
                       <th className="p-3">FIFO / Date</th>
                       <th className="p-3">Receipt / WH</th>
                       <th className="p-3">Item Name &amp; Use (HSN)</th>
@@ -3880,7 +4638,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {(activePrediction.items || []).map((it: any) => {
+                    {(activePrediction.items || []).map((it: any, rowIdx: number) => {
                       const editKey = `${activePrediction._id}_${it.receiptId}`;
                       const curQty = editedQtyMap[editKey] !== undefined ? editedQtyMap[editKey] : it.plannedQty;
                       const scale = it.plannedQty > 0 ? curQty / it.plannedQty : 0;
@@ -3889,6 +4647,42 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
 
                       return (
                         <tr key={it.receiptId} className="hover:bg-slate-50/80 align-top">
+                          <td className="p-3 whitespace-nowrap">
+                            <div className="flex items-center gap-1 mb-1">
+                              <button
+                                type="button"
+                                disabled={readOnly || activePrediction.status === 'Confirmed' || rowIdx === 0}
+                                onClick={() => handleMoveItemInPlan(activePrediction._id, it.receiptId, 'up')}
+                                className="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-35 text-[10px] font-bold"
+                                title="Move item up"
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                disabled={readOnly || activePrediction.status === 'Confirmed' || rowIdx === (activePrediction.items || []).length - 1}
+                                onClick={() => handleMoveItemInPlan(activePrediction._id, it.receiptId, 'down')}
+                                className="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-35 text-[10px] font-bold"
+                                title="Move item down"
+                              >
+                                ↓
+                              </button>
+                            </div>
+                            <select
+                              disabled={readOnly || activePrediction.status === 'Confirmed'}
+                              value={curQty <= 0 ? 'UNALLOCATED' : activePrediction._id}
+                              onChange={(e) => handleReassignItemPlan(activePrediction._id, it, e.target.value)}
+                              className="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-900 font-mono text-[10px] font-bold"
+                              title="Move item between P1 / P2 / P3 or Unallocated Balance Stock"
+                            >
+                              {activeBatchPlans.map((bp, bpIdx) => (
+                                <option key={bp._id} value={bp._id}>
+                                  {bp.optionKey || `P${bpIdx + 1}`}
+                                </option>
+                              ))}
+                              <option value="UNALLOCATED">Not Loaded</option>
+                            </select>
+                          </td>
                           <td className="p-3 whitespace-nowrap">
                             <div className="font-mono font-bold text-slate-900">FIFO #{it.fifoRank}</div>
                             <div className="text-[11px] text-slate-500 font-mono">{it.date}</div>

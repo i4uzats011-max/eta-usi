@@ -10,7 +10,12 @@ import {
   generateClearanceWorkbookBuffer,
   IClearanceDocInput,
 } from '@/lib/clearanceDocGenerator';
-import { resolveRowCostTag } from '@/lib/costTagLookup';
+import {
+  loadClearancePartyPresets,
+  lookupCustomsRenameSuggestion,
+  lookupPackingExpansionAndImage,
+  resolveRowCostTag,
+} from '@/lib/costTagLookup';
 import { parseMetricNumber } from '@/lib/metricUtils';
 
 export const dynamic = 'force-dynamic';
@@ -54,20 +59,35 @@ export async function GET(req: NextRequest) {
           existingPartyProfileDetails: s.partyProfileDetails,
           hsnCode: s.aiClearanceDetails?.hsnCode,
         });
+        const rawOrig = s.english || s.commodity || 'GENERAL MERCHANDISE';
+        const mlSug = lookupCustomsRenameSuggestion(rawOrig);
+        const expImg = lookupPackingExpansionAndImage(rawOrig);
         return {
           sno: idx + 1,
           receipt: s.receipt || '',
           mark: s.mainMarka || s.subMarka || '',
-          description: s.english || s.commodity || 'GENERAL MERCHANDISE',
-          hsnCode: tags.costTagDetails?.hsnCode || s.aiClearanceDetails?.hsnCode || '',
-          uqc: 'PCS',
+          originalDescription: rawOrig,
+          description: rawOrig,
+          chineseName: s.chinese || '',
+          material: expImg.rule?.typicalMaterial || '',
+          modelNo: expImg.rule?.subItems?.[0]?.modelNo || '',
+          useFor: expImg.rule?.typicalUseFor || '',
+          cargoType: s.type || 'normal',
+          suggestedCustomsName: mlSug?.suggestedCustomsName || '',
+          suggestedSplitParts: mlSug?.splitParts || [],
+          suggestedSubItems: expImg.rule?.subItems || [],
+          splitLabel: '',
+          hsnCode: tags.costTagDetails?.hsnCode || mlSug?.hsnCode || s.aiClearanceDetails?.hsnCode || '',
+          uqc: mlSug?.uqc || expImg.rule?.commonUnit || 'PCS',
           ctn,
+          qtyPerCtn: expImg.rule?.subItems?.[0]?.qtyPerCtn || 1,
           qty: ctn,
           netWtKg: nw,
           grossWtKg: gw,
           cbm,
-          unitPriceUsd: 1.25,
-          bisRNumber: '',
+          unitPriceUsd: Number(expImg.rule?.medianUnitPriceUsd || 1.25),
+          bisRNumber: mlSug?.bisRNumber || '',
+          imageDataUrl: expImg.imageDataUrl || '',
           costTag: tags.costTag,
           costTagDetails: tags.costTagDetails,
           partyProfileTag: tags.partyProfileTag,
@@ -103,20 +123,35 @@ export async function GET(req: NextRequest) {
           existingPartyProfileTag: w.partyProfileTag,
           existingPartyProfileDetails: w.partyProfileDetails,
         });
+        const rawOrig = w.english || w.commodity || 'GENERAL MERCHANDISE';
+        const mlSug = lookupCustomsRenameSuggestion(rawOrig);
+        const expImg = lookupPackingExpansionAndImage(rawOrig);
         return {
           sno: idx + 1,
           receipt: w.receipt,
           mark: w.mainMarka || w.subMarka || '',
-          description: w.english || w.commodity || 'GENERAL MERCHANDISE',
-          hsnCode: tags.costTagDetails?.hsnCode || '',
-          uqc: 'PCS',
+          originalDescription: rawOrig,
+          description: rawOrig,
+          chineseName: w.chinese || '',
+          material: expImg.rule?.typicalMaterial || '',
+          modelNo: expImg.rule?.subItems?.[0]?.modelNo || '',
+          useFor: expImg.rule?.typicalUseFor || '',
+          cargoType: w.type || 'normal',
+          suggestedCustomsName: mlSug?.suggestedCustomsName || '',
+          suggestedSplitParts: mlSug?.splitParts || [],
+          suggestedSubItems: expImg.rule?.subItems || [],
+          splitLabel: '',
+          hsnCode: tags.costTagDetails?.hsnCode || mlSug?.hsnCode || '',
+          uqc: mlSug?.uqc || expImg.rule?.commonUnit || 'PCS',
           ctn,
+          qtyPerCtn: expImg.rule?.subItems?.[0]?.qtyPerCtn || 1,
           qty: ctn,
           netWtKg: Number((gw * 0.91).toFixed(2)),
           grossWtKg: gw,
           cbm: parseMetricNumber(w.volume) || Number((ctn * 0.08).toFixed(3)),
-          unitPriceUsd: 1.25,
-          bisRNumber: '',
+          unitPriceUsd: Number(expImg.rule?.medianUnitPriceUsd || 1.25),
+          bisRNumber: mlSug?.bisRNumber || '',
+          imageDataUrl: expImg.imageDataUrl || '',
           costTag: tags.costTag,
           costTagDetails: tags.costTagDetails,
           partyProfileTag: tags.partyProfileTag,
@@ -136,9 +171,15 @@ export async function GET(req: NextRequest) {
         .lean(),
     ]);
 
+    const partyPresets = loadClearancePartyPresets();
+
     return NextResponse.json({
       success: true,
       builtinPresets: BUILTIN_CLEARANCE_PRESETS,
+      shipperOptions: partyPresets.shippers,
+      consigneeOptions: partyPresets.consignees,
+      portsOfDischarge: partyPresets.portsOfDischarge,
+      finalDestinations: partyPresets.finalDestinations,
       savedTemplates,
       recentContainers,
     });
@@ -204,6 +245,8 @@ export async function POST(req: NextRequest) {
         currencyLabel: String(body.currencyLabel || 'IN $ (USD)'),
         exchangeRate: Number(body.exchangeRate || 95.9),
         autoStamp: body.autoStamp !== false,
+        withImages: Boolean(body.withImages),
+        includeReceiptMappingSheet: body.includeReceiptMappingSheet !== false,
         stampTitle: String(body.stampTitle || 'AUTHORIZED EXPORT STAMP'),
         stampSubtitle: String(body.stampSubtitle || 'SIGNED & SEALED'),
         stampColorHex: String(body.stampColorHex || '#C81E1E'),
@@ -216,11 +259,12 @@ export async function POST(req: NextRequest) {
 
       const buf = await generateClearanceWorkbookBuffer(payload);
       const safeInv = payload.invoiceNo.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const imgSuffix = payload.withImages ? '_WITH_IMAGE' : '_NORMAL';
       return new NextResponse(buf as any, {
         status: 200,
         headers: {
           'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          'Content-Disposition': `attachment; filename="PL_CI_${safeInv}_${payload.formatId}.xlsx"`,
+          'Content-Disposition': `attachment; filename="PL_CI_${safeInv}${imgSuffix}.xlsx"`,
         },
       });
     }

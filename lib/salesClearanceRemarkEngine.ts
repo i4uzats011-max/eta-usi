@@ -1285,12 +1285,12 @@ export async function recordSalesHeadRemarkMlFeedback(entries: Array<{
 }
 
 /**
- * 25-Iteration Cross-Validated & Empirical-Bayes Regularized Clearance Risk & HS Model Trainer
- * Prevents overfitting via 80/20 holdout splits across 25 iterations, L2 shrinkage (k = 12)
- * per HS chapter & category, and weight clamping [-6, +8].
+ * 150-Iteration Cross-Validated & Empirical-Bayes Regularized Clearance Risk, Invoicing & HS Model Trainer
+ * Prevents overfitting via 80/20 holdout splits across up to 250 iterations (default 150x),
+ * L2 shrinkage (k = 12) per HS chapter & category, and weight clamping [-6, +8].
  */
 export async function tuneClearanceRiskMlModel(options: { iterations?: number; triggerSource?: string } = {}) {
-  const iterations = Math.max(1, Math.min(35, options.iterations || 25));
+  const iterations = Math.max(1, Math.min(250, options.iterations || 150));
   const shrinkageK = 12;
 
   const [msDoc, receipts, shipments] = await Promise.all([
@@ -1431,7 +1431,7 @@ export async function tuneClearanceRiskMlModel(options: { iterations?: number; t
       avgValMaePct: avgValMae,
       overfitGapPct,
       trainedAt: new Date().toISOString(),
-      triggerSource: options.triggerSource || 'manual_25_iter_tune',
+      triggerSource: options.triggerSource || 'manual_150_iter_tune',
     };
     msDoc.markModified('featureWeights');
     await msDoc.save();

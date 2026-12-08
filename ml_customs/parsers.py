@@ -625,13 +625,32 @@ def parse_shipment_folder(folder_path: str, shipment_id: Optional[str] = None, r
             and not f.upper().startswith("BOOK")
         ]
 
-    loading_data = {"loading_items": [], "grouped_items": []}
+    loading_data: Dict[str, Any] = {"loading_items": [], "grouped_items": []}
     for xc in xls_cands:
         try:
             parsed_x = parse_loading_excel(os.path.join(folder_path, xc))
-            if parsed_x["loading_items"]:
-                loading_data = parsed_x
-                break
+            if parsed_x["loading_items"] and not loading_data["loading_items"]:
+                loading_data["loading_items"] = parsed_x["loading_items"]
+            if parsed_x["grouped_items"] and not loading_data["grouped_items"]:
+                loading_data["grouped_items"] = parsed_x["grouped_items"]
+        except Exception:
+            continue
+
+    # Also inspect `- Copy.xlsx` / `PL-*.xlsx` / `IN-*.xlsx` specifically for Customs Packing List & Split/Rename rows
+    pl_copy_cands = [
+        f for f in files
+        if f.lower().endswith(".xlsx")
+        and not f.startswith("~$")
+        and f not in xls_cands
+        and ("copy" in f.lower() or f.upper().startswith("PL-") or f.upper().startswith("IN-"))
+    ]
+    for pc in pl_copy_cands:
+        try:
+            parsed_pc = parse_loading_excel(os.path.join(folder_path, pc))
+            if parsed_pc["grouped_items"]:
+                loading_data["grouped_items"].extend(parsed_pc["grouped_items"])
+            elif not loading_data["loading_items"] and parsed_pc["loading_items"]:
+                loading_data["loading_items"] = parsed_pc["loading_items"]
         except Exception:
             continue
 
@@ -696,4 +715,206 @@ def parse_shipment_folder(folder_path: str, shipment_id: Optional[str] = None, r
         "bl": bl_data,
         "compliance": comp_data,
         "file_count": len(files),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Fast Multi-Tab Container Loading + Supplier Packing List Parser (temp/1 format)
+# ---------------------------------------------------------------------------
+def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
+    """
+    Stream-parse container plan workbooks (including 50-80MB image-heavy files) in milliseconds
+    by reading XML sheets directly and skipping xl/media binary images.
+    Extracts:
+      - master_loading_items (Tab 1: warehouse receipt summary rows)
+      - supplier_packing_items (Per-Marka sub-tabs: full English/CN description, Material, Model No, Use For, Magnetic/BT/Battery/Logo, CTN, Qty/CTN, Qty, Unit, Price, Amount, CBM, Weight)
+    """
+    master_items: List[Dict[str, Any]] = []
+    detail_items: List[Dict[str, Any]] = []
+
+    with zipfile.ZipFile(path) as z:
+        media_cnt = sum(1 for n in z.namelist() if n.startswith("xl/media/"))
+        sst: List[str] = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root:
+                sst.append("".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")))
+
+        wb_xml = ET.fromstring(z.read("xl/workbook.xml"))
+        rels_xml = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        rid_map = {r.attrib["Id"]: r.attrib["Target"] for r in rels_xml}
+        sheets: List[Tuple[str, str]] = []
+        for s in wb_xml.iter():
+            if s.tag.endswith("}sheet"):
+                nm = s.attrib["name"]
+                rid = s.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+                if rid in rid_map:
+                    tgt = rid_map[rid]
+                    if not tgt.startswith("xl/"):
+                        tgt = "xl/" + tgt.lstrip("/")
+                    sheets.append((nm, tgt))
+
+        for s_idx, (sname, spath) in enumerate(sheets):
+            rows = _read_xl_sheet_fast(z, spath, sst, max_row=450)
+            if not rows:
+                continue
+            sorted_rns = sorted(rows.keys())
+
+            # Locate header row
+            hdr_rn = -1
+            hdr_map: Dict[str, int] = {}
+            is_supplier_pl = False
+            for rn in sorted_rns[:20]:
+                rd = rows[rn]
+                up_cells = {cidx: re.sub(r"\s+", " ", str(val or "")).strip().upper() for cidx, val in rd.items()}
+                vals_joined = " | ".join(up_cells.values())
+                if ("英文品名" in vals_joined or "ENGLISH" in vals_joined or "USE FOR" in vals_joined or "MODEL NO" in vals_joined or "产品名称" in vals_joined) and ("CTN" in vals_joined or "CBM" in vals_joined or "件数" in vals_joined or "QTY" in vals_joined):
+                    is_supplier_pl = True
+                    hdr_rn = rn
+                    # Merge bilingual row above if present (row rn-1 often holds Chinese headers like 入仓号/英文品名/材料/用途)
+                    prev_rd = rows.get(rn - 1, {})
+                    combined_cols: Dict[int, str] = {}
+                    for cidx in set(up_cells.keys()) | set(prev_rd.keys()):
+                        combined_cols[cidx] = f"{up_cells.get(cidx, '')} {str(prev_rd.get(cidx, '') or '').upper()}".strip()
+                    for cidx, hv in combined_cols.items():
+                        if "英文品名" in hv or ("DESCRIPTION" in hv and "english_name" not in hdr_map) or "产品名称" in hv:
+                            hdr_map["english_name"] = cidx
+                        elif "中文品名" in hv or ("DESCRIPTION" in hv and "english_name" in hdr_map and "chinese_name" not in hdr_map):
+                            hdr_map["chinese_name"] = cidx
+                        elif "入仓号" in hv or "S/O NUMBER" in hv or "RECEIPT" in hv:
+                            hdr_map["receipt"] = cidx
+                        elif "SUPPLIER" in hv or "发货人" in hv:
+                            if "TEL" not in hv and "电话" not in hv:
+                                hdr_map["supplier"] = cidx
+                        elif "MATERIAL" in hv or "材料" in hv or "材质" in hv:
+                            hdr_map["material"] = cidx
+                        elif "MODEL" in hv or "产品型号" in hv:
+                            hdr_map["model_no"] = cidx
+                        elif "USE FOR" in hv or "用途" in hv:
+                            hdr_map["use_for"] = cidx
+                        elif "MAGNET" in hv or "带磁" in hv:
+                            hdr_map["magnetic"] = cidx
+                        elif "BLUETOOTH" in hv or "蓝牙" in hv:
+                            hdr_map["bluetooth"] = cidx
+                        elif "BATTERY" in hv or "带电" in hv:
+                            hdr_map["battery"] = cidx
+                        elif "LOGO" in hv or "商标" in hv:
+                            hdr_map["logo"] = cidx
+                        elif "MARK" in hv or "唛头" in hv:
+                            hdr_map["mark_ctn"] = cidx
+                        elif hv in ("CTN", "件数 CTN", "CTN 件数") or "TOTAL CTN" in hv or "TOTAL BOX" in hv or "件数" in hv:
+                            hdr_map.setdefault("ctn", cidx)
+                        elif "QTY/CTN" in hv or "装箱数" in hv or "QTY/BOX" in hv:
+                            hdr_map["qty_per_ctn"] = cidx
+                        elif hv.startswith("QTY") or "总数量" in hv or "TOTAL QTY" in hv:
+                            if "qty_per_ctn" not in hdr_map or hdr_map.get("qty_per_ctn") != cidx:
+                                hdr_map.setdefault("qty", cidx)
+                        elif "UNIT" in hv or "单位" in hv:
+                            hdr_map["unit"] = cidx
+                        elif "PRICE" in hv or "单价" in hv:
+                            hdr_map["unit_price"] = cidx
+                        elif "AMOUNT" in hv or "金额" in hv:
+                            hdr_map["amount"] = cidx
+                        elif "CBM" in hv or "体积" in hv:
+                            hdr_map["cbm"] = cidx
+                        elif "K.G" in hv or "KG" in hv or "重量" in hv or "WEIGHT" in hv or "G.W" in hv:
+                            hdr_map["gross_wt"] = cidx
+                    break
+                if ("WAREHOUSE" in vals_joined or "入仓单" in vals_joined) and ("RECEIPT" in vals_joined or "收货单" in vals_joined):
+                    hdr_rn = rn
+                    for cidx, hv in up_cells.items():
+                        if hv in ("WAREHOUSE ENTRY", "入仓单"):
+                            hdr_map["warehouse"] = cidx
+                        elif hv in ("RECEIPT", "收货单"):
+                            hdr_map["receipt"] = cidx
+                        elif hv in ("QUANTITY", "数量"):
+                            hdr_map["ctn"] = cidx
+                        elif hv in ("WEIGHT", "重量"):
+                            hdr_map["gross_wt"] = cidx
+                        elif "VOLUME" in hv or "体积" in hv:
+                            hdr_map["cbm"] = cidx
+                        elif hv in ("COMMODITY", "品名"):
+                            hdr_map["commodity"] = cidx
+                        elif hv in ("MARK", "唛头"):
+                            hdr_map["mark"] = cidx
+                        elif hv in ("TYPE", "类型"):
+                            hdr_map["cargo_type"] = cidx
+                        elif hv in ("CONTAINER NO.", "出仓数量"):
+                            hdr_map.setdefault("container_no", cidx)
+                    break
+
+            if hdr_rn < 0:
+                continue
+
+            marka_hint = re.sub(r"\s+\d+$", "", sname).strip()
+            for rn in sorted_rns:
+                if rn <= hdr_rn:
+                    continue
+                rd = rows[rn]
+                if not is_supplier_pl:
+                    rec = str(rd.get(hdr_map.get("receipt", -1), "") or "").strip()
+                    cmd = str(rd.get(hdr_map.get("commodity", -1), "") or "").strip()
+                    ctn = parse_num(rd.get(hdr_map.get("ctn", -1)), 0.0)
+                    wt = parse_num(rd.get(hdr_map.get("gross_wt", -1)), 0.0)
+                    cbm = parse_num(rd.get(hdr_map.get("cbm", -1)), 0.0)
+                    if not rec and not cmd:
+                        continue
+                    if cmd.upper() in ("TOTAL", "GRAND TOTAL"):
+                        continue
+                    # Pick English translation if trailing column holds English name
+                    eng_guess = ""
+                    for cand_c in range(max(hdr_map.values(), default=14) + 1, 22):
+                        cv = str(rd.get(cand_c, "") or "").strip()
+                        if cv and re.search(r"[A-Za-z]{3,}", cv) and not re.match(r"^(normal|copy|battery|custom|HS\d+)$", cv, re.I):
+                            eng_guess = cv
+                            break
+                    master_items.append({
+                        "warehouse": str(rd.get(hdr_map.get("warehouse", -1), "") or "").strip().upper(),
+                        "receipt": rec,
+                        "mark": str(rd.get(hdr_map.get("mark", -1), "") or "").strip(),
+                        "commodity": cmd,
+                        "english": eng_guess or cmd,
+                        "cargo_type": str(rd.get(hdr_map.get("cargo_type", -1), "normal") or "normal").strip().lower(),
+                        "ctn": ctn,
+                        "gross_wt": wt,
+                        "cbm": cbm,
+                    })
+                else:
+                    eng = str(rd.get(hdr_map.get("english_name", -1), "") or "").strip()
+                    cn = str(rd.get(hdr_map.get("chinese_name", -1), "") or "").strip()
+                    if not eng and not cn:
+                        continue
+                    if "TOTAL" in eng.upper() or "TOTAL" in str(rd.get(0, "")).upper():
+                        continue
+                    has_dispimg = any("DISPIMG" in str(v) for v in rd.values())
+                    detail_items.append({
+                        "tab_name": sname,
+                        "marka_hint": marka_hint,
+                        "receipt": str(rd.get(hdr_map.get("receipt", -1), "") or "").strip(),
+                        "supplier": str(rd.get(hdr_map.get("supplier", -1), "") or "").strip(),
+                        "english_name": eng or cn,
+                        "chinese_name": cn,
+                        "material": str(rd.get(hdr_map.get("material", -1), "") or "").strip(),
+                        "model_no": str(rd.get(hdr_map.get("model_no", -1), "") or "").strip(),
+                        "use_for": str(rd.get(hdr_map.get("use_for", -1), "") or "").strip(),
+                        "magnetic": str(rd.get(hdr_map.get("magnetic", -1), "") or "").strip(),
+                        "bluetooth": str(rd.get(hdr_map.get("bluetooth", -1), "") or "").strip(),
+                        "battery": str(rd.get(hdr_map.get("battery", -1), "") or "").strip(),
+                        "logo": str(rd.get(hdr_map.get("logo", -1), "") or "").strip(),
+                        "mark_ctn": str(rd.get(hdr_map.get("mark_ctn", -1), "") or "").strip(),
+                        "ctn": parse_num(rd.get(hdr_map.get("ctn", -1)), 0.0),
+                        "qty_per_ctn": parse_num(rd.get(hdr_map.get("qty_per_ctn", -1)), 0.0),
+                        "qty": parse_num(rd.get(hdr_map.get("qty", -1)), 0.0),
+                        "unit": str(rd.get(hdr_map.get("unit", -1), "PCS") or "PCS").strip().upper(),
+                        "unit_price": parse_num(rd.get(hdr_map.get("unit_price", -1)), 0.0),
+                        "amount": parse_num(rd.get(hdr_map.get("amount", -1)), 0.0),
+                        "cbm": parse_num(rd.get(hdr_map.get("cbm", -1)), 0.0),
+                        "gross_wt": parse_num(rd.get(hdr_map.get("gross_wt", -1)), 0.0),
+                        "has_image": bool(has_dispimg or media_cnt > 0),
+                    })
+
+    return {
+        "file": os.path.basename(path),
+        "master_loading_items": master_items,
+        "supplier_packing_items": detail_items,
     }

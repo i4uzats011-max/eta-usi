@@ -42,21 +42,61 @@ KEYWORD_HSN_PRIORS = (
 )
 
 
-def _compute_touch_stats(values: List[float], tol_rel: float = 0.03) -> Dict[str, Any]:
-    clean = [float(v) for v in values if v is not None and v > 0 and np.isfinite(v)]
+def _compute_touch_stats(values: List[float], tol_rel: float = 0.03, filter_outliers: bool = True) -> Dict[str, Any]:
+    clean = sorted([float(v) for v in values if v is not None and v > 0 and np.isfinite(v)])
     if not clean:
         return {"avg": 0.0, "avgSampleCount": 0, "min": 0.0, "minTouchCount": 0, "max": 0.0, "maxTouchCount": 0}
     arr = np.array(clean, dtype=float)
+    if filter_outliers and len(arr) >= 4:
+        med = float(np.median(arr))
+        q1, q3 = float(np.percentile(arr, 25)), float(np.percentile(arr, 75))
+        iqr = max(med * 0.4, q3 - q1)
+        upper = min(max(q3 + 2.5 * iqr, med * 3.5), 450.0 if med < 150.0 else med * 3.5)
+        lower = max(0.5, med * 0.12)
+        inliers = arr[(arr >= lower) & (arr <= upper)]
+        if len(inliers) >= 2:
+            arr = inliers
+    elif filter_outliers and len(arr) >= 2:
+        med = float(np.median(arr))
+        inliers = arr[arr <= max(med * 4.0, 250.0)]
+        if len(inliers) >= 1:
+            arr = inliers
+
     vmin, vmax, vavg = float(np.min(arr)), float(np.max(arr)), float(np.mean(arr))
     min_tol, max_tol = max(0.5, vmin * tol_rel), max(0.5, vmax * tol_rel)
     return {
         "avg": round(vavg, 2),
-        "avgSampleCount": len(clean),
+        "avgSampleCount": int(len(arr)),
         "min": round(vmin, 2),
         "minTouchCount": int(np.sum(np.abs(arr - vmin) <= min_tol)),
         "max": round(vmax, 2),
         "maxTouchCount": int(np.sum(np.abs(arr - vmax) <= max_tol)),
     }
+
+
+def _resolve_boe_row_kg(row: Any, ship_gw: float = 0.0, ship_av: float = 0.0) -> float:
+    uqc = str(row["uqc"] or "").strip().upper() if "uqc" in row.keys() else ""
+    q_col = float(row["qty"] or 0) if "qty" in row.keys() else 0.0
+    q_pcs = float(row["qty_pcs"] or 0)
+    q_kgs = float(row["qty_kgs"] or 0)
+    up = float(row["unit_price_usd"] or 0) if "unit_price_usd" in row.keys() else 0.0
+    av = float(row["assess_val"] or 0) if "assess_val" in row.keys() else 0.0
+    td = float(row["total_duty"] or 0)
+    chosen = q_kgs
+    if chosen <= 0 or (up > 0 and abs(chosen - up) <= 0.03 and (q_col > 5 or q_pcs > 5)):
+        if uqc == "KGS" and q_col > 2:
+            chosen = q_col
+        elif q_pcs > 5 and chosen <= 2:
+            chosen = q_pcs
+    if chosen > 0 and td > 0 and (td / chosen) > 350.0:
+        pro_rata = (av / ship_av * ship_gw) if (ship_av > 0 and ship_gw > 10 and av > 0) else 0.0
+        if uqc == "KGS" and q_col > chosen * 3:
+            chosen = q_col
+        elif pro_rata > chosen * 3:
+            chosen = pro_rata
+        elif q_pcs > chosen * 3 and (td / q_pcs) <= 350.0:
+            chosen = q_pcs
+    return chosen if chosen > 0 else (q_pcs if q_pcs > 0 else q_col)
 
 
 def resolve_hsn_with_priors(name: str, ml_hsn: str, boe_matches: List[Dict[str, Any]], stock_lookup: Dict[str, Dict[str, Any]]) -> tuple[str, str]:
@@ -89,20 +129,25 @@ class CustomsDecisionEngine:
         try:
             conn = get_conn(DB_PATH)
             ship_dens: Dict[str, float] = {}
-            for sr in conn.execute("SELECT shipment_id, total_loading_cbm, total_loading_gw, bl_gw FROM shipments"):
+            ship_meta: Dict[str, tuple] = {}
+            for sr in conn.execute("SELECT shipment_id, total_loading_cbm, total_loading_gw, bl_gw, tot_ass_val FROM shipments"):
                 scbm = float(sr["total_loading_cbm"] or 0)
                 sgw = float(sr["total_loading_gw"] or sr["bl_gw"] or 0)
+                sav = float(sr["tot_ass_val"] or 0)
+                ship_meta[sr["shipment_id"]] = (sgw, sav)
                 if scbm > 0 and sgw > 10:
-                    ship_dens[sr["shipment_id"]] = max(60.0, min(950.0, sgw / scbm))
-            for row in conn.execute("SELECT shipment_id, hsn_code, qty_kgs, qty_pcs, total_duty FROM boe_items"):
+                    ship_dens[sr["shipment_id"]] = max(80.0, min(650.0, sgw / scbm))
+            for row in conn.execute("SELECT shipment_id, hsn_code, uqc, qty, qty_kgs, qty_pcs, unit_price_usd, assess_val, total_duty FROM boe_items"):
                 h = str(row["hsn_code"] or "").strip()
-                kg = float(row["qty_kgs"] or 0) or float(row["qty_pcs"] or 0)
+                sgw, sav = ship_meta.get(row["shipment_id"], (0.0, 0.0))
+                kg = _resolve_boe_row_kg(row, sgw, sav)
                 td = float(row["total_duty"] or 0)
                 if h and kg > 0 and td > 0:
                     ckg = td / kg
-                    self.hsn_costs_kg.setdefault(h, []).append(ckg)
-                    dens = ship_dens.get(row["shipment_id"], 245.0)
-                    self.hsn_costs_cbm.setdefault(h, []).append(ckg * dens)
+                    if ckg <= 500.0:
+                        self.hsn_costs_kg.setdefault(h, []).append(ckg)
+                        dens = ship_dens.get(row["shipment_id"], 245.0)
+                        self.hsn_costs_cbm.setdefault(h, []).append(ckg * dens)
             conn.close()
         except Exception:
             pass
@@ -365,26 +410,40 @@ class CustomsDecisionEngine:
                 })
 
             pack_grp = infer_packing_group(names[i], hsn)
-            density = (gw_arr[i] / cbm_arr[i]) if cbm_arr[i] > 0 else 250.0
+            raw_dens = (gw_arr[i] / cbm_arr[i]) if cbm_arr[i] > 0.05 else 245.0
+            density = max(80.0, min(650.0, raw_dens))
             layer = "BOTTOM-HEAVY" if (density >= 360 or pack_grp in ("FURNITURE_PARTS", "HARDWARE_GENERAL", "AUTO_PARTS")) else (
                 "TOP-FRAGILE" if pack_grp in ("LIGHTING_LED", "LIGHTING_POWER_BIS", "ELECTRONICS_BIS", "APPAREL_TEXTILE") else "MID"
             )
 
-            # Historical cost/kg & cost/CBM touch metrics + Today's Estimated comparison + Remarks Tag
+            # Historical cost/kg & cost/CBM touch metrics (outlier-filtered) + Exact Calculation Base & >20k/CBM Explanation
             hist_vals = list(self.hsn_costs_kg.get(hsn, []))
             hist_cbm_vals = list(self.hsn_costs_cbm.get(hsn, []))
             today_per_kg = round(item_duty / max(gw_arr[i], 1.0), 2)
             today_per_cbm = round(item_duty / max(cbm_arr[i], 0.01), 2)
-            touch_stats = _compute_touch_stats(hist_vals or [today_per_kg])
-            touch_cbm_stats = _compute_touch_stats(hist_cbm_vals or [today_per_cbm])
+            touch_stats = _compute_touch_stats(hist_vals or [today_per_kg], filter_outliers=True)
+            touch_cbm_stats = _compute_touch_stats(hist_cbm_vals or [today_per_cbm], filter_outliers=True)
             past_avg = touch_stats["avg"] if touch_stats["avg"] > 0 else today_per_kg
             past_avg_cbm = touch_cbm_stats["avg"] if touch_cbm_stats["avg"] > 0 else today_per_cbm
             today_ratio = round(today_per_kg / past_avg, 2) if past_avg > 0 else 1.0
             today_ratio_cbm = round(today_per_cbm / past_avg_cbm, 2) if past_avg_cbm > 0 else 1.0
             delta_pct = round((today_ratio - 1.0) * 100.0, 1)
+            eff_tax_pct = ((1 + bcd_r / 100.0 * (1 + sws_r / 100.0) + caidc_r / 100.0) * (1 + igst_r / 100.0) - 1.0) * 100.0
             why_reasons = [
-                f"BCD {bcd_r:g}% + SWS {sws_r:g}%{' + CAIDC 5%' if caidc_r > 0 else ''} + IGST {igst_r:g}% (HSN {hsn})",
+                f"Calc Base: Assessable ₹{assess_val:,.0f} (Uplift {uplift:.2f}x @ ₹{exchange_rate:g}/$) × Eff Duty {eff_tax_pct:.1f}% (BCD {bcd_r:g}%+SWS {sws_r:g}%{'+CAIDC 5%' if caidc_r > 0 else ''}+IGST {igst_r:g}%) = ₹{item_duty:,.0f} / {gw_arr[i]:g} kg = ₹{today_per_kg}/kg",
+                f"CBM Formula: ₹{item_duty:,.0f} / {cbm_arr[i]:g} m³ (Density {density:.0f} kg/m³) = ₹{today_per_cbm:,.0f}/CBM",
             ]
+            if today_per_cbm > 20000.0:
+                drivers = []
+                if density > 300:
+                    drivers.append(f"Heavy Cargo Density ({density:.0f} kg/m³ vs std 245)")
+                if eff_tax_pct >= 34.0:
+                    drivers.append(f"High Tax Slab ({eff_tax_pct:.1f}%)")
+                if uplift >= 1.10:
+                    drivers.append(f"Valuation Uplift (+{(uplift-1)*100:.0f}%)")
+                if not drivers:
+                    drivers.append(f"Higher Declared Value (${unit_prices[i]}/{resolved_uqcs[i]})")
+                why_reasons.append(f"Above Normal ₹15k-20k/CBM Alert: {'; '.join(drivers)}")
             if uplift > 1.02:
                 why_reasons.append(f"Customs Valuation Uplift +{(uplift - 1.0) * 100:.1f}%")
             if bis_missing:
@@ -402,11 +461,25 @@ class CustomsDecisionEngine:
                 f"CBM AVG ₹{past_avg_cbm} | Today {today_ratio}x | Why: {'; '.join(why_reasons[:3])}"
             )
 
+            # Learn / suggest Customs Packing List declared name & possible split parts while preserving original name
+            rename_map = self.models.get("item_rename_map", {})
+            rm_hit = rename_map.get(names[i].upper())
+            best_boe_name = (
+                neighbors[i]["boe_matches"][0].get("item_name", "")
+                if neighbors[i]["boe_matches"] and neighbors[i]["boe_matches"][0].get("similarity", 0) >= 0.45
+                else ""
+            )
+            suggested_customs_name = (rm_hit.get("suggestedCustomsName") if rm_hit else "") or best_boe_name or names[i]
+            suggested_split_parts = (rm_hit.get("splitParts") if rm_hit else []) or []
+
             item_outputs.append({
                 "sno": i + 1,
                 "warehouse": raw_items[i].get("warehouse", ""),
                 "mark": raw_items[i].get("mark", ""),
+                "original_item_name": raw_items[i].get("original_item_name") or names[i],
                 "item_name": names[i],
+                "suggested_customs_name": suggested_customs_name,
+                "suggested_split_parts": suggested_split_parts,
                 "packing_group": pack_grp,
                 "predicted_hsn": hsn,
                 "hsn_source": hsn_sources[i],

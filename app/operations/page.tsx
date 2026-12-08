@@ -3967,7 +3967,7 @@ export default function OperationsPortalPage() {
                 <div className="p-3 rounded-xl bg-cyan-50/70 border border-cyan-200 space-y-1.5">
                   <div className="font-black text-cyan-950 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      Cost Tag ({activeFlagInfo.row.costTagDetails.mode === 'ACTUAL_BOE' ? 'ACTUAL BOE' : 'ESTIMATED ML'})
+                      ML Estimated Cost Tag ({activeFlagInfo.row.costTagDetails.deliveryStatus === 'DELIVERED' ? 'DELIVERED • ESTIMATED ML' : 'ESTIMATED ML'})
                     </span>
                     <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-cyan-200">
                       ₹{activeFlagInfo.row.costTagDetails.displayCostPerKg}/kg
@@ -4004,9 +4004,36 @@ export default function OperationsPortalPage() {
                       </div>
                     </div>
                   )}
+                  {activeFlagInfo.row.costTagDetails.dutyPerCbm !== undefined && (
+                    <div className="bg-white p-2 rounded border border-cyan-100 text-[11px] space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-800">
+                        <span>Structured Cost Matrix (Duty + CHA &amp; Shipping Line×1.2 = Total)</span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'}`}>
+                          {activeFlagInfo.row.costTagDetails.aboveStd15kCbm ? '⚠️ Above ₹12k–₹15k/CBM Std' : '✓ Within ₹12k–₹15k/CBM Std'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5 text-[10px] font-mono border-t border-slate-100 pt-1">
+                        <div className="font-bold text-slate-500">Unit</div>
+                        <div className="font-bold text-indigo-700">Duty (Min/Est/Max)</div>
+                        <div className="font-bold text-amber-700">Other CHA+Line×1.2</div>
+                        <div className="font-bold text-slate-900">Total (Min/Est/Max)</div>
+                        <div className="font-bold">Per CBM</div>
+                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.dutyPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.dutyMaxPerCbm || 0).toLocaleString()}</div>
+                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.otherMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.otherPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.otherMaxPerCbm || 0).toLocaleString()}</div>
+                        <div>₹{Math.round(activeFlagInfo.row.costTagDetails.totalMinPerCbm || 0).toLocaleString()} / <strong>₹{Math.round(activeFlagInfo.row.costTagDetails.totalEstPerCbm || 0).toLocaleString()}</strong> / ₹{Math.round(activeFlagInfo.row.costTagDetails.totalMaxPerCbm || 0).toLocaleString()}</div>
+                        <div className="font-bold">Per KG</div>
+                        <div>₹{activeFlagInfo.row.costTagDetails.dutyMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.dutyPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.dutyMaxPerKg}</div>
+                        <div>₹{activeFlagInfo.row.costTagDetails.otherMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.otherPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.otherMaxPerKg}</div>
+                        <div>₹{activeFlagInfo.row.costTagDetails.totalMinPerKg} / <strong>₹{activeFlagInfo.row.costTagDetails.totalEstPerKg}</strong> / ₹{activeFlagInfo.row.costTagDetails.totalMaxPerKg}</div>
+                      </div>
+                    </div>
+                  )}
                   {Array.isArray(activeFlagInfo.row.costTagDetails.whyChangedReasons) && activeFlagInfo.row.costTagDetails.whyChangedReasons.length > 0 && (
-                    <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100">
-                      <strong>Why Estimated / Reasons:</strong> {activeFlagInfo.row.costTagDetails.whyChangedReasons.join(' | ')}
+                    <div className="text-[11px] text-slate-800 bg-white px-2.5 py-1.5 rounded border border-cyan-100 space-y-0.5">
+                      <strong>Calculation Base &amp; Reasons:</strong>
+                      {activeFlagInfo.row.costTagDetails.whyChangedReasons.map((r: string, ri: number) => (
+                        <div key={ri}>• {r}</div>
+                      ))}
                     </div>
                   )}
                 </div>

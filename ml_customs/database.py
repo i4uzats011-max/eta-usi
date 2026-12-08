@@ -150,6 +150,19 @@ def init_db(db_path: str = DB_PATH) -> None:
             uqc TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS packing_split_mappings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            shipment_id TEXT NOT NULL,
+            receipt TEXT,
+            original_item_name TEXT,
+            declared_item_name TEXT,
+            hsn_code TEXT,
+            uqc TEXT,
+            ctn REAL,
+            qty REAL,
+            amount_usd REAL
+        );
+
         CREATE TABLE IF NOT EXISTS training_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             run_at TEXT,
@@ -218,6 +231,7 @@ def upsert_parsed_shipment(
     cur.execute("DELETE FROM loading_items WHERE shipment_id = ?", (sid,))
     cur.execute("DELETE FROM boe_items WHERE shipment_id = ?", (sid,))
     cur.execute("DELETE FROM compliance_docs WHERE shipment_id = ?", (sid,))
+    cur.execute("DELETE FROM packing_split_mappings WHERE shipment_id = ?", (sid,))
 
     for it in load_items:
         ctn = max(float(it.get("ctn", 0) or 0), 0.0)
@@ -252,6 +266,31 @@ def upsert_parsed_shipment(
                 gw / denom if ctn > 0 else 0.0,
                 nw / denom if ctn > 0 else 0.0,
                 max(0.0, (gw - nw) / denom) if ctn > 0 else 0.0,
+            ),
+        )
+
+    # Record Packing List / Invoice declared items paired with original Loading List items for rename & split ML
+    grouped_pl_items = parsed.get("loading", {}).get("grouped_items") or []
+    for git in grouped_pl_items:
+        d_nm = str(git.get("item_name") or "").strip()
+        if not d_nm:
+            continue
+        cur.execute(
+            """
+            INSERT INTO packing_split_mappings (
+                shipment_id, receipt, original_item_name, declared_item_name, hsn_code, uqc, ctn, qty, amount_usd
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sid,
+                "",
+                "",
+                d_nm,
+                "",
+                str(git.get("uqc") or "PCS"),
+                float(git.get("ctn", 0) or 0),
+                float(git.get("qty", 0) or 0),
+                float(git.get("amount_usd", 0) or 0),
             ),
         )
 

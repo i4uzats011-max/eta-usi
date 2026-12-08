@@ -4,17 +4,31 @@ import { ClearanceTemplateFormatId, IClearancePartyPreset } from '@/models/Clear
 
 export interface IClearanceLineItem {
   sno?: number;
+  receipt?: string;
   mark: string;
+  originalDescription?: string;
   description: string;
+  chineseName?: string;
+  material?: string;
+  modelNo?: string;
+  useFor?: string;
+  magnetic?: string;
+  bluetooth?: string;
+  battery?: string;
+  logo?: string;
+  cargoType?: string;
+  splitLabel?: string;
   hsnCode?: string;
   uqc: string; // PCS | KGS | DOZ
   ctn: number;
+  qtyPerCtn?: number;
   qty: number;
   netWtKg: number;
   grossWtKg: number;
   cbm: number;
   unitPriceUsd: number;
   bisRNumber?: string;
+  imageDataUrl?: string;
 }
 
 export interface IClearanceDocInput {
@@ -33,6 +47,8 @@ export interface IClearanceDocInput {
   currencyLabel: string;
   exchangeRate: number;
   autoStamp: boolean;
+  withImages?: boolean;
+  includeReceiptMappingSheet?: boolean;
   stampTitle: string;
   stampSubtitle: string;
   stampColorHex?: string;
@@ -380,11 +396,14 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
     totRow.font = { bold: true };
     attachStampToSheet(wb, ws, input, items.length + 4);
   } else {
-    // 1. DETAILED PACKING LIST
-    const wsPl = wb.addWorksheet('DETAILED PACKING LIST');
-    applyHeaderBlock(wsPl, 'DETAILED PACKING LIST', input, totCtns, totGw);
+    // 1. DETAILED PACKING LIST (Standard Normal OR With-Image format)
+    const isImgMode = Boolean(input.withImages);
+    const wsPl = wb.addWorksheet(isImgMode ? 'PL_WITH_IMAGE' : 'DETAILED PACKING LIST');
+    applyHeaderBlock(wsPl, isImgMode ? 'PACKING LIST (WITH PRODUCT IMAGES)' : 'DETAILED PACKING LIST', input, totCtns, totGw);
     const plHeaderRow = wsPl.getRow(14);
-    plHeaderRow.values = ['SR.NO', 'MARK', 'DESCRIPTION', 'HSN CODE', 'UNIT', 'QTY', 'NET WT (KG)', 'GROSS WT (KG)', 'TOTAL CTN', 'CBM'];
+    plHeaderRow.values = isImgMode
+      ? ['SR.NO', 'MARK', 'PRODUCT IMAGE', 'DESCRIPTION (CUSTOMS)', 'CHINESE NAME', 'MATERIAL', 'MODEL NO', 'USE FOR', 'MAG/BT/BATT/LOGO', 'HSN CODE', 'UNIT', 'QTY/CTN', 'QTY', 'NET WT (KG)', 'GROSS WT (KG)', 'TOTAL CTN', 'CBM']
+      : ['SR.NO', 'MARK', 'DESCRIPTION (CUSTOMS)', 'MATERIAL', 'MODEL NO', 'USE FOR', 'HSN CODE', 'UNIT', 'QTY/CTN', 'QTY', 'NET WT (KG)', 'GROSS WT (KG)', 'TOTAL CTN', 'CBM'];
     plHeaderRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
     plHeaderRow.eachCell((cell) => {
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
@@ -392,14 +411,74 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
 
     items.forEach((it, idx) => {
       const r = wsPl.getRow(15 + idx);
-      r.values = [it.sno, it.mark, it.description, it.hsnCode || '', it.uqc, it.qty, it.netWtKg, it.grossWtKg, it.ctn, it.cbm];
+      const qtyPerCtn = it.qtyPerCtn || (it.ctn > 0 ? Math.round((it.qty / it.ctn) * 10) / 10 : it.qty);
+      if (isImgMode) {
+        const flags = `Mag:${it.magnetic || 'NO'} | BT:${it.bluetooth || 'NO'} | Batt:${it.battery || 'NO'} | Logo:${it.logo || 'NO BRAND'}`;
+        r.values = [
+          it.sno,
+          it.mark,
+          it.imageDataUrl ? '' : '[No Image]',
+          it.description,
+          it.chineseName || '',
+          it.material || '',
+          it.modelNo || '',
+          it.useFor || '',
+          flags,
+          it.hsnCode || '',
+          it.uqc,
+          qtyPerCtn,
+          it.qty,
+          it.netWtKg,
+          it.grossWtKg,
+          it.ctn,
+          it.cbm,
+        ];
+        r.height = 52;
+        if (it.imageDataUrl) {
+          const m = String(it.imageDataUrl).match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i);
+          if (m) {
+            try {
+              const imgBuf = Buffer.from(m[2], 'base64');
+              const imgId = wb.addImage({
+                buffer: imgBuf as any,
+                extension: m[1].toLowerCase() === 'png' ? 'png' : 'jpeg',
+              });
+              wsPl.addImage(imgId, {
+                tl: { col: 2.1, row: 14 + idx + 0.1 },
+                ext: { width: 64, height: 46 },
+              });
+            } catch {
+              // ignore corrupt image payload
+            }
+          }
+        }
+      } else {
+        r.values = [
+          it.sno,
+          it.mark,
+          it.description,
+          it.material || '',
+          it.modelNo || '',
+          it.useFor || '',
+          it.hsnCode || '',
+          it.uqc,
+          qtyPerCtn,
+          it.qty,
+          it.netWtKg,
+          it.grossWtKg,
+          it.ctn,
+          it.cbm,
+        ];
+      }
     });
     const plTot = wsPl.getRow(15 + items.length);
-    plTot.values = ['', '', 'TOTAL', '', '', '', Number(totNet.toFixed(2)), Number(totGw.toFixed(2)), totCtns, Number(totCbm.toFixed(3))];
+    plTot.values = isImgMode
+      ? ['', '', '', 'TOTAL', '', '', '', '', '', '', '', '', '', Number(totNet.toFixed(2)), Number(totGw.toFixed(2)), totCtns, Number(totCbm.toFixed(3))]
+      : ['', '', 'TOTAL', '', '', '', '', '', '', '', Number(totNet.toFixed(2)), Number(totGw.toFixed(2)), totCtns, Number(totCbm.toFixed(3))];
     plTot.font = { bold: true };
     attachStampToSheet(wb, wsPl, input, 17 + items.length);
-    wsPl.columns.forEach((c) => { c.width = 16; });
-    wsPl.getColumn(3).width = 36;
+    wsPl.columns.forEach((c) => { c.width = 15; });
+    wsPl.getColumn(isImgMode ? 4 : 3).width = 36;
 
     // 2. COMMERCIAL INVOICE
     const wsCi = wb.addWorksheet('COMMERCIAL INVOICE');
@@ -424,26 +503,85 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
     wsCi.columns.forEach((c) => { c.width = 16; });
     wsCi.getColumn(3).width = 36;
 
-    // 3. OPTIONAL MULTI-MARKA GROUPING & LOADING SUMMARY SHEET
-    const wsGrp = wb.addWorksheet(input.formatId === 'MULTI_MARKA_CUSTOMS_SPLIT' ? 'MARKA_PARTY_SPLIT' : 'LOADING_SUMMARY');
-    wsGrp.getRow(1).values = ['MARKA / PARTY CODE', 'LINE ITEMS', 'TOTAL CTN', 'TOTAL CBM', 'GROSS WT (KG)', 'NET WT (KG)', 'INVOICE USD'];
-    wsGrp.getRow(1).font = { bold: true };
-    const byMark = new Map<string, IClearanceLineItem[]>();
-    for (const it of items) {
-      const mk = it.mark || 'UNMARKED';
-      if (!byMark.has(mk)) byMark.set(mk, []);
-      byMark.get(mk)!.push(it);
-    }
+    // 3. NAME-WISE, TYPE-WISE & MARKA CBM SUMMARY SHEET
+    const wsGrp = wb.addWorksheet(input.formatId === 'MULTI_MARKA_CUSTOMS_SPLIT' ? 'MARKA_TYPE_CBM_SPLIT' : 'NAME_TYPE_CBM_SUMMARY');
+    wsGrp.getRow(1).values = ['GROUPING BASIS', 'NAME / TYPE / MARKA', 'LINE ITEMS', 'TOTAL CTN', 'TOTAL CBM', 'GROSS WT (KG)', 'NET WT (KG)', 'INVOICE USD'];
+    wsGrp.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    wsGrp.getRow(1).eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
+    });
+    const addSummaryGroup = (basisLabel: string, keyFn: (it: IClearanceLineItem) => string) => {
+      const bucket = new Map<string, IClearanceLineItem[]>();
+      for (const it of items) {
+        const k = keyFn(it);
+        if (!bucket.has(k)) bucket.set(k, []);
+        bucket.get(k)!.push(it);
+      }
+      return { basisLabel, bucket };
+    };
+    const groups = [
+      addSummaryGroup('CARGO TYPE', (it) => String(it.cargoType || 'NORMAL').toUpperCase()),
+      addSummaryGroup('ITEM NAME', (it) => String(it.description || 'GENERAL MERCHANDISE').toUpperCase()),
+      addSummaryGroup('MARKA / PARTY', (it) => String(it.mark || 'UNMARKED').toUpperCase()),
+    ];
     let gr = 2;
-    for (const [mk, list] of byMark.entries()) {
-      const mCtn = list.reduce((s, x) => s + x.ctn, 0);
-      const mCbm = list.reduce((s, x) => s + x.cbm, 0);
-      const mGw = list.reduce((s, x) => s + x.grossWtKg, 0);
-      const mNw = list.reduce((s, x) => s + x.netWtKg, 0);
-      const mUsd = list.reduce((s, x) => s + (x.uqc === 'KGS' ? x.netWtKg : x.qty) * x.unitPriceUsd, 0);
-      wsGrp.getRow(gr++).values = [mk, list.length, mCtn, Number(mCbm.toFixed(3)), Number(mGw.toFixed(2)), Number(mNw.toFixed(2)), Number(mUsd.toFixed(2))];
+    for (const grp of groups) {
+      for (const [k, list] of grp.bucket.entries()) {
+        const mCtn = list.reduce((s, x) => s + Number(x.ctn || 0), 0);
+        const mCbm = list.reduce((s, x) => s + Number(x.cbm || 0), 0);
+        const mGw = list.reduce((s, x) => s + Number(x.grossWtKg || 0), 0);
+        const mNw = list.reduce((s, x) => s + Number(x.netWtKg || 0), 0);
+        const mUsd = list.reduce((s, x) => s + (x.uqc === 'KGS' ? Number(x.netWtKg || 0) : Number(x.qty || 0)) * Number(x.unitPriceUsd || 0), 0);
+        wsGrp.getRow(gr++).values = [grp.basisLabel, k, list.length, mCtn, Number(mCbm.toFixed(3)), Number(mGw.toFixed(2)), Number(mNw.toFixed(2)), Number(mUsd.toFixed(2))];
+      }
     }
     wsGrp.columns.forEach((c) => { c.width = 18; });
+    wsGrp.getColumn(2).width = 34;
+  }
+
+  if (input.includeReceiptMappingSheet !== false) {
+    const wsMap = wb.addWorksheet('RECEIPT_ORIGINAL_MAPPING');
+    wsMap.getRow(1).values = [
+      'S.NO',
+      'RECEIPT NO',
+      'MARKA',
+      'ORIGINAL RECEIPT NAME (LOCKED)',
+      'CUSTOMS DECLARED NAME (PL / CI)',
+      'SPLIT TAG',
+      'HSN CODE',
+      'UQC',
+      'CTN',
+      'QTY',
+      'NET WT (KG)',
+      'GROSS WT (KG)',
+      'CBM',
+      'RATE ($ USD)',
+    ];
+    wsMap.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    wsMap.getRow(1).eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+    });
+    items.forEach((it, idx) => {
+      wsMap.getRow(2 + idx).values = [
+        it.sno,
+        it.receipt || '',
+        it.mark,
+        it.originalDescription || it.description,
+        it.description,
+        it.splitLabel || 'Full Item',
+        it.hsnCode || '',
+        it.uqc,
+        it.ctn,
+        it.qty,
+        it.netWtKg,
+        it.grossWtKg,
+        it.cbm,
+        it.unitPriceUsd,
+      ];
+    });
+    wsMap.columns.forEach((c) => { c.width = 16; });
+    wsMap.getColumn(4).width = 34;
+    wsMap.getColumn(5).width = 34;
   }
 
   const arr = await wb.xlsx.writeBuffer();

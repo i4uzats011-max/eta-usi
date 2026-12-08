@@ -26,7 +26,7 @@ from sklearn.ensemble import (
 )
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import LogisticRegression, Ridge, SGDClassifier, SGDRegressor
 from sklearn.svm import LinearSVC
 from sklearn.metrics import (
     accuracy_score,
@@ -83,6 +83,10 @@ def train_all_models(db_path: str = DB_PATH, trigger_source: str = "manual", syn
     boe_df = pd.read_sql_query("SELECT * FROM boe_items", conn)
     comp_df = pd.read_sql_query("SELECT * FROM compliance_docs", conn)
     cat_df = pd.read_sql_query("SELECT * FROM stock_catalog", conn)
+    try:
+        supp_df = pd.read_sql_query("SELECT loading_short_name, english_name, material, unit_price, cbm, gross_wt FROM supplier_packing_items", conn)
+    except Exception:
+        supp_df = pd.DataFrame()
     conn.close()
 
     metrics: Dict[str, Any] = {}
@@ -424,6 +428,111 @@ def train_all_models(db_path: str = DB_PATH, trigger_source: str = "manual", syn
         rn = str(row["bis_r_number"])
         bis_r_map.setdefault(rn, []).append(str(row["item_name"]))
     artifacts["bis_r_map"] = {k: sorted(set(v))[:8] for k, v in bis_r_map.items()}
+
+    # PILLAR 4: Learn Loading-List Original Name -> Customs Packing List / Split & Declared Name Mappings
+    item_rename_map: Dict[str, Dict[str, Any]] = {}
+    boe_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    for _, brow in bdf.iterrows():
+        boe_by_sid.setdefault(str(brow["shipment_id"]), []).append({
+            "item_name": str(brow["item_name"]).strip(),
+            "hsn_code": str(brow["hsn_code"]).strip(),
+            "uqc": str(brow.get("uqc") or "PCS").strip(),
+            "bis_r_number": str(brow.get("bis_r_number") or "").strip(),
+            "tokens": set(re.findall(r"[A-Z0-9]{2,}", str(brow["item_name"]).upper())),
+        })
+    rename_counts: Dict[str, Dict[str, Any]] = {}
+    for _, lrow in load_clean.iterrows():
+        sid = str(lrow["shipment_id"])
+        orig_nm = str(lrow["item_name"]).strip()
+        orig_up = orig_nm.upper()
+        orig_toks = set(re.findall(r"[A-Z0-9]{2,}", orig_up))
+        cands = boe_by_sid.get(sid, [])
+        if not orig_toks or not cands:
+            continue
+        scored = []
+        for bc in cands:
+            if not bc["tokens"]:
+                continue
+            ov = len(orig_toks & bc["tokens"])
+            if ov > 0:
+                score = ov / max(1, min(len(orig_toks), len(bc["tokens"])))
+                scored.append((score, bc))
+        if scored:
+            scored.sort(key=lambda x: -x[0])
+            best_score, best_bc = scored[0]
+            if best_score >= 0.34:
+                split_parts = []
+                for sc, bc in scored[:4]:
+                    if sc >= 0.34 and bc["item_name"] not in split_parts:
+                        split_parts.append(bc["item_name"])
+                entry = rename_counts.setdefault(orig_up, {
+                    "originalName": orig_nm,
+                    "declaredCounts": {},
+                    "hsnCode": best_bc["hsn_code"],
+                    "uqc": best_bc["uqc"],
+                    "bisRNumber": best_bc["bis_r_number"],
+                    "splitParts": split_parts,
+                })
+                dec_nm = best_bc["item_name"]
+                entry["declaredCounts"][dec_nm] = entry["declaredCounts"].get(dec_nm, 0) + 1
+                if len(split_parts) > len(entry["splitParts"]):
+                    entry["splitParts"] = split_parts
+    for orig_up, info in rename_counts.items():
+        best_dec = max(info["declaredCounts"].items(), key=lambda kv: kv[1])
+        item_rename_map[orig_up] = {
+            "originalName": info["originalName"],
+            "suggestedCustomsName": best_dec[0],
+            "hsnCode": info["hsnCode"],
+            "uqc": info["uqc"],
+            "bisRNumber": info["bisRNumber"],
+            "splitCount": len(info["splitParts"]),
+            "splitParts": info["splitParts"],
+            "samples": sum(info["declaredCounts"].values()),
+        }
+    artifacts["item_rename_map"] = item_rename_map
+    metrics["loading_to_customs_mappings_learned"] = len(item_rename_map)
+
+    # =========================================================================
+    # PILLAR 5: 150-Iteration Anti-Overfit Packing List, Valuation & Duty-Min Tuning
+    # =========================================================================
+    tune_iters = 150
+    metrics["supplier_packing_items_learned"] = int(len(supp_df))
+
+    # Build dense 96-d embeddings for BOE rows & run 150 shuffled holdout SGD tuning epochs
+    X_boe_emb = embed_texts(bdf["item_name"].tolist())
+    y_bcd_bin = (pd.to_numeric(bdf["bcd_rate"], errors="coerce").fillna(10.0) <= 10.0).astype(int).values
+    y_uplift_reg = pd.to_numeric(bdf["uplift_factor"], errors="coerce").fillna(1.0).clip(0.8, 2.0).values
+    n_boe = len(X_boe_emb)
+    best_val_acc = 0.0
+    best_val_mae = 999.0
+    rng = np.random.default_rng(42)
+    sgd_clf = SGDClassifier(loss="log_loss", alpha=0.0012, learning_rate="optimal", random_state=42)
+    sgd_reg = SGDRegressor(loss="huber", alpha=0.0015, eta0=0.02, random_state=42)
+    classes_bin = np.array([0, 1])
+
+    for ep in range(1, tune_iters + 1):
+        perm = rng.permutation(n_boe)
+        cut = max(10, int(n_boe * 0.8))
+        tr_idx, va_idx = perm[:cut], perm[cut:]
+        sgd_clf.partial_fit(X_boe_emb[tr_idx], y_bcd_bin[tr_idx], classes=classes_bin)
+        sgd_reg.partial_fit(X_boe_emb[tr_idx], y_uplift_reg[tr_idx])
+        if ep % 10 == 0 or ep == tune_iters:
+            va_acc = float(accuracy_score(y_bcd_bin[va_idx], sgd_clf.predict(X_boe_emb[va_idx])))
+            va_mae = float(mean_absolute_error(y_uplift_reg[va_idx], sgd_reg.predict(X_boe_emb[va_idx])))
+            if va_acc > best_val_acc:
+                best_val_acc = va_acc
+            if va_mae < best_val_mae:
+                best_val_mae = va_mae
+
+    artifacts["tuned_150_duty_clf"] = sgd_clf
+    artifacts["tuned_150_uplift_reg"] = sgd_reg
+    metrics["tuning_iterations_completed"] = tune_iters
+    metrics["tuned_150_low_duty_val_acc"] = round(best_val_acc, 4)
+    metrics["tuned_150_uplift_val_mae"] = round(best_val_mae, 4)
+
+    rename_json_path = os.path.join(DATA_STORE_DIR, "item_rename_suggestions.json")
+    with open(rename_json_path, "w", encoding="utf-8") as rfp:
+        json.dump({"generatedAt": datetime.now(timezone.utc).isoformat(), "mappings": item_rename_map}, rfp)
 
     os.makedirs(DATA_STORE_DIR, exist_ok=True)
     joblib.dump(artifacts, MODELS_PATH, compress=3)

@@ -1,6 +1,6 @@
 {
-  "trainedAt": "2026-12-07T13:32:37.653796+00:00",
-  "triggerSource": "regularized_4pillar_audit",
+  "trainedAt": "2026-12-08T02:17:30.897549+00:00",
+  "triggerSource": "full_learn_dir_and_150x_tune",
   "dataset": {
     "shipments": 157,
     "shipmentsWithBoe": 131,
@@ -29,7 +29,12 @@
     "valuation_uplift_cv_mae": 0.0718,
     "valuation_uplift_train_mae": 0.0646,
     "fine_risk_cv_roc_auc": 0.6481,
-    "fined_shipments_pct": 20.6
+    "fined_shipments_pct": 20.6,
+    "loading_to_customs_mappings_learned": 1525,
+    "supplier_packing_items_learned": 1123,
+    "tuning_iterations_completed": 150,
+    "tuned_150_low_duty_val_acc": 0.8757,
+    "tuned_150_uplift_val_mae": 0.0825
   },
   "modelsTrained": [
     "cbm_per_ctn_model",
@@ -46,6 +51,9 @@
     "fine_risk_clf",
     "fine_amount_reg",
     "hsn_stats_map",
-    "bis_r_map"
+    "bis_r_map",
+    "item_rename_map",
+    "tuned_150_duty_clf",
+    "tuned_150_uplift_reg"
   ]
 }
