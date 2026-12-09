@@ -565,6 +565,26 @@ export function adjustItemsToTargetUsd(
   return adjusted;
 }
 
+export function getClearanceBillingMetrics(it: IClearanceLineItem) {
+  const unitNorm = String(it.uqc || 'PCS').toUpperCase();
+  const uqc = unitNorm === 'KGS' ? 'KGS' : unitNorm === 'DOZ' ? 'DOZ' : 'PCS';
+  const rawQty = Number(it.qty || 0);
+  const totalPcs =
+    uqc === 'DOZ' && Number(it.qtyPerCtn || 0) === 12 && rawQty < 12 * Number(it.ctn || 1)
+      ? Math.round(rawQty * 12)
+      : Math.max(1, Math.round(rawQty || Number(it.ctn || 1) * Number(it.qtyPerCtn || 1)));
+  const netWt = Number(it.netWtKg || 0);
+  const billQty =
+    uqc === 'KGS'
+      ? Number(netWt.toFixed(2))
+      : uqc === 'DOZ'
+        ? Number((totalPcs / 12).toFixed(2))
+        : totalPcs;
+  const rate = Number(it.unitPriceUsd || 0);
+  const amt = Number((billQty * rate).toFixed(3));
+  return { uqc, totalPcs, billQty, rate, amt };
+}
+
 export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'CargoLogisticsPro Clearance Automation';
@@ -575,30 +595,11 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
   // Club repeating items (same Mark + Customs Description + HSN + Unit) for clean Packing List
   const items = clubPackingListItems(rawItems);
 
-  const computeBillingAndPcs = (it: IClearanceLineItem) => {
-    const unitNorm = String(it.uqc || 'PCS').toUpperCase();
-    const uqc = unitNorm === 'KGS' ? 'KGS' : unitNorm === 'DOZ' ? 'DOZ' : 'PCS';
-    const rawQty = Number(it.qty || 0);
-    const totalPcs = uqc === 'DOZ' && Number(it.qtyPerCtn || 0) === 12 && rawQty < 12 * Number(it.ctn || 1)
-      ? Math.round(rawQty * 12)
-      : Math.max(1, Math.round(rawQty || Number(it.ctn || 1) * Number(it.qtyPerCtn || 1)));
-    const netWt = Number(it.netWtKg || 0);
-    const billQty =
-      uqc === 'KGS'
-        ? Number(netWt.toFixed(2))
-        : uqc === 'DOZ'
-        ? Number((totalPcs / 12).toFixed(2))
-        : totalPcs;
-    const rate = Number(it.unitPriceUsd || 0);
-    const amt = Number((billQty * rate).toFixed(3));
-    return { uqc, totalPcs, billQty, rate, amt };
-  };
-
   const totCtns = items.reduce((s, x) => s + Number(x.ctn || 0), 0);
   const totNet = items.reduce((s, x) => s + Number(x.netWtKg || 0), 0);
   const totGw = items.reduce((s, x) => s + Number(x.grossWtKg || 0), 0);
   const totCbm = items.reduce((s, x) => s + Number(x.cbm || 0), 0);
-  const totUsd = items.reduce((s, x) => s + computeBillingAndPcs(x).amt, 0);
+  const totUsd = items.reduce((s, x) => s + getClearanceBillingMetrics(x).amt, 0);
 
   if (input.formatId === 'COMPACT_SINGLE_SHEET') {
     const ws = wb.addWorksheet('Invoice_PL_Compact');
@@ -662,7 +663,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
 
     items.forEach((it, idx) => {
       const r = wsPl.getRow(15 + idx);
-      const { uqc, totalPcs, billQty } = computeBillingAndPcs(it);
+      const { uqc, totalPcs, billQty } = getClearanceBillingMetrics(it);
       plTotBillQty += billQty;
       plTotPcs += totalPcs;
       const prodDisplay = it.bisRNumber && !String(it.description || '').includes(it.bisRNumber)
@@ -769,7 +770,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
       cellStyles?: Record<string, ICellStyleSpec>;
     }>();
     items.forEach((it) => {
-      const { uqc, billQty, rate } = computeBillingAndPcs(it);
+      const { uqc, billQty, rate } = getClearanceBillingMetrics(it);
       const prodDisplay = it.bisRNumber && !String(it.description || '').includes(it.bisRNumber)
         ? `${it.description} ${it.bisRNumber}`.trim()
         : String(it.description || 'GENERAL MERCHANDISE').trim();

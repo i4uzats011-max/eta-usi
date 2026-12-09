@@ -219,6 +219,7 @@ const HEADER_JUNK_SET = new Set([
   'S.NO.', 'S.NO', 'PICTURE', 'SUPPLIER', 'TEL.', 'S/O NUMBER', 'UNIT', 'UNIT (PCS/PAIR/SET)',
   'PRICE', 'AMOUNT', 'CTN', 'QTY/CTN', 'QTY', 'CBM/CTN', 'K.G/CTN', 'L', 'W', 'H', 'LHW',
   'TW', 'T.CBM', 'G.W', 'N.W', 'SHIPPING MARK', 'QUANTITY', 'CTNS', 'PCS/CTN',
+  '品名描述', '序号', '总计', '合计', '小计',
 ]);
 
 function isHeaderJunkVal(val: any): boolean {
@@ -323,7 +324,7 @@ function parseRowsMatrixToRawItems(
     const nextCells = r + 1 < rows.length ? (rows[r + 1] || []).map((v) => String(v ?? '').replace(/\s+/g, ' ').trim().toUpperCase()) : [];
     const nextJoined = nextCells.join(' | ');
     const hasNextSubHdr =
-      /(DESCRIPTION|MODEL NO|QTY\/CTN|S,NO\.|UNIT|CTN|T\.CBM|K\.G\/CTN|PCS\/CTN)/.test(nextJoined) &&
+      /(DESCRIPTION|MODEL NO|QTY\/CTN|S,NO\.|UNIT|CTN|T\.CBM|K\.G\/CTN|PCS\/CTN|序号|品名|描述|数量|净重|毛重|体积)/.test(nextJoined) &&
       !/^\d+[\.\)]*$/.test(nextCells[0] || '');
     hdrEndRowIdx = hasNextSubHdr ? r + 1 : r;
 
@@ -358,18 +359,24 @@ function parseRowsMatrixToRawItems(
       } else if (/QTY\/CTN|装箱数|QTY\/BOX|PCS\/CTN|每箱数量/.test(hv) || (/每箱/.test(hv) && /数量|个/.test(hv))) {
         colMap.qtyPerCtn = colMap.qtyPerCtn ?? c;
       } else if (
-        /(^CTN$|^CTNS$|CARTON|TOTAL CTN|TOTAL BOX|PACKING CTN|件数|箱数|总包装件数|^BAG$)/.test(hv) &&
-        !/QTY\/CTN|PCS\/CTN|CBM\/CTN|K\.G\/CTN|KG\/CTN/.test(hv)
+        /(^CTN$|^CTNS$|^PKS$|PACKAGES?|CARTON|TOTAL CTN|TOTAL BOX|PACKING CTN|件数|箱数|总包装件数|^BAG$)/.test(hv) &&
+        !/QTY\/CTN|PCS\/CTN|CBM\/CTN|K\.G\/CTN|KG\/CTN|CARTON\s*SIZE/.test(hv)
       ) {
-        colMap.ctn = colMap.ctn ?? c;
-      } else if (/总数量|总支数|发货数量|ORDER QTY|TOTAL QTY|TOTAL PCS|QUANTITY|^QTY$|^PCS$/.test(hv)) {
+        if (/TOTAL\s*CTN|TOTAL\s*BOX|总箱数|总包装件数/.test(hv)) {
+          colMap.ctn = c;
+        } else {
+          colMap.ctn = colMap.ctn ?? c;
+        }
+      } else if (
+        /总数量|总支数|发货数量|ORDER QTY|TOTAL QTY|TOTAL PCS|QUANTITY|^QTY[.\s]*(?:(?:\(|（)\s*(?:PCS|PC)\s*(?:\)|）))?|^PCS$/.test(hv)
+      ) {
         if (colMap.qtyPerCtn !== c && colMap.ctn !== c) colMap.qty = colMap.qty ?? c;
       } else if (/UNIT|单位|UQC/.test(hv)) {
         colMap.uqc = colMap.uqc ?? c;
       } else if (/PRICE|单价|RATE/.test(hv)) {
         colMap.unitPriceUsd = colMap.unitPriceUsd ?? c;
         if (/单价|RMB|元/.test(hv) && !/USD|\$/.test(hv)) priceColInRmb = true;
-      } else if (/AMOUNT|金额/.test(hv)) {
+      } else if (/AMOUNT|金额|LINE\s*TOTAL|^TOTAL$/.test(hv)) {
         colMap.amount = colMap.amount ?? c;
       } else if (/T\.CBM|总体积|TOTAL CBM/.test(hv)) {
         colMap.cbm = c;
@@ -378,15 +385,15 @@ function parseRowsMatrixToRawItems(
         colMap.cbm = colMap.cbm ?? c;
       } else if (/CBM|体积|VOLUME|立方/.test(hv)) {
         colMap.cbm = colMap.cbm ?? c;
-      } else if (/总毛重|TOTAL GW|T\.GW|^TW$|^GW$|^G\.W$/.test(hv)) {
+      } else if (/总净重|NET\s*WT|N\.?\s*W|净重/.test(hv)) {
+        colMap.netWtKg = c;
+      } else if (/总毛重|TOTAL GW|GROSS\s*WT|T\.GW|^TW$|^GW$|^G\.W$|毛重/.test(hv)) {
         colMap.grossWtKg = c;
       } else if (/每箱毛重|K\.G\/CTN|KG\/CTN|重量\/件/.test(hv)) {
         perCtnWeightCol = c;
         colMap.grossWtKg = colMap.grossWtKg ?? c;
-      } else if (/K\.G|G\.W|KG|WEIGHT|重量|WT\.|毛重/.test(hv) && !/净重|N\.W/.test(hv)) {
+      } else if (/K\.G|G\.W|KG|WEIGHT|重量|WT\.|毛重/.test(hv) && !/净重|N\.W|NET\s*WT/.test(hv)) {
         colMap.grossWtKg = colMap.grossWtKg ?? c;
-      } else if (/总净重|^N\.W$|^NW$/.test(hv)) {
-        colMap.netWtKg = colMap.netWtKg ?? c;
       } else if (/HSN|HS CODE/.test(hv)) {
         colMap.hsnCode = colMap.hsnCode ?? c;
       } else if (/BIS/.test(hv)) {
@@ -409,7 +416,7 @@ function parseRowsMatrixToRawItems(
       const gw = numVal(colMap.grossWtKg !== undefined ? row[colMap.grossWtKg] : 0, 0);
       const cbm = numVal(colMap.cbm !== undefined ? row[colMap.cbm] : 0, 0);
       if (!rec && !cmd && !mark) continue;
-      if (/TOTAL|GRAND TOTAL|小计|合计/i.test(cmd)) continue;
+      if (/TOTAL|GRAND TOTAL|小计|合计|总计/i.test(cmd)) continue;
 
       let eng = colMap.english !== undefined ? String(row[colMap.english] ?? '').trim() : '';
       if (!eng && colMap.phoneAlt !== undefined) {
@@ -435,7 +442,7 @@ function parseRowsMatrixToRawItems(
         english: eng || cmd,
         material: colMap.material !== undefined ? String(row[colMap.material] ?? '').trim() : '',
         cargoType: colMap.cargoType !== undefined ? String(row[colMap.cargoType] ?? 'normal').trim().toLowerCase() : 'normal',
-        ctn: Math.max(1, Math.round(ctn || 1)),
+        ctn: Math.max(0, Math.round(ctn)),
         grossWtKg: Math.round(gw * 100) / 100,
         cbm: Math.round(cbm * 1000) / 1000,
       });
@@ -443,8 +450,12 @@ function parseRowsMatrixToRawItems(
     return emptyRes;
   }
 
+  let lastDescription = '';
   for (let r = hdrEndRowIdx + 1; r < rows.length; r++) {
     const row = rows[r] || [];
+    if (row.some((cell) => /^(?:GRAND\s+)?TOTALS?|SUBTOTAL|合计|总计|小计$/i.test(String(cell ?? '').trim()))) {
+      continue;
+    }
     let desc = colMap.description !== undefined ? String(row[colMap.description] ?? '').trim() : '';
     let cn = colMap.chineseName !== undefined ? String(row[colMap.chineseName] ?? '').trim() : '';
     let mod = colMap.modelNo !== undefined ? String(row[colMap.modelNo] ?? '').trim() : '';
@@ -452,7 +463,7 @@ function parseRowsMatrixToRawItems(
     if (isHeaderJunkVal(cn)) cn = '';
     if (isHeaderJunkVal(mod)) mod = '';
     if (!desc && mod) desc = mod;
-    if (!desc && !cn) {
+    if (!desc && !cn && colMap.description === undefined) {
       for (let fb = 1; fb <= 5; fb++) {
         const s = String(row[fb] ?? '').trim();
         if (/[A-Za-z\u4e00-\u9fff]{2,}/.test(s) && !/DISPIMG/i.test(s) && !isHeaderJunkVal(s)) {
@@ -461,8 +472,9 @@ function parseRowsMatrixToRawItems(
         }
       }
     }
+    if (!desc && !cn) desc = lastDescription;
     const rawDesc = desc || cn;
-    if (!rawDesc || /TOTAL|GRAND TOTAL|小计|合计/i.test(rawDesc) || /TOTAL/i.test(String(row[0] ?? ''))) continue;
+    if (!rawDesc || /TOTAL|GRAND TOTAL|小计|合计|总计/i.test(rawDesc) || /TOTAL/i.test(String(row[0] ?? ''))) continue;
 
     // Resolve embedded Excel image on this exact row (1-based r + 1)
     let rowImg = rowImgLookup?.[r + 1] || '';
@@ -477,33 +489,38 @@ function parseRowsMatrixToRawItems(
       }
     }
 
-    const ctn = Math.max(1, Math.round(numVal(colMap.ctn !== undefined ? row[colMap.ctn] : 1, 1)));
+    const ctn = Math.max(0, Math.round(numVal(colMap.ctn !== undefined ? row[colMap.ctn] : 0, 0)));
     let qtyPerCtn = numVal(colMap.qtyPerCtn !== undefined ? row[colMap.qtyPerCtn] : 0, 0);
     let qty = numVal(colMap.qty !== undefined ? row[colMap.qty] : 0, 0);
     if (qty <= 0) {
-      qty = qtyPerCtn > 0 ? Math.round(qtyPerCtn * ctn) : ctn;
+      qty = qtyPerCtn > 0 && ctn > 0 ? Math.round(qtyPerCtn * ctn) : ctn;
     }
     if (qtyPerCtn <= 0 && ctn > 0) {
       qtyPerCtn = Math.round((qty / ctn) * 10) / 10;
     }
 
-    let gw = numVal(colMap.grossWtKg !== undefined ? row[colMap.grossWtKg] : 0, Math.round(ctn * 16));
+    let gw = numVal(colMap.grossWtKg !== undefined ? row[colMap.grossWtKg] : 0, 0);
     if (perCtnWeightCol >= 0 && colMap.grossWtKg === perCtnWeightCol && ctn > 1 && gw > 0 && gw < 80) {
       gw = Math.round(gw * ctn * 100) / 100;
     }
     const nwExplicit = numVal(colMap.netWtKg !== undefined ? row[colMap.netWtKg] : 0, 0);
-    const nw = nwExplicit > 0 ? Math.round(nwExplicit * 100) / 100 : Math.round(gw * 0.91 * 100) / 100;
+    const nw = nwExplicit > 0 ? Math.round(nwExplicit * 100) / 100 : 0;
 
-    let cbm = numVal(colMap.cbm !== undefined ? row[colMap.cbm] : 0, Math.round(ctn * 0.08 * 1000) / 1000);
+    let cbm = numVal(colMap.cbm !== undefined ? row[colMap.cbm] : 0, 0);
     if (perCtnCbmCol >= 0 && colMap.cbm === perCtnCbmCol && ctn > 1 && cbm > 0 && cbm < 0.35) {
       cbm = Math.round(cbm * ctn * 1000) / 1000;
     }
 
     let unitPriceUsd = numVal(colMap.unitPriceUsd !== undefined ? row[colMap.unitPriceUsd] : 0, 0);
+    if (unitPriceUsd <= 0 && colMap.amount !== undefined && qty > 0) {
+      const amount = numVal(row[colMap.amount], 0);
+      if (amount > 0) unitPriceUsd = Number((amount / qty).toFixed(4));
+    }
     if (priceColInRmb && unitPriceUsd > 12) {
       // Supplier quoted Chinese domestic RMB price -> convert cleanly to Customs USD reference
       unitPriceUsd = Number((unitPriceUsd / 7.25).toFixed(2));
     }
+    if (ctn <= 0 && qty <= 0 && gw <= 0 && cbm <= 0 && unitPriceUsd <= 0) continue;
 
     const mat = colMap.material !== undefined ? String(row[colMap.material] ?? '').trim() : '';
     const useFor = colMap.useFor !== undefined ? String(row[colMap.useFor] ?? '').trim() : '';
@@ -534,6 +551,7 @@ function parseRowsMatrixToRawItems(
       imageDataUrl: rowImg,
       sourceTag: sourceLabel,
     });
+    lastDescription = rawDesc;
   }
   return emptyRes;
 }
@@ -803,12 +821,12 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
               material: String(obj.material || ''),
               modelNo: String(obj.modelNo || ''),
               useFor: String(obj.useFor || ''),
-              ctn: Math.max(1, numVal(obj.ctn, 1)),
-              qty: Math.max(1, numVal(obj.qty, 1)),
+              ctn: Math.max(0, numVal(obj.ctn, 0)),
+              qty: Math.max(0, numVal(obj.qty, 0)),
               uqc: String(obj.uqc || 'PCS').toUpperCase(),
-              grossWtKg: Math.max(1, numVal(obj.grossWtKg, 16)),
-              netWtKg: Math.max(1, numVal(obj.grossWtKg, 16) * 0.91),
-              cbm: Math.max(0.01, numVal(obj.cbm, 0.08)),
+              grossWtKg: Math.max(0, numVal(obj.grossWtKg, 0)),
+              netWtKg: Math.max(0, numVal(obj.netWtKg, 0)),
+              cbm: Math.max(0, numVal(obj.cbm, 0)),
               unitPriceUsd: numVal(obj.unitPriceUsd, 0),
               sourceTag: 'AI_TEXT_PARSE',
             });
@@ -925,34 +943,20 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
     const cleanDesc = mlSug?.suggestedCustomsName && /[\u4e00-\u9fff]/.test(curDesc) ? mlSug.suggestedCustomsName : curDesc;
     const learnedPrice = Number(expImg.rule?.medianUnitPriceUsd || 0);
     const learnedQpc = Number(expImg.rule?.subItems?.[0]?.qtyPerCtn || 0);
-    const ctnVal = Math.max(1, Number(it.ctn || 1));
-    const qpcVal = Number(it.qtyPerCtn || (learnedQpc > 1 ? learnedQpc : 1));
-    const qtyVal = Math.max(1, Number(it.qty && it.qty > 0 ? it.qty : qpcVal > 1 ? ctnVal * qpcVal : ctnVal));
-    const gwVal = Math.round(Number(it.grossWtKg || ctnVal * 16) * 100) / 100;
-    const safeMinPrice =
-      it.unitPriceUsd && it.unitPriceUsd > 0
-        ? it.unitPriceUsd
-        : learnedPrice > 0
-        ? Math.max(0.25, Number((learnedPrice * 0.92).toFixed(2)))
-        : Math.max(0.45, Math.min(8.5, Number(((gwVal * 2.1) / Math.max(1, qtyVal)).toFixed(2))));
+    const ctnVal = Math.max(0, Number(it.ctn || 0));
+    const qpcVal = Math.max(0, Number(it.qtyPerCtn || 0));
+    const qtyVal = Math.max(
+      0,
+      Number(it.qty && it.qty > 0 ? it.qty : qpcVal > 0 && ctnVal > 0 ? ctnVal * qpcVal : 0)
+    );
+    const gwVal = Math.round(Number(it.grossWtKg || 0) * 100) / 100;
 
     const ruleMat = isHeaderJunkVal(expImg.rule?.typicalMaterial) ? '' : expImg.rule?.typicalMaterial || '';
     const ruleMod = isHeaderJunkVal(expImg.rule?.subItems?.[0]?.modelNo) ? '' : expImg.rule?.subItems?.[0]?.modelNo || '';
     const ruleUse = isHeaderJunkVal(expImg.rule?.typicalUseFor) ? '' : expImg.rule?.typicalUseFor || '';
     const ruleUnit = normalizeTradeUnit(it.uqc || mlSug?.uqc || expImg.rule?.commonUnit || 'PCS');
-    const netWtVal = Math.round(Number(it.netWtKg || gwVal * 0.91) * 100) / 100;
-    const estKgsPrice = Number(Math.max(0.66, Math.min(0.85, 0.72)).toFixed(2));
-    const estDozPrice = 2.5;
-    const finalUnitPrice =
-      it.unitPriceUsd && it.unitPriceUsd > 0
-        ? it.unitPriceUsd
-        : learnedPrice > 0
-        ? Math.max(0.35, Number((learnedPrice * 0.92).toFixed(2)))
-        : ruleUnit === 'KGS'
-        ? estKgsPrice
-        : ruleUnit === 'DOZ'
-        ? estDozPrice
-        : Math.max(0.45, Math.min(3.5, Number(((gwVal * 2.1) / Math.max(1, qtyVal)).toFixed(2))));
+    const netWtVal = Math.round(Number(it.netWtKg || 0) * 100) / 100;
+    const finalUnitPrice = Math.max(0, Number(it.unitPriceUsd || 0));
 
     return {
       sno: idx + 1,
@@ -976,7 +980,7 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       qty: qtyVal,
       netWtKg: netWtVal,
       grossWtKg: gwVal,
-      cbm: Math.round(Number(it.cbm || ctnVal * 0.08) * 1000) / 1000,
+      cbm: Math.round(Number(it.cbm || 0) * 1000) / 1000,
       unitPriceUsd: finalUnitPrice,
       bisRNumber: it.bisRNumber || mlSug?.bisRNumber || '',
       imageDataUrl: it.imageDataUrl || expImg.imageDataUrl || '',

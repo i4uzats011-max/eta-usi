@@ -8,6 +8,7 @@ import { useRouter } from 'next/navigation';
 import MlLoadingPlanPredictor from '@/components/MlLoadingPlanPredictor';
 import ClearanceExcelSpreadsheet, { SpreadsheetCustomCol } from '@/components/ClearanceExcelSpreadsheet';
 import { adjustItemsToTargetUsd, clubPackingListItems } from '@/lib/clearanceDocGenerator';
+import { clearancePdfFilename, ClearancePdfKind, generateClearancePdf } from '@/lib/clearancePdfGenerator';
 import ItemImageModal, { downloadItemImageDataUrl } from '@/components/ItemImageModal';
 
 type LineItem = {
@@ -117,8 +118,14 @@ export default function ClearanceDashboardPage() {
   ]);
 
   const [generating, setGenerating] = useState(false);
+  const [generatingPdfKind, setGeneratingPdfKind] = useState<ClearancePdfKind | null>(null);
   const [savingTpl, setSavingTpl] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+
+  function announcePdfStatus(message: string) {
+    setStatusMsg('');
+    window.requestAnimationFrame(() => setStatusMsg(message));
+  }
 
   // ML Loading Plan & Cost Estimator state
   const [mlGroup, setMlGroup] = useState<'ALL' | 'YIWU_GROUP' | 'GUANGZHOU_GROUP'>('ALL');
@@ -363,6 +370,59 @@ export default function ClearanceDashboardPage() {
       setStatusMsg(`Error: ${e.message}`);
     } finally {
       setGenerating(false);
+    }
+  }
+
+  async function handleGeneratePdf(kind: ClearancePdfKind) {
+    if (items.length === 0) {
+      announcePdfStatus('Add or upload at least one item before generating a PDF.');
+      return;
+    }
+    if (kind === 'commercial_invoice' && items.some((item) => Number(item.unitPriceUsd || 0) <= 0)) {
+      announcePdfStatus('Invoice PDF not generated: add a unit price for every item, then retry.');
+      return;
+    }
+
+    setGenerating(true);
+    setGeneratingPdfKind(kind);
+    setStatusMsg('');
+    try {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      const exportItems =
+        Number(targetTotalUsd || 0) > 0
+          ? (adjustItemsToTargetUsd(items as any, Number(targetTotalUsd)) as LineItem[])
+          : items;
+      const input = {
+        formatId,
+        invoiceNo,
+        invoiceDate,
+        containerNo,
+        blNo,
+        vessel,
+        exporterText,
+        consigneeText,
+        portOfDischarge,
+        finalDestination,
+        paymentTerms,
+        preCarriageBy,
+        currencyLabel,
+        exchangeRate,
+        autoStamp,
+        withImages: false,
+        includeReceiptMappingSheet,
+        stampTitle,
+        stampSubtitle,
+        stampColorHex,
+        customColumns,
+        items: exportItems,
+      };
+      generateClearancePdf(input, kind).save(clearancePdfFilename(input, kind));
+      announcePdfStatus(`Generated ${kind === 'packing_list' ? 'Packing List' : 'Commercial Invoice'} PDF for ${containerNo || 'selected container'}.`);
+    } catch (e: any) {
+      announcePdfStatus(`PDF generation error: ${e.message}`);
+    } finally {
+      setGenerating(false);
+      setGeneratingPdfKind(null);
     }
   }
 
@@ -815,11 +875,14 @@ export default function ClearanceDashboardPage() {
           </div>
         </div>
 
-        {statusMsg && (
-          <div className="p-3 rounded-xl bg-cyan-950/60 border border-cyan-700/60 text-xs text-cyan-200">
-            {statusMsg}
-          </div>
-        )}
+        <div
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          className={statusMsg ? 'p-3 rounded-xl bg-cyan-950/60 border border-cyan-700/60 text-xs text-cyan-200' : 'sr-only'}
+        >
+          {statusMsg}
+        </div>
 
         {(activeTab === 'chinese_upload' || activeTab === 'packing_list' || activeTab === 'invoice') && (
           <div className="space-y-4">
@@ -1411,6 +1474,24 @@ export default function ClearanceDashboardPage() {
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Download Both (.xlsx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleGeneratePdf('packing_list')}
+                    disabled={generating}
+                    className="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-bold text-white flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{generatingPdfKind === 'packing_list' ? 'Generating Packing List PDF...' : 'Packing List PDF'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleGeneratePdf('commercial_invoice')}
+                    disabled={generating}
+                    className="px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-600 disabled:opacity-40 text-xs font-bold text-white flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{generatingPdfKind === 'commercial_invoice' ? 'Generating Commercial Invoice PDF...' : 'Commercial Invoice PDF'}</span>
                   </button>
                 </div>
               </div>
