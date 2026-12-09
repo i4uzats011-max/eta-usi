@@ -241,6 +241,8 @@ interface ParsedSheetExtraction {
   isMasterSheet: boolean;
   sheetName: string;
   markaKey: string;
+  headerRowIdx: number;
+  columnMap: Record<string, number>;
   masterRows: Array<{
     warehouse: string;
     receipt: string;
@@ -257,18 +259,37 @@ interface ParsedSheetExtraction {
   detailRows: Partial<ParsedClearanceItem>[];
 }
 
+type ClearanceColumnMapping = {
+  headerRowIndex: number;
+  columns: Record<string, number>;
+  confidence: number;
+};
+
+interface ClearanceSheetDiagnostic {
+  fileName: string;
+  sheetName: string;
+  status: 'master' | 'heuristic' | 'ai_mapped' | 'needs_review';
+  itemCount: number;
+  missingFields: string[];
+  confidence?: number;
+  warning?: string;
+}
+
 function parseRowsMatrixToRawItems(
   rows: any[][],
   sheetFormulaRowFn?: (r: number, c: number) => string,
   rowImgLookup?: Record<number, string>,
   dispimgById?: Record<string, string>,
   sourceLabel = 'excel',
-  sheetName = ''
+  sheetName = '',
+  inferredMapping?: ClearanceColumnMapping
 ): ParsedSheetExtraction {
   const emptyRes: ParsedSheetExtraction = {
     isMasterSheet: false,
     sheetName,
     markaKey: normalizeMarkaKey(sheetName),
+    headerRowIdx: -1,
+    columnMap: {},
     masterRows: [],
     detailRows: [],
   };
@@ -282,7 +303,11 @@ function parseRowsMatrixToRawItems(
   let priceColInRmb = false;
   const colMap: Record<string, number> = {};
 
-  for (let r = 0; r < Math.min(24, rows.length); r++) {
+  if (inferredMapping) {
+    hdrRowIdx = inferredMapping.headerRowIndex;
+    hdrEndRowIdx = inferredMapping.headerRowIndex;
+    Object.assign(colMap, inferredMapping.columns);
+  } else for (let r = 0; r < Math.min(24, rows.length); r++) {
     const cells = (rows[r] || []).map((v) => String(v ?? '').replace(/\s+/g, ' ').trim().toUpperCase());
     const joined = cells.join(' | ');
 
@@ -404,6 +429,8 @@ function parseRowsMatrixToRawItems(
   }
 
   if (hdrRowIdx < 0) return emptyRes;
+  emptyRes.headerRowIdx = hdrRowIdx;
+  emptyRes.columnMap = { ...colMap };
 
   if (isMaster) {
     emptyRes.isMasterSheet = true;
@@ -556,6 +583,139 @@ function parseRowsMatrixToRawItems(
   return emptyRes;
 }
 
+const CORE_SHEET_FIELDS = ['description', 'ctn', 'qty', 'netWtKg', 'grossWtKg', 'cbm'];
+const ALLOWED_SHEET_COLUMNS = [
+  'description',
+  'chineseName',
+  'receipt',
+  'mark',
+  'material',
+  'modelNo',
+  'useFor',
+  'qtyPerCtn',
+  'ctn',
+  'qty',
+  'uqc',
+  'netWtKg',
+  'grossWtKg',
+  'cbm',
+  'unitPriceUsd',
+  'amount',
+  'hsnCode',
+  'bisRNumber',
+];
+
+function missingCoreSheetFields(columnMap: Record<string, number>): string[] {
+  return CORE_SHEET_FIELDS.filter((field) => columnMap[field] === undefined);
+}
+
+function needsAiSheetMapping(extraction: ParsedSheetExtraction): boolean {
+  if (extraction.isMasterSheet) return false;
+  const mappedCoreFields = CORE_SHEET_FIELDS.length - missingCoreSheetFields(extraction.columnMap).length;
+  return extraction.detailRows.length === 0 || extraction.columnMap.description === undefined || mappedCoreFields < 3;
+}
+
+async function inferSheetColumnMappings(
+  workbookName: string,
+  sheets: Array<{ sheetName: string; rows: any[][] }>
+): Promise<{ mappings: Map<string, ClearanceColumnMapping>; warning?: string }> {
+  if (sheets.length === 0) return { mappings: new Map() };
+
+  const sampledSheets = sheets.map(({ sheetName, rows }) => ({
+    sheetName,
+    rows: rows.slice(0, 20).map((row) =>
+      (row || []).slice(0, 24).map((cell) => String(cell ?? '').replace(/\s+/g, ' ').trim().slice(0, 100))
+    ),
+  }));
+  let responseText = '';
+  try {
+    const response = await executeDualAiCompletion({
+      systemPrompt: [
+        'You map supplier spreadsheet columns to a fixed packing-list schema.',
+        'Return ONLY one JSON object: {"mappings":[{"sheetName":"exact sheet name","headerRowIndex":0,"columns":{"description":0,"ctn":1,"qty":2,"netWtKg":3,"grossWtKg":4,"cbm":5},"confidence":0.0}]}',
+        'All row and column indexes are zero-based. Use null for fields that are not present.',
+        'Inspect every supplied sheet independently; headers may be bilingual, abbreviated, split across adjacent rows, or placed below title rows.',
+        'Only map columns whose header and example values support the meaning. Do not invent values, rows, or columns.',
+        'Canonical columns: description, chineseName, receipt, mark, material, modelNo, useFor, qtyPerCtn, ctn (cartons), qty (total pieces/units), uqc, netWtKg, grossWtKg, cbm, unitPriceUsd, amount, hsnCode, bisRNumber.',
+        'Do not map carton dimensions or CBM-per-carton to total cartons or total CBM unless the header explicitly says per carton.',
+      ].join(' '),
+      userPrompt: JSON.stringify({ workbookName, sheets: sampledSheets }),
+      temperature: 0,
+      maxTokens: 1800,
+      actionContext: 'clearance_sheet_schema_mapping',
+    });
+    responseText = response.text;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[Clearance sheet mapping] ${workbookName}: ${message}`);
+    return { mappings: new Map(), warning: `AI header mapping failed: ${message}` };
+  }
+
+  const jsonMatch = responseText.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) {
+    return { mappings: new Map(), warning: 'AI header mapping returned no JSON object.' };
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(jsonMatch[0]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { mappings: new Map(), warning: `AI header mapping returned invalid JSON: ${message}` };
+  }
+
+  if (!Array.isArray(parsed?.mappings)) {
+    return { mappings: new Map(), warning: 'AI header mapping response did not contain a mappings array.' };
+  }
+
+  const rowsBySheet = new Map(sheets.map((sheet) => [sheet.sheetName, sheet.rows]));
+  const mappings = new Map<string, ClearanceColumnMapping>();
+  for (const candidate of parsed.mappings) {
+    const sheetName = String(candidate?.sheetName || '');
+    const rows = rowsBySheet.get(sheetName);
+    const headerRowIndex = Number(candidate?.headerRowIndex);
+    const confidence = Number(candidate?.confidence);
+    if (
+      !rows ||
+      !Number.isInteger(headerRowIndex) ||
+      headerRowIndex < 0 ||
+      headerRowIndex >= Math.min(rows.length, 24) ||
+      !Number.isFinite(confidence) ||
+      confidence < 0.55 ||
+      !candidate?.columns ||
+      typeof candidate.columns !== 'object'
+    ) {
+      continue;
+    }
+
+    const maxColumnCount = Math.max(0, ...rows.slice(0, 20).map((row) => row?.length || 0));
+    const columns: Record<string, number> = {};
+    for (const field of ALLOWED_SHEET_COLUMNS) {
+      const index = candidate.columns[field];
+      if (Number.isInteger(index) && index >= 0 && index < maxColumnCount) {
+        columns[field] = index;
+      }
+    }
+    const mappedCoreFields = CORE_SHEET_FIELDS.filter((field) => columns[field] !== undefined).length;
+    if (columns.description === undefined || mappedCoreFields < 2) continue;
+
+    mappings.set(sheetName, { headerRowIndex, columns, confidence });
+  }
+
+  return {
+    mappings,
+    warning: mappings.size > 0 ? undefined : 'AI could not confidently map a description and packing quantity column.',
+  };
+}
+
+function extractionQualityScore(extraction: ParsedSheetExtraction): number {
+  const mappedFields = CORE_SHEET_FIELDS.filter((field) => extraction.columnMap[field] !== undefined).length;
+  const populatedRows = extraction.detailRows.filter(
+    (item) => String(item.description || item.originalDescription || '').trim().length > 0
+  ).length;
+  return mappedFields * 10 + Math.min(populatedRows, 20) / 10;
+}
+
 /**
  * Lightweight pure-JS PDF text extractor + line/AI parser fallback for uploaded PDF PL/Invoices.
  */
@@ -633,9 +793,11 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
   extractedExcelImagesCount: number;
   uploadedPhotosCount: number;
   aiTranslatedCount: number;
+  sheetDiagnostics: ClearanceSheetDiagnostic[];
 }> {
   const rawItems: Partial<ParsedClearanceItem>[] = [];
   const uploadedPhotos: Array<{ name: string; dataUrl: string }> = [];
+  const sheetDiagnostics: ClearanceSheetDiagnostic[] = [];
   const formats = new Set<string>();
   let extractedExcelImagesCount = 0;
 
@@ -651,6 +813,13 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       const wb = XLSX.read(f.buffer, { type: 'buffer', cellFormula: true });
       const wbMasters: ParsedSheetExtraction['masterRows'] = [];
       const wbExtractions: ParsedSheetExtraction[] = [];
+      const workbookSheets: Array<{
+        sheetName: string;
+        rows: any[][];
+        formulaFn: (r: number, c: number) => string;
+        rowImgs?: Record<number, string>;
+        extraction: ParsedSheetExtraction;
+      }> = [];
 
       wb.SheetNames.forEach((sname, sIdx) => {
         const ws = wb.Sheets[sname];
@@ -671,6 +840,41 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
           `${f.name} :: ${sname}`,
           sname
         );
+        workbookSheets.push({ sheetName: sname, rows: matrix, formulaFn, rowImgs, extraction: ext });
+      });
+
+      const sheetsNeedingAi = workbookSheets.filter((sheet) => needsAiSheetMapping(sheet.extraction));
+      const aiMappingResult = await inferSheetColumnMappings(
+        f.name,
+        sheetsNeedingAi.map(({ sheetName, rows }) => ({ sheetName, rows }))
+      );
+
+      for (const sheet of workbookSheets) {
+        let ext = sheet.extraction;
+        let mappingSource: ClearanceSheetDiagnostic['status'] = ext.isMasterSheet ? 'master' : 'heuristic';
+        let confidence: number | undefined;
+        const mapping = aiMappingResult.mappings.get(sheet.sheetName);
+        if (mapping) {
+          const aiExtraction = parseRowsMatrixToRawItems(
+            sheet.rows,
+            sheet.formulaFn,
+            sheet.rowImgs,
+            imgData?.dispimgById,
+            `${f.name} :: ${sheet.sheetName}`,
+            sheet.sheetName,
+            mapping
+          );
+          if (
+            !aiExtraction.isMasterSheet &&
+            aiExtraction.detailRows.length > 0 &&
+            extractionQualityScore(aiExtraction) >= extractionQualityScore(ext)
+          ) {
+            ext = aiExtraction;
+            mappingSource = 'ai_mapped';
+            confidence = mapping.confidence;
+          }
+        }
+
         if (ext.isMasterSheet) {
           wbMasters.push(...ext.masterRows);
         } else {
@@ -683,7 +887,27 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
           }
           wbExtractions.push(ext);
         }
-      });
+
+        const missingFields = missingCoreSheetFields(ext.columnMap);
+        const warning = ext.detailRows.length === 0
+          ? aiMappingResult.warning || 'No packing-list rows were recognized on this sheet.'
+          : missingFields.length > 0
+            ? `Source sheet does not expose recognized columns for: ${missingFields.join(', ')}.`
+            : undefined;
+        sheetDiagnostics.push({
+          fileName: f.name,
+          sheetName: sheet.sheetName,
+          status: ext.isMasterSheet
+            ? 'master'
+            : ext.detailRows.length === 0
+              ? 'needs_review'
+              : mappingSource,
+          itemCount: ext.detailRows.length || ext.masterRows.length,
+          missingFields,
+          confidence,
+          warning,
+        });
+      }
 
       // Reconcile Master Summary Sheet <-> Marka-wise Detail Sheets
       const matchedMasterIdxs = new Set<number>();
@@ -997,5 +1221,6 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
     extractedExcelImagesCount,
     uploadedPhotosCount: uploadedPhotos.length,
     aiTranslatedCount,
+    sheetDiagnostics,
   };
 }

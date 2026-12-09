@@ -5,11 +5,14 @@ const test = require('node:test');
 const vm = require('node:vm');
 const typescript = require('typescript');
 
+let aiResponse = '';
+
 function loadSheetParser() {
   const filename = path.resolve(__dirname, '../lib/clearanceUnstructuredParser.ts');
   const source =
     fs.readFileSync(filename, 'utf8') +
-    '\nexports.__parseRowsForTest = parseRowsMatrixToRawItems;';
+    '\nexports.__parseRowsForTest = parseRowsMatrixToRawItems;' +
+    '\nexports.__inferSheetColumnMappingsForTest = inferSheetColumnMappings;';
   const compiled = typescript.transpileModule(source, {
     compilerOptions: {
       module: typescript.ModuleKind.CommonJS,
@@ -25,7 +28,7 @@ function loadSheetParser() {
       resolveRowCostTag: () => ({}),
     },
     '@/lib/dualAiService': {
-      executeDualAiCompletion: async () => ({ text: '', provider: 'none' }),
+      executeDualAiCompletion: async () => ({ text: aiResponse, provider: 'groq' }),
     },
   };
   const loadDependency = (id) => Object.prototype.hasOwnProperty.call(mocks, id) ? mocks[id] : require(id);
@@ -34,10 +37,13 @@ function loadSheetParser() {
     { filename }
   );
   wrapped(module.exports, loadDependency, module, filename, path.dirname(filename));
-  return module.exports.__parseRowsForTest;
+  return {
+    parseRows: module.exports.__parseRowsForTest,
+    inferSheetColumnMappings: module.exports.__inferSheetColumnMappingsForTest,
+  };
 }
 
-const parseRows = loadSheetParser();
+const { parseRows, inferSheetColumnMappings } = loadSheetParser();
 
 test('parses bilingual packing-list headers and excludes the repeated header and totals', () => {
   const rows = [
@@ -106,4 +112,79 @@ test('uses total cartons rather than carton dimensions in wide supplier sheets',
     },
     { cartons: 150, quantity: 15000, grossKg: 1920, cbm: 14.658 }
   );
+});
+
+test('uses a validated AI column map for a supplier sheet with unfamiliar headers', async () => {
+  const rows = [
+    ['Packing list', 'Batch 17'],
+    ['商品明细', '包装总数', '装箱产品数量', '净重(kg)', '毛重(kg)', '总体积(CBM)'],
+    ['Stainless steel pot', 12, 144, 120, 125, 4.08],
+  ];
+  aiResponse = JSON.stringify({
+    mappings: [
+      {
+        sheetName: 'DETAIL',
+        headerRowIndex: 1,
+        columns: {
+          description: 0,
+          ctn: 1,
+          qty: 2,
+          netWtKg: 3,
+          grossWtKg: 4,
+          cbm: 5,
+        },
+        confidence: 0.94,
+      },
+    ],
+  });
+
+  const inference = await inferSheetColumnMappings('supplier.xlsx', [{ sheetName: 'DETAIL', rows }]);
+  const mapping = inference.mappings.get('DETAIL');
+  assert.ok(mapping);
+
+  const result = parseRows(rows, undefined, undefined, undefined, 'supplier.xlsx', 'DETAIL', mapping);
+  assert.equal(result.detailRows.length, 1);
+  assert.deepEqual(
+    {
+      description: result.detailRows[0].description,
+      cartons: result.detailRows[0].ctn,
+      quantity: result.detailRows[0].qty,
+      netKg: result.detailRows[0].netWtKg,
+      grossKg: result.detailRows[0].grossWtKg,
+      cbm: result.detailRows[0].cbm,
+    },
+    {
+      description: 'Stainless steel pot',
+      cartons: 12,
+      quantity: 144,
+      netKg: 120,
+      grossKg: 125,
+      cbm: 4.08,
+    }
+  );
+});
+
+test('rejects AI mappings that point outside the sheet or have low confidence', async () => {
+  aiResponse = JSON.stringify({
+    mappings: [
+      {
+        sheetName: 'DETAIL',
+        headerRowIndex: 80,
+        columns: { description: 0, ctn: 1 },
+        confidence: 0.99,
+      },
+      {
+        sheetName: 'DETAIL',
+        headerRowIndex: 0,
+        columns: { description: 0, ctn: 1 },
+        confidence: 0.2,
+      },
+    ],
+  });
+
+  const inference = await inferSheetColumnMappings('supplier.xlsx', [
+    { sheetName: 'DETAIL', rows: [['Item', 'Cartons'], ['Bolts', 2]] },
+  ]);
+  assert.equal(inference.mappings.size, 0);
+  assert.match(inference.warning, /could not confidently map/i);
 });
