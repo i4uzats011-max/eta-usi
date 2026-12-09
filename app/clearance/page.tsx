@@ -6,6 +6,7 @@ import { FileSpreadsheet, Stamp, Layers, Truck, Sparkles, Download, Plus, Trash2
 import { verifyOrRestoreAuthSession, clearMobileSession } from '@/lib/mobileBridge';
 import { useRouter } from 'next/navigation';
 import MlLoadingPlanPredictor from '@/components/MlLoadingPlanPredictor';
+import ClearanceExcelSpreadsheet, { SpreadsheetCustomCol } from '@/components/ClearanceExcelSpreadsheet';
 
 type LineItem = {
   sno: number;
@@ -60,6 +61,7 @@ export default function ClearanceDashboardPage() {
   const [supplementalNotes, setSupplementalNotes] = useState('');
   const [savingVector, setSavingVector] = useState(false);
   const [plCiViewMode, setPlCiViewMode] = useState<'preview_ci' | 'preview_pl' | 'editor'>('preview_ci');
+  const [customColumns, setCustomColumns] = useState<SpreadsheetCustomCol[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [loadingSource, setLoadingSource] = useState(false);
   const [unstructuredFiles, setUnstructuredFiles] = useState<File[]>([]);
@@ -198,6 +200,10 @@ export default function ClearanceDashboardPage() {
           if (h.exchangeRate) setExchangeRate(Number(h.exchangeRate));
           if (h.stampTitle) setStampTitle(h.stampTitle);
           if (h.stampSubtitle) setStampSubtitle(h.stampSubtitle);
+          if (Array.isArray(h.customColumns)) setCustomColumns(h.customColumns);
+          else setCustomColumns([]);
+        } else {
+          setCustomColumns([]);
         }
         setBisNumbersInput(
           Array.isArray(data.vectorDoc?.bisNumbers) ? data.vectorDoc.bisNumbers.join(', ') : ''
@@ -293,6 +299,7 @@ export default function ClearanceDashboardPage() {
         stampTitle,
         stampSubtitle,
         stampColorHex,
+        customColumns,
         items,
       }),
     });
@@ -436,6 +443,7 @@ export default function ClearanceDashboardPage() {
             stampTitle,
             stampSubtitle,
             stampColorHex,
+            customColumns,
           },
           items,
         }),
@@ -1276,316 +1284,37 @@ export default function ClearanceDashboardPage() {
                 </div>
               </div>
 
-              {/* LIVE EXCEL-LIKE SHEET PREVIEW (COMMERCIAL INVOICE OR PACKING LIST) */}
+              {/* LIVE EXCEL-LIKE SEPARATE SPREADSHEET WORKSPACE (COMMERCIAL INVOICE OR PACKING LIST) */}
               {(plCiViewMode === 'preview_ci' || plCiViewMode === 'preview_pl') && (
-                <div className="bg-white text-slate-900 rounded-xl border-2 border-slate-300 overflow-x-auto shadow-inner">
-                  {/* Simulated Excel Sheet Header Strip */}
-                  <div className="bg-emerald-800 text-white px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-                    <span className="font-black">
-                      {plCiViewMode === 'preview_ci' ? 'SHEET 1: COMMERCIAL INVOICE (LIVE EDITABLE EXCEL PREVIEW)' : 'SHEET 2: PACKING LIST (LIVE EDITABLE EXCEL PREVIEW)'}
-                    </span>
-                    <span>
-                      INV #{invoiceNo} · CONTAINER {containerNo || 'PENDING'} · {isContainerDelivered ? '🔒 DELIVERED (READ-ONLY)' : '✏️ CLICK ANY CELL TO EDIT'}
-                    </span>
-                  </div>
-
-                  {/* Invoice / PL Party Header Grid */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 border-b border-slate-300 text-[11px] bg-slate-50">
-                    <div className="p-2.5 border-b md:border-b-0 md:border-r border-slate-300 whitespace-pre-line">
-                      <div className="font-bold text-slate-500 text-[9px] uppercase">Exporter / Seller</div>
-                      <div className="font-semibold text-slate-900">{exporterText || 'Exporter not set'}</div>
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 md:grid-cols-2 rounded-xl border border-slate-700 bg-slate-900/70 text-[11px]">
+                    <div className="p-2.5 border-b md:border-b-0 md:border-r border-slate-700 whitespace-pre-line">
+                      <div className="font-bold text-slate-400 text-[9px] uppercase">Exporter / Seller</div>
+                      <div className="font-semibold text-slate-100">{exporterText || 'Exporter not set'}</div>
                     </div>
                     <div className="p-2.5 whitespace-pre-line">
-                      <div className="font-bold text-slate-500 text-[9px] uppercase">Consignee / Buyer</div>
-                      <div className="font-semibold text-slate-900">{consigneeText || 'Consignee not set'}</div>
+                      <div className="font-bold text-slate-400 text-[9px] uppercase">Consignee / Buyer</div>
+                      <div className="font-semibold text-slate-100">{consigneeText || 'Consignee not set'}</div>
                     </div>
                   </div>
-
-                  {plCiViewMode === 'preview_ci' ? (
-                    <table className="w-full text-[11px] border-collapse">
-                      <thead>
-                        <tr className="bg-slate-200 text-slate-700 font-mono text-[10px]">
-                          <th className="border border-slate-300 p-1.5 w-10">A · S#</th>
-                          <th className="border border-slate-300 p-1.5">B · Mark</th>
-                          <th className="border border-slate-300 p-1.5">C · HSN</th>
-                          <th className="border border-slate-300 p-1.5 min-w-[220px]">D · Description of Goods</th>
-                          <th className="border border-slate-300 p-1.5">E · Material / Model</th>
-                          <th className="border border-slate-300 p-1.5 text-right">F · Qty</th>
-                          <th className="border border-slate-300 p-1.5 text-center">G · Unit</th>
-                          <th className="border border-slate-300 p-1.5 text-right">H · Rate ({currencyLabel})</th>
-                          <th className="border border-slate-300 p-1.5 text-right">I · Amount USD</th>
-                          <th className="border border-slate-300 p-1.5 text-center">J · Split / Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {items.map((it, idx) => {
-                          const amt = Number((Number(it.qty || 0) * Number(it.unitPriceUsd || 0)).toFixed(2));
-                          return (
-                            <tr key={idx} className="hover:bg-sky-50">
-                              <td className="border border-slate-300 p-1 text-center font-mono text-slate-500">{idx + 1}</td>
-                              <td className="border border-slate-300 p-0.5">
-                                <input
-                                  disabled={isContainerDelivered}
-                                  value={it.mark}
-                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, mark: e.target.value } : x)))}
-                                  className="w-full px-1.5 py-1 bg-transparent font-mono font-bold outline-none focus:bg-amber-50"
-                                />
-                              </td>
-                              <td className="border border-slate-300 p-0.5">
-                                <input
-                                  disabled={isContainerDelivered}
-                                  value={it.hsnCode}
-                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, hsnCode: e.target.value } : x)))}
-                                  className="w-20 px-1.5 py-1 bg-transparent font-mono text-indigo-700 font-bold outline-none focus:bg-amber-50"
-                                />
-                              </td>
-                              <td className="border border-slate-300 p-0.5">
-                                <input
-                                  disabled={isContainerDelivered}
-                                  value={it.description}
-                                  onChange={(e) =>
-                                    setItems((p) =>
-                                      p.map((x, i) =>
-                                        i === idx ? { ...x, originalDescription: x.originalDescription || x.description, description: e.target.value } : x
-                                      )
-                                    )
-                                  }
-                                  className="w-full px-1.5 py-1 bg-transparent font-semibold outline-none focus:bg-amber-50"
-                                />
-                              </td>
-                              <td className="border border-slate-300 p-0.5">
-                                <input
-                                  disabled={isContainerDelivered}
-                                  value={`${it.material || ''}${it.modelNo ? ` / ${it.modelNo}` : ''}`}
-                                  onChange={(e) => {
-                                    const [mat, mod] = e.target.value.split('/').map((s) => s.trim());
-                                    setItems((p) => p.map((x, i) => (i === idx ? { ...x, material: mat || '', modelNo: mod || '' } : x)));
-                                  }}
-                                  className="w-full px-1.5 py-1 bg-transparent text-slate-700 outline-none focus:bg-amber-50"
-                                />
-                              </td>
-                              <td className="border border-slate-300 p-0.5">
-                                <input
-                                  type="number"
-                                  disabled={isContainerDelivered}
-                                  value={it.qty}
-                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, qty: Number(e.target.value) } : x)))}
-                                  className="w-20 px-1.5 py-1 bg-transparent text-right font-mono font-bold outline-none focus:bg-amber-50"
-                                />
-                              </td>
-                              <td className="border border-slate-300 p-1 text-center font-mono">{it.uqc}</td>
-                              <td className="border border-slate-300 p-0.5">
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  disabled={isContainerDelivered}
-                                  value={it.unitPriceUsd}
-                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, unitPriceUsd: Number(e.target.value) } : x)))}
-                                  className="w-20 px-1.5 py-1 bg-transparent text-right font-mono font-bold text-emerald-800 outline-none focus:bg-amber-50"
-                                />
-                              </td>
-                              <td className="border border-slate-300 p-1.5 text-right font-mono font-black text-slate-900 bg-emerald-50/60">
-                                ${amt.toFixed(2)}
-                              </td>
-                              <td className="border border-slate-300 p-1 text-center whitespace-nowrap">
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    disabled={isContainerDelivered}
-                                    onClick={() => handleSplitLineItem(idx, 2)}
-                                    className="px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] disabled:opacity-40"
-                                    title="Split row into 2 custom lines (e.g. Car -> Steering / Component)"
-                                  >
-                                    2×
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isContainerDelivered}
-                                    onClick={() => handleSplitLineItem(idx, 3)}
-                                    className="px-1.5 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-[10px] disabled:opacity-40"
-                                    title="Split row into 3 lines"
-                                  >
-                                    3×
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isContainerDelivered}
-                                    onClick={() => {
-                                      const n = parseInt(prompt(`Split "${it.description}" into how many lines?`, '4') || '0', 10);
-                                      if (n >= 2 && n <= 12) handleSplitLineItem(idx, n);
-                                    }}
-                                    className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-900 font-bold text-[10px] disabled:opacity-40"
-                                    title="Custom N-way split"
-                                  >
-                                    N×
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isContainerDelivered}
-                                    onClick={() => setItems((p) => p.filter((_, i) => i !== idx))}
-                                    className="px-1 py-0.5 text-rose-600 hover:text-rose-800 font-bold text-[10px] disabled:opacity-40"
-                                  >
-                                    ✕
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                        <tr className="bg-slate-100 font-mono font-black text-slate-900">
-                          <td colSpan={5} className="border border-slate-300 p-2 text-right">TOTAL INVOICE ({items.length} Lines):</td>
-                          <td className="border border-slate-300 p-2 text-right">
-                            {items.reduce((s, x) => s + Number(x.qty || 0), 0).toLocaleString()}
-                          </td>
-                          <td className="border border-slate-300 p-2 text-center">—</td>
-                          <td className="border border-slate-300 p-2 text-right">@{exchangeRate}₹</td>
-                          <td className="border border-slate-300 p-2 text-right text-emerald-800">
-                            ${items.reduce((s, x) => s + Number(x.qty || 0) * Number(x.unitPriceUsd || 0), 0).toFixed(2)}
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  ) : (
-                    <table className="w-full text-[11px] border-collapse">
-                      <thead>
-                        <tr className="bg-slate-200 text-slate-700 font-mono text-[10px]">
-                          <th className="border border-slate-300 p-1.5 w-10">A · S#</th>
-                          <th className="border border-slate-300 p-1.5">B · Receipt</th>
-                          <th className="border border-slate-300 p-1.5">C · Mark</th>
-                          <th className="border border-slate-300 p-1.5 min-w-[200px]">D · Detailed Packing Description</th>
-                          <th className="border border-slate-300 p-1.5">E · Orig / Chinese</th>
-                          <th className="border border-slate-300 p-1.5">F · BIS R-No</th>
-                          <th className="border border-slate-300 p-1.5 text-right">G · CTN</th>
-                          <th className="border border-slate-300 p-1.5 text-right">H · Total Qty</th>
-                          <th className="border border-slate-300 p-1.5 text-right">I · Net Wt (KG)</th>
-                          <th className="border border-slate-300 p-1.5 text-right">J · Gross Wt (KG)</th>
-                          <th className="border border-slate-300 p-1.5 text-right">K · CBM</th>
-                          <th className="border border-slate-300 p-1.5 text-center">L · Split / Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {items.map((it, idx) => (
-                          <tr key={idx} className="hover:bg-sky-50">
-                            <td className="border border-slate-300 p-1 text-center font-mono text-slate-500">{idx + 1}</td>
-                            <td className="border border-slate-300 p-1 font-mono text-cyan-700">{it.receipt || '—'}</td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                disabled={isContainerDelivered}
-                                value={it.mark}
-                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, mark: e.target.value } : x)))}
-                                className="w-20 px-1 py-1 bg-transparent font-mono font-bold outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                disabled={isContainerDelivered}
-                                value={it.description}
-                                onChange={(e) =>
-                                  setItems((p) =>
-                                    p.map((x, i) =>
-                                      i === idx ? { ...x, originalDescription: x.originalDescription || x.description, description: e.target.value } : x
-                                    )
-                                  )
-                                }
-                                className="w-full px-1 py-1 bg-transparent font-semibold outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-1 text-[10px] text-slate-600">{it.chineseName || it.originalDescription || '—'}</td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                disabled={isContainerDelivered}
-                                value={it.bisRNumber}
-                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, bisRNumber: e.target.value } : x)))}
-                                className="w-24 px-1 py-1 bg-transparent font-mono text-amber-800 outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                type="number"
-                                disabled={isContainerDelivered}
-                                value={it.ctn}
-                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, ctn: Number(e.target.value) } : x)))}
-                                className="w-16 px-1 py-1 bg-transparent text-right font-mono font-bold outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                type="number"
-                                disabled={isContainerDelivered}
-                                value={it.qty}
-                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, qty: Number(e.target.value) } : x)))}
-                                className="w-16 px-1 py-1 bg-transparent text-right font-mono outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                type="number"
-                                disabled={isContainerDelivered}
-                                value={it.netWtKg}
-                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, netWtKg: Number(e.target.value) } : x)))}
-                                className="w-16 px-1 py-1 bg-transparent text-right font-mono outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                type="number"
-                                disabled={isContainerDelivered}
-                                value={it.grossWtKg}
-                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, grossWtKg: Number(e.target.value) } : x)))}
-                                className="w-16 px-1 py-1 bg-transparent text-right font-mono outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-0.5">
-                              <input
-                                type="number"
-                                step="0.01"
-                                disabled={isContainerDelivered}
-                                value={it.cbm}
-                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, cbm: Number(e.target.value) } : x)))}
-                                className="w-16 px-1 py-1 bg-transparent text-right font-mono font-bold text-indigo-800 outline-none focus:bg-amber-50"
-                              />
-                            </td>
-                            <td className="border border-slate-300 p-1 text-center whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={isContainerDelivered}
-                                  onClick={() => handleSplitLineItem(idx, 2)}
-                                  className="px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] disabled:opacity-40"
-                                >
-                                  2×
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isContainerDelivered}
-                                  onClick={() => handleSplitLineItem(idx, 3)}
-                                  className="px-1.5 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-[10px] disabled:opacity-40"
-                                >
-                                  3×
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isContainerDelivered}
-                                  onClick={() => setItems((p) => p.filter((_, i) => i !== idx))}
-                                  className="px-1 py-0.5 text-rose-600 hover:text-rose-800 font-bold text-[10px] disabled:opacity-40"
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                        <tr className="bg-slate-100 font-mono font-black text-slate-900">
-                          <td colSpan={6} className="border border-slate-300 p-2 text-right">TOTAL PACKING LIST:</td>
-                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.ctn || 0), 0)}</td>
-                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.qty || 0), 0)}</td>
-                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.netWtKg || 0), 0).toFixed(1)}</td>
-                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.grossWtKg || 0), 0).toFixed(1)}</td>
-                          <td className="border border-slate-300 p-2 text-right text-indigo-800">{items.reduce((s, x) => s + Number(x.cbm || 0), 0).toFixed(2)}</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  )}
+                  <ClearanceExcelSpreadsheet
+                    items={items}
+                    onChangeItems={(next) => setItems(next)}
+                    customColumns={customColumns}
+                    onChangeCustomColumns={(cols) => setCustomColumns(cols)}
+                    sheetTab={plCiViewMode === 'preview_pl' ? 'pl' : 'ci'}
+                    onChangeSheetTab={(tab) => setPlCiViewMode(tab === 'pl' ? 'preview_pl' : 'preview_ci')}
+                    isDelivered={isContainerDelivered}
+                    containerNo={containerNo || selectedContainer || 'PENDING'}
+                    invoiceNo={invoiceNo}
+                    exchangeRate={exchangeRate}
+                    onSplitRow={(rowIdx, parts) => handleSplitLineItem(rowIdx, parts)}
+                    onSaveDraft={() => handleSaveVectorAndRunMlAi(false, false)}
+                    onFinalize={() => handleSaveVectorAndRunMlAi(true, true)}
+                    onDownloadXlsx={(withImages) => handleGenerateXlsx(withImages ? 'with_image' : 'normal')}
+                    saving={savingVector}
+                    downloading={generating}
+                  />
                 </div>
               )}
 

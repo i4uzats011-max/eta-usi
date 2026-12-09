@@ -7,7 +7,7 @@ import { isAdminAuthenticated } from '@/lib/auth';
 import { detectFeatureDriftAndAutoRetrain, getOrInitModelState, runNightlyFullWarehouseOptimization } from '@/lib/loadingPlanMlEngine';
 import { fetchAndStoreTradeNews } from '@/lib/tradeNewsService';
 import { checkMlAutoTuneSchedule } from '@/lib/schedulePolicy';
-import { runNightlyInterModelSynchronization } from '@/lib/mlMetaOrchestrator';
+import { evaluateCentralTrainingMonitor, runNightlyInterModelSynchronization } from '@/lib/mlMetaOrchestrator';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import EditLog from '@/models/EditLog';
@@ -62,6 +62,22 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
       });
     }
 
+    const centralPolicy = await evaluateCentralTrainingMonitor().catch(() => null);
+    if (centralPolicy?.globalTrainingPaused) {
+      const queryAutoReplyRes = await Promise.race([
+        processPendingCustomerQueriesIfDue({ minIntervalMs: 30_000 }).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+      ]);
+      return NextResponse.json({
+        success: true,
+        pausedByDeveloperControl: true,
+        reason: 'ML Training paused via Developer Control — skipped ML retraining while WhatsApp & Live Hosting stay active.',
+        centralPolicy,
+        queryAutoReplyRes,
+        durationMs: Date.now() - startedAt,
+      });
+    }
+
     const exceptionReportAudit = await executeNightlyMLAudit(undefined, 20);
 
     const newsRes = await Promise.race([
@@ -74,7 +90,10 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
         { $set: { liveRegulationSignals: newsRes.liveRegulationSummary } }
       ).catch(() => null);
     }
-    const driftStatus: any = !isVercelEnv
+    const lpCanTrain = centralPolicy?.modelStates?.loading_plan_optimizer?.status !== 'AUTO_STOPPED_OVERFIT';
+    const driftStatus: any = !lpCanTrain
+      ? { skipped: true, status: 'AUTO_STOPPED_OVERFIT', reason: centralPolicy?.modelStates?.loading_plan_optimizer?.reason }
+      : !isVercelEnv
       ? await detectFeatureDriftAndAutoRetrain({
           autoRetrainIfNeeded: true,
           forceRetrain: forceParam,

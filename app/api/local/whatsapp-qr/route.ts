@@ -43,20 +43,27 @@ function isPidRunning(pid: number): boolean {
   }
 }
 
-function resolvePythonExecutable(): string {
-  const candidates = [
+function resolvePythonCommand(): { cmd: string; prefixArgs: string[] } {
+  const userProfile = process.env.USERPROFILE || 'C:\\Users\\USER';
+  const localAppData = process.env.LOCALAPPDATA || path.join(userProfile, 'AppData', 'Local');
+  const explicit = [
     process.env.PYTHON_EXECUTABLE || '',
-    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python314', 'python.exe'),
-    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe'),
-    'python',
-    'py',
+    path.join(localAppData, 'Programs', 'Python', 'Python314', 'python.exe'),
+    path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
+    path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
+    path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
+    'C:\\Python314\\python.exe',
+    'C:\\Python312\\python.exe',
   ].filter(Boolean);
 
-  for (const cand of candidates) {
-    if (cand === 'python' || cand === 'py') return cand;
-    if (fs.existsSync(cand)) return cand;
+  for (const cand of explicit) {
+    if (fs.existsSync(cand)) return { cmd: cand, prefixArgs: [] };
   }
-  return 'python';
+  // Prefer Windows `py -3` launcher before bare `python` (which may trigger MS Store stub)
+  if (process.platform === 'win32') {
+    return { cmd: 'py', prefixArgs: ['-3'] };
+  }
+  return { cmd: 'python3', prefixArgs: [] };
 }
 
 function killBotIfRunning() {
@@ -314,12 +321,14 @@ export async function POST(req: NextRequest) {
           'utf-8'
         );
 
-        const pyExe = resolvePythonExecutable();
+        const pySpec = resolvePythonCommand();
         const port = req.nextUrl.port || '3099';
-        const child = spawn(pyExe, ['-m', 'whatsapp_bot.whatsapp_qr_bot'], {
+        const logPath = path.join(DATA_DIR, 'whatsapp_bot.log');
+        const logFd = fs.openSync(logPath, 'a');
+        const child = spawn(pySpec.cmd, [...pySpec.prefixArgs, '-m', 'whatsapp_bot.whatsapp_qr_bot'], {
           cwd: process.cwd(),
           detached: true,
-          stdio: 'ignore',
+          stdio: ['ignore', logFd, logFd],
           windowsHide: true,
           env: {
             ...process.env,
@@ -327,6 +336,7 @@ export async function POST(req: NextRequest) {
             LOCAL_APP_URL: process.env.LOCAL_APP_URL || `http://127.0.0.1:${port}`,
           },
         });
+        fs.closeSync(logFd);
         child.unref();
         if (child.pid) {
           fs.writeFileSync(BOT_PID_PATH, String(child.pid), 'utf-8');

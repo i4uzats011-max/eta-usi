@@ -79,6 +79,7 @@ export async function GET(req: NextRequest) {
             'ml_multisite_eta_tracker',
             'cron_12am_routine',
             'ml_local_24x7_daemon',
+            'ml_central_overfit_stop_log',
           ],
         },
       })

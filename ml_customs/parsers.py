@@ -718,6 +718,34 @@ def parse_shipment_folder(folder_path: str, shipment_id: Optional[str] = None, r
     }
 
 
+def _normalize_trade_unit(raw_unit: Any) -> str:
+    u = re.sub(r"\s+", " ", str(raw_unit or "")).strip().upper()
+    if not u or "UNIT" in u or "(PCS/" in u or "单位" in u:
+        return "PCS"
+    if any(k in u for k in ("打", "DOZ")):
+        return "DOZ"
+    if any(k in u for k in ("KG", "公斤", "千克", "G.W", "WEIGHT")):
+        return "KGS"
+    # Indian Customs UQC standard: PCS | KGS | DOZ (map Chinese 套/SET, 对/PAIR, 个/只/支 -> PCS)
+    if any(k in u for k in ("套", "SET", "对", "双", "PAIR", "个", "只", "支", "条", "根", "把", "片", "张", "PCS", "PC", "PIECE")):
+        return "PCS"
+    return u if u in ("KGS", "DOZ") else "PCS"
+
+
+_HEADER_JUNK_WORDS = {
+    "DESCRIPTION", "ENGLISH", "CHINESE", "MATERIAL", "MODEL NO.", "MODEL NO", "MODEL",
+    "USE FOR", "MAGNETIC", "BLUETOOTH", "BATTERY", "LOGO", "MARK+CTN NO.", "S,NO.",
+    "S.NO.", "S.NO", "PICTURE", "SUPPLIER", "TEL.", "S/O NUMBER", "UNIT", "UNIT (PCS/PAIR/SET)",
+    "PRICE", "AMOUNT", "CTN", "QTY/CTN", "QTY", "CBM/CTN", "K.G/CTN", "L", "W", "H", "LHW",
+    "TW", "T.CBM", "G.W", "N.W", "SHIPPING MARK", "QUANTITY", "CTNS", "PCS/CTN",
+}
+
+
+def _is_header_junk_val(val: str) -> bool:
+    u = re.sub(r"\s+", " ", str(val or "")).strip().upper()
+    return (not u) or (u in _HEADER_JUNK_WORDS) or u.startswith("UNIT (PCS") or "CTN NO." in u
+
+
 # ---------------------------------------------------------------------------
 # 7. Fast Multi-Tab Container Loading + Supplier Packing List Parser (temp/1 format)
 # ---------------------------------------------------------------------------
@@ -764,6 +792,8 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
             hdr_rn = -1
             hdr_map: Dict[str, int] = {}
             is_supplier_pl = False
+            per_ctn_weight_col = -1
+            per_ctn_cbm_col = -1
             for rn in sorted_rns[:22]:
                 rd = rows[rn]
                 up_cells = {cidx: re.sub(r"\s+", " ", str(val or "")).strip().upper() for cidx, val in rd.items()}
@@ -771,13 +801,13 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                 has_desc_col = any(
                     k in vals_joined
                     for k in [
-                        "英文品名", "ENGLISH", "USE FOR", "MODEL NO", "产品名称",
-                        "DESCRIPTION", "品名/描述", "品名规格", "款号名称", "ITEM", "GOODS",
+                        "英文品名", "ENGLISH", "USE FOR", "MODEL NO", "产品名称", "产品型号",
+                        "DESCRIPTION", "品名/描述", "品名规格", "款号名称", "ITEM", "GOODS", "OEM", "OE 型号",
                     ]
-                ) or ("MODEL" in vals_joined and ("QUANTITY" in vals_joined or "CTNS" in vals_joined))
+                ) or ("MODEL" in vals_joined and ("QUANTITY" in vals_joined or "CTNS" in vals_joined or "PCS/CTN" in vals_joined))
                 has_qty_col = any(
                     k in vals_joined
-                    for k in ["CTN", "CBM", "件数", "QTY", "CARTON", "数量", "G.W", "WT."]
+                    for k in ["CTN", "CBM", "件数", "箱数", "QTY", "CARTON", "数量", "发货数量", "G.W", "WT.", "TW", "BAG"]
                 )
                 is_master_sheet = (
                     ("WAREHOUSE" in vals_joined or "入仓单" in vals_joined or "仓库" in vals_joined)
@@ -785,58 +815,91 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                 )
                 if has_desc_col and has_qty_col and not is_master_sheet:
                     is_supplier_pl = True
-                    hdr_rn = rn
-                    # Merge bilingual row above if present (row rn-1 often holds Chinese headers)
+                    # Merge bilingual row below (common in supplier templates: rn=Chinese, rn+1=English) or above
+                    next_rd = rows.get(rn + 1, {})
+                    next_up = {cidx: re.sub(r"\s+", " ", str(val or "")).strip().upper() for cidx, val in next_rd.items()}
+                    next_joined = " | ".join(next_up.values())
+                    has_next_subhdr = any(
+                        k in next_joined
+                        for k in ("DESCRIPTION", "MODEL NO", "QTY/CTN", "S,NO.", "UNIT", "CTN", "T.CBM", "K.G/CTN")
+                    ) and not any(re.match(r"^\d+[\.\)]*$", v) for v in list(next_up.values())[:2])
+                    hdr_rn = (rn + 1) if has_next_subhdr else rn
                     prev_rd = rows.get(rn - 1, {})
                     combined_cols: Dict[int, str] = {}
-                    for cidx in set(up_cells.keys()) | set(prev_rd.keys()):
-                        combined_cols[cidx] = f"{up_cells.get(cidx, '')} {str(prev_rd.get(cidx, '') or '').upper()}".strip()
-                    for cidx, hv in combined_cols.items():
+                    all_cidxs = set(up_cells.keys()) | set(prev_rd.keys()) | (set(next_up.keys()) if has_next_subhdr else set())
+                    for cidx in all_cidxs:
+                        parts = [
+                            up_cells.get(cidx, ""),
+                            next_up.get(cidx, "") if has_next_subhdr else "",
+                            str(prev_rd.get(cidx, "") or "").strip().upper(),
+                        ]
+                        combined_cols[cidx] = " ".join(p for p in parts if p).strip()
+
+                    for cidx in sorted(combined_cols.keys()):
+                        hv = combined_cols[cidx]
+                        if not hv:
+                            continue
                         if "英文品名" in hv or "DESCRIPTION" in hv or "产品名称" in hv or "品名规格" in hv or "款号名称" in hv or "GOODS" in hv:
                             hdr_map.setdefault("english_name", cidx)
+                            if "中文品名" in hv and hdr_map.get("english_name") != cidx:
+                                hdr_map.setdefault("chinese_name", cidx)
                         elif "中文品名" in hv or "品名" in hv:
                             if "english_name" not in hdr_map:
                                 hdr_map["english_name"] = cidx
                             else:
                                 hdr_map.setdefault("chinese_name", cidx)
                         elif "入仓号" in hv or "S/O NUMBER" in hv or "RECEIPT" in hv:
-                            hdr_map["receipt"] = cidx
+                            hdr_map.setdefault("receipt", cidx)
                         elif "SUPPLIER" in hv or "发货人" in hv:
                             if "TEL" not in hv and "电话" not in hv:
-                                hdr_map["supplier"] = cidx
+                                hdr_map.setdefault("supplier", cidx)
                         elif "MATERIAL" in hv or "材料" in hv or "材质" in hv or "SPECIFICATION" in hv:
-                            hdr_map["material"] = cidx
-                        elif "MODEL" in hv or "产品型号" in hv:
-                            hdr_map["model_no"] = cidx
+                            hdr_map.setdefault("material", cidx)
+                        elif "MODEL" in hv or "产品型号" in hv or "OE 型号" in hv or "型号" in hv:
+                            hdr_map.setdefault("model_no", cidx)
                         elif "USE FOR" in hv or "用途" in hv:
-                            hdr_map["use_for"] = cidx
+                            hdr_map.setdefault("use_for", cidx)
                         elif "MAGNET" in hv or "带磁" in hv:
-                            hdr_map["magnetic"] = cidx
+                            hdr_map.setdefault("magnetic", cidx)
                         elif "BLUETOOTH" in hv or "蓝牙" in hv:
-                            hdr_map["bluetooth"] = cidx
+                            hdr_map.setdefault("bluetooth", cidx)
                         elif "BATTERY" in hv or "带电" in hv:
-                            hdr_map["battery"] = cidx
+                            hdr_map.setdefault("battery", cidx)
                         elif "LOGO" in hv or "商标" in hv:
-                            hdr_map["logo"] = cidx
+                            hdr_map.setdefault("logo", cidx)
                         elif "MARK" in hv or "唛头" in hv or "箱号" in hv:
-                            hdr_map.setdefault("mark_ctn", cidx)
-                        elif hv in ("CTN", "CTNS", "CARTON", "件数 CTN", "CTN 件数") or "TOTAL CTN" in hv or "TOTAL BOX" in hv or "PACKING CTN" in hv or "件数" in hv or "总包装件数" in hv:
-                            hdr_map.setdefault("ctn", cidx)
-                        elif "QTY/CTN" in hv or "装箱数" in hv or "QTY/BOX" in hv or "PCS/CTN" in hv or "每箱" in hv:
-                            hdr_map["qty_per_ctn"] = cidx
-                        elif hv.startswith("QTY") or "ORDER QTY" in hv or "QUANTITY" in hv or "总数量" in hv or "TOTAL QTY" in hv or "数量" in hv:
-                            if "qty_per_ctn" not in hdr_map or hdr_map.get("qty_per_ctn") != cidx:
+                            if "箱数" not in hv:
+                                hdr_map.setdefault("mark_ctn", cidx)
+                        elif "QTY/CTN" in hv or "装箱数" in hv or "QTY/BOX" in hv or "PCS/CTN" in hv or "每箱数量" in hv or "每箱" in hv and ("数量" in hv or "个" in hv):
+                            hdr_map.setdefault("qty_per_ctn", cidx)
+                        elif hv in ("CTN", "CTNS", "CARTON", "件数 CTN", "CTN 件数", "件数", "箱数", "BAG") or any(k in hv for k in ("TOTAL CTN", "TOTAL BOX", "PACKING CTN", "件数", "箱数", "总包装件数")):
+                            if "QTY/CTN" not in hv and "PCS/CTN" not in hv and "CBM/CTN" not in hv and "K.G/CTN" not in hv and "KG/CTN" not in hv:
+                                hdr_map.setdefault("ctn", cidx)
+                        elif any(k in hv for k in ("总数量", "总支数", "发货数量", "TOTAL QTY", "TOTAL PCS", "ORDER QTY", "QUANTITY")) or hv in ("QTY", "PCS"):
+                            if hdr_map.get("qty_per_ctn") != cidx and hdr_map.get("ctn") != cidx:
                                 hdr_map.setdefault("qty", cidx)
-                        elif "UNIT" in hv or "单位" in hv:
-                            hdr_map["unit"] = cidx
+                        elif "UNIT" in hv or "单位" in hv or "UQC" in hv:
+                            hdr_map.setdefault("unit", cidx)
                         elif "PRICE" in hv or "单价" in hv:
-                            hdr_map["unit_price"] = cidx
+                            hdr_map.setdefault("unit_price", cidx)
                         elif "AMOUNT" in hv or "金额" in hv:
-                            hdr_map["amount"] = cidx
+                            hdr_map.setdefault("amount", cidx)
+                        elif any(k in hv for k in ("T.CBM", "总体积", "TOTAL CBM")):
+                            hdr_map["cbm"] = cidx
+                        elif "CBM/CTN" in hv or "体积/件" in hv:
+                            per_ctn_cbm_col = cidx
+                            hdr_map.setdefault("cbm", cidx)
                         elif "CBM" in hv or "体积" in hv or "立方" in hv:
                             hdr_map.setdefault("cbm", cidx)
-                        elif "K.G" in hv or "KG" in hv or "重量" in hv or "WEIGHT" in hv or "G.W" in hv or "WT." in hv or "毛重" in hv:
+                        elif any(k in hv for k in ("总毛重", "TOTAL GW", "T.GW")) or hv in ("TW", "GW", "G.W"):
+                            hdr_map["gross_wt"] = cidx
+                        elif "每箱毛重" in hv or "K.G/CTN" in hv or "KG/CTN" in hv or "重量/件" in hv:
+                            per_ctn_weight_col = cidx
                             hdr_map.setdefault("gross_wt", cidx)
+                        elif any(k in hv for k in ("K.G", "KG", "WEIGHT", "重量", "G.W", "WT.", "毛重")) and "净重" not in hv and "N.W" not in hv:
+                            hdr_map.setdefault("gross_wt", cidx)
+                        elif "总净重" in hv or hv in ("N.W", "NW"):
+                            hdr_map.setdefault("net_wt", cidx)
                     break
                 if is_master_sheet:
                     hdr_rn = rn
@@ -871,7 +934,7 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
             if hdr_rn < 0:
                 continue
 
-            marka_hint = re.sub(r"\s+\d+$", "", sname).strip()
+            marka_hint = re.sub(r"[\s\u3000]+[\d０-９]+$", "", sname).replace("\u3000", " ").strip()
             for rn in sorted_rns:
                 if rn <= hdr_rn:
                     continue
@@ -884,7 +947,7 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                     cbm = parse_num(rd.get(hdr_map.get("cbm", -1)), 0.0)
                     if not rec and not cmd:
                         continue
-                    if cmd.upper() in ("TOTAL", "GRAND TOTAL"):
+                    if cmd.upper() in ("TOTAL", "GRAND TOTAL", "SUBTOTAL"):
                         continue
                     # Pick English translation if trailing column holds English name
                     eng_guess = ""
@@ -907,18 +970,52 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                 else:
                     eng = str(rd.get(hdr_map.get("english_name", -1), "") or "").strip()
                     cn = str(rd.get(hdr_map.get("chinese_name", -1), "") or "").strip()
+                    mod = str(rd.get(hdr_map.get("model_no", -1), "") or "").strip()
+                    if _is_header_junk_val(eng):
+                        eng = ""
+                    if _is_header_junk_val(cn):
+                        cn = ""
+                    if _is_header_junk_val(mod):
+                        mod = ""
+                    if not eng and mod:
+                        eng = mod
                     if not eng and not cn:
-                        eng = str(rd.get(hdr_map.get("model_no", -1), "") or "").strip()
-                        if not eng:
-                            for fb_c in (1, 2, 3):
-                                fb_v = str(rd.get(fb_c, "") or "").strip()
-                                if re.search(r"[A-Za-z\u4e00-\u9fff]{2,}", fb_v) and "DISPIMG" not in fb_v.upper():
-                                    eng = fb_v
-                                    break
+                        for fb_c in (1, 2, 3, 4, 5):
+                            fb_v = str(rd.get(fb_c, "") or "").strip()
+                            if re.search(r"[A-Za-z\u4e00-\u9fff]{2,}", fb_v) and "DISPIMG" not in fb_v.upper() and not _is_header_junk_val(fb_v):
+                                eng = fb_v
+                                break
                     if not eng and not cn:
                         continue
-                    if "TOTAL" in eng.upper() or "TOTAL" in str(rd.get(0, "")).upper():
+                    sno_str = str(rd.get(0, "")).upper()
+                    if any(t in eng.upper() for t in ("TOTAL:", "GRAND TOTAL", "小计", "合计")) or "TOTAL" in sno_str:
                         continue
+                    ctn_v = parse_num(rd.get(hdr_map.get("ctn", -1)), 0.0)
+                    qpc_v = parse_num(rd.get(hdr_map.get("qty_per_ctn", -1)), 0.0)
+                    qty_v = parse_num(rd.get(hdr_map.get("qty", -1)), 0.0)
+                    if qty_v <= 0 and ctn_v > 0 and qpc_v > 0:
+                        qty_v = ctn_v * qpc_v
+                    elif qpc_v <= 0 and ctn_v > 0 and qty_v > 0:
+                        qpc_v = round(qty_v / ctn_v, 2)
+                    gw_v = parse_num(rd.get(hdr_map.get("gross_wt", -1)), 0.0)
+                    if per_ctn_weight_col >= 0 and hdr_map.get("gross_wt") == per_ctn_weight_col and ctn_v > 1 and 0 < gw_v < 80:
+                        gw_v = round(gw_v * ctn_v, 2)
+                    cbm_v = parse_num(rd.get(hdr_map.get("cbm", -1)), 0.0)
+                    if per_ctn_cbm_col >= 0 and hdr_map.get("cbm") == per_ctn_cbm_col and ctn_v > 1 and 0 < cbm_v < 0.35:
+                        cbm_v = round(cbm_v * ctn_v, 3)
+
+                    mat_v = str(rd.get(hdr_map.get("material", -1), "") or "").strip()
+                    use_v = str(rd.get(hdr_map.get("use_for", -1), "") or "").strip()
+                    if _is_header_junk_val(mat_v):
+                        mat_v = ""
+                    if _is_header_junk_val(use_v):
+                        use_v = ""
+                    unit_v = _normalize_trade_unit(rd.get(hdr_map.get("unit", -1), "PCS"))
+                    up_v = parse_num(rd.get(hdr_map.get("unit_price", -1)), 0.0)
+                    amt_v = parse_num(rd.get(hdr_map.get("amount", -1)), 0.0)
+                    if amt_v <= 0 and up_v > 0 and qty_v > 0:
+                        amt_v = round(up_v * qty_v, 2)
+
                     has_dispimg = any("DISPIMG" in str(v) for v in rd.values())
                     detail_items.append({
                         "tab_name": sname,
@@ -927,22 +1024,22 @@ def parse_temp_plan_workbook_fast(path: str) -> Dict[str, Any]:
                         "supplier": str(rd.get(hdr_map.get("supplier", -1), "") or "").strip(),
                         "english_name": eng or cn,
                         "chinese_name": cn,
-                        "material": str(rd.get(hdr_map.get("material", -1), "") or "").strip(),
-                        "model_no": str(rd.get(hdr_map.get("model_no", -1), "") or "").strip(),
-                        "use_for": str(rd.get(hdr_map.get("use_for", -1), "") or "").strip(),
+                        "material": mat_v,
+                        "model_no": mod,
+                        "use_for": use_v,
                         "magnetic": str(rd.get(hdr_map.get("magnetic", -1), "") or "").strip(),
                         "bluetooth": str(rd.get(hdr_map.get("bluetooth", -1), "") or "").strip(),
                         "battery": str(rd.get(hdr_map.get("battery", -1), "") or "").strip(),
                         "logo": str(rd.get(hdr_map.get("logo", -1), "") or "").strip(),
                         "mark_ctn": str(rd.get(hdr_map.get("mark_ctn", -1), "") or "").strip(),
-                        "ctn": parse_num(rd.get(hdr_map.get("ctn", -1)), 0.0),
-                        "qty_per_ctn": parse_num(rd.get(hdr_map.get("qty_per_ctn", -1)), 0.0),
-                        "qty": parse_num(rd.get(hdr_map.get("qty", -1)), 0.0),
-                        "unit": str(rd.get(hdr_map.get("unit", -1), "PCS") or "PCS").strip().upper(),
-                        "unit_price": parse_num(rd.get(hdr_map.get("unit_price", -1)), 0.0),
-                        "amount": parse_num(rd.get(hdr_map.get("amount", -1)), 0.0),
-                        "cbm": parse_num(rd.get(hdr_map.get("cbm", -1)), 0.0),
-                        "gross_wt": parse_num(rd.get(hdr_map.get("gross_wt", -1)), 0.0),
+                        "ctn": ctn_v,
+                        "qty_per_ctn": qpc_v,
+                        "qty": qty_v,
+                        "unit": unit_v,
+                        "unit_price": up_v,
+                        "amount": amt_v,
+                        "cbm": cbm_v,
+                        "gross_wt": gw_v,
                         "has_image": bool(has_dispimg or media_cnt > 0),
                     })
 

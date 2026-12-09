@@ -201,6 +201,12 @@ export async function GET(req: NextRequest) {
         const rawOrig = s.english || s.commodity || 'GENERAL MERCHANDISE';
         const mlSug = lookupCustomsRenameSuggestion(rawOrig);
         const expImg = lookupPackingExpansionAndImage(rawOrig);
+        const sub0 = expImg.rule?.subItems?.[0];
+        const qtyPerCtnVal = Number(sub0?.qtyPerCtn || 0) > 1 ? Number(sub0.qtyPerCtn) : 1;
+        const unitRaw = String(mlSug?.uqc || expImg.rule?.commonUnit || 'PCS').toUpperCase();
+        const uqcVal = unitRaw.includes('UNIT') || unitRaw.includes('(PCS/') ? 'PCS' : unitRaw;
+        const qtyTotal = qtyPerCtnVal > 1 ? ctn * qtyPerCtnVal : ctn;
+        const learnedPrice = Number(expImg.rule?.medianUnitPriceUsd || 0);
         return {
           sno: idx + 1,
           receipt: s.receipt || '',
@@ -208,23 +214,23 @@ export async function GET(req: NextRequest) {
           originalDescription: rawOrig,
           description: rawOrig,
           chineseName: s.chinese || '',
-          material: expImg.rule?.typicalMaterial || '',
-          modelNo: expImg.rule?.subItems?.[0]?.modelNo || '',
-          useFor: expImg.rule?.typicalUseFor || '',
+          material: expImg.rule?.typicalMaterial && !/MATERIAL/i.test(expImg.rule.typicalMaterial) ? expImg.rule.typicalMaterial : '',
+          modelNo: sub0?.modelNo && !/MODEL\s*NO/i.test(sub0.modelNo) ? sub0.modelNo : '',
+          useFor: expImg.rule?.typicalUseFor && !/USE\s*FOR/i.test(expImg.rule.typicalUseFor) ? expImg.rule.typicalUseFor : '',
           cargoType: s.type || 'normal',
           suggestedCustomsName: mlSug?.suggestedCustomsName || '',
           suggestedSplitParts: mlSug?.splitParts || [],
-          suggestedSubItems: expImg.rule?.subItems || [],
+          suggestedSubItems: (expImg.rule?.subItems || []).filter((x: any) => !/^(DESCRIPTION|MODEL NO)/i.test(String(x?.englishName || ''))),
           splitLabel: '',
           hsnCode: tags.costTagDetails?.hsnCode || mlSug?.hsnCode || s.aiClearanceDetails?.hsnCode || '',
-          uqc: mlSug?.uqc || expImg.rule?.commonUnit || 'PCS',
+          uqc: uqcVal,
           ctn,
-          qtyPerCtn: expImg.rule?.subItems?.[0]?.qtyPerCtn || 1,
-          qty: ctn,
+          qtyPerCtn: qtyPerCtnVal,
+          qty: qtyTotal,
           netWtKg: nw,
           grossWtKg: gw,
           cbm,
-          unitPriceUsd: Number(expImg.rule?.medianUnitPriceUsd || 1.25),
+          unitPriceUsd: learnedPrice > 0 ? learnedPrice : Math.max(0.45, Math.min(8.5, Number(((gw * 2.1) / Math.max(1, qtyTotal)).toFixed(2)))),
           bisRNumber: mlSug?.bisRNumber || '',
           imageDataUrl: expImg.imageDataUrl || '',
           costTag: tags.costTag,
@@ -270,6 +276,12 @@ export async function GET(req: NextRequest) {
         const rawOrig = w.english || w.commodity || 'GENERAL MERCHANDISE';
         const mlSug = lookupCustomsRenameSuggestion(rawOrig);
         const expImg = lookupPackingExpansionAndImage(rawOrig);
+        const sub0 = expImg.rule?.subItems?.[0];
+        const qtyPerCtnVal = Number(sub0?.qtyPerCtn || 0) > 1 ? Number(sub0.qtyPerCtn) : 1;
+        const unitRaw = String(mlSug?.uqc || expImg.rule?.commonUnit || 'PCS').toUpperCase();
+        const uqcVal = unitRaw.includes('UNIT') || unitRaw.includes('(PCS/') ? 'PCS' : unitRaw;
+        const qtyTotal = qtyPerCtnVal > 1 ? ctn * qtyPerCtnVal : ctn;
+        const learnedPrice = Number(expImg.rule?.medianUnitPriceUsd || 0);
         return {
           sno: idx + 1,
           receipt: w.receipt,
@@ -277,23 +289,23 @@ export async function GET(req: NextRequest) {
           originalDescription: rawOrig,
           description: rawOrig,
           chineseName: w.chinese || '',
-          material: expImg.rule?.typicalMaterial || '',
-          modelNo: expImg.rule?.subItems?.[0]?.modelNo || '',
-          useFor: expImg.rule?.typicalUseFor || '',
+          material: expImg.rule?.typicalMaterial && !/MATERIAL/i.test(expImg.rule.typicalMaterial) ? expImg.rule.typicalMaterial : '',
+          modelNo: sub0?.modelNo && !/MODEL\s*NO/i.test(sub0.modelNo) ? sub0.modelNo : '',
+          useFor: expImg.rule?.typicalUseFor && !/USE\s*FOR/i.test(expImg.rule.typicalUseFor) ? expImg.rule.typicalUseFor : '',
           cargoType: w.type || 'normal',
           suggestedCustomsName: mlSug?.suggestedCustomsName || '',
           suggestedSplitParts: mlSug?.splitParts || [],
-          suggestedSubItems: expImg.rule?.subItems || [],
+          suggestedSubItems: (expImg.rule?.subItems || []).filter((x: any) => !/^(DESCRIPTION|MODEL NO)/i.test(String(x?.englishName || ''))),
           splitLabel: '',
           hsnCode: tags.costTagDetails?.hsnCode || mlSug?.hsnCode || '',
-          uqc: mlSug?.uqc || expImg.rule?.commonUnit || 'PCS',
+          uqc: uqcVal,
           ctn,
-          qtyPerCtn: expImg.rule?.subItems?.[0]?.qtyPerCtn || 1,
-          qty: ctn,
+          qtyPerCtn: qtyPerCtnVal,
+          qty: qtyTotal,
           netWtKg: Number((gw * 0.91).toFixed(2)),
           grossWtKg: gw,
           cbm: parseMetricNumber(w.volume) || Number((ctn * 0.08).toFixed(3)),
-          unitPriceUsd: Number(expImg.rule?.medianUnitPriceUsd || 1.25),
+          unitPriceUsd: learnedPrice > 0 ? learnedPrice : Math.max(0.45, Math.min(8.5, Number(((gw * 2.1) / Math.max(1, qtyTotal)).toFixed(2)))),
           bisRNumber: mlSug?.bisRNumber || '',
           imageDataUrl: expImg.imageDataUrl || '',
           costTag: tags.costTag,
@@ -629,6 +641,7 @@ export async function POST(req: NextRequest) {
         stampTitle: String(body.stampTitle || 'AUTHORIZED EXPORT STAMP'),
         stampSubtitle: String(body.stampSubtitle || 'SIGNED & SEALED'),
         stampColorHex: String(body.stampColorHex || '#C81E1E'),
+        customColumns: Array.isArray(body.customColumns) ? body.customColumns : [],
         items: Array.isArray(body.items) ? body.items : [],
       };
 

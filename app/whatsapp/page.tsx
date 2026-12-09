@@ -488,10 +488,12 @@ export default function PrivateWhatsappQrPage() {
                 </div>
                 <div className="space-y-1.5">
                   <h2 className="text-base font-black text-white">
-                    {status === 'stopped' ? 'WhatsApp Local Session Ready to Load' : 'WhatsApp Web Loading...'}
+                    {status === 'stopped' ? 'WhatsApp Local Session Ready to Load' : 'WhatsApp Web Loading (Auto-Reply Ready)...'}
                   </h2>
                   <p className="text-xs text-slate-400 max-w-xs mx-auto">
-                    {waState?.detail || 'Connecting local machine Chromium & preparing scannable WhatsApp QR...'}
+                    {status === 'stopped'
+                      ? 'Click below to launch Chromium QR & start live auto-reply (replies run alongside chat sync).'
+                      : waState?.detail || 'Connecting local machine Chromium & preparing scannable WhatsApp QR...'}
                   </p>
                 </div>
                 <div className="w-full max-w-xs mx-auto h-2 bg-slate-800 rounded-full overflow-hidden">

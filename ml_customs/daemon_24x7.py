@@ -250,22 +250,29 @@ def _trigger_central_meta_hub() -> str:
         return f"Local Node hub deferred ({e})"
 
 
-def _is_daemon_stop_requested() -> bool:
-    """Checks MongoDB control flag so Developer Dashboard can safely pause/stop 24x7 ML loop to prevent overfitting."""
+def _is_daemon_stop_requested(has_new_data: bool = False) -> tuple[bool, str]:
+    """Checks Developer stop flag, MongoDB control doc, AND Central Overfit Monitor policy."""
     stop_flag_path = os.path.join(DATA_STORE_DIR, "daemon_stop_requested.flag")
     if os.path.exists(stop_flag_path):
-        return True
+        return True, "Paused by local Developer flag file (WhatsApp & Host remain LIVE)"
     client = None
     try:
         client, db = get_mongo_db()
         if db is None:
-            return False
+            return False, ""
         ctrl = db["apiusagelogs"].find_one(
             {"apiName": "ml_local_24x7_daemon_control"},
             sort=[("createdAt", -1)],
         )
         if ctrl and bool((ctrl.get("metadata") or {}).get("stopRequested")):
-            return True
+            return True, "Paused by Developer Portal toggle (WhatsApp & Host remain LIVE)"
+        hub = db["mlmetaorchestratorstates"].find_one({"hubKey": "master_ml_orchestrator_v1"}) or {}
+        policy = hub.get("centralTrainingPolicy") or {}
+        if bool(policy.get("globalTrainingPaused")):
+            return True, "Global ML training paused by Central Policy (WhatsApp & Host remain LIVE)"
+        py_state = (policy.get("modelStates") or {}).get("python_customs_hsn_suite") or {}
+        if py_state.get("status") == "AUTO_STOPPED_OVERFIT" and not has_new_data:
+            return True, str(py_state.get("reason") or "Central Monitor AUTO_STOPPED_OVERFIT (0 new files)")
     except Exception:
         pass
     finally:
@@ -274,7 +281,7 @@ def _is_daemon_stop_requested() -> bool:
                 client.close()
             except Exception:
                 pass
-    return False
+    return False, ""
 
 
 def _log_local_daemon_telemetry_to_mongo(
@@ -426,10 +433,11 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
     tune_interval_sec = max(5, int(os.environ.get("ML_TUNE_CYCLE_MINUTES") or 15)) * 60
     due_periodic_tune = (now_ts - float(state.get("lastFullTuneAt") or 0)) >= tune_interval_sec
 
-    if not force_tune and _is_daemon_stop_requested():
-        _log("Daemon tuning PAUSED by Developer Control Flag (Learning Sufficient / Overfit Guard active — WhatsApp & Billing remain 100% live!).")
+    stop_flag, stop_reason = _is_daemon_stop_requested(has_new_data=(new_folders > 0 or new_files > 0))
+    if not force_tune and stop_flag:
+        _log(f"Daemon tuning STOPPED cleanly -> {stop_reason}")
         _save_state(state)
-        return {"ranTune": False, "paused": True, "whatsappRemainsLive": True, "newFolders": new_folders, "newFiles": new_files}
+        return {"ranTune": False, "paused": True, "reason": stop_reason, "whatsappRemainsLive": True, "newFolders": new_folders, "newFiles": new_files}
 
     # Skip redundant retraining when zero new folders/files arrived on periodic tick OR Central Overfit Guard converged
     allow_idle_retune = os.environ.get("ML_ALLOW_IDLE_RETUNE", "0").strip() == "1"
@@ -437,7 +445,7 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
     if prev_overfit_stopped and not force_tune:
         _log("Central Monitor AUTO-STOPPED overfitting Python retraining (zero new data; WhatsApp & Live Billing unaffected).")
         _save_state(state)
-        return {"ranTune": False, "autoStoppedOverfit": True, "newFolders": 0, "newFiles": 0}
+        return {"ranTune": False, "autoStoppedOverfit": True, "whatsappRemainsLive": True, "newFolders": 0, "newFiles": 0}
 
     if new_folders > 0 or new_files > 0 or force_tune or (due_periodic_tune and allow_idle_retune):
         t0 = time.time()

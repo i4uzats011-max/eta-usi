@@ -641,8 +641,9 @@ export async function evaluateCentralTrainingMonitor() {
   evaluateOne('python_customs_hsn_suite', hsnGapPct, 8, Number(localMeta?.newFiles || 0) > 0 ? 'New uploaded documents detected' : undefined, pythonNoNewDataConverged);
 
   const fw: any = lpDoc?.featureWeights || {};
+  const clrGapPct = Number(fw?.clearanceCvMetrics?.overfitGapPct ?? 0);
   evaluateOne('loading_plan_optimizer', 0, 5, lpDoc?.driftStatus?.status === 'DRIFT_ALERT' ? 'Drift detected — retrain needed' : undefined);
-  evaluateOne('clearance_hs_tax_model', 0, 5, fw?.clearanceRiskMlState ? undefined : 'Clearance risk baseline pending');
+  evaluateOne('clearance_hs_tax_model', clrGapPct, 5, fw?.clearanceCvMetrics ? undefined : 'Clearance risk baseline pending');
   evaluateOne('sales_rate_cost_ml', 0, 5, fw?.salesRateCostMlState ? undefined : 'Rate/Cost calibration pending');
   evaluateOne('warehouse_entry_anomaly_ml', 0, 5);
   evaluateOne('whatsapp_vector_ml', 0, 5, fw?.whatsappVectorMlState ? undefined : 'Background WhatsApp Q&A vectors pending');
@@ -650,12 +651,23 @@ export async function evaluateCentralTrainingMonitor() {
   evaluateOne('billing_autofill_ml', Number(fw?.billingAutofillMlState?.overfitGapPct ?? 0), 6, fw?.billingAutofillMlState ? undefined : 'Billing baseline pending');
 
   const vals = Object.values(modelStates);
+  const autoStoppedModels = Object.entries(modelStates)
+    .filter(([, v]) => v.status === 'AUTO_STOPPED_OVERFIT')
+    .map(([k, v]) => ({ modelId: k, overfitGapPct: v.overfitGapPct, reason: v.reason }));
+
   const centralTrainingPolicy = {
     globalTrainingPaused,
     manualOverrides,
     lastEvaluatedAt: now,
     modelsStoppedCount: vals.filter((v) => v.status === 'AUTO_STOPPED_OVERFIT' || v.status === 'PAUSED_BY_DEV').length,
     modelsActiveCount: vals.filter((v) => v.status === 'ACTIVE' || v.status === 'NEEDS_TRAINING').length,
+    thresholds: {
+      exceptionGapMaxPct: 5,
+      hubGapMaxPct: 5,
+      clearanceGapMaxPct: 5,
+      costAndBillingGapMaxPct: 6,
+      pythonHsnGapMaxPct: 8,
+    },
     modelStates,
   };
 
@@ -664,6 +676,44 @@ export async function evaluateCentralTrainingMonitor() {
     { $set: { centralTrainingPolicy } },
     { upsert: true }
   ).catch(() => null);
+
+  // Record explicit Central Monitor Threshold & Auto-Stop Audit Log (throttled max 1 log per 10 mins unless changed)
+  const lastLog: any = await ApiUsageLog.findOne({ apiName: 'ml_central_overfit_stop_log' })
+    .sort({ createdAt: -1 })
+    .lean()
+    .catch(() => null);
+  const logAgeMs = lastLog?.createdAt ? Date.now() - new Date(lastLog.createdAt).getTime() : Infinity;
+  const prevStoppedCount = Number(lastLog?.metadata?.autoStoppedCount ?? -1);
+  if (logAgeMs > 600_000 || prevStoppedCount !== autoStoppedModels.length || Boolean(lastLog?.metadata?.globalTrainingPaused) !== globalTrainingPaused) {
+    await ApiUsageLog.create({
+      apiName: 'ml_central_overfit_stop_log',
+      action: globalTrainingPaused
+        ? 'global_training_paused_by_dev'
+        : autoStoppedModels.length > 0
+        ? 'auto_stopped_overfit_models'
+        : 'central_monitor_healthy',
+      endpoint: 'central_ml_monitor',
+      model: 'master_ml_orchestrator_v1',
+      status: 'success',
+      itemCount: vals.length,
+      latencyMs: 1,
+      metadata: {
+        globalTrainingPaused,
+        autoStoppedCount: autoStoppedModels.length,
+        autoStoppedModels,
+        activeCount: centralTrainingPolicy.modelsActiveCount,
+        thresholds: centralTrainingPolicy.thresholds,
+        measured: {
+          excGapPct: Number(excGap.toFixed(2)),
+          hubGapPct: Number(hubGap.toFixed(2)),
+          clearanceGapPct: Number(clrGapPct.toFixed(2)),
+          hsnGapPct: Number(hsnGapPct.toFixed(2)),
+          hsnCvAcc: Number(localMeta?.hsnCvAcc ?? 0),
+        },
+        whatsappAndBillingLive: true,
+      },
+    }).catch(() => null);
+  }
 
   return centralTrainingPolicy;
 }

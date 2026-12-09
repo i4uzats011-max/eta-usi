@@ -353,12 +353,19 @@ def _open_chat_by_name(page: Any, chat_name: str) -> bool:
 
 
 def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes]]:
-    """Detects whether WhatsApp Web is connected (#pane-side), showing a QR code, or still loading."""
-    try:
-        if page.locator("#pane-side").count() > 0:
-            return "connected", None
-    except Exception:
-        pass
+    """Detects whether WhatsApp Web has chat list ready (#pane-side / grid / unread), showing QR, or loading."""
+    for conn_sel in (
+        "#pane-side",
+        'div[aria-label*="Chat list" i]',
+        'div[role="grid"]',
+        'span[data-icon="unread-count"]',
+        'span[aria-label*="unread" i]',
+    ):
+        try:
+            if page.locator(conn_sel).count() > 0:
+                return "connected", None
+        except Exception:
+            pass
 
     qr_selectors = [
         'div[data-testid="qrcode"]',
@@ -567,11 +574,16 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
     return True
 
 
-def _sync_all_chat_history_once_after_login(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
+def _sync_next_chat_batch_concurrently(
+    page: Any,
+    state: Dict[str, Any],
+    events: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    batch_size: int = 2,
+) -> None:
     """
-    Runs once after QR login becomes connected (with human-like delays):
-    reads visible sidebar chats + message history, stores readable transcript in SQLite
-    and vectorizes them into MongoDB via `/api/local/whatsapp-ml` for Customer Profiling.
+    Incremental non-blocking post-login chat history sync (`batch_size` chats per tick)
+    so live incoming unread chats ALWAYS get instant replies EVEN WHILE loading/syncing chats!
     """
     if state.get("initial_history_synced"):
         return
@@ -580,17 +592,27 @@ def _sync_all_chat_history_once_after_login(page: Any, state: Dict[str, Any], ev
         total_scan = min(22, rows.count())
         if total_scan <= 0:
             return
+        cursor = int(state.get("sync_cursor", 0))
+        if cursor >= total_scan:
+            state["initial_history_synced"] = True
+            _save_bot_state(state)
+            return
+
         _ensure_sqlite_wa_table()
         conn = get_conn(DB_PATH)
         history_batch: List[Dict[str, Any]] = []
         now_iso = datetime.now(timezone.utc).isoformat()
+        end_idx = min(total_scan, cursor + max(1, batch_size))
 
-        for idx in range(total_scan):
+        for idx in range(cursor, end_idx):
             try:
                 item = rows.nth(idx)
                 _human_mouse_hover(page, item)
                 item.click()
-                time.sleep(random.uniform(1.1, 2.2))
+                time.sleep(random.uniform(0.9, 1.6))
+                # Reply immediately if this chat has an unanswered incoming message while syncing!
+                if cfg.get("mlModeEnabled"):
+                    _handle_open_chat_if_needed(page, state, events, cfg)
                 header_title = _extract_open_chat_title(page)
                 if not header_title or header_title == "WhatsApp Client":
                     continue
@@ -634,7 +656,6 @@ def _sync_all_chat_history_once_after_login(page: Any, state: Dict[str, Any], ev
         conn.close()
 
         if history_batch:
-            # Pattern-based Billing Group Auto-Detection: detect groups where dispatcher Vehicle+Container+Marka bursts arrive
             best_group = ""
             best_hits = 0
             for item in history_batch:
@@ -660,15 +681,18 @@ def _sync_all_chat_history_once_after_login(page: Any, state: Dict[str, Any], ev
             events = _append_event(
                 events,
                 "HISTORY_SYNCED",
-                "WhatsApp Account",
-                f"Synced {len(history_batch)} chats",
-                f"Stored {sync_res.get('stored', 0)} vectors",
+                f"{end_idx}/{total_scan} Chats",
+                "Incremental chat history sync (live replies active)",
+                f"Stored {sync_res.get('stored', 0)} vectors ({end_idx}/{total_scan})",
                 1.0,
-                "QR_HISTORY_SYNC",
+                "WHATSAPP_HISTORY_SYNC",
             )
-            print(f"[WHATSAPP-ML] Initial Chat History Synced -> {len(history_batch)} chats ({sync_res})", flush=True)
-        state["initial_history_synced"] = True
-        state["last_history_sync_ts"] = time.time()
+            print(f"[WHATSAPP-ML] Chat History Synced {end_idx}/{total_scan} -> {sync_res}", flush=True)
+
+        state["sync_cursor"] = end_idx
+        if end_idx >= total_scan:
+            state["initial_history_synced"] = True
+            state["last_history_sync_ts"] = time.time()
         _save_bot_state(state)
     except Exception as exc:
         print(f"[WHATSAPP-ML History Sync Note]: {exc}", flush=True)
@@ -786,15 +810,15 @@ def run_whatsapp_qr_bot() -> None:
                         time.sleep(2.5)
                         continue
 
+                    sync_label = "Live Auto-Reply + Syncing Chats" if not state.get("initial_history_synced") else "Connected · ML Mode Active"
                     _write_qr_status(
                         "connected",
-                        "Connected · ML Mode Active" if cfg["mlModeEnabled"] else "Connected · Manual Monitoring Mode (ML Auto-Reply OFF)",
+                        sync_label if cfg["mlModeEnabled"] else "Connected · Manual Monitoring Mode (ML Auto-Reply OFF)",
                         events=events,
                         pending_human=state.get("pending_human"),
                     )
 
-                    # 0. One-time post-QR-login full chat history sync + 100%-party notification queue (variable human intervals)
-                    _sync_all_chat_history_once_after_login(page, state, events)
+                    # 0. PRIORITIZE LIVE REPLIES & OUTBOX FIRST (never block replies waiting for chat history sync!)
                     _process_manual_outbox(page, state, events)
                     _process_notification_queue(page, state, events)
 
@@ -807,11 +831,14 @@ def run_whatsapp_qr_bot() -> None:
                     )
                     if unread_badges.count() > 0:
                         unread_badges.first.click()
-                        time.sleep(random.uniform(1.3, 2.3))
+                        time.sleep(random.uniform(1.1, 1.9))
                         _handle_open_chat_if_needed(page, state, events, cfg)
                     else:
-                        # 1b. Also monitor the CURRENTLY OPEN chat in case customer replied while tab was already focused!
+                        # 1b. Monitor currently open chat immediately
                         _handle_open_chat_if_needed(page, state, events, cfg)
+
+                    # 1c. Incremental chat-history sync (2 chats per tick AFTER unread replies so loading/syncing & replying run together!)
+                    _sync_next_chat_batch_concurrently(page, state, events, cfg, batch_size=2)
 
                     # 2. Passive Human Learner every 45s (always clears search filter cleanly afterwards!)
                     if cfg["passiveLearnEnabled"] and state.get("pending_human") and (time.time() - last_passive_check_ts >= 45):

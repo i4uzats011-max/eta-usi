@@ -1,0 +1,1152 @@
+'use client';
+
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import {
+  Plus,
+  Trash2,
+  Copy,
+  ClipboardPaste,
+  Undo2,
+  Maximize2,
+  Minimize2,
+  Scissors,
+  ArrowUp,
+  ArrowDown,
+  Bold,
+  Palette,
+  Columns,
+  Save,
+  CheckCircle2,
+  Download,
+  Lock,
+  X,
+} from 'lucide-react';
+
+export interface SpreadsheetCustomCol {
+  key: string;
+  label: string;
+}
+
+export interface SpreadsheetCellStyle {
+  bg?: string;
+  color?: string;
+  bold?: boolean;
+}
+
+interface ColumnDef {
+  key: string;
+  label: string;
+  widthPx: number;
+  type: 'text' | 'number' | 'select' | 'readonly';
+  options?: string[];
+  isCustom?: boolean;
+}
+
+interface ClearanceExcelSpreadsheetProps {
+  items: any[];
+  onChangeItems: (next: any[]) => void;
+  customColumns: SpreadsheetCustomCol[];
+  onChangeCustomColumns: (cols: SpreadsheetCustomCol[]) => void;
+  sheetTab: 'ci' | 'pl';
+  onChangeSheetTab: (tab: 'ci' | 'pl') => void;
+  isDelivered: boolean;
+  containerNo: string;
+  invoiceNo: string;
+  exchangeRate: number;
+  onSplitRow: (idx: number, parts: number) => void;
+  onSaveDraft: () => void;
+  onFinalize: () => void;
+  onDownloadXlsx: (withImages: boolean) => void;
+  saving?: boolean;
+  downloading?: boolean;
+}
+
+const BG_PALETTE: Array<{ label: string; hex?: string; swatch: string }> = [
+  { label: 'Clear', hex: undefined, swatch: 'bg-transparent border border-slate-500' },
+  { label: 'Yellow', hex: '#FEF08A', swatch: 'bg-yellow-200' },
+  { label: 'Green', hex: '#BBF7D0', swatch: 'bg-green-200' },
+  { label: 'Sky', hex: '#BAE6FD', swatch: 'bg-sky-200' },
+  { label: 'Rose', hex: '#FECDD3', swatch: 'bg-rose-200' },
+  { label: 'Amber', hex: '#FDE68A', swatch: 'bg-amber-200' },
+  { label: 'Purple', hex: '#E9D5FF', swatch: 'bg-purple-200' },
+];
+
+const TEXT_PALETTE: Array<{ label: string; hex?: string; swatch: string }> = [
+  { label: 'Default', hex: undefined, swatch: 'bg-slate-200 border border-slate-500' },
+  { label: 'Dark Slate', hex: '#0F172A', swatch: 'bg-slate-900' },
+  { label: 'Crimson', hex: '#B91C1C', swatch: 'bg-red-700' },
+  { label: 'Royal Blue', hex: '#1D4ED8', swatch: 'bg-blue-700' },
+  { label: 'Emerald', hex: '#047857', swatch: 'bg-emerald-700' },
+];
+
+function colIndexToLetter(idx: number): string {
+  let n = idx + 1;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+export default function ClearanceExcelSpreadsheet({
+  items,
+  onChangeItems,
+  customColumns,
+  onChangeCustomColumns,
+  sheetTab,
+  onChangeSheetTab,
+  isDelivered,
+  containerNo,
+  invoiceNo,
+  exchangeRate,
+  onSplitRow,
+  onSaveDraft,
+  onFinalize,
+  onDownloadXlsx,
+  saving = false,
+  downloading = false,
+}: ClearanceExcelSpreadsheetProps) {
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [hiddenStdCols, setHiddenStdCols] = useState<string[]>([]);
+  const [showColMenu, setShowColMenu] = useState(false);
+  const [newColName, setNewColName] = useState('');
+  const [splitPartsCount, setSplitPartsCount] = useState(2);
+
+  // Excel selection & editing state
+  const [activeCell, setActiveCell] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
+  const [selAnchor, setSelAnchor] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
+  const [editingCell, setEditingCell] = useState<{ row: number; col: number } | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [statusNotice, setStatusNotice] = useState('');
+
+  // Undo stack (up to 25 steps)
+  const [undoStack, setUndoStack] = useState<Array<{ items: any[]; customColumns: SpreadsheetCustomCol[] }>>([]);
+
+  const gridRef = useRef<HTMLDivElement>(null);
+  const cellInputRef = useRef<HTMLInputElement>(null);
+
+  const baseColumns: ColumnDef[] = useMemo(() => {
+    const std: ColumnDef[] =
+      sheetTab === 'ci'
+        ? [
+            { key: 'mark', label: 'MARK / PARTY', widthPx: 115, type: 'text' },
+            { key: 'originalDescription', label: 'ORIG RECEIPT (CHINESE)', widthPx: 165, type: 'readonly' },
+            { key: 'description', label: 'PRODUCT NAME (CUSTOMS)', widthPx: 260, type: 'text' },
+            { key: 'hsnCode', label: 'HSN CODE', widthPx: 105, type: 'text' },
+            { key: 'uqc', label: 'UNIT', widthPx: 74, type: 'select', options: ['PCS', 'KGS', 'DOZ'] },
+            { key: 'ctn', label: 'TOTAL CTN', widthPx: 82, type: 'number' },
+            { key: 'qty', label: 'TOTAL PCS', widthPx: 92, type: 'number' },
+            { key: 'billQty', label: 'BILLING QTY', widthPx: 96, type: 'readonly' },
+            { key: 'netWtKg', label: 'NET WT (KG)', widthPx: 96, type: 'number' },
+            { key: 'unitPriceUsd', label: 'PER UNIT ($)', widthPx: 98, type: 'number' },
+            { key: 'totalUsd', label: 'AMOUNT ($ USD)', widthPx: 112, type: 'readonly' },
+            { key: 'bisRNumber', label: 'BIS REG NO.', widthPx: 130, type: 'text' },
+          ]
+        : [
+            { key: 'mark', label: 'MARK / PARTY', widthPx: 115, type: 'text' },
+            { key: 'description', label: 'DISCRIPTION (CUSTOMS)', widthPx: 260, type: 'text' },
+            { key: 'material', label: 'MATERIAL', widthPx: 115, type: 'text' },
+            { key: 'modelNo', label: 'MODEL NO', widthPx: 110, type: 'text' },
+            { key: 'useFor', label: 'USE FOR', widthPx: 140, type: 'text' },
+            { key: 'hsnCode', label: 'HSN CODE', widthPx: 100, type: 'text' },
+            { key: 'uqc', label: 'UNIT', widthPx: 74, type: 'select', options: ['PCS', 'KGS', 'DOZ'] },
+            { key: 'ctn', label: 'TOTAL CTN', widthPx: 82, type: 'number' },
+            { key: 'qtyPerCtn', label: 'QTY/CTN', widthPx: 80, type: 'number' },
+            { key: 'billQty', label: 'BILLING QTY', widthPx: 96, type: 'readonly' },
+            { key: 'qty', label: 'TOTAL QTY IN PCS', widthPx: 110, type: 'number' },
+            { key: 'netWtKg', label: 'NET WT (KG)', widthPx: 96, type: 'number' },
+            { key: 'grossWtKg', label: 'GROSS WT (KG)', widthPx: 105, type: 'number' },
+            { key: 'cbm', label: 'CBM', widthPx: 80, type: 'number' },
+            { key: 'cargoType', label: 'TYPE', widthPx: 90, type: 'select', options: ['NORMAL', 'SENSITIVE', 'BIS', 'BATTERY'] },
+          ];
+
+    const custom: ColumnDef[] = customColumns.map((c) => ({
+      key: c.key,
+      label: c.label.toUpperCase(),
+      widthPx: 140,
+      type: 'text',
+      isCustom: true,
+    }));
+
+    return [...std.filter((c) => !hiddenStdCols.includes(c.key)), ...custom];
+  }, [sheetTab, customColumns, hiddenStdCols]);
+
+  const pushUndoSnapshot = useCallback(
+    (curItems: any[], curCols: SpreadsheetCustomCol[]) => {
+      setUndoStack((prev) => [...prev.slice(-24), { items: JSON.parse(JSON.stringify(curItems)), customColumns: [...curCols] }]);
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    if (isDelivered || undoStack.length === 0) return;
+    const last = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+    onChangeItems(last.items);
+    onChangeCustomColumns(last.customColumns);
+    setEditingCell(null);
+    setStatusNotice('Undid last sheet change');
+  }, [isDelivered, undoStack, onChangeItems, onChangeCustomColumns]);
+
+  const getCellRawValue = useCallback(
+    (rowIdx: number, col: ColumnDef): string => {
+      const it = items[rowIdx];
+      if (!it) return '';
+      if (col.isCustom) {
+        const val = it.customCols?.[col.key];
+        return val === undefined || val === null ? '' : String(val);
+      }
+      if (col.key === 'billQty') {
+        const uqc = String(it.uqc || 'PCS').toUpperCase();
+        const bq = uqc === 'KGS' ? Number(it.netWtKg || 0) : uqc === 'DOZ' ? Number(it.qty || 0) / 12 : Number(it.qty || 0);
+        return Number(bq.toFixed(2)).toString();
+      }
+      if (col.key === 'totalUsd') {
+        const uqc = String(it.uqc || 'PCS').toUpperCase();
+        const bq = uqc === 'KGS' ? Number(it.netWtKg || 0) : uqc === 'DOZ' ? Number(it.qty || 0) / 12 : Number(it.qty || 0);
+        return (bq * Number(it.unitPriceUsd || 0)).toFixed(2);
+      }
+      if (col.key === 'originalDescription') {
+        return String(it.originalDescription || it.description || '');
+      }
+      const val = it[col.key];
+      return val === undefined || val === null ? '' : String(val);
+    },
+    [items]
+  );
+
+  const applyCellUpdate = useCallback(
+    (rowIdx: number, col: ColumnDef, rawVal: string, recordUndo = true) => {
+      if (isDelivered || col.type === 'readonly' || !items[rowIdx]) return;
+      if (recordUndo) pushUndoSnapshot(items, customColumns);
+
+      const next = [...items];
+      const target = { ...next[rowIdx] };
+
+      if (col.isCustom) {
+        target.customCols = { ...(target.customCols || {}), [col.key]: rawVal };
+      } else if (col.type === 'number') {
+        const num = Number(rawVal);
+        target[col.key] = Number.isFinite(num) ? num : 0;
+      } else {
+        target[col.key] = col.key === 'mark' || col.key === 'cargoType' ? rawVal.toUpperCase() : rawVal;
+      }
+      next[rowIdx] = target;
+      onChangeItems(next);
+    },
+    [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems]
+  );
+
+  const startEditing = useCallback(
+    (row: number, colIdx: number, initialChar?: string) => {
+      if (isDelivered) return;
+      const col = baseColumns[colIdx];
+      if (!col || col.type === 'readonly') return;
+      setEditingCell({ row, col: colIdx });
+      setEditDraft(initialChar !== undefined ? initialChar : getCellRawValue(row, col));
+      setTimeout(() => cellInputRef.current?.focus(), 0);
+    },
+    [isDelivered, baseColumns, getCellRawValue]
+  );
+
+  const commitEdit = useCallback(
+    (moveRow = 0, moveCol = 0) => {
+      if (!editingCell) return;
+      const col = baseColumns[editingCell.col];
+      if (col && col.type !== 'readonly') {
+        applyCellUpdate(editingCell.row, col, editDraft, true);
+      }
+      setEditingCell(null);
+      const nextR = Math.max(0, Math.min(items.length - 1, editingCell.row + moveRow));
+      const nextC = Math.max(0, Math.min(baseColumns.length - 1, editingCell.col + moveCol));
+      setActiveCell({ row: nextR, col: nextC });
+      setSelAnchor({ row: nextR, col: nextC });
+      setTimeout(() => gridRef.current?.focus(), 0);
+    },
+    [editingCell, baseColumns, editDraft, applyCellUpdate, items.length]
+  );
+
+  const getSelectionBounds = useCallback(() => {
+    const rMin = Math.max(0, Math.min(selAnchor.row, activeCell.row));
+    const rMax = Math.min(items.length - 1, Math.max(selAnchor.row, activeCell.row));
+    const cMin = Math.max(0, Math.min(selAnchor.col, activeCell.col));
+    const cMax = Math.min(baseColumns.length - 1, Math.max(selAnchor.col, activeCell.col));
+    return { rMin, rMax, cMin, cMax };
+  }, [selAnchor, activeCell, items.length, baseColumns.length]);
+
+  const handleCopySelection = useCallback(async () => {
+    if (items.length === 0 || baseColumns.length === 0) return;
+    const { rMin, rMax, cMin, cMax } = getSelectionBounds();
+    const lines: string[] = [];
+    for (let r = rMin; r <= rMax; r++) {
+      const cols: string[] = [];
+      for (let c = cMin; c <= cMax; c++) {
+        cols.push(getCellRawValue(r, baseColumns[c]).replace(/\t/g, ' ').replace(/\n/g, ' '));
+      }
+      lines.push(cols.join('\t'));
+    }
+    const tsv = lines.join('\n');
+    try {
+      await navigator.clipboard.writeText(tsv);
+      setStatusNotice(`Copied ${rMax - rMin + 1} row(s) x ${cMax - cMin + 1} col(s) (Ctrl+C)`);
+    } catch {
+      setStatusNotice('Clipboard access blocked — select & copy directly');
+    }
+  }, [items.length, baseColumns, getSelectionBounds, getCellRawValue]);
+
+  const applyTsvPaste = useCallback(
+    (tsvText: string) => {
+      if (isDelivered || !tsvText) return;
+      const rawRows = tsvText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      if (rawRows.length > 1 && rawRows[rawRows.length - 1] === '') rawRows.pop();
+      if (rawRows.length === 0) return;
+
+      pushUndoSnapshot(items, customColumns);
+      const next = [...items];
+      let pastedCells = 0;
+
+      rawRows.forEach((rowStr, rOffset) => {
+        const targetRow = activeCell.row + rOffset;
+        while (targetRow >= next.length) {
+          next.push({
+            sno: next.length + 1,
+            mark: items[activeCell.row]?.mark || 'MARK',
+            originalDescription: 'NEW PASTED ITEM',
+            description: 'NEW PASTED ITEM',
+            hsnCode: '',
+            uqc: 'PCS',
+            ctn: 1,
+            qty: 1,
+            netWtKg: 1,
+            grossWtKg: 1,
+            cbm: 0.05,
+            unitPriceUsd: 1,
+            cargoType: 'NORMAL',
+          });
+        }
+        const cells = rowStr.split('\t');
+        const updatedRow = { ...next[targetRow] };
+        cells.forEach((val, cOffset) => {
+          const targetColIdx = activeCell.col + cOffset;
+          const col = baseColumns[targetColIdx];
+          if (!col || col.type === 'readonly') return;
+          if (col.isCustom) {
+            updatedRow.customCols = { ...(updatedRow.customCols || {}), [col.key]: val };
+          } else if (col.type === 'number') {
+            const cleaned = val.replace(/[$,\s]/g, '');
+            const num = Number(cleaned);
+            updatedRow[col.key] = Number.isFinite(num) ? num : 0;
+          } else {
+            updatedRow[col.key] = col.key === 'mark' || col.key === 'cargoType' ? val.trim().toUpperCase() : val;
+          }
+          pastedCells++;
+        });
+        next[targetRow] = updatedRow;
+      });
+
+      onChangeItems(next.map((it, idx) => ({ ...it, sno: idx + 1 })));
+      setStatusNotice(`Pasted ${pastedCells} cell(s) starting at ${colIndexToLetter(activeCell.col)}${activeCell.row + 1}`);
+    },
+    [isDelivered, items, customColumns, pushUndoSnapshot, activeCell, baseColumns, onChangeItems]
+  );
+
+  const handlePasteClick = useCallback(async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      applyTsvPaste(txt);
+    } catch {
+      setStatusNotice('Press Ctrl+V directly inside the grid to paste from Excel');
+    }
+  }, [applyTsvPaste]);
+
+  const handleClearSelection = useCallback(() => {
+    if (isDelivered || items.length === 0) return;
+    pushUndoSnapshot(items, customColumns);
+    const { rMin, rMax, cMin, cMax } = getSelectionBounds();
+    const next = [...items];
+    for (let r = rMin; r <= rMax; r++) {
+      const updated = { ...next[r] };
+      for (let c = cMin; c <= cMax; c++) {
+        const col = baseColumns[c];
+        if (!col || col.type === 'readonly') continue;
+        if (col.isCustom) {
+          updated.customCols = { ...(updated.customCols || {}), [col.key]: '' };
+        } else if (col.type === 'number') {
+          updated[col.key] = 0;
+        } else if (col.key !== 'uqc' && col.key !== 'cargoType') {
+          updated[col.key] = '';
+        }
+      }
+      next[r] = updated;
+    }
+    onChangeItems(next);
+    setStatusNotice('Cleared selected cells');
+  }, [isDelivered, items, customColumns, pushUndoSnapshot, getSelectionBounds, baseColumns, onChangeItems]);
+
+  const applyStyleToSelection = useCallback(
+    (patch: Partial<SpreadsheetCellStyle>, clearBg = false, clearColor = false) => {
+      if (isDelivered || items.length === 0) return;
+      pushUndoSnapshot(items, customColumns);
+      const { rMin, rMax, cMin, cMax } = getSelectionBounds();
+      const next = [...items];
+      for (let r = rMin; r <= rMax; r++) {
+        const updated = { ...next[r], cellStyles: { ...(next[r].cellStyles || {}) } };
+        for (let c = cMin; c <= cMax; c++) {
+          const col = baseColumns[c];
+          if (!col) continue;
+          const prevSt: SpreadsheetCellStyle = { ...(updated.cellStyles[col.key] || {}) };
+          const nextSt: SpreadsheetCellStyle = { ...prevSt, ...patch };
+          if (clearBg) delete nextSt.bg;
+          if (clearColor) delete nextSt.color;
+          if (!nextSt.bg && !nextSt.color && !nextSt.bold) {
+            delete updated.cellStyles[col.key];
+          } else {
+            updated.cellStyles[col.key] = nextSt;
+          }
+        }
+        next[r] = updated;
+      }
+      onChangeItems(next);
+      setStatusNotice('Applied formatting to selected cells');
+    },
+    [isDelivered, items, customColumns, pushUndoSnapshot, getSelectionBounds, baseColumns, onChangeItems]
+  );
+
+  const toggleBoldSelection = useCallback(() => {
+    const col = baseColumns[activeCell.col];
+    const currentBold = Boolean(col && items[activeCell.row]?.cellStyles?.[col.key]?.bold);
+    applyStyleToSelection({ bold: !currentBold });
+  }, [baseColumns, activeCell, items, applyStyleToSelection]);
+
+  const handleInsertRow = useCallback(
+    (offset: 0 | 1) => {
+      if (isDelivered) return;
+      pushUndoSnapshot(items, customColumns);
+      const insertAt = items.length === 0 ? 0 : activeCell.row + offset;
+      const template = items[activeCell.row];
+      const blank = {
+        sno: insertAt + 1,
+        mark: template?.mark || 'NEW',
+        originalDescription: 'NEW ITEM',
+        description: 'NEW ITEM',
+        material: '',
+        modelNo: '',
+        useFor: '',
+        hsnCode: '',
+        uqc: 'PCS',
+        ctn: 1,
+        qty: 1,
+        netWtKg: 1,
+        grossWtKg: 1.1,
+        cbm: 0.05,
+        unitPriceUsd: 1,
+        bisRNumber: '',
+        cargoType: 'NORMAL',
+      };
+      const next = [...items.slice(0, insertAt), blank, ...items.slice(insertAt)].map((it, idx) => ({ ...it, sno: idx + 1 }));
+      onChangeItems(next);
+      setActiveCell({ row: insertAt, col: activeCell.col });
+      setSelAnchor({ row: insertAt, col: activeCell.col });
+      setStatusNotice(`Inserted row #${insertAt + 1}`);
+    },
+    [isDelivered, items, customColumns, pushUndoSnapshot, activeCell, onChangeItems]
+  );
+
+  const handleDeleteActiveRow = useCallback(() => {
+    if (isDelivered || items.length === 0) return;
+    pushUndoSnapshot(items, customColumns);
+    const { rMin, rMax } = getSelectionBounds();
+    const next = items.filter((_, idx) => idx < rMin || idx > rMax).map((it, idx) => ({ ...it, sno: idx + 1 }));
+    onChangeItems(next);
+    const clampedR = Math.max(0, Math.min(next.length - 1, rMin));
+    setActiveCell({ row: clampedR, col: activeCell.col });
+    setSelAnchor({ row: clampedR, col: activeCell.col });
+    setStatusNotice(`Removed ${rMax - rMin + 1} row(s)`);
+  }, [isDelivered, items, customColumns, pushUndoSnapshot, getSelectionBounds, activeCell.col, onChangeItems]);
+
+  const handleMoveRow = useCallback(
+    (dir: -1 | 1) => {
+      if (isDelivered) return;
+      const r = activeCell.row;
+      const target = r + dir;
+      if (target < 0 || target >= items.length) return;
+      pushUndoSnapshot(items, customColumns);
+      const next = [...items];
+      const tmp = next[r];
+      next[r] = next[target];
+      next[target] = tmp;
+      onChangeItems(next.map((it, idx) => ({ ...it, sno: idx + 1 })));
+      setActiveCell({ row: target, col: activeCell.col });
+      setSelAnchor({ row: target, col: activeCell.col });
+    },
+    [isDelivered, activeCell, items, customColumns, pushUndoSnapshot, onChangeItems]
+  );
+
+  const handleDuplicateRow = useCallback(() => {
+    if (isDelivered || !items[activeCell.row]) return;
+    pushUndoSnapshot(items, customColumns);
+    const clone = JSON.parse(JSON.stringify(items[activeCell.row]));
+    const next = [...items.slice(0, activeCell.row + 1), clone, ...items.slice(activeCell.row + 1)].map((it, idx) => ({ ...it, sno: idx + 1 }));
+    onChangeItems(next);
+    setActiveCell({ row: activeCell.row + 1, col: activeCell.col });
+    setStatusNotice(`Duplicated row #${activeCell.row + 1}`);
+  }, [isDelivered, items, activeCell, customColumns, pushUndoSnapshot, onChangeItems]);
+
+  const handleAddCustomColumn = () => {
+    if (isDelivered) return;
+    const label = newColName.trim();
+    if (!label) return;
+    const key = `custom_${label.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString().slice(-3)}`;
+    pushUndoSnapshot(items, customColumns);
+    onChangeCustomColumns([...customColumns, { key, label }]);
+    setNewColName('');
+    setStatusNotice(`Added new column "${label}"`);
+  };
+
+  const handleRemoveCustomColumn = (key: string, label: string) => {
+    if (isDelivered) return;
+    pushUndoSnapshot(items, customColumns);
+    onChangeCustomColumns(customColumns.filter((c) => c.key !== key));
+    setStatusNotice(`Removed column "${label}"`);
+  };
+
+  // Grid keyboard navigation
+  const handleGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (editingCell) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitEdit(e.shiftKey ? -1 : 1, 0);
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        commitEdit(0, e.shiftKey ? -1 : 1);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setEditingCell(null);
+        setTimeout(() => gridRef.current?.focus(), 0);
+      }
+      return;
+    }
+
+    // Ignore if typing inside an external input (like New Column box)
+    const targetTag = (e.target as HTMLElement)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'SELECT' || targetTag === 'TEXTAREA') return;
+
+    const maxR = Math.max(0, items.length - 1);
+    const maxC = Math.max(0, baseColumns.length - 1);
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      handleCopySelection();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      handleUndo();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      toggleBoldSelection();
+      return;
+    }
+
+    let nextR = activeCell.row;
+    let nextC = activeCell.col;
+    let moved = false;
+
+    if (e.key === 'ArrowDown') {
+      nextR = Math.min(maxR, activeCell.row + 1);
+      moved = true;
+    } else if (e.key === 'ArrowUp') {
+      nextR = Math.max(0, activeCell.row - 1);
+      moved = true;
+    } else if (e.key === 'ArrowRight' || e.key === 'Tab') {
+      nextC = Math.min(maxC, activeCell.col + (e.shiftKey && e.key === 'Tab' ? -1 : 1));
+      moved = true;
+    } else if (e.key === 'ArrowLeft') {
+      nextC = Math.max(0, activeCell.col - 1);
+      moved = true;
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      startEditing(activeCell.row, activeCell.col);
+      return;
+    } else if (e.key === 'F2') {
+      e.preventDefault();
+      startEditing(activeCell.row, activeCell.col);
+      return;
+    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      handleClearSelection();
+      return;
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      startEditing(activeCell.row, activeCell.col, e.key);
+      return;
+    }
+
+    if (moved) {
+      e.preventDefault();
+      setActiveCell({ row: nextR, col: nextC });
+      if (!e.shiftKey || e.key === 'Tab') {
+        setSelAnchor({ row: nextR, col: nextC });
+      }
+    }
+  };
+
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullscreen && !editingCell) {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [isFullscreen, editingCell]);
+
+  const activeColDef = baseColumns[activeCell.col];
+  const activeCoord = `${colIndexToLetter(activeCell.col)}${activeCell.row + 1}`;
+  const activeFormulaVal = activeColDef ? getCellRawValue(activeCell.row, activeColDef) : '';
+  const { rMin, rMax, cMin, cMax } = getSelectionBounds();
+
+  const totalCtns = items.reduce((s, x) => s + Number(x.ctn || 0), 0);
+  const totalNet = items.reduce((s, x) => s + Number(x.netWtKg || 0), 0);
+  const totalGross = items.reduce((s, x) => s + Number(x.grossWtKg || 0), 0);
+  const totalCbm = items.reduce((s, x) => s + Number(x.cbm || 0), 0);
+  const totalUsd = items.reduce((s, x) => {
+    const bq = x.uqc === 'KGS' ? Number(x.netWtKg || 0) : Number(x.qty || 0);
+    return s + bq * Number(x.unitPriceUsd || 0);
+  }, 0);
+
+  return (
+    <div
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 bg-slate-950 flex flex-col p-3 overflow-hidden'
+          : 'rounded-xl border border-slate-700 bg-slate-950 flex flex-col overflow-hidden shadow-2xl'
+      }
+    >
+      {/* Top Excel Toolbar Ribbon */}
+      <div className="bg-slate-900 border-b border-slate-700 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Separate Sheet Switcher */}
+          <div className="inline-flex rounded-lg bg-slate-950 p-0.5 border border-slate-700 mr-1">
+            <button
+              type="button"
+              onClick={() => onChangeSheetTab('ci')}
+              className={`px-2.5 py-1 rounded text-[11px] font-bold transition-all ${
+                sheetTab === 'ci' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Commercial Invoice Sheet
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeSheetTab('pl')}
+              className={`px-2.5 py-1 rounded text-[11px] font-bold transition-all ${
+                sheetTab === 'pl' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Packing List Sheet
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCopySelection}
+            title="Copy selected cells (Ctrl+C)"
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 inline-flex items-center gap-1 border border-slate-700"
+          >
+            <Copy className="w-3.5 h-3.5" /> Copy
+          </button>
+          <button
+            type="button"
+            disabled={isDelivered}
+            onClick={handlePasteClick}
+            title="Paste from Excel / Clipboard (Ctrl+V)"
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-[11px] text-slate-200 inline-flex items-center gap-1 border border-slate-700"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" /> Paste
+          </button>
+          <button
+            type="button"
+            disabled={isDelivered || undoStack.length === 0}
+            onClick={handleUndo}
+            title="Undo (Ctrl+Z)"
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-[11px] text-slate-200 inline-flex items-center gap-1 border border-slate-700"
+          >
+            <Undo2 className="w-3.5 h-3.5" /> Undo
+          </button>
+
+          <div className="h-4 w-px bg-slate-700 mx-0.5" />
+
+          {/* Bold & Colors */}
+          <button
+            type="button"
+            disabled={isDelivered}
+            onClick={toggleBoldSelection}
+            title="Toggle Bold (Ctrl+B)"
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-[11px] text-white font-bold inline-flex items-center gap-1 border border-slate-700"
+          >
+            <Bold className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="inline-flex items-center gap-1 bg-slate-800/80 border border-slate-700 rounded px-1.5 py-0.5" title="Cell Background Fill">
+            <Palette className="w-3 h-3 text-slate-400" />
+            {BG_PALETTE.map((sw) => (
+              <button
+                key={sw.label}
+                type="button"
+                disabled={isDelivered}
+                title={`Fill ${sw.label}`}
+                onClick={() => applyStyleToSelection({ bg: sw.hex }, !sw.hex, false)}
+                className={`w-3.5 h-3.5 rounded-sm ${sw.swatch} hover:scale-110 transition-transform disabled:opacity-40`}
+              />
+            ))}
+          </div>
+
+          <div className="inline-flex items-center gap-1 bg-slate-800/80 border border-slate-700 rounded px-1.5 py-0.5" title="Text Color">
+            <span className="text-[10px] font-bold text-slate-400">A</span>
+            {TEXT_PALETTE.map((sw) => (
+              <button
+                key={sw.label}
+                type="button"
+                disabled={isDelivered}
+                title={`Text ${sw.label}`}
+                onClick={() => applyStyleToSelection({ color: sw.hex }, false, !sw.hex)}
+                className={`w-3.5 h-3.5 rounded-full ${sw.swatch} hover:scale-110 transition-transform disabled:opacity-40`}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Right Controls: Fullscreen + Actions */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setIsFullscreen((f) => !f)}
+            className="px-2.5 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-[11px] font-semibold inline-flex items-center gap-1"
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            {isFullscreen ? 'Exit Separate Sheet' : 'Open Separate Sheet View'}
+          </button>
+          <button
+            type="button"
+            disabled={saving || isDelivered}
+            onClick={onSaveDraft}
+            className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+          >
+            <Save className="w-3.5 h-3.5" /> Save Vector
+          </button>
+          <button
+            type="button"
+            disabled={saving || isDelivered}
+            onClick={onFinalize}
+            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" /> Final Submit
+          </button>
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => onDownloadXlsx(false)}
+            className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+          >
+            <Download className="w-3.5 h-3.5" /> .xlsx
+          </button>
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => onDownloadXlsx(true)}
+            className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+          >
+            <Download className="w-3.5 h-3.5" /> Img .xlsx
+          </button>
+        </div>
+      </div>
+
+      {/* Second Row: Row/Column Management + Split */}
+      <div className="bg-slate-900/70 border-b border-slate-800 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={isDelivered}
+            onClick={() => handleInsertRow(1)}
+            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-emerald-300 border border-slate-700 inline-flex items-center gap-1"
+          >
+            <Plus className="w-3 h-3" /> Add Row
+          </button>
+          <button
+            type="button"
+            disabled={isDelivered}
+            onClick={handleDuplicateRow}
+            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700"
+          >
+            Duplicate Row
+          </button>
+          <button
+            type="button"
+            disabled={isDelivered || activeCell.row <= 0}
+            onClick={() => handleMoveRow(-1)}
+            className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 inline-flex items-center"
+            title="Move active row up"
+          >
+            <ArrowUp className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            disabled={isDelivered || activeCell.row >= items.length - 1}
+            onClick={() => handleMoveRow(1)}
+            className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 inline-flex items-center"
+            title="Move active row down"
+          >
+            <ArrowDown className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            disabled={isDelivered || items.length === 0}
+            onClick={handleDeleteActiveRow}
+            className="px-2 py-0.5 rounded bg-rose-950/60 hover:bg-rose-900/60 disabled:opacity-40 text-rose-300 border border-rose-500/30 inline-flex items-center gap-1"
+          >
+            <Trash2 className="w-3 h-3" /> Delete Row
+          </button>
+
+          {/* N-way Split Active Row */}
+          <div className="inline-flex items-center gap-1 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 ml-1">
+            <select
+              disabled={isDelivered}
+              value={splitPartsCount}
+              onChange={(e) => setSplitPartsCount(Number(e.target.value))}
+              className="bg-transparent text-amber-300 font-bold outline-none"
+            >
+              {[2, 3, 4, 5].map((n) => (
+                <option key={n} value={n} className="bg-slate-900">
+                  {n} Parts
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={isDelivered || !items[activeCell.row]}
+              onClick={() => {
+                pushUndoSnapshot(items, customColumns);
+                onSplitRow(activeCell.row, splitPartsCount);
+              }}
+              className="text-amber-300 hover:text-amber-200 font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+            >
+              <Scissors className="w-3 h-3" /> Split Active Row
+            </button>
+          </div>
+        </div>
+
+        {/* Add Custom Column / Toggle Standard Columns */}
+        <div className="flex items-center gap-1.5 relative">
+          <input
+            type="text"
+            disabled={isDelivered}
+            value={newColName}
+            onChange={(e) => setNewColName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleAddCustomColumn();
+            }}
+            placeholder="+ New Column Name (e.g. Brand, MRP)"
+            className="w-48 px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-white placeholder-slate-500 outline-none focus:border-cyan-500"
+          />
+          <button
+            type="button"
+            disabled={isDelivered || !newColName.trim()}
+            onClick={handleAddCustomColumn}
+            className="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white font-semibold"
+          >
+            + Add Col
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowColMenu((s) => !s)}
+            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 inline-flex items-center gap-1"
+          >
+            <Columns className="w-3 h-3" /> Columns
+          </button>
+          {showColMenu && (
+            <div className="absolute right-0 top-7 z-40 w-60 rounded-lg bg-slate-900 border border-slate-700 p-2.5 shadow-2xl space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-bold text-slate-300 pb-1 border-b border-slate-800">
+                <span>Show / Hide Columns</span>
+                <button type="button" onClick={() => setShowColMenu(false)} className="text-slate-400 hover:text-white">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="max-h-52 overflow-y-auto space-y-1">
+                {['mark', 'originalDescription', 'material', 'modelNo', 'useFor', 'hsnCode', 'bisRNumber', 'cargoType'].map((k) => {
+                  const hidden = hiddenStdCols.includes(k);
+                  return (
+                    <label key={k} className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!hidden}
+                        onChange={() =>
+                          setHiddenStdCols((prev) => (hidden ? prev.filter((x) => x !== k) : [...prev, k]))
+                        }
+                      />
+                      <span>{k}</span>
+                    </label>
+                  );
+                })}
+                {customColumns.length > 0 && <div className="pt-1 border-t border-slate-800 text-[10px] text-cyan-400 font-bold">Custom Columns</div>}
+                {customColumns.map((c) => (
+                  <div key={c.key} className="flex items-center justify-between text-[11px] text-cyan-200">
+                    <span className="truncate">{c.label}</span>
+                    {!isDelivered && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCustomColumn(c.key, c.label)}
+                        className="text-rose-400 hover:text-rose-300 px-1"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Formula Bar */}
+      <div className="bg-slate-950 border-b border-slate-800 px-3 py-1 flex items-center gap-2 text-xs">
+        <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-cyan-300 font-bold min-w-[46px] text-center">
+          {activeCoord}
+        </span>
+        <span className="text-slate-500 font-serif italic font-bold px-1">fx</span>
+        <input
+          type="text"
+          disabled={isDelivered || !activeColDef || activeColDef.type === 'readonly'}
+          value={editingCell ? editDraft : activeFormulaVal}
+          onChange={(e) => {
+            if (!activeColDef || activeColDef.type === 'readonly') return;
+            applyCellUpdate(activeCell.row, activeColDef, e.target.value, false);
+          }}
+          placeholder="Click any cell & type, or press F2 / Arrow keys / Ctrl+C / Ctrl+V"
+          className="flex-1 bg-slate-900 border border-slate-800 rounded px-2 py-0.5 text-slate-100 font-mono text-xs outline-none focus:border-blue-500 disabled:opacity-60"
+        />
+        <span className="text-[10px] text-slate-400 hidden lg:inline">
+          {isDelivered ? (
+            <span className="text-rose-400 font-semibold inline-flex items-center gap-1">
+              <Lock className="w-3 h-3" /> Delivered Read-Only
+            </span>
+          ) : (
+            statusNotice || 'Arrows: Move • F2/DblClick: Edit • Ctrl+C/V: Copy/Paste • Del: Clear'
+          )}
+        </span>
+      </div>
+
+      {/* Interactive Spreadsheet Matrix */}
+      <div
+        ref={gridRef}
+        tabIndex={0}
+        onKeyDown={handleGridKeyDown}
+        onPaste={(e) => {
+          if (editingCell) return;
+          const txt = e.clipboardData?.getData('text/plain');
+          if (txt) {
+            e.preventDefault();
+            applyTsvPaste(txt);
+          }
+        }}
+        className={`overflow-auto outline-none flex-1 select-none bg-slate-950 ${
+          isFullscreen ? 'max-h-[calc(100vh-195px)]' : 'max-h-[540px]'
+        }`}
+      >
+        <table className="border-collapse text-xs w-max min-w-full">
+          <thead className="sticky top-0 z-20 bg-slate-900 text-slate-300 border-b border-slate-700">
+            {/* Spreadsheet Column Letters (A, B, C...) */}
+            <tr className="bg-slate-950 text-[10px] text-slate-500 border-b border-slate-800">
+              <th className="sticky left-0 z-30 bg-slate-950 border-r border-slate-800 w-10 text-center py-0.5">#</th>
+              {baseColumns.map((col, cIdx) => (
+                <th
+                  key={`letter_${col.key}`}
+                  style={{ minWidth: col.widthPx, width: col.widthPx }}
+                  className={`border-r border-slate-800 text-center font-mono py-0.5 ${
+                    activeCell.col === cIdx ? 'bg-blue-950/60 text-blue-300 font-bold' : ''
+                  }`}
+                >
+                  {colIndexToLetter(cIdx)}
+                </th>
+              ))}
+            </tr>
+            {/* Field Header Titles */}
+            <tr>
+              <th className="sticky left-0 z-30 bg-slate-900 border-r border-slate-700 px-2 py-1.5 text-center w-10">
+                Row
+              </th>
+              {baseColumns.map((col, cIdx) => (
+                <th
+                  key={col.key}
+                  style={{ minWidth: col.widthPx, width: col.widthPx }}
+                  className={`border-r border-slate-700 px-2 py-1.5 text-left font-bold whitespace-nowrap ${
+                    col.isCustom ? 'bg-cyan-950/50 text-cyan-300' : ''
+                  } ${activeCell.col === cIdx ? 'text-white' : ''}`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span>{col.label}</span>
+                    {col.isCustom && !isDelivered && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCustomColumn(col.key, col.label)}
+                        className="text-rose-400 hover:text-rose-200 text-[10px]"
+                        title="Remove custom column"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </th>
+              ))}
+            </tr>
+          </thead>
+
+          <tbody>
+            {items.length === 0 ? (
+              <tr>
+                <td colSpan={baseColumns.length + 1} className="p-8 text-center text-slate-500">
+                  No line items loaded yet. Paste Chinese sheet text or click &quot;+ Add Row&quot;.
+                </td>
+              </tr>
+            ) : (
+              items.map((it, rIdx) => (
+                <tr key={rIdx} className="border-b border-slate-800/80 hover:bg-slate-900/40">
+                  <td
+                    onClick={() => {
+                      setActiveCell({ row: rIdx, col: 0 });
+                      setSelAnchor({ row: rIdx, col: baseColumns.length - 1 });
+                      gridRef.current?.focus();
+                    }}
+                    title="Click to select full row"
+                    className={`sticky left-0 z-10 border-r border-slate-700 px-2 py-1 text-center font-mono text-[11px] cursor-pointer ${
+                      activeCell.row === rIdx ? 'bg-blue-900/50 text-white font-bold' : 'bg-slate-900 text-slate-400'
+                    }`}
+                  >
+                    {rIdx + 1}
+                  </td>
+                  {baseColumns.map((col, cIdx) => {
+                    const isActive = activeCell.row === rIdx && activeCell.col === cIdx;
+                    const inSelection = rIdx >= rMin && rIdx <= rMax && cIdx >= cMin && cIdx <= cMax;
+                    const isEditing = editingCell?.row === rIdx && editingCell?.col === cIdx;
+                    const st: SpreadsheetCellStyle | undefined = it.cellStyles?.[col.key];
+                    const rawVal = getCellRawValue(rIdx, col);
+
+                    return (
+                      <td
+                        key={`${rIdx}_${col.key}`}
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            setActiveCell({ row: rIdx, col: cIdx });
+                          } else {
+                            setActiveCell({ row: rIdx, col: cIdx });
+                            setSelAnchor({ row: rIdx, col: cIdx });
+                          }
+                          if (!isEditing) {
+                            setEditingCell(null);
+                            gridRef.current?.focus();
+                          }
+                        }}
+                        onDoubleClick={() => startEditing(rIdx, cIdx)}
+                        style={{
+                          minWidth: col.widthPx,
+                          width: col.widthPx,
+                          backgroundColor: st?.bg || undefined,
+                          color: st?.color || (st?.bg ? '#0F172A' : undefined),
+                          fontWeight: st?.bold ? 700 : undefined,
+                        }}
+                        className={`border-r border-slate-800 px-1.5 py-1 relative cursor-cell align-middle ${
+                          isActive
+                            ? 'ring-2 ring-inset ring-blue-500 z-10'
+                            : inSelection
+                              ? 'ring-1 ring-inset ring-blue-400/50 bg-blue-950/30'
+                              : ''
+                        } ${col.type === 'readonly' && !st?.bg ? 'bg-slate-900/40 text-slate-400' : ''}`}
+                      >
+                        {isEditing ? (
+                          col.type === 'select' && col.options ? (
+                            <select
+                              autoFocus
+                              value={editDraft}
+                              onChange={(e) => {
+                                applyCellUpdate(rIdx, col, e.target.value, true);
+                                setEditingCell(null);
+                                gridRef.current?.focus();
+                              }}
+                              onBlur={() => setEditingCell(null)}
+                              className="w-full bg-slate-950 text-white px-1 py-0.5 rounded outline-none border border-blue-500"
+                            >
+                              {col.options.map((op) => (
+                                <option key={op} value={op}>
+                                  {op}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              ref={cellInputRef}
+                              type={col.type === 'number' ? 'number' : 'text'}
+                              step={col.type === 'number' ? 'any' : undefined}
+                              value={editDraft}
+                              onChange={(e) => setEditDraft(e.target.value)}
+                              onBlur={() => commitEdit(0, 0)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  commitEdit(e.shiftKey ? -1 : 1, 0);
+                                } else if (e.key === 'Tab') {
+                                  e.preventDefault();
+                                  commitEdit(0, e.shiftKey ? -1 : 1);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingCell(null);
+                                  gridRef.current?.focus();
+                                }
+                              }}
+                              className="w-full bg-slate-950 text-white px-1 py-0.5 rounded outline-none border border-blue-400 font-mono text-xs"
+                            />
+                          )
+                        ) : (
+                          <div
+                            className={`truncate whitespace-nowrap text-xs ${
+                              col.type === 'number' || col.key === 'totalUsd' ? 'text-right font-mono' : 'text-left'
+                            } ${col.key === 'totalUsd' && !st?.color ? 'text-emerald-300 font-bold' : ''}`}
+                          >
+                            {col.key === 'totalUsd' ? `$${rawVal}` : rawVal || <span className="opacity-25">-</span>}
+                          </div>
+                        )}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Bottom Sheet Status & Summary Bar */}
+      <div className="bg-slate-900 border-t border-slate-700 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+        <div className="flex flex-wrap items-center gap-3 font-mono">
+          <span className="text-cyan-300 font-bold">{containerNo || 'CONTAINER'}</span>
+          <span>INV: {invoiceNo}</span>
+          <span>Rows: {items.length}</span>
+          <span>CTN: {totalCtns}</span>
+          <span>Net: {totalNet.toFixed(1)} kg</span>
+          <span>Gross: {totalGross.toFixed(1)} kg</span>
+          <span>CBM: {totalCbm.toFixed(3)}</span>
+          <span className="text-emerald-300 font-bold">
+            Total USD: ${totalUsd.toFixed(2)} (₹{(totalUsd * (exchangeRate || 95.9)).toFixed(0)})
+          </span>
+        </div>
+        <div className="text-[10px] text-slate-400">
+          Sheet: <strong className="text-white">{sheetTab === 'ci' ? 'COMMERCIAL INVOICE' : 'DETAILED PACKING LIST'}</strong> | {customColumns.length} custom column(s)
+        </div>
+      </div>
+    </div>
+  );
+}

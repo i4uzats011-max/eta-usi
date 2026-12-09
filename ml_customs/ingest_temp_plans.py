@@ -106,9 +106,10 @@ def resolve_learning_paths_from_env() -> Dict[str, List[str]]:
 
 
 def _iter_shipment_dirs(learn_dir: str = DEFAULT_LEARN_DIR, extra_dirs: Optional[List[str]] = None) -> List[Tuple[str, str]]:
-    """Collect unique `(shipment_id, folder_path)` across local `data for lerning`, UNC archives, and nested env learning paths."""
+    """Collect unique `(shipment_id, folder_path)` across local `data for lerning`, optional UNC archives (`ML_INCLUDE_UNC=1`), and nested env learning paths."""
     env_paths = resolve_learning_paths_from_env()["all"]
-    roots = [learn_dir] + (extra_dirs if extra_dirs is not None else [DEFAULT_UNC_LEARN_DIR]) + env_paths
+    unc_dirs = [DEFAULT_UNC_LEARN_DIR] if os.environ.get("ML_INCLUDE_UNC", "0") == "1" else []
+    roots = [learn_dir] + (extra_dirs if extra_dirs is not None else unc_dirs) + env_paths
     roots = list(dict.fromkeys([r for r in roots if r]))
     skip_names = {"USI", "USI NEW", "NEW FOLDER", "NEW FOLDER (2)", "NEW FOLDER (3)", "DAILY WORK", "GENERATED_PL_CI"}
     seen: Dict[str, str] = {}
@@ -579,6 +580,51 @@ def extract_all_shippers_and_consignees(learn_dir: str = DEFAULT_LEARN_DIR, temp
     return presets_payload
 
 
+def _norm_marka_token(val: Any) -> str:
+    s = str(val or "").replace("\u3000", " ")
+    # Convert full-width digits ０-９ -> 0-9
+    trans = str.maketrans("０１２３４５６７８９／", "0123456789 ")
+    s = s.translate(trans)
+    s = re.sub(r"[\s_\-/]+", " ", s).strip().upper()
+    return s
+
+
+def _match_master_for_detail(detail: Dict[str, Any], master_items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    rec = str(detail.get("receipt") or "").strip()
+    if rec:
+        for m in master_items:
+            if str(m.get("receipt") or "").strip() == rec:
+                return m
+    mh = _norm_marka_token(re.sub(r"[\s\u3000]+[\d０-９]+$", "", str(detail.get("marka_hint") or detail.get("tab_name") or "")))
+    if not mh:
+        return {}
+    best: Dict[str, Any] = {}
+    best_score = 0
+    for m in master_items:
+        mk = _norm_marka_token(m.get("mark") or "")
+        if not mk:
+            continue
+        if mk == mh:
+            return m
+        if mk in mh or mh in mk:
+            score = min(len(mk), len(mh))
+            if score > best_score:
+                best_score = score
+                best = m
+    return best
+
+
+def _is_clean_ml_subitem_name(nm: Any) -> bool:
+    u = re.sub(r"\s+", " ", str(nm or "")).strip().upper()
+    if len(u) < 2:
+        return False
+    return u not in {
+        "DESCRIPTION", "ENGLISH", "CHINESE", "MATERIAL", "MODEL NO.", "MODEL NO", "MODEL",
+        "USE FOR", "UNIT", "UNIT (PCS/PAIR/SET)", "PRICE", "AMOUNT", "CTN", "QTY", "QTY/CTN",
+        "PICTURE", "SUPPLIER", "MARK+CTN NO.", "S,NO.", "S.NO.",
+    }
+
+
 def _write_dual_pl_ci_workbooks(
     out_dir: str,
     base_name: str,
@@ -587,68 +633,90 @@ def _write_dual_pl_ci_workbooks(
     party_presets: Dict[str, Any],
     id_to_image: Dict[str, str],
 ) -> Dict[str, Any]:
-    """Generate BOTH With-Image PL & CI and Normal Standard PL & CI workbooks for a temp/1 container plan."""
+    """Generate BOTH With-Image PL & CI and Normal Standard PL & CI workbooks for a container plan."""
     os.makedirs(out_dir, exist_ok=True)
     detail_items = parsed.get("supplier_packing_items") or []
     master_items = parsed.get("master_loading_items") or []
 
-    # Fallback if file has only master summary (e.g. USSI-375,77.xlsx or small Sheet1 plans)
     working_items: List[Dict[str, Any]] = []
-    master_by_rec = {str(m.get("receipt") or "").strip(): m for m in master_items if m.get("receipt")}
-    if detail_items:
-        for d in detail_items:
-            m_ref = master_by_rec.get(str(d.get("receipt") or "").strip(), {})
-            working_items.append({
-                "receipt": d.get("receipt") or "",
-                "mark": d.get("mark_ctn") or d.get("marka_hint") or m_ref.get("mark") or "",
-                "original_name": m_ref.get("english") or d.get("english_name") or "",
-                "english_name": d.get("english_name") or d.get("chinese_name") or "GENERAL MERCHANDISE",
-                "chinese_name": d.get("chinese_name") or "",
-                "material": d.get("material") or "",
-                "model_no": d.get("model_no") or "",
-                "use_for": d.get("use_for") or "Industrial / Commercial Use",
-                "magnetic": d.get("magnetic") or "NO",
-                "bluetooth": d.get("bluetooth") or "NO",
-                "battery": d.get("battery") or "NO",
-                "logo": d.get("logo") or "NO BRAND",
-                "cargo_type": m_ref.get("cargo_type") or ("copy" if str(d.get("logo", "")).upper() not in ("", "NO", "无", "NONE", "NO BRAND") else "normal"),
-                "unit": d.get("unit") or "PCS",
-                "ctn": float(d.get("ctn") or 1),
-                "qty_per_ctn": float(d.get("qty_per_ctn") or 1),
-                "qty": float(d.get("qty") or d.get("ctn") or 1),
-                "gross_wt": float(d.get("gross_wt") or 0),
-                "cbm": float(d.get("cbm") or 0),
-                "unit_price": float(d.get("unit_price") or 0),
-                "image_file": "",
-            })
-    else:
-        for m in master_items:
-            ctn_v = float(m.get("ctn") or 1)
-            gw_v = float(m.get("gross_wt") or ctn_v * 16)
-            cbm_v = float(m.get("cbm") or ctn_v * 0.08)
-            working_items.append({
-                "receipt": m.get("receipt") or "",
-                "mark": m.get("mark") or "",
-                "original_name": m.get("english") or m.get("commodity") or "",
-                "english_name": m.get("english") or m.get("commodity") or "GENERAL MERCHANDISE",
-                "chinese_name": m.get("commodity") or "",
-                "material": "",
-                "model_no": "",
-                "use_for": "General Trade Use",
-                "magnetic": "NO",
-                "bluetooth": "NO",
-                "battery": "NO",
-                "logo": "NO BRAND",
-                "cargo_type": m.get("cargo_type") or "normal",
-                "unit": "PCS",
-                "ctn": ctn_v,
-                "qty_per_ctn": 1.0,
-                "qty": ctn_v,
-                "gross_wt": gw_v,
-                "cbm": cbm_v,
-                "unit_price": 0.0,
-                "image_file": "",
-            })
+    matched_master_indices = set()
+    for d in detail_items:
+        m_ref = _match_master_for_detail(d, master_items)
+        if m_ref:
+            try:
+                matched_master_indices.add(master_items.index(m_ref))
+            except ValueError:
+                pass
+        ctn_v = float(d.get("ctn") or m_ref.get("ctn") or 1)
+        qpc_v = float(d.get("qty_per_ctn") or 0)
+        qty_v = float(d.get("qty") or 0)
+        if qty_v <= 0:
+            qty_v = (ctn_v * qpc_v) if qpc_v > 0 else ctn_v
+        if qpc_v <= 0 and ctn_v > 0:
+            qpc_v = round(qty_v / ctn_v, 2)
+        eng_desc = str(d.get("english_name") or "").strip()
+        short_master = str(m_ref.get("english") or "").strip()
+        short_master_is_eng = bool(re.search(r"[A-Za-z]{3,}", short_master) and not re.search(r"[\u4e00-\u9fff]", short_master))
+        if (not eng_desc or (re.search(r"[\u4e00-\u9fff]", eng_desc) and not re.search(r"[A-Za-z]{3,}", eng_desc))):
+            eng_desc = (f"{short_master} {d.get('model_no') or ''}".strip() if short_master_is_eng else eng_desc) or "GENERAL MERCHANDISE"
+        elif short_master_is_eng and len(eng_desc) < 10 and short_master.upper() not in eng_desc.upper():
+            eng_desc = f"{short_master} ({eng_desc})"
+        eng_desc = re.sub(r"[\u4e00-\u9fff]+", "", eng_desc).strip(" ()/-") or eng_desc
+
+        working_items.append({
+            "receipt": d.get("receipt") or m_ref.get("receipt") or "",
+            "mark": m_ref.get("mark") or d.get("mark_ctn") or d.get("marka_hint") or "",
+            "original_name": short_master or d.get("english_name") or "",
+            "english_name": eng_desc,
+            "chinese_name": d.get("chinese_name") or m_ref.get("commodity") or "",
+            "material": d.get("material") or "",
+            "model_no": d.get("model_no") or "",
+            "use_for": d.get("use_for") or "Industrial / Commercial Use",
+            "magnetic": d.get("magnetic") or "NO",
+            "bluetooth": d.get("bluetooth") or "NO",
+            "battery": d.get("battery") or "NO",
+            "logo": d.get("logo") or "NO BRAND",
+            "cargo_type": m_ref.get("cargo_type") or ("copy" if str(d.get("logo", "")).upper() not in ("", "NO", "无", "NONE", "NO BRAND") else "normal"),
+            "unit": d.get("unit") or "PCS",
+            "ctn": ctn_v,
+            "qty_per_ctn": qpc_v or 1.0,
+            "qty": qty_v,
+            "gross_wt": float(d.get("gross_wt") or m_ref.get("gross_wt") or 0),
+            "cbm": float(d.get("cbm") or m_ref.get("cbm") or 0),
+            "unit_price": float(d.get("unit_price") or 0),
+            "image_file": "",
+        })
+
+    # Include any Master Summary rows whose Marka tab was empty/missing so NO cargo is lost
+    for m_idx, m in enumerate(master_items):
+        if m_idx in matched_master_indices:
+            continue
+        ctn_v = float(m.get("ctn") or 1)
+        gw_v = float(m.get("gross_wt") or ctn_v * 16)
+        cbm_v = float(m.get("cbm") or ctn_v * 0.08)
+        working_items.append({
+            "receipt": m.get("receipt") or "",
+            "mark": m.get("mark") or "",
+            "original_name": m.get("english") or m.get("commodity") or "",
+            "english_name": m.get("english") or m.get("commodity") or "GENERAL MERCHANDISE",
+            "chinese_name": m.get("commodity") or "",
+            "material": "",
+            "model_no": "",
+            "use_for": "General Trade Use",
+            "magnetic": "NO",
+            "bluetooth": "NO",
+            "battery": "NO",
+            "logo": "NO BRAND",
+            "cargo_type": m.get("cargo_type") or "normal",
+            "unit": "PCS",
+            "ctn": ctn_v,
+            "qty_per_ctn": 1.0,
+            "qty": ctn_v,
+            "gross_wt": gw_v,
+            "cbm": cbm_v,
+            "unit_price": 0.0,
+            "image_file": "",
+        })
 
     if not working_items:
         return {"skipped": True, "file": base_name}
@@ -691,7 +759,9 @@ def _write_dual_pl_ci_workbooks(
         gw = it["gross_wt"] or float(mr.get("gross_wt_kg") or it["ctn"] * 16)
         nw = float(mr.get("net_wt_kg") or round(gw * 0.91, 2))
         cbm = it["cbm"] or float(mr.get("cbm") or round(it["ctn"] * 0.08, 3))
-        up_usd = it["unit_price"] if it["unit_price"] > 0 else float(mr.get("unit_price_usd") or 1.2)
+        raw_sup_price = float(it["unit_price"] or 0)
+        # If supplier sheet quoted high RMB price (>= 10 RMB), normalize cleanly to ML customs USD rate
+        up_usd = raw_sup_price if (0.05 <= raw_sup_price <= 8.5) else float(mr.get("unit_price_usd") or (round(raw_sup_price / 7.25, 2) if raw_sup_price > 8.5 else 1.2))
         bill_qty = nw if uqc == "KGS" else (it["qty"] or it["ctn"])
         amt_usd = round(bill_qty * up_usd, 2)
         img_name = avail_imgs[idx % len(avail_imgs)] if avail_imgs else ""
@@ -751,11 +821,13 @@ def _write_dual_pl_ci_workbooks(
     return {"skipped": False, "file": base_name, "line_items": len(enriched_rows), "doc_payload": outputs}
 
 
-def ingest_temp_plans_and_generate(temp_dir: str = DEFAULT_TEMP_DIR, learn_dir: str = DEFAULT_LEARN_DIR) -> Dict[str, Any]:
+def ingest_temp_plans_and_generate(
+    temp_dir: str = DEFAULT_TEMP_DIR,
+    learn_dir: str = DEFAULT_LEARN_DIR,
+    extra_plan_dirs: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     _ensure_supplier_table(DB_PATH)
     conn = get_conn(DB_PATH)
-    conn.execute("DELETE FROM supplier_packing_items")
-    conn.commit()
 
     party_presets = extract_all_shippers_and_consignees(learn_dir=learn_dir, temp_dir=temp_dir)
     ml_eng = CustomsDecisionEngine()
@@ -766,20 +838,66 @@ def ingest_temp_plans_and_generate(temp_dir: str = DEFAULT_TEMP_DIR, learn_dir: 
     expansion_rules: Dict[str, Dict[str, Any]] = {}
     image_index: Dict[str, str] = {}
 
-    if os.path.isdir(temp_dir):
-        for fn in sorted(os.listdir(temp_dir)):
+    # Preserve ALL existing trained rules & images (strip only header-label junk rows)
+    if os.path.exists(EXPANSION_RULES_PATH):
+        try:
+            with open(EXPANSION_RULES_PATH, "r", encoding="utf-8") as efp:
+                prev_rules = json.load(efp).get("rules") or {}
+            for rk, rval in prev_rules.items():
+                if not _is_clean_ml_subitem_name(rk):
+                    continue
+                clean_subs = [
+                    sb for sb in (rval.get("subItems") or [])
+                    if _is_clean_ml_subitem_name(sb.get("englishName"))
+                ]
+                prev_unit = str(rval.get("commonUnit") or "PCS").strip().upper()
+                if "UNIT" in prev_unit or "(PCS/" in prev_unit:
+                    prev_unit = "PCS"
+                ent = expansion_rules.setdefault(rk, {
+                    "key": rk,
+                    "subItems": clean_subs[:8],
+                    "materials": {rval["typicalMaterial"]: 1} if _is_clean_ml_subitem_name(rval.get("typicalMaterial")) else {},
+                    "useFors": {rval["typicalUseFor"]: 1} if _is_clean_ml_subitem_name(rval.get("typicalUseFor")) else {},
+                    "units": {prev_unit: 1},
+                    "pricesUsd": [float(rval["medianUnitPriceUsd"])] if float(rval.get("medianUnitPriceUsd") or 0) > 0 else [],
+                    "hasImageCount": 0,
+                    "samples": int(rval.get("samples") or 1),
+                })
+        except Exception:
+            pass
+    if os.path.exists(IMAGE_INDEX_PATH):
+        try:
+            with open(IMAGE_INDEX_PATH, "r", encoding="utf-8") as ifp:
+                image_index.update(json.load(ifp).get("images") or {})
+        except Exception:
+            pass
+
+    plan_scan_dirs: List[str] = [temp_dir]
+    if extra_plan_dirs:
+        for ed in extra_plan_dirs:
+            if ed and ed not in plan_scan_dirs:
+                plan_scan_dirs.append(ed)
+    rama_dir = r"C:\Users\USER\Desktop\rama"
+    if os.path.isdir(rama_dir) and rama_dir not in plan_scan_dirs:
+        plan_scan_dirs.append(rama_dir)
+
+    for scan_dir in plan_scan_dirs:
+        if not os.path.isdir(scan_dir):
+            continue
+        for fn in sorted(os.listdir(scan_dir)):
             if not fn.lower().endswith(".xlsx") or fn.startswith("~$"):
                 continue
-            fpath = os.path.join(temp_dir, fn)
+            fpath = os.path.join(scan_dir, fn)
             parsed = parse_temp_plan_workbook_fast(fpath)
             file_tag = re.sub(r"[^A-Za-z0-9]+", "", os.path.splitext(fn)[0])[:12]
             id_to_image = _extract_dispimg_media(fpath, file_tag)
             _, float_imgs = _extract_floating_drawing_images(fpath, file_tag, image_index)
 
-            master_by_rec = {str(m.get("receipt") or "").strip(): m for m in parsed["master_loading_items"] if m.get("receipt")}
+            # Upsert clean supplier_packing_items without wiping earlier distinct files
+            conn.execute("DELETE FROM supplier_packing_items WHERE source_file = ?", (fn,))
             for idx_d, d in enumerate(parsed["supplier_packing_items"]):
-                rec = str(d.get("receipt") or "").strip()
-                m_ref = master_by_rec.get(rec, {})
+                m_ref = _match_master_for_detail(d, parsed["master_loading_items"])
+                rec = str(d.get("receipt") or m_ref.get("receipt") or "").strip()
                 short_nm = m_ref.get("english") or m_ref.get("commodity") or d.get("marka_hint") or ""
                 c_type = m_ref.get("cargo_type") or "normal"
                 conn.execute(
@@ -802,7 +920,7 @@ def ingest_temp_plans_and_generate(temp_dir: str = DEFAULT_TEMP_DIR, learn_dir: 
                 # Accumulate Group/Short-Name Expansion + Price/Material/Use-For ML Rules
                 for key_raw in (short_nm, d["english_name"]):
                     k = str(key_raw or "").strip().upper()
-                    if not k or len(k) < 2:
+                    if not k or not _is_clean_ml_subitem_name(k):
                         continue
                     ent = expansion_rules.setdefault(k, {
                         "key": k,
@@ -815,19 +933,19 @@ def ingest_temp_plans_and_generate(temp_dir: str = DEFAULT_TEMP_DIR, learn_dir: 
                         "samples": 0,
                     })
                     ent["samples"] += 1
-                    if d["material"]:
+                    if d["material"] and _is_clean_ml_subitem_name(d["material"]):
                         ent["materials"][d["material"]] = ent["materials"].get(d["material"], 0) + 1
-                    if d["use_for"]:
+                    if d["use_for"] and _is_clean_ml_subitem_name(d["use_for"]):
                         ent["useFors"][d["use_for"]] = ent["useFors"].get(d["use_for"], 0) + 1
                     if d["unit"]:
                         ent["units"][d["unit"]] = ent["units"].get(d["unit"], 0) + 1
-                    if d["unit_price"] > 0:
+                    if 0.02 <= float(d["unit_price"] or 0) <= 500:
                         ent["pricesUsd"].append(float(d["unit_price"]))
                     if d["has_image"]:
                         ent["hasImageCount"] += 1
                     if len(ent["subItems"]) < 8:
                         sub_u = str(d["english_name"]).strip()
-                        if sub_u and not any(x["englishName"] == sub_u and x["modelNo"] == d["model_no"] for x in ent["subItems"]):
+                        if sub_u and _is_clean_ml_subitem_name(sub_u) and not any(x["englishName"] == sub_u and x["modelNo"] == d["model_no"] for x in ent["subItems"]):
                             ent["subItems"].append({
                                 "englishName": sub_u,
                                 "chineseName": d["chinese_name"],
@@ -843,17 +961,18 @@ def ingest_temp_plans_and_generate(temp_dir: str = DEFAULT_TEMP_DIR, learn_dir: 
                                 "logo": d["logo"],
                             })
 
-                # Associate extracted product image with normalized item name
                 if id_to_image:
                     first_img = list(id_to_image.values())[idx_d % len(id_to_image)]
                     ek = str(d["english_name"] or "").strip().upper()
                     if ek and ek not in image_index:
                         image_index[ek] = first_img
 
-            gen_info = _write_dual_pl_ci_workbooks(out_dir, fn, parsed, ml_eng, party_presets, id_to_image)
+            gen_out_dir = os.path.join(scan_dir, "Generated_PL_CI")
+            gen_info = _write_dual_pl_ci_workbooks(gen_out_dir, fn, parsed, ml_eng, party_presets, id_to_image)
             if gen_info.get("doc_payload"):
                 doc_payloads.append(gen_info["doc_payload"])
             files_processed.append({
+                "dir": scan_dir,
                 "file": fn,
                 "masterRows": len(parsed["master_loading_items"]),
                 "supplierDetailRows": len(parsed["supplier_packing_items"]),
