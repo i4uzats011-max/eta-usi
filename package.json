@@ -8,6 +8,7 @@
     "start": "node scripts/start-safe.js",
     "cron:7am": "node scripts/cron-7am-sync.js",
     "ml:train-loading": "py ml/train_loading_plan_model.py",
+    "ml:clearance-local": "node scripts/run-clearance-local.js",
     "ml:daemon": "py -m ml_customs.daemon_24x7",
     "ml:daemon:once": "py -m ml_customs.daemon_24x7 --once",
     "ml:whatsapp": "py -m whatsapp_bot.whatsapp_qr_bot",

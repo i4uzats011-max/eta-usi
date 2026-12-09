@@ -44,6 +44,7 @@ ml_customs/data/zip_uploads/
 ml_customs/data/product_images/
 ml_customs/data/whatsapp_session/
 ml_customs/data/whatsapp_*.json
+ml_customs/data/clearance_schema_templates.json
 ml_customs/data/daemon_stop_requested.flag
 ml_customs/data/daemon_file_state.json
 ml_customs/data/daemon_24x7.log
