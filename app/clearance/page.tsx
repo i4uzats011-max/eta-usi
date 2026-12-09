@@ -43,7 +43,7 @@ export default function ClearanceDashboardPage() {
   const [authReady, setAuthReady] = useState(false);
   const [userName, setUserName] = useState('');
   const [userRole, setUserRole] = useState('');
-  const [activeTab, setActiveTab] = useState<'loading' | 'docs' | 'ml'>('loading');
+  const [activeTab, setActiveTab] = useState<'loading' | 'chinese_upload' | 'packing_list' | 'invoice' | 'ml'>('packing_list');
   const [importedPlanLabel, setImportedPlanLabel] = useState<string>('');
 
   // Presets & Containers
@@ -53,7 +53,9 @@ export default function ClearanceDashboardPage() {
   const [savedTemplates, setSavedTemplates] = useState<any[]>([]);
   const [recentContainers, setRecentContainers] = useState<any[]>([]);
   const [savedVectorDocs, setSavedVectorDocs] = useState<any[]>([]);
+  const [trainedPlanContainers, setTrainedPlanContainers] = useState<any[]>([]);
   const [selectedContainer, setSelectedContainer] = useState('');
+  const [showHeaderSetup, setShowHeaderSetup] = useState(false);
   const [isContainerDelivered, setIsContainerDelivered] = useState(false);
   const [vectorDocMeta, setVectorDocMeta] = useState<any | null>(null);
   const [docRole, setDocRole] = useState<'chinese_excel' | 'india_clearance_pdf' | 'bis_doc' | 'supplemental'>('chinese_excel');
@@ -148,6 +150,7 @@ export default function ClearanceDashboardPage() {
         setSavedTemplates(data.savedTemplates || []);
         setRecentContainers(data.recentContainers || []);
         setSavedVectorDocs(data.savedVectorDocs || []);
+        setTrainedPlanContainers(data.trainedPlanContainers || []);
         if (allP.length > 0) applyPreset(allP[0]);
       }
     } catch (e) {
@@ -188,7 +191,7 @@ export default function ClearanceDashboardPage() {
         setBlNo(data.vectorDoc?.header?.blNo || c.blNumber || '');
         setVessel(data.vectorDoc?.header?.vessel || c.vesselName || '');
         setInvoiceNo(
-          data.vectorDoc?.header?.invoiceNo || `${String(c.container || cName).replace(/[^A-Z0-9]/gi, '')}`
+          data.vectorDoc?.header?.invoiceNo || `USI-${String(c.container || cName).replace(/[^A-Z0-9]/gi, '').slice(0, 12)}`
         );
         if (data.vectorDoc?.header) {
           const h = data.vectorDoc.header;
@@ -204,6 +207,8 @@ export default function ClearanceDashboardPage() {
           else setCustomColumns([]);
         } else {
           setCustomColumns([]);
+          if (data.trainedPlanMatch?.exporterText) setExporterText(data.trainedPlanMatch.exporterText);
+          if (data.trainedPlanMatch?.consigneeText) setConsigneeText(data.trainedPlanMatch.consigneeText);
         }
         setBisNumbersInput(
           Array.isArray(data.vectorDoc?.bisNumbers) ? data.vectorDoc.bisNumbers.join(', ') : ''
@@ -212,11 +217,14 @@ export default function ClearanceDashboardPage() {
         if (Array.isArray(data.items) && data.items.length > 0) {
           setItems(data.items);
         }
+        setImportedPlanLabel(c.container || cName);
         setStatusMsg(
           delivered
             ? `🔒 Container ${cName} is DELIVERED — Preview & Excel Download active (Editing Locked).`
             : data.vectorDoc
-            ? `Loaded saved Vector DB Draft (${data.vectorDoc.status}, Rev #${data.vectorDoc.revisionCount}) with ${data.items?.length || 0} items for ${cName}.`
+            ? `✅ Loaded saved Vector DB Draft (${data.vectorDoc.status}, Rev #${data.vectorDoc.revisionCount}) with ${data.items?.length || 0} items for ${cName}.`
+            : data.trainedPlanMatch
+            ? `🤖 Auto-Generated PL & Invoice for Container ${cName} (${data.items?.length || 0} items from ML-trained Chinese sheets) — ready to edit in Excel sheet!`
             : `Loaded ${data.items?.length || 0} item(s) from ${cName} with ML Cost & Party Tags.`
         );
       }
@@ -696,30 +704,44 @@ export default function ClearanceDashboardPage() {
           </div>
         </header>
 
-        {/* Redesigned Clearance Workflow Tabs: 1. Loading Plans -> 2. Packing List & Invoice Workflow -> 3. Customs Audit */}
+        {/* 4-Tab Clearance Workflow: 1. Loading List -> 2. Upload Chinese Data -> 3. Packing List (Pick Container) -> 4. Commercial Invoice */}
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-2">
             <button
               onClick={() => setActiveTab('loading')}
-              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition ${
+              className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition ${
                 activeTab === 'loading'
                   ? 'bg-gradient-to-r from-indigo-600 to-cyan-600 text-white shadow-lg shadow-cyan-950/50'
                   : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
               }`}
             >
               <Truck className="w-4 h-4" />
-              <span>1. Loading Plans (Warehouse → P1, P2 + EP1..EPk)</span>
+              <span>1. Loading List</span>
             </button>
             <button
-              onClick={() => setActiveTab('docs')}
-              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition ${
-                activeTab === 'docs'
+              onClick={() => setActiveTab('chinese_upload')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition ${
+                activeTab === 'chinese_upload'
+                  ? 'bg-gradient-to-r from-amber-600 to-orange-600 text-white shadow-lg shadow-amber-950/50'
+                  : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>2. Upload Chinese Data</span>
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab('packing_list');
+                setPlCiViewMode('preview_pl');
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition ${
+                activeTab === 'packing_list'
                   ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-950/50'
                   : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              <Stamp className="w-4 h-4" />
-              <span>2. Packing List &amp; Invoice Workflow</span>
+              <Layers className="w-4 h-4" />
+              <span>3. Packing List</span>
               {importedPlanLabel && (
                 <span className="px-1.5 py-0.5 rounded bg-black/30 text-emerald-200 font-mono text-[10px]">
                   {importedPlanLabel}
@@ -727,21 +749,30 @@ export default function ClearanceDashboardPage() {
               )}
             </button>
             <button
-              onClick={() => setActiveTab('ml')}
-              className={`px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition ${
-                activeTab === 'ml'
-                  ? 'bg-cyan-600 text-white'
+              onClick={() => {
+                setActiveTab('invoice');
+                setPlCiViewMode('preview_ci');
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition ${
+                activeTab === 'invoice'
+                  ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-950/50'
                   : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              <Sparkles className="w-4 h-4" />
-              <span>3. Customs ML HSN, Duty &amp; Risk Audit</span>
+              <Stamp className="w-4 h-4" />
+              <span>4. Commercial Invoice</span>
             </button>
-          </div>
-          <div className="hidden lg:flex items-center gap-2 text-[11px] text-slate-400 px-2">
-            <span className={activeTab === 'loading' ? 'text-cyan-300 font-bold' : ''}>Step 1: Optimize &amp; Download WH Plan</span>
-            <span>➔</span>
-            <span className={activeTab === 'docs' ? 'text-emerald-300 font-bold' : ''}>Step 2: Generate PL &amp; Commercial Invoice</span>
+            <button
+              onClick={() => setActiveTab('ml')}
+              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition ${
+                activeTab === 'ml'
+                  ? 'bg-cyan-600 text-white'
+                  : 'bg-slate-950 border border-slate-800 text-slate-400 hover:bg-slate-800'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Customs Audit</span>
+            </button>
           </div>
         </div>
 
@@ -751,27 +782,68 @@ export default function ClearanceDashboardPage() {
           </div>
         )}
 
-        {activeTab === 'docs' && (
+        {(activeTab === 'chinese_upload' || activeTab === 'packing_list' || activeTab === 'invoice') && (
           <div className="space-y-4">
-            {/* Step 2 Packing List & Invoice Workflow Stepper */}
-            <div className="bg-gradient-to-r from-emerald-950/50 via-slate-900 to-cyan-950/40 border border-emerald-700/40 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-black text-[10px]">STEP 2 WORKFLOW</span>
-                <span className="font-bold text-white">Packing List &amp; Commercial Invoice Generator</span>
-                {importedPlanLabel && (
-                  <span className="px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 font-mono text-[10px]">
-                    Active Source: {importedPlanLabel}
-                  </span>
+            {/* FIRST FACE: CONTAINER NUMBER SELECTOR (365, 361, ...) -> AUTO-LOADS PACKING LIST & INVOICE */}
+            {(activeTab === 'packing_list' || activeTab === 'invoice') && (
+              <div className="bg-gradient-to-r from-emerald-950/40 via-slate-900 to-blue-950/40 border border-emerald-700/50 rounded-2xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-black text-white flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-black">
+                        {activeTab === 'packing_list' ? 'TAB 3 · PACKING LIST' : 'TAB 4 · COMMERCIAL INVOICE'}
+                      </span>
+                      <span>Select Container # to Load Generated {activeTab === 'packing_list' ? 'Packing List' : 'Commercial Invoice'}</span>
+                    </h2>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Pick any trained or live container (e.g. <strong>365</strong>, <strong>361</strong>, <strong>363</strong>) — edits learn automatically for future ML accuracy &amp; remain unlocked until Delivered.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowHeaderSetup((s) => !s)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-amber-300"
+                    >
+                      {showHeaderSetup ? 'Hide Exporter / Consignee & Stamp' : '⚙️ Edit Exporter / Consignee & Stamp'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('chinese_upload')}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-[11px] font-bold text-amber-200"
+                    >
+                      + Upload Chinese Docs
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick 1-Click Container Pills (365, 361, etc. from Trained Plans & Vector DB) */}
+                {trainedPlanContainers.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold uppercase text-cyan-300 mr-1">Trained Containers:</span>
+                    {trainedPlanContainers.slice(0, 14).map((tc: any) => {
+                      const isSel = selectedContainer === tc.shortCode || selectedContainer === tc.stem || containerNo.includes(tc.shortCode);
+                      return (
+                        <button
+                          key={tc.stem}
+                          type="button"
+                          onClick={() => handleLoadContainer(tc.shortCode)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-black border transition ${
+                            isSel
+                              ? 'bg-emerald-500 text-slate-950 border-emerald-300 shadow'
+                              : 'bg-slate-950 text-cyan-200 border-slate-700 hover:border-cyan-500'
+                          }`}
+                          title={`${tc.stem} (${tc.itemCount} items, ${tc.totalCtn} CTN)`}
+                        >
+                          {tc.shortCode} <span className="opacity-70 font-normal">({tc.totalCtn}c)</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('loading')}
-                className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-cyan-300"
-              >
-                ← Back to 1. Loading Plans
-              </button>
-            </div>
+            )}
+
             {/* Delivery Status Lock Banner */}
             {isContainerDelivered && (
               <div className="p-3.5 rounded-2xl bg-rose-950/70 border border-rose-500/60 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100">
@@ -784,11 +856,11 @@ export default function ClearanceDashboardPage() {
               </div>
             )}
 
-            {/* Source Loader + Format Switcher */}
+            {/* Source Loader Dropdown + Receipt Search */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 bg-slate-900 border border-slate-800 rounded-2xl p-4">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                  Select Container (Loads Saved Vector Draft / DB Stock)
+                  All Containers (Vector Drafts / Trained Plans / Live DB)
                 </label>
                 <div className="flex gap-2">
                   <select
@@ -796,7 +868,12 @@ export default function ClearanceDashboardPage() {
                     onChange={(e) => handleLoadContainer(e.target.value)}
                     className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white"
                   >
-                    <option value="">Select Container...</option>
+                    <option value="">Select Container (e.g. 365, 361)...</option>
+                    {trainedPlanContainers.map((tc: any) => (
+                      <option key={`trn_${tc.stem}`} value={tc.shortCode}>
+                        🤖 {tc.shortCode} · {tc.stem} [{tc.itemCount} items · {tc.totalCtn} CTN]
+                      </option>
+                    ))}
                     {savedVectorDocs.map((vd: any) => (
                       <option key={`vec_${vd.containerNo}`} value={vd.containerNo}>
                         ★ {vd.containerNo} [{vd.status} Rev#{vd.revisionCount} · {vd.vectorData?.totalCtn || 0} CTN]{vd.isDelivered ? ' 🔒 DELIVERED' : ''}
@@ -852,8 +929,9 @@ export default function ClearanceDashboardPage() {
               </div>
             </div>
 
-            {/* Step 2A: Container Document Intake -> Save to Vector DB -> Run ML & AI */}
-            <div className="bg-slate-900 border border-emerald-700/50 rounded-2xl p-4 space-y-3">
+            {/* Tab 2 Dedicated: Upload Chinese Excel, BIS Docs & Update Model */}
+            {activeTab === 'chinese_upload' && (
+              <div className="bg-slate-900 border border-amber-600/50 rounded-2xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-bold text-emerald-300 flex items-center gap-2">
@@ -989,9 +1067,11 @@ export default function ClearanceDashboardPage() {
                   )}
                 </div>
               )}
-            </div>
+              </div>
+            )}
 
-            {/* Excel Layout Selector + Seller/Consignee Pre-filled Header */}
+            {/* Excel Layout Selector + Seller/Consignee Pre-filled Header (Always open in Invoice or toggled cleanly) */}
+            {(activeTab === 'invoice' || showHeaderSetup) && (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
@@ -1149,8 +1229,10 @@ export default function ClearanceDashboardPage() {
                 </button>
               </div>
             </div>
+            )}
 
-            {/* Step 2B: Excel-Like Interactive Preview (Commercial Invoice & Packing List) + Line Items Editor */}
+            {/* Tab 3 (Packing List) & Tab 4 (Commercial Invoice): Live Excel-Working Sheet */}
+            {(activeTab === 'packing_list' || activeTab === 'invoice') && (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1302,8 +1384,11 @@ export default function ClearanceDashboardPage() {
                     onChangeItems={(next) => setItems(next)}
                     customColumns={customColumns}
                     onChangeCustomColumns={(cols) => setCustomColumns(cols)}
-                    sheetTab={plCiViewMode === 'preview_pl' ? 'pl' : 'ci'}
-                    onChangeSheetTab={(tab) => setPlCiViewMode(tab === 'pl' ? 'preview_pl' : 'preview_ci')}
+                    sheetTab={activeTab === 'invoice' || plCiViewMode === 'preview_ci' ? 'ci' : 'pl'}
+                    onChangeSheetTab={(tab) => {
+                      setPlCiViewMode(tab === 'ci' ? 'preview_ci' : 'preview_pl');
+                      setActiveTab(tab === 'ci' ? 'invoice' : 'packing_list');
+                    }}
                     isDelivered={isContainerDelivered}
                     containerNo={containerNo || selectedContainer || 'PENDING'}
                     invoiceNo={invoiceNo}
@@ -1535,6 +1620,7 @@ export default function ClearanceDashboardPage() {
                 </table>
               </div>
             </div>
+            )}
           </div>
         )}
 
@@ -1551,10 +1637,13 @@ export default function ClearanceDashboardPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setActiveTab('docs')}
+                onClick={() => {
+                  setActiveTab('packing_list');
+                  setPlCiViewMode('preview_pl');
+                }}
                 className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-sm"
               >
-                Go to 2. Packing List &amp; Invoice →
+                Go to 3. Packing List →
               </button>
             </div>
             <MlLoadingPlanPredictor
@@ -1590,9 +1679,10 @@ export default function ClearanceDashboardPage() {
                 if (planLabel && !containerNo) {
                   setContainerNo(String(plan?.suggestedPlanAlias || planLabel));
                 }
-                setActiveTab('docs');
+                setActiveTab('packing_list');
+                setPlCiViewMode('preview_pl');
                 setStatusMsg(
-                  `Imported ${mapped.length} items from ${planLabel} into 2. Packing List & Invoice Workflow (Receipt #s & Original Names preserved).`
+                  `Imported ${mapped.length} items from ${planLabel} into 3. Packing List & Invoice Workflow (Receipt #s & Original Names preserved).`
                 );
               }}
             />

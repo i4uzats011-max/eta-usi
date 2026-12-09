@@ -40,6 +40,9 @@ export interface IClearanceLineItem {
   unitPriceUsd: number;
   bisRNumber?: string;
   imageDataUrl?: string;
+  systemRemarks?: string;
+  humanRemarks?: string;
+  changeImpactReason?: string;
   customCols?: Record<string, string | number>;
   cellStyles?: Record<string, ICellStyleSpec>;
 }
@@ -283,6 +286,32 @@ export function generateCompanyStampPng(lines: string[], colorHex = '#C81E1E'): 
   ]);
 }
 
+function buildDefaultCustomsRemark(it: IClearanceLineItem): string {
+  const parts: string[] = [];
+  const orig = String(it.originalDescription || '').trim();
+  const desc = String(it.description || '').trim();
+  const hsn = String(it.hsnCode || '').trim();
+  const ch2 = hsn.slice(0, 2);
+  const bcd = ch2 === '94' ? 20 : ch2 === '87' || ch2 === '85' ? 15 : ch2 === '73' || ch2 === '84' ? 10 : 15;
+  const igst = 18;
+
+  if (it.systemRemarks && it.systemRemarks.trim()) {
+    parts.push(it.systemRemarks.trim().startsWith('[SYSTEM]') ? it.systemRemarks.trim() : `[SYSTEM] ${it.systemRemarks.trim()}`);
+  } else if (orig && desc && orig.toUpperCase() !== desc.toUpperCase()) {
+    parts.push(`[SYSTEM] Discrepancy vs Orig Doc: "${orig}" -> Changed to "${desc}" | Reason: Clearance specificity / anti-generic hold | Impact: HSN ${hsn || 'Pending'}, Est. Duty BCD ${bcd}% + SWS 10% + IGST ${igst}%`);
+  } else {
+    parts.push(`[SYSTEM] Matched Orig Doc | HSN: ${hsn || 'Pending'} | Est. Duty: BCD ${bcd}% + SWS 10% + IGST ${igst}%`);
+  }
+
+  if (it.humanRemarks && it.humanRemarks.trim()) {
+    parts.push(it.humanRemarks.trim().startsWith('[HUMAN]') ? it.humanRemarks.trim() : `[HUMAN] ${it.humanRemarks.trim()}`);
+  }
+  if (it.changeImpactReason && it.changeImpactReason.trim()) {
+    parts.push(`[REASON/IMPACT] ${it.changeImpactReason.trim()}`);
+  }
+  return parts.join(' || ');
+}
+
 function applyHeaderBlock(ws: ExcelJS.Worksheet, title: string, input: IClearanceDocInput, totCtns: number, totGw: number) {
   ws.mergeCells('A2:I2');
   const titleCell = ws.getCell('A2');
@@ -318,7 +347,7 @@ function applyHeaderBlock(ws: ExcelJS.Worksheet, title: string, input: IClearanc
   conCell.alignment = { wrapText: true, vertical: 'top' };
   conCell.font = { size: 10, bold: true };
 
-  ws.getCell('F7').value = 'Vessel';
+  ws.getCell('F7').value = 'VESSEL';
   ws.getCell('G7').value = input.vessel;
   ws.getCell('F8').value = 'Port of Discharged';
   ws.getCell('G8').value = input.portOfDischarge;
@@ -326,7 +355,7 @@ function applyHeaderBlock(ws: ExcelJS.Worksheet, title: string, input: IClearanc
   ws.getCell('G9').value = input.paymentTerms;
   ws.getCell('H9').value = 'Number of Cartons:';
   ws.getCell('I9').value = totCtns;
-  ws.getCell('A11').value = 'Country of Origin';
+  ws.getCell('A11').value = 'Country of Origion';
   ws.getCell('B11').value = 'CHINA';
   ws.getCell('F10').value = 'Pre Carriage By:';
   ws.getCell('G10').value = input.preCarriageBy;
@@ -469,16 +498,16 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
     const customKeys = customCols.map((c) => c.key);
     const plHeaderRow = wsPl.getRow(14);
     plHeaderRow.values = isImgMode
-      ? ['SR.NO', 'MARK', 'PRODUCT IMAGE', 'DESCRIPTION (CUSTOMS)', 'CHINESE NAME', 'MATERIAL', 'MODEL NO', 'USE FOR', 'MAG/BT/BATT/LOGO', 'HSN CODE', 'UNIT', 'NET WT (KG)', 'TOTAL CTN', 'BILLING QTY', 'TOTAL QTY IN PCS', 'GROSS WT (KG)', 'CBM', ...customLabels]
-      : ['SR.NO', 'MARK', 'DISCRIPTION', 'UNIT', 'NET', 'TOTAL CTN', 'BILLING QTY', 'TOTAL QTY IN PCS', ...customLabels];
+      ? ['SR.NO', 'MARK', 'PRODUCT IMAGE', 'DESCRIPTION (CUSTOMS)', 'CHINESE NAME', 'MATERIAL', 'MODEL NO', 'USE FOR', 'MAG/BT/BATT/LOGO', 'HSN CODE', 'UNIT', 'NET WT (KG)', 'TOTAL CTN', 'BILLING QTY', 'TOTAL QTY IN PCS', 'GROSS WT (KG)', 'CBM', ...customLabels, 'REMARKS (SYSTEM + HUMAN / IMPACT)']
+      : ['SR.NO', 'MARK', 'DISCRIPTION', 'UNIT', 'NET', 'TOTAL CTN', 'BILLING QTY', 'TOTAL QTY IN PCS', ...customLabels, 'REMARKS (SYSTEM + HUMAN / IMPACT)'];
     plHeaderRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
     plHeaderRow.eachCell((cell) => {
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
     });
 
     const plColKeys = isImgMode
-      ? ['sno', 'mark', 'imageDataUrl', 'description', 'chineseName', 'material', 'modelNo', 'useFor', 'flags', 'hsnCode', 'uqc', 'netWtKg', 'ctn', 'billQty', 'qty', 'grossWtKg', 'cbm', ...customKeys]
-      : ['sno', 'mark', 'description', 'uqc', 'netWtKg', 'ctn', 'billQty', 'qty', ...customKeys];
+      ? ['sno', 'mark', 'imageDataUrl', 'description', 'chineseName', 'material', 'modelNo', 'useFor', 'flags', 'hsnCode', 'uqc', 'netWtKg', 'ctn', 'billQty', 'qty', 'grossWtKg', 'cbm', ...customKeys, 'systemRemarks']
+      : ['sno', 'mark', 'description', 'uqc', 'netWtKg', 'ctn', 'billQty', 'qty', ...customKeys, 'systemRemarks'];
 
     let plTotBillQty = 0;
     let plTotPcs = 0;
@@ -492,6 +521,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
       const prodDisplay = it.bisRNumber && !String(it.description || '').includes(it.bisRNumber)
         ? `${it.description} ${it.bisRNumber}`.trim()
         : it.description;
+      const remarkText = buildDefaultCustomsRemark(it);
       const customVals = customCols.map((c) => it.customCols?.[c.key] ?? '');
       if (isImgMode) {
         const flags = `Mag:${it.magnetic || 'NO'} | BT:${it.bluetooth || 'NO'} | Batt:${it.battery || 'NO'} | Logo:${it.logo || 'NO BRAND'}`;
@@ -513,6 +543,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
           totalPcs,
           it.grossWtKg,
           it.cbm,
+          remarkText,
           ...customVals,
         ];
         r.height = 52;
@@ -548,6 +579,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
           it.ctn,
           billQty,
           totalPcs,
+          remarkText,
           ...customVals,
         ];
       }
@@ -555,25 +587,26 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
     });
     const plTot = wsPl.getRow(15 + items.length);
     plTot.values = isImgMode
-      ? ['', '', '', 'TOTAL', '', '', '', '', '', '', '', Number(totNet.toFixed(2)), totCtns, Number(plTotBillQty.toFixed(2)), plTotPcs, Number(totGw.toFixed(2)), Number(totCbm.toFixed(3)), ...customCols.map(() => '')]
-      : ['', '', 'TOTAL', '', Number(totNet.toFixed(2)), totCtns, Number(plTotBillQty.toFixed(2)), plTotPcs, ...customCols.map(() => '')];
+      ? ['', '', '', 'TOTAL', '', '', '', '', '', '', '', Number(totNet.toFixed(2)), totCtns, Number(plTotBillQty.toFixed(2)), plTotPcs, Number(totGw.toFixed(2)), Number(totCbm.toFixed(3)), '', ...customCols.map(() => '')]
+      : ['', '', 'TOTAL', '', Number(totNet.toFixed(2)), totCtns, Number(plTotBillQty.toFixed(2)), plTotPcs, '', ...customCols.map(() => '')];
     plTot.font = { bold: true };
     attachStampToSheet(wb, wsPl, input, 17 + items.length);
     wsPl.columns.forEach((c) => { c.width = 15; });
     wsPl.getColumn(1).width = 8;
     wsPl.getColumn(isImgMode ? 4 : 3).width = 38;
+    wsPl.getColumn(isImgMode ? 18 : 9).width = 48;
 
     // 2. COMMERCIAL INVOICE (Aligned to Exact Customs Template + Grouped Summary)
     const wsCi = wb.addWorksheet('COMMERCIAL INVOICE');
     applyHeaderBlock(wsCi, 'COMMERCIAL INVOICE', input, totCtns, totGw);
     const ciHeaderRow = wsCi.getRow(14);
-    ciHeaderRow.values = ['S.NO.', 'PRODUCT NAME', 'NET WT', 'UNIT', 'QUANTITY', 'PER UNIT', 'AMOUNT', ...customLabels];
+    ciHeaderRow.values = ['S.NO.', 'PRODUCT NAME', 'NET WT', 'UNIT', 'QUANTITY', 'PER UNIT', 'AMOUNT', 'REMARKS (SYSTEM + HUMAN / IMPACT)', ...customLabels];
     ciHeaderRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
     ciHeaderRow.eachCell((cell) => {
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
     });
 
-    const ciColKeys = ['sno', 'description', 'netWtKg', 'uqc', 'billQty', 'unitPriceUsd', 'totalUsd', ...customKeys];
+    const ciColKeys = ['sno', 'description', 'netWtKg', 'uqc', 'billQty', 'unitPriceUsd', 'totalUsd', 'systemRemarks', ...customKeys];
 
     // Group Commercial Invoice lines cleanly by Product Name + Unit + Rate + BIS
     const ciGroupedMap = new Map<string, {
@@ -584,6 +617,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
       billQty: number;
       unitPriceUsd: number;
       totalUsd: number;
+      remarks: string;
       customCols?: Record<string, string | number>;
       cellStyles?: Record<string, ICellStyleSpec>;
     }>();
@@ -592,12 +626,16 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
       const prodDisplay = it.bisRNumber && !String(it.description || '').includes(it.bisRNumber)
         ? `${it.description} ${it.bisRNumber}`.trim()
         : String(it.description || 'GENERAL MERCHANDISE').trim();
+      const rowRemark = buildDefaultCustomsRemark(it);
       const grpKey = `${prodDisplay.toUpperCase()}||${uqc}||${rate.toFixed(3)}`;
       const prev = ciGroupedMap.get(grpKey);
       if (prev) {
         prev.netWtKg = Number((prev.netWtKg + Number(it.netWtKg || 0)).toFixed(3));
         prev.billQty = Number((prev.billQty + billQty).toFixed(3));
         prev.totalUsd = Number((prev.billQty * prev.unitPriceUsd).toFixed(3));
+        if (rowRemark && !prev.remarks.includes(rowRemark)) {
+          prev.remarks = `${prev.remarks} | ${rowRemark}`.slice(0, 400);
+        }
       } else {
         ciGroupedMap.set(grpKey, {
           sno: ciGroupedMap.size + 1,
@@ -607,6 +645,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
           billQty: Number(billQty.toFixed(3)),
           unitPriceUsd: rate,
           totalUsd: Number((billQty * rate).toFixed(3)),
+          remarks: rowRemark,
           customCols: it.customCols,
           cellStyles: it.cellStyles,
         });
@@ -625,6 +664,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
         rowObj.billQty,
         rowObj.unitPriceUsd,
         rowObj.totalUsd,
+        rowObj.remarks,
         ...customCols.map((c) => rowObj.customCols?.[c.key] ?? ''),
       ];
       applyRowCellStyles(r, ciColKeys, rowObj.cellStyles);
@@ -632,7 +672,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
 
     const ciTotRowIdx = 15 + ciRows.length;
     const ciTot = wsCi.getRow(ciTotRowIdx);
-    ciTot.values = ['', `${totCtns} CTNS AS PER PACKING LIST`, Number(totNet.toFixed(2)), '', '', '', Number(ciGrandUsd.toFixed(2)), ...customCols.map(() => '')];
+    ciTot.values = ['', `${totCtns} CTNS AS PER PACKING LIST`, Number(totNet.toFixed(2)), '', '', '', Number(ciGrandUsd.toFixed(2)), '', ...customCols.map(() => '')];
     ciTot.font = { bold: true };
     const declRow = wsCi.getRow(ciTotRowIdx + 1);
     declRow.values = ['Declaration:', 'We declare that this invoice shows actual price of the goods described and that all particulars are true'];

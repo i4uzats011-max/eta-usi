@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import fs from 'fs';
+import path from 'path';
 import mongoose from 'mongoose';
 import { connectToDatabase } from '@/lib/mongodb';
 import { getAuthenticatedUser, isClearanceUserAuthenticated } from '@/lib/auth';
@@ -24,6 +26,66 @@ import { executeDualAiCompletion } from '@/lib/dualAiService';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
+
+interface TrainedPlanPayloadEntry {
+  stem: string;
+  shortCode: string;
+  containerNo: string;
+  totalCtn: number;
+  itemCount: number;
+  shipperText: string;
+  consigneeText: string;
+  items: any[];
+}
+
+function loadTrainedPlanPayloads(): TrainedPlanPayloadEntry[] {
+  try {
+    const p = path.join(process.cwd(), 'ml_customs', 'data', 'temp_plans_doc_payloads.json');
+    if (!fs.existsSync(p)) return [];
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (!Array.isArray(raw)) return [];
+    const out: TrainedPlanPayloadEntry[] = [];
+    const seen = new Set<string>();
+    // Prefer latest trained entry if duplicate stem
+    for (let i = raw.length - 1; i >= 0; i--) {
+      const entry = raw[i];
+      const stem = String(entry?.stem || entry?.containerNo || '').trim();
+      if (!stem || seen.has(stem) || !Array.isArray(entry?.items) || entry.items.length === 0) continue;
+      seen.add(stem);
+      const codeM = stem.match(/(?:USI[-_ ]?|GZ[-_ ]?)(\d{3,4})/i) || stem.match(/\b(\d{3,4})\b/);
+      const shortCode = codeM ? codeM[1] : stem.slice(0, 12);
+      const totalCtn = entry.items.reduce((s: number, it: any) => s + Number(it?.ctn || 0), 0);
+      out.push({
+        stem,
+        shortCode,
+        containerNo: String(entry.containerNo || stem),
+        totalCtn: Math.round(totalCtn),
+        itemCount: entry.items.length,
+        shipperText: String(entry.shipperText || ''),
+        consigneeText: String(entry.consigneeText || ''),
+        items: entry.items,
+      });
+    }
+    return out.sort((a, b) => Number(b.shortCode || 0) - Number(a.shortCode || 0));
+  } catch {
+    return [];
+  }
+}
+
+function matchTrainedPlanPayload(query: string, list: TrainedPlanPayloadEntry[]): TrainedPlanPayloadEntry | null {
+  const qClean = String(query || '').trim().toUpperCase();
+  if (!qClean) return null;
+  const qCompact = qClean.replace(/[^A-Z0-9]/g, '');
+  const qNumM = qClean.match(/(?:USI[-_ ]?)(\d{3,4})/i) || qClean.match(/^(\d{3,4})$/);
+  const qNum = qNumM ? qNumM[1] : '';
+
+  return (
+    list.find((p) => p.stem.toUpperCase() === qClean || p.containerNo.toUpperCase() === qClean) ||
+    list.find((p) => qNum && p.shortCode === qNum) ||
+    list.find((p) => qCompact.length >= 3 && p.stem.toUpperCase().replace(/[^A-Z0-9]/g, '').includes(qCompact)) ||
+    null
+  );
+}
 
 async function checkContainerDelivered(containerNo: string) {
   const clean = String(containerNo || '').trim();
@@ -241,13 +303,42 @@ export async function GET(req: NextRequest) {
       });
 
       const hasSavedVectorItems = Array.isArray(existingVecDoc?.items) && existingVecDoc.items.length > 0;
-      const items = hasSavedVectorItems ? existingVecDoc.items : dbGeneratedItems;
+      const trainedPayloads = loadTrainedPlanPayloads();
+      const matchedTrained = matchTrainedPlanPayload(containerParam, trainedPayloads);
+
+      let items = dbGeneratedItems;
+      let trainedHeaderPatch: any = null;
+      if (hasSavedVectorItems) {
+        items = existingVecDoc.items;
+      } else if (matchedTrained && (matchedTrained.items.length >= dbGeneratedItems.length || dbGeneratedItems.length === 0)) {
+        items = matchedTrained.items.map((it: any, idx: number) => ({
+          ...it,
+          sno: idx + 1,
+          hsnCode: it.hsnCode || '99999999',
+          uqc: it.uqc === 'KGS' || it.uqc === 'DOZ' ? it.uqc : 'PCS',
+          qtyPerCtn: Number(it.qtyPerCtn || 1),
+          qty: Number(it.qty || it.ctn || 1),
+          ctn: Number(it.ctn || 1),
+          netWtKg: Number(it.netWtKg || 0),
+          grossWtKg: Number(it.grossWtKg || 0),
+          cbm: Number(it.cbm || 0),
+          unitPriceUsd: Number(it.unitPriceUsd || 1),
+          bisRNumber: it.bisRNumber || '',
+        }));
+        trainedHeaderPatch = {
+          exporterText: matchedTrained.shipperText || '',
+          consigneeText: matchedTrained.consigneeText || '',
+          stem: matchedTrained.stem,
+          shortCode: matchedTrained.shortCode,
+        };
+      }
 
       return NextResponse.json({
         success: true,
-        container: cDoc || { container: containerParam },
+        container: cDoc || { container: matchedTrained?.shortCode ? `USI-${matchedTrained.shortCode}` : containerParam },
         isDelivered,
         vectorDoc: existingVecDoc || null,
+        trainedPlanMatch: trainedHeaderPatch,
         items,
       });
     }
@@ -333,6 +424,13 @@ export async function GET(req: NextRequest) {
     ]);
 
     const partyPresets = loadClearancePartyPresets();
+    const trainedPlanContainers = loadTrainedPlanPayloads().map((p) => ({
+      stem: p.stem,
+      shortCode: p.shortCode,
+      containerNo: p.containerNo,
+      totalCtn: p.totalCtn,
+      itemCount: p.itemCount,
+    }));
 
     return NextResponse.json({
       success: true,
@@ -344,6 +442,7 @@ export async function GET(req: NextRequest) {
       savedTemplates,
       recentContainers,
       savedVectorDocs,
+      trainedPlanContainers,
     });
   } catch (err: any) {
     console.error('[Clearance GET Error]:', err);
@@ -534,6 +633,17 @@ export async function POST(req: NextRequest) {
           const mlSug = lookupCustomsRenameSuggestion(curDesc) || lookupCustomsRenameSuggestion(orig);
           const expImg = lookupPackingExpansionAndImage(curDesc) || lookupPackingExpansionAndImage(orig);
           const costTag = resolveRowCostTag({ receipt: it.receipt, commodity: curDesc, hsnCode: it.hsnCode });
+          const nextDesc =
+            it.description && !/[\u4e00-\u9fff]/.test(curDesc)
+              ? curDesc
+              : mlSug?.suggestedCustomsName || curDesc;
+          const nextHsn = it.hsnCode || costTag.costTagDetails?.hsnCode || mlSug?.hsnCode || '';
+          const bcd = costTag.costTagDetails?.bcdRate ?? (nextHsn.startsWith('94') ? 20 : nextHsn.startsWith('73') || nextHsn.startsWith('84') ? 10 : 15);
+          const igst = costTag.costTagDetails?.igstRate ?? 18;
+          const autoRemark =
+            orig.toUpperCase() !== nextDesc.toUpperCase()
+              ? `[SYSTEM] Discrepancy vs Orig: "${orig}" -> "${nextDesc}" | Reason: India Customs clarity | Impact: HSN ${nextHsn || 'Auto'}, BCD ${bcd}% + SWS 10% + IGST ${igst}%`
+              : `[SYSTEM] Matched Orig Doc | HSN: ${nextHsn || 'Auto'} | Impact: BCD ${bcd}% + SWS 10% + IGST ${igst}%`;
           return {
             ...it,
             sno: idx + 1,
@@ -541,22 +651,47 @@ export async function POST(req: NextRequest) {
             suggestedCustomsName: mlSug?.suggestedCustomsName || it.suggestedCustomsName || '',
             suggestedSplitParts: mlSug?.splitParts || it.suggestedSplitParts || [],
             suggestedSubItems: expImg.rule?.subItems || it.suggestedSubItems || [],
-            description:
-              it.description && !/[\u4e00-\u9fff]/.test(curDesc)
-                ? curDesc
-                : mlSug?.suggestedCustomsName || curDesc,
-            hsnCode: it.hsnCode || costTag.costTagDetails?.hsnCode || mlSug?.hsnCode || '',
-            uqc: it.uqc || mlSug?.uqc || expImg.rule?.commonUnit || 'PCS',
+            description: nextDesc,
+            hsnCode: nextHsn,
+            uqc: it.uqc === 'KGS' || it.uqc === 'DOZ' ? it.uqc : (mlSug?.uqc === 'KGS' || mlSug?.uqc === 'DOZ' ? mlSug.uqc : 'PCS'),
             material: it.material || expImg.rule?.typicalMaterial || '',
             modelNo: it.modelNo || expImg.rule?.subItems?.[0]?.modelNo || '',
             useFor: it.useFor || expImg.rule?.typicalUseFor || '',
             bisRNumber: it.bisRNumber || mlSug?.bisRNumber || bisNumbers[0] || '',
+            systemRemarks: String(it.systemRemarks || '').trim() || autoRemark,
+            humanRemarks: String(it.humanRemarks || '').trim(),
             unitPriceUsd:
               Number(it.unitPriceUsd || 0) > 0
                 ? Number(it.unitPriceUsd)
                 : Number(expImg.rule?.medianUnitPriceUsd || 1.15),
           };
         });
+      }
+
+      // Learn from Clearance Operator Edits (stores original -> edited Customs name, HSN, UQC & rate in customs_ml_vectors)
+      try {
+        const learnDb = mongoose.connection?.db;
+        const editedRows = items.filter((it: any) => it.originalDescription || it.description);
+        if (learnDb && editedRows.length > 0) {
+          await learnDb.collection('customs_ml_vectors').insertOne({
+            recordType: 'clearance_human_edit_learning',
+            containerNo,
+            editedAt: new Date(),
+            editedBy: user?.username || 'clearance_user',
+            itemCount: editedRows.length,
+            samples: editedRows.slice(0, 60).map((it: any) => ({
+              orig: it.originalDescription || it.description,
+              customsName: it.description,
+              hsnCode: it.hsnCode || '',
+              uqc: it.uqc || 'PCS',
+              unitPriceUsd: Number(it.unitPriceUsd || 0),
+              remarks: it.systemRemarks || '',
+              humanRemarks: it.humanRemarks || '',
+            })),
+          });
+        }
+      } catch {
+        // non-fatal ML edit capture
       }
 
       let aiSummary = existing?.aiSummary || '';

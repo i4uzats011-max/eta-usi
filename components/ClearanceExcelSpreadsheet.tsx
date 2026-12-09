@@ -143,10 +143,13 @@ export default function ClearanceExcelSpreadsheet({
             { key: 'unitPriceUsd', label: 'PER UNIT ($)', widthPx: 98, type: 'number' },
             { key: 'totalUsd', label: 'AMOUNT ($ USD)', widthPx: 112, type: 'readonly' },
             { key: 'bisRNumber', label: 'BIS REG NO.', widthPx: 130, type: 'text' },
+            { key: 'systemRemarks', label: 'SYSTEM REMARKS (DISCREPANCY & IMPACT)', widthPx: 290, type: 'text' },
+            { key: 'humanRemarks', label: 'HUMAN REMARKS (REASON & IMPACT)', widthPx: 290, type: 'text' },
           ]
         : [
             { key: 'mark', label: 'MARK / PARTY', widthPx: 115, type: 'text' },
-            { key: 'description', label: 'DISCRIPTION (CUSTOMS)', widthPx: 260, type: 'text' },
+            { key: 'originalDescription', label: 'ORIG DOC ITEM', widthPx: 165, type: 'readonly' },
+            { key: 'description', label: 'DISCRIPTION (CUSTOMS)', widthPx: 250, type: 'text' },
             { key: 'material', label: 'MATERIAL', widthPx: 115, type: 'text' },
             { key: 'modelNo', label: 'MODEL NO', widthPx: 110, type: 'text' },
             { key: 'useFor', label: 'USE FOR', widthPx: 140, type: 'text' },
@@ -160,6 +163,8 @@ export default function ClearanceExcelSpreadsheet({
             { key: 'grossWtKg', label: 'GROSS WT (KG)', widthPx: 105, type: 'number' },
             { key: 'cbm', label: 'CBM', widthPx: 80, type: 'number' },
             { key: 'cargoType', label: 'TYPE', widthPx: 90, type: 'select', options: ['NORMAL', 'SENSITIVE', 'BIS', 'BATTERY'] },
+            { key: 'systemRemarks', label: 'SYSTEM REMARKS (DISCREPANCY & IMPACT)', widthPx: 290, type: 'text' },
+            { key: 'humanRemarks', label: 'HUMAN REMARKS (REASON & IMPACT)', widthPx: 290, type: 'text' },
           ];
 
     const custom: ColumnDef[] = customColumns.map((c) => ({
@@ -170,7 +175,11 @@ export default function ClearanceExcelSpreadsheet({
       isCustom: true,
     }));
 
-    return [...std.filter((c) => !hiddenStdCols.includes(c.key)), ...custom];
+    const remarkKeys = new Set(['systemRemarks', 'humanRemarks']);
+    const visibleStd = std.filter((c) => !hiddenStdCols.includes(c.key));
+    const beforeRemarks = visibleStd.filter((c) => !remarkKeys.has(c.key));
+    const tailRemarks = visibleStd.filter((c) => remarkKeys.has(c.key));
+    return [...beforeRemarks, ...custom, ...tailRemarks];
   }, [sheetTab, customColumns, hiddenStdCols]);
 
   const pushUndoSnapshot = useCallback(
@@ -208,6 +217,19 @@ export default function ClearanceExcelSpreadsheet({
         const bq = uqc === 'KGS' ? Number(it.netWtKg || 0) : uqc === 'DOZ' ? Number(it.qty || 0) / 12 : Number(it.qty || 0);
         return (bq * Number(it.unitPriceUsd || 0)).toFixed(2);
       }
+      if (col.key === 'systemRemarks') {
+        if (it.systemRemarks && String(it.systemRemarks).trim()) return String(it.systemRemarks);
+        const orig = String(it.originalDescription || '').trim();
+        const desc = String(it.description || '').trim();
+        const hsn = String(it.hsnCode || '').trim();
+        if (orig && desc && orig.toUpperCase() !== desc.toUpperCase()) {
+          return `[SYSTEM] Discrepancy vs Orig: "${orig}" -> "${desc}" | Reason: Customs specificity | HSN: ${hsn || 'Auto'}`;
+        }
+        return `[SYSTEM] Matched Orig Doc | HSN: ${hsn || 'Pending'}`;
+      }
+      if (col.key === 'humanRemarks') {
+        return String(it.humanRemarks || '');
+      }
       if (col.key === 'originalDescription') {
         return String(it.originalDescription || it.description || '');
       }
@@ -224,6 +246,7 @@ export default function ClearanceExcelSpreadsheet({
 
       const next = [...items];
       const target = { ...next[rowIdx] };
+      const oldVal = getCellRawValue(rowIdx, col);
 
       if (col.isCustom) {
         target.customCols = { ...(target.customCols || {}), [col.key]: rawVal };
@@ -233,10 +256,27 @@ export default function ClearanceExcelSpreadsheet({
       } else {
         target[col.key] = col.key === 'mark' || col.key === 'cargoType' ? rawVal.toUpperCase() : rawVal;
       }
+
+      // Auto-record Human Discrepancy, Reason & Impact whenever an operator changes data fields
+      const nextValStr = col.isCustom ? rawVal : String(target[col.key] ?? '');
+      if (col.key !== 'systemRemarks' && col.key !== 'humanRemarks' && oldVal.trim() !== nextValStr.trim()) {
+        const prevHuman = String(target.humanRemarks || '').trim();
+        const impactHint =
+          col.key === 'hsnCode'
+            ? 'Duty rate / BCD+IGST classification updated'
+            : col.key === 'unitPriceUsd' || col.key === 'qty' || col.key === 'netWtKg' || col.key === 'uqc'
+              ? 'Invoice assessable value & duty quantum updated'
+              : col.key === 'description'
+                ? 'Customs declaration clarity updated'
+                : 'Manifest field override';
+        const entry = `[HUMAN] ${col.label}: "${oldVal}" -> "${nextValStr}" | Reason: Operator edit | Impact: ${impactHint}`;
+        target.humanRemarks = prevHuman ? `${prevHuman}; ${entry}` : entry;
+      }
+
       next[rowIdx] = target;
       onChangeItems(next);
     },
-    [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems]
+    [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems, getCellRawValue]
   );
 
   const startEditing = useCallback(
@@ -551,6 +591,14 @@ export default function ClearanceExcelSpreadsheet({
       toggleBoldSelection();
       return;
     }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (!isDelivered && !saving) {
+        onSaveDraft();
+        setStatusNotice('Saved changes to Clearance Vector & ML (Ctrl+S)');
+      }
+      return;
+    }
 
     let nextR = activeCell.row;
     let nextC = activeCell.col;
@@ -596,14 +644,28 @@ export default function ClearanceExcelSpreadsheet({
   };
 
   useEffect(() => {
-    const onEsc = (e: KeyboardEvent) => {
+    const onGlobalKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isFullscreen && !editingCell) {
         setIsFullscreen(false);
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!isDelivered && !saving) {
+          if (editingCell) {
+            const col = baseColumns[editingCell.col];
+            if (col && col.type !== 'readonly') {
+              applyCellUpdate(editingCell.row, col, editDraft, true);
+            }
+            setEditingCell(null);
+          }
+          onSaveDraft();
+          setStatusNotice('Saved changes to Clearance Vector & ML (Ctrl+S)');
+        }
+      }
     };
-    window.addEventListener('keydown', onEsc);
-    return () => window.removeEventListener('keydown', onEsc);
-  }, [isFullscreen, editingCell]);
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [isFullscreen, editingCell, isDelivered, saving, baseColumns, editDraft, applyCellUpdate, onSaveDraft]);
 
   const activeColDef = baseColumns[activeCell.col];
   const activeCoord = `${colIndexToLetter(activeCell.col)}${activeCell.row + 1}`;
@@ -735,9 +797,10 @@ export default function ClearanceExcelSpreadsheet({
             type="button"
             disabled={saving || isDelivered}
             onClick={onSaveDraft}
-            className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+            title="Save manual edits & remarks (Ctrl+S)"
+            className="px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-semibold inline-flex items-center gap-1 shadow"
           >
-            <Save className="w-3.5 h-3.5" /> Save Vector
+            <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : 'Save (Ctrl+S)'}
           </button>
           <button
             type="button"
