@@ -1478,20 +1478,32 @@ export default function ClearanceDashboardPage() {
                   <button
                     type="button"
                     onClick={() => handleGeneratePdf('packing_list')}
-                    disabled={generating}
+                    disabled={generatingPdfKind !== null}
                     className="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-xs font-bold text-white flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{generatingPdfKind === 'packing_list' ? 'Generating Packing List PDF...' : 'Packing List PDF'}</span>
+                    <span>
+                      {generatingPdfKind === 'packing_list'
+                        ? 'Generating Packing List PDF...'
+                        : generatingPdfKind
+                          ? 'Another PDF is generating...'
+                          : 'Packing List PDF'}
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleGeneratePdf('commercial_invoice')}
-                    disabled={generating}
+                    disabled={generatingPdfKind !== null}
                     className="px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-600 disabled:opacity-40 text-xs font-bold text-white flex items-center gap-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{generatingPdfKind === 'commercial_invoice' ? 'Generating Commercial Invoice PDF...' : 'Commercial Invoice PDF'}</span>
+                    <span>
+                      {generatingPdfKind === 'commercial_invoice'
+                        ? 'Generating Commercial Invoice PDF...'
+                        : generatingPdfKind
+                          ? 'Another PDF is generating...'
+                          : 'Commercial Invoice PDF'}
+                    </span>
                   </button>
                 </div>
               </div>
