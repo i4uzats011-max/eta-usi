@@ -10,7 +10,9 @@ import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import {
+  adjustItemsToTargetUsd,
   BUILTIN_CLEARANCE_PRESETS,
+  clubPackingListItems,
   generateClearanceWorkbookBuffer,
   IClearanceDocInput,
 } from '@/lib/clearanceDocGenerator';
@@ -333,13 +335,15 @@ export async function GET(req: NextRequest) {
         };
       }
 
+      const clubbedItems = clubPackingListItems(items, true);
+
       return NextResponse.json({
         success: true,
         container: cDoc || { container: matchedTrained?.shortCode ? `USI-${matchedTrained.shortCode}` : containerParam },
         isDelivered,
         vectorDoc: existingVecDoc || null,
         trainedPlanMatch: trainedHeaderPatch,
-        items,
+        items: clubbedItems,
       });
     }
 
@@ -528,9 +532,12 @@ export async function POST(req: NextRequest) {
         if (saveToVector && containerNoInput) {
           const existing = (await ClearanceVectorDoc.findOne({ containerNo: containerNoInput }).lean()) as any;
           const replaceItems = String(formData.get('replaceExisting') || '') === 'true';
-          const combinedItems = (
-            replaceItems ? parsedRes.items : [...(existing?.items || []), ...(parsedRes.items || [])]
-          ).map((r: any, idx: number) => ({ ...r, sno: idx + 1 }));
+          const combinedItems = clubPackingListItems(
+            (replaceItems ? parsedRes.items : [...(existing?.items || []), ...(parsedRes.items || [])]).map(
+              (r: any, idx: number) => ({ ...r, sno: idx + 1 })
+            ),
+            true
+          );
           const allBis = Array.from(new Set([...(existing?.bisNumbers || []), ...mergedBis]));
           const combinedNotes = [existing?.supplementalNotes, supplementalNotes].filter(Boolean).join('\n').trim();
           const newDocs = uploadedFiles.map((f) => ({
@@ -630,13 +637,20 @@ export async function POST(req: NextRequest) {
         items = items.map((it: any, idx: number) => {
           const orig = String(it.originalDescription || it.description || 'GENERAL MERCHANDISE').trim();
           const curDesc = String(it.description || orig).trim();
-          const mlSug = lookupCustomsRenameSuggestion(curDesc) || lookupCustomsRenameSuggestion(orig);
-          const expImg = lookupPackingExpansionAndImage(curDesc) || lookupPackingExpansionAndImage(orig);
-          const costTag = resolveRowCostTag({ receipt: it.receipt, commodity: curDesc, hsnCode: it.hsnCode });
+          const cnName = String(it.chineseName || '').trim();
+          const mlSug =
+            lookupCustomsRenameSuggestion(curDesc) ||
+            lookupCustomsRenameSuggestion(orig) ||
+            (cnName ? lookupCustomsRenameSuggestion(cnName) : null);
+          const expImg =
+            lookupPackingExpansionAndImage(curDesc) ||
+            lookupPackingExpansionAndImage(orig) ||
+            (cnName ? lookupPackingExpansionAndImage(cnName) : { rule: null, imageDataUrl: '' });
+          const costTag = resolveRowCostTag({ receipt: it.receipt, commodity: curDesc || cnName, hsnCode: it.hsnCode });
           const nextDesc =
             it.description && !/[\u4e00-\u9fff]/.test(curDesc)
               ? curDesc
-              : mlSug?.suggestedCustomsName || curDesc;
+              : mlSug?.suggestedCustomsName || expImg.rule?.subItems?.[0]?.englishName || curDesc;
           const nextHsn = it.hsnCode || costTag.costTagDetails?.hsnCode || mlSug?.hsnCode || '';
           const bcd = costTag.costTagDetails?.bcdRate ?? (nextHsn.startsWith('94') ? 20 : nextHsn.startsWith('73') || nextHsn.startsWith('84') ? 10 : 15);
           const igst = costTag.costTagDetails?.igstRate ?? 18;
@@ -666,6 +680,15 @@ export async function POST(req: NextRequest) {
                 : Number(expImg.rule?.medianUnitPriceUsd || 1.15),
           };
         });
+      }
+
+      // Auto-club repeating items sharing Mark + Customs Name + HSN + Unit (preserving explicit manual splits)
+      items = clubPackingListItems(items, true);
+
+      // Apply Target Shipment USD Total Amount adjustment if requested
+      const targetTotalUsd = Number(body.targetTotalUsd ?? body.header?.targetTotalUsd ?? 0);
+      if (Number.isFinite(targetTotalUsd) && targetTotalUsd > 0) {
+        items = adjustItemsToTargetUsd(items, targetTotalUsd);
       }
 
       // Learn from Clearance Operator Edits (stores original -> edited Customs name, HSN, UQC & rate in customs_ml_vectors)
@@ -777,7 +800,12 @@ export async function POST(req: NextRequest) {
         stampSubtitle: String(body.stampSubtitle || 'SIGNED & SEALED'),
         stampColorHex: String(body.stampColorHex || '#C81E1E'),
         customColumns: Array.isArray(body.customColumns) ? body.customColumns : [],
-        items: Array.isArray(body.items) ? body.items : [],
+        items:
+          Number(body.targetTotalUsd || 0) > 0
+            ? adjustItemsToTargetUsd(Array.isArray(body.items) ? body.items : [], Number(body.targetTotalUsd))
+            : Array.isArray(body.items)
+              ? body.items
+              : [],
       };
 
       if (payload.items.length === 0) {

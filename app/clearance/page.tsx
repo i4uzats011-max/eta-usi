@@ -2,11 +2,13 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { FileSpreadsheet, Stamp, Layers, Truck, Sparkles, Download, Plus, Trash2, Save, LogOut, Split, RotateCcw } from 'lucide-react';
+import { FileSpreadsheet, Stamp, Layers, Truck, Sparkles, Download, Plus, Trash2, Save, LogOut, Split, RotateCcw, Combine, Eye } from 'lucide-react';
 import { verifyOrRestoreAuthSession, clearMobileSession } from '@/lib/mobileBridge';
 import { useRouter } from 'next/navigation';
 import MlLoadingPlanPredictor from '@/components/MlLoadingPlanPredictor';
 import ClearanceExcelSpreadsheet, { SpreadsheetCustomCol } from '@/components/ClearanceExcelSpreadsheet';
+import { adjustItemsToTargetUsd, clubPackingListItems } from '@/lib/clearanceDocGenerator';
+import ItemImageModal, { downloadItemImageDataUrl } from '@/components/ItemImageModal';
 
 type LineItem = {
   sno: number;
@@ -86,6 +88,7 @@ export default function ClearanceDashboardPage() {
   const [preCarriageBy, setPreCarriageBy] = useState('BY SEA');
   const [currencyLabel, setCurrencyLabel] = useState('IN $ (USD)');
   const [exchangeRate, setExchangeRate] = useState(95.9);
+  const [targetTotalUsd, setTargetTotalUsd] = useState('');
 
   // Auto-Stamp & Receipt Mapping config
   const [autoStamp, setAutoStamp] = useState(true);
@@ -124,6 +127,23 @@ export default function ClearanceDashboardPage() {
   const [mlPlans, setMlPlans] = useState<any[]>([]);
   const [customsPredBusy, setCustomsPredBusy] = useState(false);
   const [customsPredRes, setCustomsPredRes] = useState<any>(null);
+  const [rowImagePreviewIdx, setRowImagePreviewIdx] = useState<number | null>(null);
+
+  function handleClubItemsInPage() {
+    if (isContainerDelivered || items.length < 2) return;
+    const clubbed = clubPackingListItems(items as any) as LineItem[];
+    if (clubbed.length === items.length) {
+      setStatusMsg('All items are already unique (no duplicate Mark + Description + HSN + Unit rows to club).');
+      return;
+    }
+    const diff = items.length - clubbed.length;
+    setItems(clubbed);
+    setStatusMsg(`✅ Clubbed ${diff} repeating row(s): consolidated ${items.length} rows into ${clubbed.length} unique Packing List rows.`);
+  }
+
+  function handleDownloadRowImage(it: LineItem, idx: number) {
+    downloadItemImageDataUrl(it, idx);
+  }
 
   useEffect(() => {
     verifyOrRestoreAuthSession().then((sess) => {
@@ -201,6 +221,7 @@ export default function ClearanceDashboardPage() {
           if (h.portOfDischarge) setPortOfDischarge(h.portOfDischarge);
           if (h.finalDestination) setFinalDestination(h.finalDestination);
           if (h.exchangeRate) setExchangeRate(Number(h.exchangeRate));
+          if (h.targetTotalUsd !== undefined) setTargetTotalUsd(String(h.targetTotalUsd || ''));
           if (h.stampTitle) setStampTitle(h.stampTitle);
           if (h.stampSubtitle) setStampSubtitle(h.stampSubtitle);
           if (Array.isArray(h.customColumns)) setCustomColumns(h.customColumns);
@@ -215,7 +236,7 @@ export default function ClearanceDashboardPage() {
         );
         setSupplementalNotes(String(data.vectorDoc?.supplementalNotes || ''));
         if (Array.isArray(data.items) && data.items.length > 0) {
-          setItems(data.items);
+          setItems(clubPackingListItems(data.items, true) as LineItem[]);
         }
         setImportedPlanLabel(c.container || cName);
         setStatusMsg(
@@ -301,6 +322,7 @@ export default function ClearanceDashboardPage() {
         preCarriageBy,
         currencyLabel,
         exchangeRate,
+        targetTotalUsd: Number(targetTotalUsd || 0) || undefined,
         autoStamp,
         withImages,
         includeReceiptMappingSheet,
@@ -387,7 +409,8 @@ export default function ClearanceDashboardPage() {
         if (incoming.length > 0) {
           setItems((prev) => {
             const base = replaceExisting ? [] : prev;
-            return [...base, ...incoming].map((row, idx) => ({ ...row, sno: idx + 1 }));
+            const merged = [...base, ...incoming].map((row, idx) => ({ ...row, sno: idx + 1 }));
+            return clubPackingListItems(merged as any, true) as LineItem[];
           });
         }
         setStatusMsg(
@@ -446,6 +469,7 @@ export default function ClearanceDashboardPage() {
             preCarriageBy,
             currencyLabel,
             exchangeRate,
+            targetTotalUsd: Number(targetTotalUsd || 0) || undefined,
             autoStamp,
             includeReceiptMappingSheet,
             stampTitle,
@@ -590,8 +614,12 @@ export default function ClearanceDashboardPage() {
     try {
       const payload = {
         items: items.map((it) => ({
+          mark: it.mark,
           item_name: it.description,
           original_item_name: it.originalDescription || it.description,
+          chinese_name: it.chineseName || '',
+          material: it.material || '',
+          use_for: it.useFor || '',
           ctn: it.ctn,
           qty: it.qty,
           cbm: it.cbm,
@@ -601,6 +629,7 @@ export default function ClearanceDashboardPage() {
           uqc: it.uqc,
         })),
         exchange_rate: exchangeRate,
+        target_total_usd: Number(targetTotalUsd || 0) || undefined,
       };
       const res = await fetch('/api/customs-ml/predict', {
         method: 'POST',
@@ -610,18 +639,28 @@ export default function ClearanceDashboardPage() {
       const data = await res.json();
       setCustomsPredRes(data);
       if (data.ok && Array.isArray(data.items)) {
-        setItems((prev) =>
-          prev.map((it, idx) => ({
-            ...it,
-            originalDescription: it.originalDescription || it.description,
-            suggestedCustomsName: data.items[idx]?.suggested_customs_name || it.suggestedCustomsName,
-            suggestedSplitParts: data.items[idx]?.suggested_split_parts || it.suggestedSplitParts,
-            hsnCode: data.items[idx]?.predicted_hsn || it.hsnCode,
-            uqc: data.items[idx]?.uqc || it.uqc,
-            bisRNumber: data.items[idx]?.compliance?.suggested_r_number || it.bisRNumber,
-          }))
-        );
-        setStatusMsg('ML auto-filled 8-digit HSN codes, UQC, BIS R-numbers, Customs Name suggestions & duty calculation!');
+        setItems((prev) => {
+          const updated = prev.map((it, idx) => {
+            const pred = data.items[idx] || {};
+            const sugName = String(pred.suggested_customs_name || it.suggestedCustomsName || '').trim();
+            const hasCn = /[\u4e00-\u9fff]/.test(String(it.description || ''));
+            const nextDesc = hasCn && sugName ? sugName : it.description;
+            return {
+              ...it,
+              originalDescription: it.originalDescription || it.description,
+              description: nextDesc,
+              suggestedCustomsName: sugName,
+              suggestedSplitParts: pred.suggested_split_parts || it.suggestedSplitParts,
+              hsnCode: pred.predicted_hsn || it.hsnCode,
+              uqc: pred.uqc || it.uqc,
+              bisRNumber: pred.compliance?.suggested_r_number || it.bisRNumber,
+            };
+          });
+          const clubbed = clubPackingListItems(updated as any, true) as LineItem[];
+          const tgt = Number(targetTotalUsd || 0);
+          return tgt > 0 ? (adjustItemsToTargetUsd(clubbed as any, tgt) as LineItem[]) : clubbed;
+        });
+        setStatusMsg('ML matched Loading List + Chinese PL names to India Customs HSN, UQC, BIS & Target USD!');
       }
     } finally {
       setCustomsPredBusy(false);
@@ -1302,6 +1341,16 @@ export default function ClearanceDashboardPage() {
                   </button>
                   <button
                     type="button"
+                    disabled={isContainerDelivered || items.length < 2}
+                    onClick={handleClubItemsInPage}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-700/30 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-700/50 disabled:opacity-40 text-xs font-semibold flex items-center gap-1"
+                    title="Consolidate repeating items sharing the same Mark, Description, HSN & Unit into one Packing List row"
+                  >
+                    <Combine className="w-3.5 h-3.5" />
+                    <span>Club Same Items</span>
+                  </button>
+                  <button
+                    type="button"
                     disabled={isContainerDelivered}
                     onClick={handleExpandGroupsFromMl}
                     className="px-3 py-1.5 rounded-lg bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600/35 disabled:opacity-40 text-xs font-semibold flex items-center gap-1"
@@ -1393,6 +1442,8 @@ export default function ClearanceDashboardPage() {
                     containerNo={containerNo || selectedContainer || 'PENDING'}
                     invoiceNo={invoiceNo}
                     exchangeRate={exchangeRate}
+                    targetTotalUsd={targetTotalUsd}
+                    onChangeTargetTotalUsd={setTargetTotalUsd}
                     onSplitRow={(rowIdx, parts) => handleSplitLineItem(rowIdx, parts)}
                     onSaveDraft={() => handleSaveVectorAndRunMlAi(false, false)}
                     onFinalize={() => handleSaveVectorAndRunMlAi(true, true)}
@@ -1489,8 +1540,29 @@ export default function ClearanceDashboardPage() {
                           </div>
                           <div className="mt-1 flex items-center gap-2 text-[10px]">
                             {it.imageDataUrl && (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img src={it.imageDataUrl} alt="" className="w-7 h-7 object-cover rounded border border-slate-700" />
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setRowImagePreviewIdx(idx)}
+                                  title="View item image"
+                                  className="relative group rounded overflow-hidden border border-slate-700 hover:border-cyan-400"
+                                >
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img src={it.imageDataUrl} alt="" className="w-7 h-7 object-cover" />
+                                  <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center">
+                                    <Eye className="w-3 h-3 text-white" />
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDownloadRowImage(it, idx)}
+                                  title="Download item image"
+                                  className="px-1.5 py-0.5 rounded bg-cyan-900/60 hover:bg-cyan-700 text-cyan-200 border border-cyan-500/30 text-[9px] inline-flex items-center gap-0.5"
+                                >
+                                  <Download className="w-2.5 h-2.5" />
+                                  <span>Img</span>
+                                </button>
+                              </>
                             )}
                             <label className="cursor-pointer px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[9px]">
                               <span>{it.imageDataUrl ? 'Change Img' : '+ Photo'}</span>
@@ -1673,8 +1745,9 @@ export default function ClearanceDashboardPage() {
                     bisRNumber: '',
                   };
                 });
+                const clubbedMapped = clubPackingListItems(mapped as any, true) as LineItem[];
                 const planLabel = plan?.optionKey || plan?.suggestedPlanAlias || 'ML Plan';
-                setItems(mapped);
+                setItems(clubbedMapped);
                 setImportedPlanLabel(planLabel);
                 if (planLabel && !containerNo) {
                   setContainerNo(String(plan?.suggestedPlanAlias || planLabel));
@@ -1728,6 +1801,19 @@ export default function ClearanceDashboardPage() {
           </div>
         )}
       </div>
+
+      {/* Item-wise Image Lightbox Modal */}
+      {rowImagePreviewIdx !== null && items[rowImagePreviewIdx] && (
+        <ItemImageModal
+          item={items[rowImagePreviewIdx]}
+          rowIdx={rowImagePreviewIdx}
+          isDelivered={isContainerDelivered}
+          onClose={() => setRowImagePreviewIdx(null)}
+          onReplaceImage={(dataUrl) => {
+            setItems((p) => p.map((x, i) => (i === rowImagePreviewIdx ? { ...x, imageDataUrl: dataUrl } : x)));
+          }}
+        />
+      )}
     </div>
   );
 }

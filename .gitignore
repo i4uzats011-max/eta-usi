@@ -52,3 +52,4 @@ Official_EWayBill_*.pdf
 scratch_test.js
 ml_customs/__pycache__/
 **/__pycache__/
+artifacts/

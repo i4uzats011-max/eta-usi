@@ -20,7 +20,12 @@ import {
   Download,
   Lock,
   X,
+  Combine,
+  Image as ImageIcon,
+  Eye,
 } from 'lucide-react';
+import { adjustItemsToTargetUsd, clubPackingListItems } from '@/lib/clearanceDocGenerator';
+import ItemImageModal, { downloadItemImageDataUrl } from '@/components/ItemImageModal';
 
 export interface SpreadsheetCustomCol {
   key: string;
@@ -37,7 +42,7 @@ interface ColumnDef {
   key: string;
   label: string;
   widthPx: number;
-  type: 'text' | 'number' | 'select' | 'readonly';
+  type: 'text' | 'number' | 'select' | 'readonly' | 'image';
   options?: string[];
   isCustom?: boolean;
 }
@@ -53,6 +58,8 @@ interface ClearanceExcelSpreadsheetProps {
   containerNo: string;
   invoiceNo: string;
   exchangeRate: number;
+  targetTotalUsd?: string;
+  onChangeTargetTotalUsd?: (val: string) => void;
   onSplitRow: (idx: number, parts: number) => void;
   onSaveDraft: () => void;
   onFinalize: () => void;
@@ -101,6 +108,8 @@ export default function ClearanceExcelSpreadsheet({
   containerNo,
   invoiceNo,
   exchangeRate,
+  targetTotalUsd = '',
+  onChangeTargetTotalUsd,
   onSplitRow,
   onSaveDraft,
   onFinalize,
@@ -120,6 +129,12 @@ export default function ClearanceExcelSpreadsheet({
   const [editingCell, setEditingCell] = useState<{ row: number; col: number } | null>(null);
   const [editDraft, setEditDraft] = useState('');
   const [statusNotice, setStatusNotice] = useState('');
+  const [previewImageIdx, setPreviewImageIdx] = useState<number | null>(null);
+  const [localTargetUsd, setLocalTargetUsd] = useState(targetTotalUsd);
+
+  useEffect(() => {
+    setLocalTargetUsd(targetTotalUsd);
+  }, [targetTotalUsd]);
 
   // Undo stack (up to 25 steps)
   const [undoStack, setUndoStack] = useState<Array<{ items: any[]; customColumns: SpreadsheetCustomCol[] }>>([]);
@@ -127,11 +142,20 @@ export default function ClearanceExcelSpreadsheet({
   const gridRef = useRef<HTMLDivElement>(null);
   const cellInputRef = useRef<HTMLInputElement>(null);
 
+  // Auto-scroll active cell into view when moving with arrow keys (Excel-like scrolling)
+  useEffect(() => {
+    const cellEl = gridRef.current?.querySelector(`[data-cell="${activeCell.row}-${activeCell.col}"]`) as HTMLElement | null;
+    if (cellEl) {
+      cellEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [activeCell.row, activeCell.col]);
+
   const baseColumns: ColumnDef[] = useMemo(() => {
     const std: ColumnDef[] =
       sheetTab === 'ci'
         ? [
             { key: 'mark', label: 'MARK / PARTY', widthPx: 115, type: 'text' },
+            { key: 'imageDataUrl', label: 'IMAGE', widthPx: 92, type: 'image' },
             { key: 'originalDescription', label: 'ORIG RECEIPT (CHINESE)', widthPx: 165, type: 'readonly' },
             { key: 'description', label: 'PRODUCT NAME (CUSTOMS)', widthPx: 260, type: 'text' },
             { key: 'hsnCode', label: 'HSN CODE', widthPx: 105, type: 'text' },
@@ -148,6 +172,7 @@ export default function ClearanceExcelSpreadsheet({
           ]
         : [
             { key: 'mark', label: 'MARK / PARTY', widthPx: 115, type: 'text' },
+            { key: 'imageDataUrl', label: 'IMAGE', widthPx: 92, type: 'image' },
             { key: 'originalDescription', label: 'ORIG DOC ITEM', widthPx: 165, type: 'readonly' },
             { key: 'description', label: 'DISCRIPTION (CUSTOMS)', widthPx: 250, type: 'text' },
             { key: 'material', label: 'MATERIAL', widthPx: 115, type: 'text' },
@@ -283,7 +308,7 @@ export default function ClearanceExcelSpreadsheet({
     (row: number, colIdx: number, initialChar?: string) => {
       if (isDelivered) return;
       const col = baseColumns[colIdx];
-      if (!col || col.type === 'readonly') return;
+      if (!col || col.type === 'readonly' || col.type === 'image') return;
       setEditingCell({ row, col: colIdx });
       setEditDraft(initialChar !== undefined ? initialChar : getCellRawValue(row, col));
       setTimeout(() => cellInputRef.current?.focus(), 0);
@@ -292,21 +317,80 @@ export default function ClearanceExcelSpreadsheet({
   );
 
   const commitEdit = useCallback(
-    (moveRow = 0, moveCol = 0) => {
+    (moveRow = 0, moveCol = 0, moveSelection = true) => {
       if (!editingCell) return;
       const col = baseColumns[editingCell.col];
-      if (col && col.type !== 'readonly') {
+      if (col && col.type !== 'readonly' && col.type !== 'image') {
         applyCellUpdate(editingCell.row, col, editDraft, true);
       }
       setEditingCell(null);
-      const nextR = Math.max(0, Math.min(items.length - 1, editingCell.row + moveRow));
-      const nextC = Math.max(0, Math.min(baseColumns.length - 1, editingCell.col + moveCol));
-      setActiveCell({ row: nextR, col: nextC });
-      setSelAnchor({ row: nextR, col: nextC });
-      setTimeout(() => gridRef.current?.focus(), 0);
+      if (moveSelection) {
+        const nextR = Math.max(0, Math.min(items.length - 1, editingCell.row + moveRow));
+        const nextC = Math.max(0, Math.min(baseColumns.length - 1, editingCell.col + moveCol));
+        setActiveCell({ row: nextR, col: nextC });
+        setSelAnchor({ row: nextR, col: nextC });
+        setTimeout(() => gridRef.current?.focus(), 0);
+      }
     },
     [editingCell, baseColumns, editDraft, applyCellUpdate, items.length]
   );
+
+  const handleApplyTargetUsd = useCallback(() => {
+    const val = Number(localTargetUsd);
+    if (isDelivered || !Number.isFinite(val) || val <= 0 || items.length === 0) return;
+    pushUndoSnapshot(items, customColumns);
+    const adjusted = adjustItemsToTargetUsd(items, val);
+    onChangeItems(adjusted);
+    setStatusNotice(`Adjusted all unit rates to Target Shipment USD $${val.toFixed(2)} (Ctrl+Z to undo)`);
+    setTimeout(() => gridRef.current?.focus(), 0);
+  }, [localTargetUsd, isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems]);
+
+  // Count how many rows can be clubbed (repeating Mark + Description + HSN + Unit)
+  const clubbedPreviewCount = useMemo(() => {
+    return clubPackingListItems(items).length;
+  }, [items]);
+  const duplicateRowCount = Math.max(0, items.length - clubbedPreviewCount);
+
+  const handleClubSameItems = useCallback(() => {
+    if (isDelivered || items.length < 2) return;
+    const clubbed = clubPackingListItems(items);
+    if (clubbed.length === items.length) {
+      setStatusNotice('No duplicate items to club (all rows are already unique)');
+      return;
+    }
+    pushUndoSnapshot(items, customColumns);
+    onChangeItems(clubbed);
+    setActiveCell({ row: 0, col: activeCell.col });
+    setSelAnchor({ row: 0, col: activeCell.col });
+    setStatusNotice(`Clubbed ${items.length} rows into ${clubbed.length} unique Packing List rows (Ctrl+Z to undo)`);
+    setTimeout(() => gridRef.current?.focus(), 0);
+  }, [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems, activeCell.col]);
+
+  const downloadItemImage = useCallback((it: any, idx: number) => {
+    if (downloadItemImageDataUrl(it, idx)) {
+      setStatusNotice(`Downloaded image for row #${idx + 1} (${it?.description || 'Item'})`);
+    }
+  }, []);
+
+  const itemsWithImagesCount = useMemo(
+    () => items.filter((it) => Boolean(it?.imageDataUrl && String(it.imageDataUrl).trim())).length,
+    [items]
+  );
+
+  const handleDownloadAllImages = useCallback(() => {
+    let count = 0;
+    items.forEach((it, idx) => {
+      if (it?.imageDataUrl && String(it.imageDataUrl).trim()) {
+        setTimeout(() => downloadItemImage(it, idx), count * 180);
+        count++;
+      }
+    });
+    if (count === 0) {
+      setStatusNotice('No item images found in current sheet');
+    } else {
+      setStatusNotice(`Downloading ${count} item image(s)...`);
+    }
+  }, [items, downloadItemImage]);
 
   const getSelectionBounds = useCallback(() => {
     const rMin = Math.max(0, Math.min(selAnchor.row, activeCell.row));
@@ -605,20 +689,38 @@ export default function ClearanceExcelSpreadsheet({
     let moved = false;
 
     if (e.key === 'ArrowDown') {
-      nextR = Math.min(maxR, activeCell.row + 1);
+      nextR = (e.ctrlKey || e.metaKey) ? maxR : Math.min(maxR, activeCell.row + 1);
       moved = true;
     } else if (e.key === 'ArrowUp') {
-      nextR = Math.max(0, activeCell.row - 1);
+      nextR = (e.ctrlKey || e.metaKey) ? 0 : Math.max(0, activeCell.row - 1);
       moved = true;
-    } else if (e.key === 'ArrowRight' || e.key === 'Tab') {
-      nextC = Math.min(maxC, activeCell.col + (e.shiftKey && e.key === 'Tab' ? -1 : 1));
+    } else if (e.key === 'ArrowRight' || (e.key === 'Tab' && !e.shiftKey)) {
+      nextC = (e.ctrlKey || e.metaKey) ? maxC : Math.min(maxC, activeCell.col + 1);
       moved = true;
-    } else if (e.key === 'ArrowLeft') {
-      nextC = Math.max(0, activeCell.col - 1);
+    } else if (e.key === 'ArrowLeft' || (e.key === 'Tab' && e.shiftKey)) {
+      nextC = (e.ctrlKey || e.metaKey) ? 0 : Math.max(0, activeCell.col - 1);
+      moved = true;
+    } else if (e.key === 'Home') {
+      nextC = 0;
+      if (e.ctrlKey || e.metaKey) nextR = 0;
+      moved = true;
+    } else if (e.key === 'End') {
+      nextC = maxC;
+      if (e.ctrlKey || e.metaKey) nextR = maxR;
+      moved = true;
+    } else if (e.key === 'PageDown') {
+      nextR = Math.min(maxR, activeCell.row + 10);
+      moved = true;
+    } else if (e.key === 'PageUp') {
+      nextR = Math.max(0, activeCell.row - 10);
       moved = true;
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      startEditing(activeCell.row, activeCell.col);
+      if (baseColumns[activeCell.col]?.type === 'image' && items[activeCell.row]?.imageDataUrl) {
+        setPreviewImageIdx(activeCell.row);
+      } else {
+        startEditing(activeCell.row, activeCell.col);
+      }
       return;
     } else if (e.key === 'F2') {
       e.preventDefault();
@@ -875,6 +977,65 @@ export default function ClearanceExcelSpreadsheet({
             <Trash2 className="w-3 h-3" /> Delete Row
           </button>
 
+          <button
+            type="button"
+            disabled={isDelivered || items.length < 2 || duplicateRowCount === 0}
+            onClick={handleClubSameItems}
+            title="Combine repeating items (same Mark, Product Name, HSN & Unit) and sum CTN, PCS & Weight"
+            className={`px-2.5 py-0.5 rounded border inline-flex items-center gap-1 font-semibold disabled:opacity-40 ${
+              duplicateRowCount > 0
+                ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400 animate-pulse'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+            }`}
+          >
+            <Combine className="w-3 h-3" />
+            <span>{duplicateRowCount > 0 ? `Club Same Items (${duplicateRowCount} dupes)` : 'Club Same Items'}</span>
+          </button>
+
+          {itemsWithImagesCount > 0 && (
+            <button
+              type="button"
+              onClick={handleDownloadAllImages}
+              title="Download all item images separately"
+              className="px-2 py-0.5 rounded bg-cyan-900/60 hover:bg-cyan-800/70 text-cyan-200 border border-cyan-500/40 inline-flex items-center gap-1 font-semibold"
+            >
+              <ImageIcon className="w-3 h-3" />
+              <span>Download Images ({itemsWithImagesCount})</span>
+            </button>
+          )}
+
+          {/* Target Shipment USD Adjustment */}
+          <div className="inline-flex items-center gap-1 bg-slate-950 border border-emerald-500/40 rounded px-1.5 py-0.5 ml-1">
+            <span className="text-[10px] font-bold text-emerald-300">Target $:</span>
+            <input
+              type="number"
+              step="any"
+              disabled={isDelivered}
+              value={localTargetUsd}
+              onChange={(e) => {
+                setLocalTargetUsd(e.target.value);
+                onChangeTargetTotalUsd?.(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleApplyTargetUsd();
+                }
+              }}
+              placeholder="e.g. 15730"
+              className="w-20 bg-transparent text-emerald-200 font-mono text-[11px] outline-none placeholder-slate-600"
+            />
+            <button
+              type="button"
+              disabled={isDelivered || !Number(localTargetUsd) || items.length === 0}
+              onClick={handleApplyTargetUsd}
+              title="Scale all item unit rates proportionally so total USD matches Target Shipment USD"
+              className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-[10px]"
+            >
+              Adjust $
+            </button>
+          </div>
+
           {/* N-way Split Active Row */}
           <div className="inline-flex items-center gap-1 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 ml-1">
             <select
@@ -1102,6 +1263,7 @@ export default function ClearanceExcelSpreadsheet({
                     return (
                       <td
                         key={`${rIdx}_${col.key}`}
+                        data-cell={`${rIdx}-${cIdx}`}
                         onClick={(e) => {
                           if (e.shiftKey) {
                             setActiveCell({ row: rIdx, col: cIdx });
@@ -1130,7 +1292,66 @@ export default function ClearanceExcelSpreadsheet({
                               : ''
                         } ${col.type === 'readonly' && !st?.bg ? 'bg-slate-900/40 text-slate-400' : ''}`}
                       >
-                        {isEditing ? (
+                        {col.type === 'image' ? (
+                          <div
+                            className="flex items-center justify-center gap-1"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveCell({ row: rIdx, col: cIdx });
+                              setSelAnchor({ row: rIdx, col: cIdx });
+                              gridRef.current?.focus();
+                            }}
+                          >
+                            {it.imageDataUrl ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewImageIdx(rIdx)}
+                                  title="View item image"
+                                  className="relative group rounded overflow-hidden border border-slate-600 hover:border-cyan-400 shrink-0"
+                                >
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={it.imageDataUrl}
+                                    alt={it.description || 'Item'}
+                                    className="w-7 h-7 object-cover"
+                                  />
+                                  <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                                    <Eye className="w-3 h-3 text-white" />
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => downloadItemImage(it, rIdx)}
+                                  title="Download this item's image"
+                                  className="p-1 rounded bg-slate-800 hover:bg-cyan-700 text-cyan-300 hover:text-white border border-slate-700"
+                                >
+                                  <Download className="w-3 h-3" />
+                                </button>
+                              </>
+                            ) : !isDelivered ? (
+                              <label className="cursor-pointer px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] border border-slate-700">
+                                + Photo
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (!f) return;
+                                    const reader = new FileReader();
+                                    reader.onload = () => {
+                                      applyCellUpdate(rIdx, col, String(reader.result || ''), true);
+                                    };
+                                    reader.readAsDataURL(f);
+                                  }}
+                                />
+                              </label>
+                            ) : (
+                              <span className="text-slate-600 text-[10px]">—</span>
+                            )}
+                          </div>
+                        ) : isEditing ? (
                           col.type === 'select' && col.options ? (
                             <select
                               autoFocus
@@ -1139,6 +1360,22 @@ export default function ClearanceExcelSpreadsheet({
                                 applyCellUpdate(rIdx, col, e.target.value, true);
                                 setEditingCell(null);
                                 gridRef.current?.focus();
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Tab') {
+                                  e.preventDefault();
+                                  commitEdit(0, e.shiftKey ? -1 : 1, true);
+                                } else if (e.key === 'ArrowLeft') {
+                                  e.preventDefault();
+                                  commitEdit(0, -1, true);
+                                } else if (e.key === 'ArrowRight') {
+                                  e.preventDefault();
+                                  commitEdit(0, 1, true);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingCell(null);
+                                  gridRef.current?.focus();
+                                }
                               }}
                               onBlur={() => setEditingCell(null)}
                               className="w-full bg-slate-950 text-white px-1 py-0.5 rounded outline-none border border-blue-500"
@@ -1156,16 +1393,41 @@ export default function ClearanceExcelSpreadsheet({
                               step={col.type === 'number' ? 'any' : undefined}
                               value={editDraft}
                               onChange={(e) => setEditDraft(e.target.value)}
-                              onBlur={() => commitEdit(0, 0)}
+                              onBlur={() => commitEdit(0, 0, false)}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter') {
                                   e.preventDefault();
-                                  commitEdit(e.shiftKey ? -1 : 1, 0);
+                                  e.stopPropagation();
+                                  commitEdit(e.shiftKey ? -1 : 1, 0, true);
                                 } else if (e.key === 'Tab') {
                                   e.preventDefault();
-                                  commitEdit(0, e.shiftKey ? -1 : 1);
+                                  e.stopPropagation();
+                                  commitEdit(0, e.shiftKey ? -1 : 1, true);
+                                } else if (e.key === 'ArrowDown') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  commitEdit(1, 0, true);
+                                } else if (e.key === 'ArrowUp') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  commitEdit(-1, 0, true);
+                                } else if (e.key === 'ArrowLeft') {
+                                  const inp = e.currentTarget;
+                                  if (col.type === 'number' || inp.selectionStart === 0 || e.altKey) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    commitEdit(0, -1, true);
+                                  }
+                                } else if (e.key === 'ArrowRight') {
+                                  const inp = e.currentTarget;
+                                  if (col.type === 'number' || inp.selectionStart === inp.value.length || e.altKey) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    commitEdit(0, 1, true);
+                                  }
                                 } else if (e.key === 'Escape') {
                                   e.preventDefault();
+                                  e.stopPropagation();
                                   setEditingCell(null);
                                   gridRef.current?.focus();
                                 }
@@ -1210,6 +1472,20 @@ export default function ClearanceExcelSpreadsheet({
           Sheet: <strong className="text-white">{sheetTab === 'ci' ? 'COMMERCIAL INVOICE' : 'DETAILED PACKING LIST'}</strong> | {customColumns.length} custom column(s)
         </div>
       </div>
+
+      {/* Item-wise Image Viewer & Download Modal */}
+      {previewImageIdx !== null && items[previewImageIdx] && (
+        <ItemImageModal
+          item={items[previewImageIdx]}
+          rowIdx={previewImageIdx}
+          isDelivered={isDelivered}
+          onClose={() => setPreviewImageIdx(null)}
+          onReplaceImage={(dataUrl) => {
+            const col = baseColumns.find((c) => c.key === 'imageDataUrl');
+            if (col) applyCellUpdate(previewImageIdx, col, dataUrl, true);
+          }}
+        />
+      )}
     </div>
   );
 }

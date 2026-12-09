@@ -420,13 +420,160 @@ function applyRowCellStyles(
   });
 }
 
+export function clubPackingListItems(items: IClearanceLineItem[], preserveExplicitSplits = false): IClearanceLineItem[] {
+  const grouped = new Map<string, IClearanceLineItem & { _mergedCount: number; _receipts: string[] }>();
+  const order: string[] = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const markKey = String(it.mark || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    const prodDisplay =
+      it.bisRNumber && !String(it.description || '').includes(it.bisRNumber)
+        ? `${it.description} ${it.bisRNumber}`.trim()
+        : String(it.description || 'GENERAL MERCHANDISE').trim();
+    const descKey = prodDisplay.replace(/\s+/g, ' ').toUpperCase();
+    const hsnKey = String(it.hsnCode || '').trim().toUpperCase();
+    const uqcNorm = String(it.uqc || 'PCS').trim().toUpperCase();
+    const uqcKey = uqcNorm === 'KGS' ? 'KGS' : uqcNorm === 'DOZ' ? 'DOZ' : 'PCS';
+    const isManualSplit = preserveExplicitSplits && Boolean(String(it.splitLabel || '').trim());
+    const grpKey = isManualSplit
+      ? `SPLIT_${i}_${markKey}||${descKey}`
+      : `${markKey}||${descKey}||${hsnKey}||${uqcKey}`;
+
+    const receiptStr = String(it.receipt || '').trim();
+    const prev = grouped.get(grpKey);
+    if (prev) {
+      prev.ctn = Number((Number(prev.ctn || 0) + Number(it.ctn || 0)).toFixed(2));
+      prev.qty = Number((Number(prev.qty || 0) + Number(it.qty || 0)).toFixed(2));
+      prev.netWtKg = Number((Number(prev.netWtKg || 0) + Number(it.netWtKg || 0)).toFixed(2));
+      prev.grossWtKg = Number((Number(prev.grossWtKg || 0) + Number(it.grossWtKg || 0)).toFixed(2));
+      prev.cbm = Number((Number(prev.cbm || 0) + Number(it.cbm || 0)).toFixed(3));
+      prev._mergedCount += 1;
+      if (receiptStr && !prev._receipts.includes(receiptStr)) {
+        prev._receipts.push(receiptStr);
+      }
+      if (!prev.imageDataUrl && it.imageDataUrl) {
+        prev.imageDataUrl = it.imageDataUrl;
+      }
+      if (!prev.chineseName && it.chineseName) {
+        prev.chineseName = it.chineseName;
+      }
+      if (!prev.material && it.material) {
+        prev.material = it.material;
+      }
+      if (!prev.modelNo && it.modelNo) {
+        prev.modelNo = it.modelNo;
+      }
+      if (!prev.useFor && it.useFor) {
+        prev.useFor = it.useFor;
+      }
+      if (it.humanRemarks && String(it.humanRemarks).trim()) {
+        const curH = String(prev.humanRemarks || '').trim();
+        const addH = String(it.humanRemarks).trim();
+        if (!curH.includes(addH)) {
+          prev.humanRemarks = curH ? `${curH}; ${addH}` : addH;
+        }
+      }
+    } else {
+      grouped.set(grpKey, {
+        ...it,
+        uqc: uqcKey,
+        _mergedCount: 1,
+        _receipts: receiptStr ? [receiptStr] : [],
+      });
+      order.push(grpKey);
+    }
+  }
+
+  return order.map((k, idx) => {
+    const g = grouped.get(k)!;
+    const { _mergedCount, _receipts, ...rest } = g;
+    const mergedRemark =
+      _mergedCount > 1
+        ? `[SYSTEM] Clubbed ${_mergedCount} repeating rows (${rest.mark || '-'} | ${rest.description}) -> ${rest.ctn} CTN, ${rest.qty} ${rest.uqc}`
+        : '';
+    const existingSys = String(rest.systemRemarks || '').trim();
+    return {
+      ...rest,
+      sno: idx + 1,
+      receipt: _receipts.join(', '),
+      systemRemarks:
+        mergedRemark && !existingSys.includes('Clubbed')
+          ? existingSys
+            ? `${existingSys} | ${mergedRemark}`
+            : mergedRemark
+          : existingSys,
+    };
+  });
+}
+
+export function adjustItemsToTargetUsd(
+  items: IClearanceLineItem[],
+  targetTotalUsd: number
+): IClearanceLineItem[] {
+  if (!Array.isArray(items) || items.length === 0 || !Number.isFinite(targetTotalUsd) || targetTotalUsd <= 0) {
+    return items;
+  }
+
+  const getBillQty = (it: IClearanceLineItem) => {
+    const uqc = String(it.uqc || 'PCS').toUpperCase();
+    if (uqc === 'KGS') return Math.max(0.01, Number(it.netWtKg || 0));
+    if (uqc === 'DOZ') return Math.max(0.01, Number(it.qty || 0) / 12);
+    return Math.max(1, Number(it.qty || it.ctn || 1));
+  };
+
+  const billQtys = items.map(getBillQty);
+  const currentTotal = items.reduce(
+    (sum, it, idx) => sum + billQtys[idx] * Math.max(0.01, Number(it.unitPriceUsd || 0)),
+    0
+  );
+  if (currentTotal <= 0) return items;
+
+  const scale = targetTotalUsd / currentTotal;
+  const adjusted = items.map((it, idx) => {
+    const oldRate = Number(it.unitPriceUsd || 0);
+    const baseRate = oldRate > 0 ? oldRate : 1.0;
+    const scaledRate = Math.max(0.01, Number((baseRate * scale).toFixed(3)));
+    const prevSys = String(it.systemRemarks || '').replace(/\s*\|\s*\[SYSTEM\] Target USD Adjust:[^|]*/g, '').trim();
+    const adjRemark = `[SYSTEM] Target USD Adjust: $${oldRate.toFixed(3)} -> $${scaledRate.toFixed(3)} (Target $${targetTotalUsd.toFixed(2)})`;
+    return {
+      ...it,
+      unitPriceUsd: scaledRate,
+      systemRemarks: prevSys ? `${prevSys} | ${adjRemark}` : adjRemark,
+    };
+  });
+
+  // Residual cent balancing on largest billing-qty row so grand total matches targetTotalUsd accurately
+  let maxIdx = 0;
+  let maxQty = -1;
+  billQtys.forEach((bq, idx) => {
+    if (bq > maxQty) {
+      maxQty = bq;
+      maxIdx = idx;
+    }
+  });
+  const runningTotal = adjusted.reduce((sum, it, idx) => sum + billQtys[idx] * Number(it.unitPriceUsd || 0), 0);
+  const residual = targetTotalUsd - runningTotal;
+  if (maxQty > 0 && Math.abs(residual) >= 0.01) {
+    const balancedRate = Math.max(0.01, Number((Number(adjusted[maxIdx].unitPriceUsd || 0) + residual / maxQty).toFixed(4)));
+    adjusted[maxIdx] = {
+      ...adjusted[maxIdx],
+      unitPriceUsd: balancedRate,
+    };
+  }
+
+  return adjusted;
+}
+
 export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'CargoLogisticsPro Clearance Automation';
   wb.created = new Date();
 
   const customCols = Array.isArray(input.customColumns) ? input.customColumns.filter((c) => c?.key && c?.label) : [];
-  const items = input.items.map((it, i) => ({ ...it, sno: it.sno || i + 1 }));
+  const rawItems = input.items.map((it, i) => ({ ...it, sno: it.sno || i + 1 }));
+  // Club repeating items (same Mark + Customs Description + HSN + Unit) for clean Packing List
+  const items = clubPackingListItems(rawItems);
 
   const computeBillingAndPcs = (it: IClearanceLineItem) => {
     const unitNorm = String(it.uqc || 'PCS').toUpperCase();
@@ -743,9 +890,9 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
     wsMap.getRow(1).eachCell((cell) => {
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
     });
-    items.forEach((it, idx) => {
+    rawItems.forEach((it, idx) => {
       wsMap.getRow(2 + idx).values = [
-        it.sno,
+        idx + 1,
         it.receipt || '',
         it.mark,
         it.originalDescription || it.description,
