@@ -188,7 +188,7 @@ export function generateClearancePdf(input: IClearanceDocInput, kind: ClearanceP
       didDrawPage: () => drawDocumentHeader(doc, input, title, totals),
     });
 
-    let finalY = doc.lastAutoTable?.finalY ?? 60;
+    let finalY = (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 60;
     if (finalY > doc.internal.pageSize.getHeight() - 28) {
       doc.addPage('a4', 'landscape');
       finalY = 18;
