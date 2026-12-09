@@ -7,7 +7,7 @@ const GROQ_FAILOVER_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen
 /**
  * Universal Multi-Engine Caller (Balanced via AiGatewayBalancerModel):
  * Proactively checks RPM/OTPM headroom, cooldowns, latency EMA & prompt cache across
- * Groq (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`), NVIDIA Nemotron, and Gemini
+ * Groq (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`), xAI Grok, NVIDIA Nemotron, and Gemini
  * BEFORE firing API requests, eliminating 429 spikes & 12s stalls.
  */
 export async function executeDualAiCompletion(params: {
@@ -16,7 +16,7 @@ export async function executeDualAiCompletion(params: {
   temperature?: number;
   maxTokens?: number;
   actionContext?: string;
-}): Promise<{ text: string; provider: 'groq' | 'nvidia' | 'gemini' | 'none' }> {
+}): Promise<{ text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini' | 'none' }> {
   const res = await executeBalancedAiCompletion({
     systemPrompt: params.systemPrompt,
     userPrompt: params.userPrompt,

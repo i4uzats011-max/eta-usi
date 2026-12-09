@@ -4,7 +4,7 @@ import ApiUsageLog from '@/models/ApiUsageLog';
 
 export interface AiProviderRoute {
   routeId: string;
-  provider: 'groq' | 'nvidia' | 'gemini';
+  provider: 'groq' | 'xai' | 'nvidia' | 'gemini';
   model: string;
   rpmLimit: number;
   otpmLimit: number;
@@ -52,13 +52,22 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     priorityRank: 3,
   },
   {
+    routeId: 'xai::grok-3-mini',
+    provider: 'xai',
+    model: process.env.XAI_MODEL || process.env.GROK_MODEL || 'grok-3-mini',
+    rpmLimit: 10,
+    otpmLimit: 12000,
+    timeoutMs: 6500,
+    priorityRank: 4,
+  },
+  {
     routeId: 'groq::qwen/qwen3.8-27b',
     provider: 'groq',
     model: 'qwen/qwen3.8-27b',
     rpmLimit: 15,
     otpmLimit: 900, // strict safety margin under 1000 OTPM cap
     timeoutMs: 4500,
-    priorityRank: 4,
+    priorityRank: 5,
   },
   {
     routeId: 'gemini::gemini-2.5-flash',
@@ -67,13 +76,13 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     rpmLimit: 15,
     otpmLimit: 60000,
     timeoutMs: 6500,
-    priorityRank: 5,
+    priorityRank: 6,
   },
 ];
 
 // Global per-instance telemetry & dedupe cache
 const runtimeState = new Map<string, RouteRuntimeMetrics>();
-const semanticPromptCache = new Map<string, { text: string; provider: 'groq' | 'nvidia' | 'gemini'; cachedAt: number }>();
+const semanticPromptCache = new Map<string, { text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini'; cachedAt: number }>();
 const PROMPT_CACHE_TTL_MS = 180_000;
 
 // Learned routing policy weights from tuneAiGatewayBalancerModel (50-iteration trainer)
@@ -182,7 +191,7 @@ export function getAiGatewayStatusSnapshot() {
 
 /**
  * Proactive Anti-Failure AI Execution Engine:
- * Balances RPM, OTPM headroom, cooldowns, and latency across Groq, NVIDIA & Gemini
+ * Balances RPM, OTPM headroom, cooldowns, and latency across Groq, xAI Grok, NVIDIA & Gemini
  * so modules never hammer rate-limited or broken models.
  */
 export async function executeBalancedAiCompletion(params: {
@@ -192,7 +201,7 @@ export async function executeBalancedAiCompletion(params: {
   maxTokens?: number;
   actionContext?: string;
   bypassCache?: boolean;
-}): Promise<{ text: string; provider: 'groq' | 'nvidia' | 'gemini' | 'none'; modelUsed?: string; cacheHit?: boolean }> {
+}): Promise<{ text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini' | 'none'; modelUsed?: string; cacheHit?: boolean }> {
   const { systemPrompt, userPrompt, temperature = 0.25, maxTokens = 650, actionContext = 'general', bypassCache = false } = params;
   const boundedMaxTokens = Math.max(32, Math.min(900, maxTokens));
 
@@ -212,6 +221,7 @@ export async function executeBalancedAiCompletion(params: {
     process.env.GROQ_API_KEY ||
     (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GROQ_API_KEY : '');
   const nvidiaKey = process.env.NVIDIA_API_KEY || '';
+  const xaiKey = process.env.XAI_API_KEY || process.env.GROK_API_KEY || '';
   const geminiKey =
     process.env.GEMINI_API_KEY ||
     (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
@@ -220,6 +230,7 @@ export async function executeBalancedAiCompletion(params: {
   const rankedRoutes = DEFAULT_ROUTES
     .filter((r) => {
       if (r.provider === 'groq' && (!groqKey || groqKey.includes('$GROQ'))) return false;
+      if (r.provider === 'xai' && (!xaiKey || xaiKey.includes('$XAI') || xaiKey.includes('$GROK'))) return false;
       if (r.provider === 'nvidia' && !nvidiaKey) return false;
       if (r.provider === 'gemini' && !geminiKey) return false;
       return true;
@@ -274,7 +285,25 @@ export async function executeBalancedAiCompletion(params: {
           }
         );
         text = resp.data?.choices?.[0]?.message?.content?.trim() || '';
-      } else {
+      } else if (route.provider === 'xai') {
+        const resp = await axios.post(
+          'https://api.x.ai/v1/chat/completions',
+          {
+            model: route.model,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            temperature,
+            max_tokens: effTokens,
+          },
+          {
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${xaiKey}` },
+            timeout: route.timeoutMs,
+          }
+        );
+        text = resp.data?.choices?.[0]?.message?.content?.trim() || '';
+      } else if (route.provider === 'gemini') {
         const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${route.model}:generateContent?key=${geminiKey}`;
         const resp = await axios.post(
           geminiUrl,
@@ -297,7 +326,7 @@ export async function executeBalancedAiCompletion(params: {
         semanticPromptCache.set(cacheKey, { text, provider: route.provider, cachedAt: Date.now() });
 
         ApiUsageLog.create({
-          apiName: route.provider === 'groq' ? 'groq_ai' : route.provider === 'nvidia' ? 'nvidia_nemotron' : 'gemini_ai',
+          apiName: route.provider === 'groq' ? 'groq_ai' : route.provider === 'xai' ? 'xai_grok' : route.provider === 'nvidia' ? 'nvidia_nemotron' : 'gemini_ai',
           action: actionContext,
           endpoint: `${route.model} (${actionContext})`,
           model: route.model,
@@ -324,7 +353,7 @@ export async function executeBalancedAiCompletion(params: {
 
       console.warn(`[AIGateway] Route ${route.routeId} paused -> failing over cleanly [${status}]:`, apiErr.slice(0, 140));
       ApiUsageLog.create({
-        apiName: route.provider === 'groq' ? 'groq_ai' : route.provider === 'nvidia' ? 'nvidia_nemotron' : 'gemini_ai',
+        apiName: route.provider === 'groq' ? 'groq_ai' : route.provider === 'xai' ? 'xai_grok' : route.provider === 'nvidia' ? 'nvidia_nemotron' : 'gemini_ai',
         action: actionContext,
         endpoint: `${route.model} (${actionContext})`,
         model: route.model,
@@ -386,7 +415,7 @@ export async function tuneAiGatewayBalancerModel(options: { iterations?: number;
   const iterations = Math.max(1, Math.min(60, options.iterations || 50));
 
   const recentLogs: any[] = await ApiUsageLog.find({
-    apiName: { $in: ['groq_ai', 'nvidia_nemotron', 'gemini_ai'] },
+    apiName: { $in: ['groq_ai', 'xai_grok', 'nvidia_nemotron', 'gemini_ai'] },
   })
     .select('apiName model status latencyMs metadata createdAt')
     .sort({ createdAt: -1 })
