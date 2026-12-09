@@ -21,6 +21,7 @@ import {
   getOrInitModelState,
   matchAndLearnFromActualPlans,
   predictNewLoadingPlans,
+  runNightlyFullWarehouseOptimization,
   trainAndPersistTfModel,
   trainLoadingPlanModelInTs,
 } from '@/lib/loadingPlanMlEngine';
@@ -617,11 +618,18 @@ export async function POST(req: NextRequest) {
         riskSplitEnabled: body.riskSplitEnabled !== undefined ? Boolean(body.riskSplitEnabled) : true,
         maxRiskyCbmRatio: body.maxRiskyCbmRatio !== undefined ? Number(body.maxRiskyCbmRatio) : undefined,
         mandatoryParties: Array.isArray(body.mandatoryParties) ? body.mandatoryParties : undefined,
+        mandatoryPartyRules:
+          body.mandatoryPartyRules && typeof body.mandatoryPartyRules === 'object'
+            ? body.mandatoryPartyRules
+            : undefined,
         mandatoryReceiptIds: Array.isArray(body.mandatoryReceiptIds) ? body.mandatoryReceiptIds : undefined,
         mandatoryReceiptOverrides:
           body.mandatoryReceiptOverrides && typeof body.mandatoryReceiptOverrides === 'object'
             ? body.mandatoryReceiptOverrides
             : undefined,
+        blockedReceiptIds: Array.isArray(body.blockedReceiptIds) ? body.blockedReceiptIds : undefined,
+        blockedParties: Array.isArray(body.blockedParties) ? body.blockedParties : undefined,
+        blockedCommodities: Array.isArray(body.blockedCommodities) ? body.blockedCommodities : undefined,
         bestLoadingPlanAutopilot: Boolean(body.bestLoadingPlanAutopilot),
         containersPerGroup: body.containersPerGroup !== undefined ? Number(body.containersPerGroup) : 2,
         createdBy: user?.username || 'admin',
@@ -650,6 +658,25 @@ export async function POST(req: NextRequest) {
         message: body.reflectAllLearning
           ? `Reflected all ML learning (${learningReflectedCount} plan calibration match(es)) & generated ${predResult.plans.length} optimal 40ft loading plan(s).`
           : `Generated ${predResult.plans.length} optimal 40ft loading plan(s) from unloaded warehouse stock.`,
+      });
+    }
+
+    // 2b. Nightly Full-Warehouse Baseline Optimization (All WH Stock -> EP/P Baseline)
+    if (action === 'run-nightly-optimization') {
+      const nightlyRes = await runNightlyFullWarehouseOptimization({ force: Boolean(body.force) });
+      const freshState = await getOrInitModelState().catch(() => null);
+      const updatedPlans = await LoadingPlanPrediction.find({ status: { $ne: 'Archived' } })
+        .sort({ createdAt: -1 })
+        .limit(36)
+        .lean();
+      return NextResponse.json({
+        success: true,
+        nightlyRes,
+        predictions: updatedPlans,
+        modelState: sanitizeModelStateForClient(freshState),
+        message: nightlyRes.skipped
+          ? nightlyRes.reason
+          : `Nightly full-warehouse optimization complete (${nightlyRes.planCount} baseline container plans generated).`,
       });
     }
 

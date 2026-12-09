@@ -185,6 +185,9 @@ export default function DeveloperMlPerformancePanel() {
   const [error, setError] = useState<string | null>(null);
   const [tuningTarget, setTuningTarget] = useState<string | null>(null);
   const [bannerMsg, setBannerMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [autoBillPct, setAutoBillPct] = useState<number>(90);
+  const [etaQueryPct, setEtaQueryPct] = useState<number>(70);
+  const [generalInfoPct, setGeneralInfoPct] = useState<number>(80);
 
   const fetchMetrics = useCallback(async () => {
     try {
@@ -194,6 +197,11 @@ export default function DeveloperMlPerformancePanel() {
         throw new Error(json.error || 'Failed to fetch ML model telemetry');
       }
       setData(json);
+      if (json.whatsappThresholds) {
+        setAutoBillPct(Math.round(Number(json.whatsappThresholds.autoBillConfidence ?? 0.9) * 100));
+        setEtaQueryPct(Math.round(Number(json.whatsappThresholds.etaQueryConfidence ?? 0.7) * 100));
+        setGeneralInfoPct(Math.round(Number(json.whatsappThresholds.generalInfoConfidence ?? 0.8) * 100));
+      }
       setError(null);
     } catch (err: any) {
       setError(err?.message || 'Error loading ML model performance');
@@ -501,21 +509,110 @@ export default function DeveloperMlPerformancePanel() {
                       : 'bg-rose-600 hover:bg-rose-500 text-white'
                   }`}
                 >
-                  {isPaused ? '▶️ Resume 24×7 ML Daemon' : '⏸️ अब मशीन लर्निंग रोक दो (Pause Daemon)'}
+                  {isPaused ? '▶️ Resume ML Training' : '⏸️ Stop ML Training (Keep Host + WhatsApp Active)'}
                 </button>
+                <a
+                  href="/customs-ml?tab=teach"
+                  className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold transition"
+                >
+                  📦 Upload Cost Sheet / PL / Chinese / ZIP Trainer →
+                </a>
               </div>
             </div>
             <div className="text-xs leading-relaxed">
               {isOverfit ? (
                 <span>
-                  <strong className="text-rose-300">अब मशीन लर्निंग रोक दो — इतनी लर्निंग पर्याप्त है।</strong>{' '}
-                  Train vs CV gap ({Math.max(hsnGapPct, excGapPct, hubGapPct).toFixed(1)}%) या स्थिर CV स्कोर (~{((Number(localMeta?.hsnCvAcc ?? 0.7478)) * 100).toFixed(1)}%) दिखाता है कि मौजूदा डेटा से मॉडल पूरी तरह सीख चुका है। बिना नए फ़ोल्डर/डेटा के बार-बार चलाना सिर्फ़ ओवरफिटिंग बढ़ाता है।
+                  <strong className="text-rose-300">⚠️ MANUAL / AUTO-STOP ALERT: मॉडल पर्याप्त सीख चुका है (Overfitting Guard)।</strong>{' '}
+                  Train vs CV gap ({Math.max(hsnGapPct, excGapPct, hubGapPct).toFixed(1)}%) — Central Monitor ऑटोमैटिक ओवरट्रेंड मॉडल्स को रोकता है और आप ऊपर के बटन से भी ट्रेनिंग बंद कर सकते हैं (लोकल होस्ट + WhatsApp + Billing पूरी तरह चालू रहेंगे)।
                 </span>
               ) : (
                 <span>
-                  HSN Overfit Gap: <strong className="font-mono">{hsnGapPct}%</strong> · Hub Gap: <strong className="font-mono">{hubGapPct}%</strong> · Unstructured Docs Vectorized: <strong className="font-mono">{localMeta?.unstructuredDocs ?? 0}</strong>। अब डेमन तभी retrain करेगा जब नया डेटा आएगा; फिर भी ओवरफिटिंग दिखे तो ऊपर दिए बटन से ML रोक दें।
+                  HSN Overfit Gap: <strong className="font-mono">{hsnGapPct}%</strong> · Hub Gap: <strong className="font-mono">{hubGapPct}%</strong> · Unstructured Docs Vectorized: <strong className="font-mono">{localMeta?.unstructuredDocs ?? 0}</strong> · Stopping training only pauses ML cycles; local hosting, WhatsApp replies &amp; Billing stay 100% live!
                 </span>
               )}
+            </div>
+
+            {/* Central Monitor + WhatsApp Confidence Thresholds Control Strip */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-2 border-t border-white/10">
+              <div className="lg:col-span-5 bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 text-[11px] space-y-1">
+                <div className="font-bold text-cyan-300 flex items-center justify-between">
+                  <span>🧠 Central Overfit Monitor</span>
+                  <span className="font-mono text-[10px] text-slate-300">
+                    Active: {data?.centralMonitor?.modelsActiveCount ?? 0} · Auto-Stopped: {data?.centralMonitor?.modelsStoppedCount ?? 0}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  Models showing overfitting pause automatically so only models needing new data keep training.
+                </div>
+              </div>
+              <div className="lg:col-span-7 bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex items-center gap-1 text-emerald-300 font-bold">
+                    <span>Auto-Bill ≥</span>
+                    <input
+                      type="number"
+                      min={50}
+                      max={99}
+                      value={autoBillPct}
+                      onChange={(e) => setAutoBillPct(Number(e.target.value) || 90)}
+                      className="w-12 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-white font-mono text-center"
+                    />
+                    <span>%</span>
+                  </label>
+                  <label className="flex items-center gap-1 text-cyan-300 font-bold">
+                    <span>ETA Query ≥</span>
+                    <input
+                      type="number"
+                      min={50}
+                      max={99}
+                      value={etaQueryPct}
+                      onChange={(e) => setEtaQueryPct(Number(e.target.value) || 70)}
+                      className="w-12 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-white font-mono text-center"
+                    />
+                    <span>%</span>
+                  </label>
+                  <label className="flex items-center gap-1 text-amber-300 font-bold">
+                    <span>Info ≥</span>
+                    <input
+                      type="number"
+                      min={50}
+                      max={99}
+                      value={generalInfoPct}
+                      onChange={(e) => setGeneralInfoPct(Number(e.target.value) || 80)}
+                      className="w-12 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-white font-mono text-center"
+                    />
+                    <span>%</span>
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  disabled={tuningTarget !== null}
+                  onClick={async () => {
+                    setTuningTarget('whatsapp_confidence_config');
+                    try {
+                      const res = await fetch('/api/admin/ml-models', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          target: 'whatsapp_confidence_config',
+                          autoBillConfidence: autoBillPct / 100,
+                          etaQueryConfidence: etaQueryPct / 100,
+                          generalInfoConfidence: generalInfoPct / 100,
+                          backgroundTrainOnLowConfidence: true,
+                        }),
+                      });
+                      const json = await res.json();
+                      setBannerMsg({ type: res.ok ? 'ok' : 'err', text: json?.result?.message || 'Thresholds saved' });
+                      await fetchMetrics();
+                    } finally {
+                      setTuningTarget(null);
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black transition"
+                >
+                  Save Confidence Gates
+                </button>
+              </div>
             </div>
           </div>
         );
@@ -697,6 +794,7 @@ export default function DeveloperMlPerformancePanel() {
             }
 
             const isBusy = tuningTarget === m.id;
+            const cState = data?.centralMonitor?.modelStates?.[m.id];
 
             return (
               <div
@@ -706,15 +804,37 @@ export default function DeveloperMlPerformancePanel() {
                 <div className="space-y-1">
                   <div className="flex items-start justify-between gap-2">
                     <span className="text-xs font-bold text-white">{m.name}</span>
-                    <span
-                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
-                        m.isAgent
-                          ? 'bg-orange-950/60 text-orange-300 border-orange-800/60'
-                          : 'bg-cyan-950/60 text-cyan-300 border-cyan-800/60'
-                      }`}
-                    >
-                      {m.isAgent ? 'AGENT' : 'ML MODEL'}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1 shrink-0">
+                      {cState && (
+                        <span
+                          className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+                            cState.status === 'AUTO_STOPPED_OVERFIT'
+                              ? 'bg-amber-950/70 text-amber-300 border-amber-700'
+                              : cState.status === 'PAUSED_BY_DEV'
+                              ? 'bg-rose-950/70 text-rose-300 border-rose-700'
+                              : cState.status === 'NEEDS_TRAINING'
+                              ? 'bg-sky-950/70 text-sky-300 border-sky-700'
+                              : 'bg-emerald-950/70 text-emerald-300 border-emerald-700'
+                          }`}
+                          title={cState.reason}
+                        >
+                          {cState.status === 'AUTO_STOPPED_OVERFIT'
+                            ? 'AUTO-STOPPED (OVERFIT)'
+                            : cState.status === 'PAUSED_BY_DEV'
+                            ? 'STOPPED BY DEV'
+                            : cState.status}
+                        </span>
+                      )}
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                          m.isAgent
+                            ? 'bg-orange-950/60 text-orange-300 border-orange-800/60'
+                            : 'bg-cyan-950/60 text-cyan-300 border-cyan-800/60'
+                        }`}
+                      >
+                        {m.isAgent ? 'AGENT' : 'ML MODEL'}
+                      </span>
+                    </div>
                   </div>
                   <p className="text-[11px] text-slate-400 leading-snug">{m.subtitle}</p>
                 </div>

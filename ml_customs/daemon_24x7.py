@@ -301,6 +301,28 @@ def _log_local_daemon_telemetry_to_mongo(
             unstruct_count = 0
 
         overfit_alert = bool(hsn_gap >= 0.08 or bcd_gap >= 0.08 or (hsn_cv >= 0.74 and new_folders == 0 and new_files == 0))
+        if overfit_alert:
+            _log(
+                f"TEXT ALERT FOR DEVELOPER: Python Customs ML reached training ceiling (HSN CV={hsn_cv:.3f}, gap={hsn_gap:.3f}). "
+                "Central Auto-Stop paused redundant retraining to avoid overfitting — use Developer Tab if manual intervention needed; Local Hosting & WhatsApp remain LIVE."
+            )
+            bot_tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+            chat_id = (os.environ.get("TELEGRAM_ALERT_CHAT_ID") or os.environ.get("TELEGRAM_ADMIN_CHAT_ID") or "").strip()
+            if bot_tok and chat_id:
+                try:
+                    msg = (
+                        f"⚠️ USI ML Overfit / Stop Alert\n"
+                        f"HSN CV={hsn_cv:.3f} | Overfit Gap={hsn_gap:.3f}\n"
+                        f"Central Monitor auto-stopped redundant retraining. Local host & WhatsApp remain active; review in Developer Tab."
+                    )
+                    req = urllib.request.Request(
+                        f"https://api.telegram.org/bot{bot_tok}/sendMessage",
+                        data=json.dumps({"chat_id": chat_id, "text": msg}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    urllib.request.urlopen(req, timeout=6)
+                except Exception:
+                    pass
         db["apiusagelogs"].insert_one(
             {
                 "apiName": "ml_local_24x7_daemon",
@@ -405,12 +427,18 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
     due_periodic_tune = (now_ts - float(state.get("lastFullTuneAt") or 0)) >= tune_interval_sec
 
     if not force_tune and _is_daemon_stop_requested():
-        _log("Daemon tuning PAUSED by Developer Control Flag (Learning Sufficient / Overfit Guard active).")
+        _log("Daemon tuning PAUSED by Developer Control Flag (Learning Sufficient / Overfit Guard active — WhatsApp & Billing remain 100% live!).")
         _save_state(state)
-        return {"ranTune": False, "paused": True, "newFolders": new_folders, "newFiles": new_files}
+        return {"ranTune": False, "paused": True, "whatsappRemainsLive": True, "newFolders": new_folders, "newFiles": new_files}
 
-    # Skip redundant deterministic retraining when zero new folders/files arrived on periodic tick unless ML_ALLOW_IDLE_RETUNE=1
+    # Skip redundant retraining when zero new folders/files arrived on periodic tick OR Central Overfit Guard converged
     allow_idle_retune = os.environ.get("ML_ALLOW_IDLE_RETUNE", "0").strip() == "1"
+    prev_overfit_stopped = bool(state.get("centralAutoStoppedOverfit")) and (new_folders == 0 and new_files == 0)
+    if prev_overfit_stopped and not force_tune:
+        _log("Central Monitor AUTO-STOPPED overfitting Python retraining (zero new data; WhatsApp & Live Billing unaffected).")
+        _save_state(state)
+        return {"ranTune": False, "autoStoppedOverfit": True, "newFolders": 0, "newFiles": 0}
+
     if new_folders > 0 or new_files > 0 or force_tune or (due_periodic_tune and allow_idle_retune):
         t0 = time.time()
         reason = "new_data_detected" if (new_folders > 0 or new_files > 0) else "periodic_24x7_tune"
@@ -446,6 +474,10 @@ def run_single_scan_and_sync(force_tune: bool = False) -> Dict[str, Any]:
         hub_res = _trigger_central_meta_hub()
         duration_ms = int((time.time() - t0) * 1000)
         _log_local_daemon_telemetry_to_mongo(summary, reason, new_folders, new_files, paired_invoices, duration_ms)
+        m_stats = summary.get("metrics", {})
+        gap_now = float(m_stats.get("hsn_overfit_gap", 0) or 0)
+        cv_now = float(m_stats.get("hsn_8digit_cv_accuracy", 0) or 0)
+        state["centralAutoStoppedOverfit"] = bool(gap_now >= 0.08 or (cv_now >= 0.74 and new_folders == 0 and new_files == 0))
         state["lastFullTuneAt"] = now_ts
         _save_state(state)
         _log(f"Cycle complete -> HSN_CV={summary.get('metrics', {}).get('hsn_8digit_cv_accuracy')} | paired_pred_inv={paired_invoices} | {hub_res}")

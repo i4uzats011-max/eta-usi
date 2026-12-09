@@ -14,6 +14,7 @@ import {
   MlMetaOrchestratorState,
   tuneMasterMetaOrchestrator,
   runNightlyInterModelSynchronization,
+  evaluateCentralTrainingMonitor,
 } from '@/lib/mlMetaOrchestrator';
 import { detectFeatureDriftAndAutoRetrain } from '@/lib/loadingPlanMlEngine';
 import { tuneClearanceRiskMlModel } from '@/lib/salesClearanceRemarkEngine';
@@ -57,6 +58,8 @@ export async function GET(req: NextRequest) {
       recentEditTraces,
       quota,
       daemonControlDoc,
+      centralMonitor,
+      waConfDoc,
     ] = await Promise.all([
       getExceptionMlModelState().catch(() => null),
       getChinaSyncMlState().catch(() => null),
@@ -102,6 +105,8 @@ export async function GET(req: NextRequest) {
         .catch(() => []),
       checkVercelFree40PctQuota(clock).catch(() => null),
       ApiUsageLog.findOne({ apiName: 'ml_local_24x7_daemon_control' }).sort({ createdAt: -1 }).lean().catch(() => null),
+      evaluateCentralTrainingMonitor().catch(() => null),
+      ApiUsageLog.findOne({ apiName: 'ml_whatsapp_confidence_config' }).sort({ createdAt: -1 }).lean().catch(() => null),
     ]);
 
     const localLogs = (recentMlLogs as any[]).filter(
@@ -140,6 +145,14 @@ export async function GET(req: NextRequest) {
       quotaProtectedOnVercel: true,
     };
 
+    const whatsappThresholds = {
+      autoBillConfidence: Number((waConfDoc as any)?.metadata?.autoBillConfidence ?? 0.90),
+      etaQueryConfidence: Number((waConfDoc as any)?.metadata?.etaQueryConfidence ?? 0.70),
+      generalInfoConfidence: Number((waConfDoc as any)?.metadata?.generalInfoConfidence ?? 0.80),
+      backgroundTrainOnLowConfidence: (waConfDoc as any)?.metadata?.backgroundTrainOnLowConfidence !== false,
+      updatedAt: (waConfDoc as any)?.createdAt || null,
+    };
+
     return NextResponse.json({
       success: true,
       istClock: {
@@ -155,6 +168,8 @@ export async function GET(req: NextRequest) {
       },
       quota,
       envTelemetry,
+      centralMonitor,
+      whatsappThresholds,
       models: {
         exceptionReportMl: excState,
         chinaSyncMl: chinaMlState,
@@ -323,9 +338,47 @@ export async function POST(req: NextRequest) {
       });
       result = {
         stopRequested: pause,
+        whatsappActive: true,
+        billingActive: true,
         message: pause
-          ? 'Local 24x7 ML Daemon PAUSED safely (अब मशीन लर्निंग रुक गई है).'
-          : 'Local 24x7 ML Daemon RESUMED.',
+          ? 'ML Model Training PAUSED cleanly (अब ट्रेनिंग रुक गई है, लेकिन WhatsApp बॉट, बिलिंग और E-Way 100% चालू हैं).'
+          : 'ML Model Training RESUMED.',
+      };
+    } else if (target === 'central_model_control') {
+      if (body?.modelId && body?.overrideStatus) {
+        await MlMetaOrchestratorState.findOneAndUpdate(
+          { hubKey: 'master_ml_orchestrator_v1' },
+          { $set: { [`centralTrainingPolicy.manualOverrides.${String(body.modelId)}`]: String(body.overrideStatus) } },
+          { upsert: true }
+        );
+      }
+      result = await evaluateCentralTrainingMonitor();
+    } else if (target === 'whatsapp_confidence_config') {
+      const clampPct = (v: any, def: number) => Math.max(0.5, Math.min(0.99, Number(v ?? def)));
+      const autoBillConfidence = clampPct(body?.autoBillConfidence, 0.90);
+      const etaQueryConfidence = clampPct(body?.etaQueryConfidence, 0.70);
+      const generalInfoConfidence = clampPct(body?.generalInfoConfidence, 0.80);
+      await ApiUsageLog.create({
+        apiName: 'ml_whatsapp_confidence_config',
+        action: 'update_confidence_thresholds',
+        endpoint: '/api/admin/ml-models',
+        model: 'whatsapp_vector_ml',
+        status: 'success',
+        itemCount: 3,
+        latencyMs: 1,
+        metadata: {
+          autoBillConfidence,
+          etaQueryConfidence,
+          generalInfoConfidence,
+          backgroundTrainOnLowConfidence: body?.backgroundTrainOnLowConfidence !== false,
+          updatedBy: user.username,
+        },
+      });
+      result = {
+        autoBillConfidence,
+        etaQueryConfidence,
+        generalInfoConfidence,
+        message: `Thresholds saved: Auto-Bill ${Math.round(autoBillConfidence * 100)}% · ETA ${Math.round(etaQueryConfidence * 100)}% · Info ${Math.round(generalInfoConfidence * 100)}%`,
       };
     } else if (target === 'ALL') {
       result = await runNightlyInterModelSynchronization('developer_manual_full_retune');

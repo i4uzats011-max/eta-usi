@@ -4,6 +4,7 @@ import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
+import ApiUsageLog from '@/models/ApiUsageLog';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import {
   containsSensitiveInternalLeak,
@@ -11,7 +12,51 @@ import {
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
 
-const CONFIDENCE_THRESHOLD = 0.50;
+export interface WhatsappConfidenceThresholds {
+  autoBillConfidence: number; // default 0.90 (90%)
+  etaQueryConfidence: number; // default 0.70 (70%)
+  generalInfoConfidence: number; // default 0.80 (80%)
+  backgroundTrainOnLowConfidence: boolean;
+}
+
+const DEFAULT_THRESHOLDS: WhatsappConfidenceThresholds = {
+  autoBillConfidence: 0.90,
+  etaQueryConfidence: 0.70,
+  generalInfoConfidence: 0.80,
+  backgroundTrainOnLowConfidence: true,
+};
+
+let cachedThresholdState: { at: number; val: WhatsappConfidenceThresholds } | null = null;
+
+export async function getWhatsappConfidenceThresholds(): Promise<WhatsappConfidenceThresholds> {
+  if (cachedThresholdState && Date.now() - cachedThresholdState.at < 20_000) {
+    return cachedThresholdState.val;
+  }
+  try {
+    const doc: any = await ApiUsageLog.findOne({ apiName: 'ml_whatsapp_confidence_config' })
+      .sort({ createdAt: -1 })
+      .lean();
+    const m = doc?.metadata || {};
+    const val: WhatsappConfidenceThresholds = {
+      autoBillConfidence: Math.max(0.5, Math.min(0.99, Number(m.autoBillConfidence ?? DEFAULT_THRESHOLDS.autoBillConfidence))),
+      etaQueryConfidence: Math.max(0.5, Math.min(0.99, Number(m.etaQueryConfidence ?? DEFAULT_THRESHOLDS.etaQueryConfidence))),
+      generalInfoConfidence: Math.max(0.5, Math.min(0.99, Number(m.generalInfoConfidence ?? DEFAULT_THRESHOLDS.generalInfoConfidence))),
+      backgroundTrainOnLowConfidence: m.backgroundTrainOnLowConfidence !== false,
+    };
+    cachedThresholdState = { at: Date.now(), val };
+    return val;
+  } catch {
+    return DEFAULT_THRESHOLDS;
+  }
+}
+
+function isEtaOrTransitQuery(text: string): boolean {
+  return /\b(eta|delivery|delivered|transit|arrived?|dispatch|tracking|status|container|vessel|ship)\b|डिलीवरी|कब\s*आए|कहाँ\s*पहुँच|कहां\s*तक/i.test(
+    String(text || '')
+  );
+}
+
+const CONFIDENCE_THRESHOLD = 0.70;
 
 export function extractWhatsappPhoneDigits(raw?: string): string {
   const digits = String(raw || '').replace(/\D/g, '');
@@ -550,9 +595,13 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
-  // 1b. Verified-Party Container ETA lookup (>= 50% confidence allowed, STRICT 100% party match required; zero B/L, port or cost leaked)
+  const thresholds = await getWhatsappConfidenceThresholds();
+  const etaQueryDetected = isEtaOrTransitQuery(combinedQuery) || Boolean(entities.containers.length || entities.receipts.length);
+  const effectiveThreshold = etaQueryDetected ? thresholds.etaQueryConfidence : thresholds.generalInfoConfidence;
+
+  // 1b. Verified-Party Container ETA lookup (>= 70% ETA confidence allowed, STRICT 100% party match required; zero B/L, port or cost leaked)
   const containerMatch = combinedQuery.match(/\b((?:USSI|USI|MM)[-_ ]?\d{1,5})\b/i);
-  if (candidateConf < CONFIDENCE_THRESHOLD && containerMatch) {
+  if (candidateConf < effectiveThreshold && containerMatch) {
     const cleanCont = containerMatch[1].trim().toUpperCase().replace(/\s+/g, '-');
     const partyCheck = await verifyStrictWhatsappPartyMatch({
       chatKey: params.chatKey,
@@ -591,8 +640,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
-  // 2. Check Learned Human Q&A Vector Memory (similarity >= 0.50 -> respond ONLY if safe & zero private leak)
-  if (candidateConf < CONFIDENCE_THRESHOLD) {
+  // 2. Check Learned Human Q&A Vector Memory (similarity >= effectiveThreshold -> respond ONLY if safe & zero private leak)
+  if (candidateConf < effectiveThreshold) {
     const pastLearned = await WhatsappQaVector.find({
       learnedFromHuman: true,
       replyText: { $ne: '' },
@@ -612,26 +661,33 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         bestDoc = doc;
       }
     }
-    if (bestDoc && bestSim >= CONFIDENCE_THRESHOLD) {
+    if (bestDoc && bestSim >= effectiveThreshold) {
       candidateConf = bestSim;
       candidateSource = 'ML_VECTOR_MEMORY';
       candidateReply = bestDoc.replyText;
+    } else if (bestSim > candidateConf) {
+      candidateConf = bestSim;
     }
   }
 
-  // Strictly enforce CONFIDENCE_THRESHOLD AND Zero-Private-Leak Guard on WhatsApp replies!
+  // Enforce 70% ETA / 80% General Info Thresholds & Zero-Private-Leak Guard
   const sanitized = candidateReply ? sanitizePublicChatbotOutput(candidateReply) : '';
   const leakAudit = containsWhatsappCustomerPrivateData(sanitized);
-  const shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= CONFIDENCE_THRESHOLD);
+  const shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
   const safeReply = shouldReply ? sanitized : '';
 
   if (!params.dryRun) {
-    // Persist interaction vector cleanly in MongoDB
     await WhatsappQaVector.create({
       chatKey: params.chatKey,
       senderName: params.senderName || '',
       phoneNumber: senderPhone,
-      messageType: params.imageBase64 ? 'image' : 'text',
+      messageType: params.imageBase64
+        ? 'image'
+        : shouldReply
+        ? 'text'
+        : etaQueryDetected
+        ? 'eta_below_70_bg_train'
+        : 'info_below_80_bg_train',
       questionText: rawText || `[Image] ${imageSummary}`,
       imageSummary,
       normalizedTokens: tokens,
@@ -650,6 +706,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   }
 
   if (!shouldReply) {
+    // Queue non-blocking background learning update on low-confidence inputs when enabled
+    if (thresholds.backgroundTrainOnLowConfidence && !params.dryRun) {
+      tuneWhatsappVectorMlModel({ iterations: 5, triggerSource: 'low_conf_background_learn' }).catch(() => {});
+    }
     const assist = await buildPrivateEmployeeAssist({ combinedQuery, userLang });
     return {
       shouldReply: false,
@@ -661,7 +721,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       imageSummary,
       reason: leakAudit.isPrivate
         ? `WhatsApp Privacy Guard suppressed reply (${leakAudit.reason}) — zero private data leaked.`
-        : `Confidence ${candidateConf.toFixed(2)} < ${CONFIDENCE_THRESHOLD} — staying silent so human handles & teaches model.`,
+        : `${etaQueryDetected ? 'ETA' : 'General Info'} Confidence ${Math.round(candidateConf * 100)}% < ${Math.round(effectiveThreshold * 100)}% threshold — silent & queued for background training.`,
       employeeInternalContext: assist.employeeInternalContext,
       employeeSuggestedDraft: assist.employeeSuggestedDraft,
     };
@@ -1027,6 +1087,7 @@ export async function parseDispatcherWhatsappToAutoBill(params: {
     return { matched: false, containers, markas, vehicles, unit, parsedQuantity, visionNote };
   }
 
+  const thresholds = await getWhatsappConfidenceThresholds();
   const { predictBillingAndEwayAutofill } = await import('@/lib/billingAutofillMlModel');
   const prediction = await predictBillingAndEwayAutofill({
     container: containers[0] || '',
@@ -1043,7 +1104,64 @@ export async function parseDispatcherWhatsappToAutoBill(params: {
   const ewayThreshold = sameStateDelhi ? 100000 : 50000;
   const ewayRequired = totalInv >= ewayThreshold;
 
+  // Enforce strict >= 90% confidence threshold for automatic bill generation
+  const mlModelConf = Number((prediction as any)?.mlMeta?.confidencePct || 0) / 100;
+  const hasAllEntities = Boolean(vehicles.length > 0 && containers.length > 0 && markas.length > 0 && parsedQuantity);
+  const billConfidence = Number(
+    Math.min(
+      0.99,
+      Math.max(
+        mlModelConf,
+        (vehicles.length > 0 ? 0.28 : 0) +
+          (containers.length > 0 ? 0.25 : 0) +
+          (markas.length > 0 ? 0.22 : 0) +
+          (parsedQuantity ? 0.17 : 0) +
+          (billDraft?.totalAmount > 0 ? 0.06 : 0)
+      )
+    ).toFixed(3)
+  );
+  const autoBillApproved = Boolean(hasAllEntities && billConfidence >= thresholds.autoBillConfidence && billDraft && billDraft.billNumber);
+
   let savedBillId = '';
+  if (!autoBillApproved) {
+    // Below 90% confidence: DO NOT auto-generate bill — store context in Vector Memory for background training
+    await WhatsappQaVector.create({
+      chatKey: params.chatKey,
+      senderName: params.senderName || '',
+      messageType: 'bill_below_90_bg_train',
+      questionText: enrichedText || '[Billing Image]',
+      normalizedTokens: tokenizeForVector(enrichedText),
+      vectorWeights: buildSparseTfVector(enrichedText),
+      replyText: '',
+      replySource: 'HUMAN_OPERATOR',
+      confidenceScore: billConfidence,
+      wasRepliedByBot: false,
+      learnedFromHuman: false,
+      extractedContainers: containers,
+      extractedMarkas: markas,
+    }).catch(() => {});
+
+    return {
+      matched: false,
+      autoBillApproved: false,
+      billConfidence,
+      requiredThreshold: thresholds.autoBillConfidence,
+      queuedForBackgroundTraining: true,
+      savedBillId: '',
+      replySummary: '',
+      extracted: {
+        container: containers[0] || '',
+        marka: markas[0] || '',
+        vehicleNumber: vehicles[0] || '',
+        quantity: parsedQuantity || 0,
+        unit,
+        isPalletCustomUnit: isPallet,
+        visionNote,
+      },
+      mlMeta: (prediction as any)?.mlMeta || null,
+    };
+  }
+
   if (params.autoSaveBill && billDraft && billDraft.billNumber) {
     try {
       const Bill = (await import('@/models/Bill')).default;
@@ -1057,10 +1175,13 @@ export async function parseDispatcherWhatsappToAutoBill(params: {
     }
   }
 
-  const replySummary = `✅ Auto-Bill Ready (${billDraft?.billNumber || 'DRAFT'})\n• Container: ${containers[0] || '-'}\n• Marka: ${markas[0] || '-'}\n• Vehicle: ${vehicles[0]}\n• Qty/Unit: ${parsedQuantity || billDraft?.totalCartons || 1} ${unit}${isPallet ? ' (Custom Unit: Pallet)' : ''}\n• Taxable: ₹${Number(billDraft?.taxableValue || 0).toLocaleString('en-IN')} | Total: ₹${totalInv.toLocaleString('en-IN')}\n• E-Way Bill: ${ewayRequired ? `MANDATORY (>= ₹${ewayThreshold.toLocaleString('en-IN')}) — Payload Ready` : `Optional (< ₹${ewayThreshold.toLocaleString('en-IN')})`}${savedBillId ? `\n• Saved Bill ID: ${savedBillId}` : ''}`;
+  const replySummary = `✅ Auto-Bill Ready (${billDraft?.billNumber || 'DRAFT'} · Confidence ${Math.round(billConfidence * 100)}%)\n• Container: ${containers[0] || '-'}\n• Marka: ${markas[0] || '-'}\n• Vehicle: ${vehicles[0]}\n• Qty/Unit: ${parsedQuantity || billDraft?.totalCartons || 1} ${unit}${isPallet ? ' (Custom Unit: Pallet)' : ''}\n• Taxable: ₹${Number(billDraft?.taxableValue || 0).toLocaleString('en-IN')} | Total: ₹${totalInv.toLocaleString('en-IN')}\n• E-Way Bill: ${ewayRequired ? `MANDATORY (>= ₹${ewayThreshold.toLocaleString('en-IN')}) — Payload Ready` : `Optional (< ₹${ewayThreshold.toLocaleString('en-IN')})`}${savedBillId ? `\n• Saved Bill ID: ${savedBillId}` : ''}`;
 
   return {
     matched: true,
+    autoBillApproved: true,
+    billConfidence,
+    requiredThreshold: thresholds.autoBillConfidence,
     savedBillId,
     replySummary,
     extracted: {

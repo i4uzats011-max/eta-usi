@@ -4,7 +4,7 @@ import { promisify } from 'util';
 import path from 'path';
 import { connectToDatabase } from '@/lib/mongodb';
 import { isAdminAuthenticated } from '@/lib/auth';
-import { detectFeatureDriftAndAutoRetrain, getOrInitModelState } from '@/lib/loadingPlanMlEngine';
+import { detectFeatureDriftAndAutoRetrain, getOrInitModelState, runNightlyFullWarehouseOptimization } from '@/lib/loadingPlanMlEngine';
 import { fetchAndStoreTradeNews } from '@/lib/tradeNewsService';
 import { checkMlAutoTuneSchedule } from '@/lib/schedulePolicy';
 import { runNightlyInterModelSynchronization } from '@/lib/mlMetaOrchestrator';
@@ -114,6 +114,10 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
       processPendingCustomerQueriesIfDue({ minIntervalMs: 30_000 }).catch(() => null),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
     ]);
+    const nightlyWarehousePlanRes = await Promise.race([
+      runNightlyFullWarehouseOptimization({ force: false }).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+    ]);
     const durationMs = Date.now() - startedAt;
     const memoryMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1));
     await Promise.all([
@@ -167,6 +171,7 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
       success: true,
       driftStatus,
       metaSyncRes,
+      nightlyWarehousePlanRes,
       exceptionReportAudit,
       pythonTrained,
       modelVersion: state?.modelVersion,

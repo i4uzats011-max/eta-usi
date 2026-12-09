@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import mongoose from 'mongoose';
 import { connectToDatabase } from '@/lib/mongodb';
 import { getAuthenticatedUser, isClearanceUserAuthenticated } from '@/lib/auth';
 import ClearanceTemplate from '@/models/ClearanceTemplate';
+import ClearanceVectorDoc from '@/models/ClearanceVectorDoc';
 import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
@@ -18,9 +20,145 @@ import {
 } from '@/lib/costTagLookup';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { parseAndEnrichUnstructuredClearanceInputs } from '@/lib/clearanceUnstructuredParser';
+import { executeDualAiCompletion } from '@/lib/dualAiService';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
+
+async function checkContainerDelivered(containerNo: string) {
+  const clean = String(containerNo || '').trim();
+  if (!clean) return { containerDoc: null as any, isDelivered: false };
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`^${escaped}$`, 'i');
+  const cDoc = (await Container.findOne({ $or: [{ container: regex }, { containerNumber: regex }] })
+    .select('container containerNumber blNumber shippingLine vesselName loadingDate shippedFrom shippedTo eta isDelivered status deliveryDate')
+    .lean()) as any;
+  const isDelivered = Boolean(
+    cDoc && (cDoc.isDelivered === true || /deliver/i.test(String(cDoc.status || '')))
+  );
+  return { containerDoc: cDoc, isDelivered };
+}
+
+function buildClearanceVectorPayload(
+  containerNo: string,
+  items: any[],
+  bisNumbers: string[],
+  supplementalNotes: string
+) {
+  const semanticParts = [
+    containerNo,
+    ...bisNumbers,
+    supplementalNotes,
+    ...items.map(
+      (it) =>
+        `${it.mark || ''} ${it.description || ''} ${it.originalDescription || ''} ${it.chineseName || ''} ${it.material || ''} ${it.hsnCode || ''} ${it.bisRNumber || ''}`
+    ),
+  ]
+    .join(' ')
+    .trim();
+
+  const tokenCounts: Record<string, number> = {};
+  for (const tok of semanticParts.toUpperCase().split(/[^A-Z0-9\u4e00-\u9fff]+/)) {
+    if (tok.length < 2) continue;
+    tokenCounts[tok] = (tokenCounts[tok] || 0) + 1;
+  }
+  const topTokens = Object.entries(tokenCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 64);
+  const maxFreq = Math.max(1, ...topTokens.map((t) => t[1]));
+  const tokenWeights: Record<string, number> = {};
+  for (const [k, v] of topTokens) {
+    tokenWeights[k] = Number((v / maxFreq).toFixed(4));
+  }
+
+  let totalCtn = 0;
+  let totalQty = 0;
+  let totalNetWtKg = 0;
+  let totalGrossWtKg = 0;
+  let totalCbm = 0;
+  let totalUsd = 0;
+  const hsnSet = new Set<string>();
+  const bisCount = items.filter((it) => String(it.bisRNumber || '').trim().length > 0).length;
+
+  for (const it of items) {
+    const ctn = Number(it.ctn || 0);
+    const qty = Number(it.qty || 0);
+    const nw = Number(it.netWtKg || 0);
+    const gw = Number(it.grossWtKg || 0);
+    const cbm = Number(it.cbm || 0);
+    const rate = Number(it.unitPriceUsd || 0);
+    totalCtn += ctn;
+    totalQty += qty;
+    totalNetWtKg += nw;
+    totalGrossWtKg += gw;
+    totalCbm += cbm;
+    totalUsd += qty * rate;
+    if (it.hsnCode) hsnSet.add(String(it.hsnCode).trim());
+  }
+
+  const featureVector = [
+    items.length,
+    Math.round(totalCtn),
+    Math.round(totalQty),
+    Number(totalNetWtKg.toFixed(2)),
+    Number(totalGrossWtKg.toFixed(2)),
+    Number(totalCbm.toFixed(3)),
+    Number(totalUsd.toFixed(2)),
+    hsnSet.size,
+    bisNumbers.length + bisCount,
+    totalCbm > 0 ? Number((totalGrossWtKg / totalCbm).toFixed(1)) : 0,
+  ];
+
+  return {
+    semanticText: semanticParts.slice(0, 8000),
+    tokenWeights,
+    featureVector,
+    totalCtn: Math.round(totalCtn),
+    totalQty: Math.round(totalQty),
+    totalNetWtKg: Number(totalNetWtKg.toFixed(2)),
+    totalGrossWtKg: Number(totalGrossWtKg.toFixed(2)),
+    totalCbm: Number(totalCbm.toFixed(3)),
+    totalUsd: Number(totalUsd.toFixed(2)),
+    uniqueHsnCount: hsnSet.size,
+    updatedAt: new Date(),
+  };
+}
+
+async function mirrorClearanceVectorToMlCollection(
+  containerNo: string,
+  items: any[],
+  vectorData: any,
+  bisNumbers: string[]
+) {
+  try {
+    const db = mongoose.connection?.db;
+    if (!db || !containerNo) return;
+    await db.collection('customs_ml_vectors').updateOne(
+      { recordType: 'clearance_container_vector', containerNo: containerNo.toUpperCase() },
+      {
+        $set: {
+          recordType: 'clearance_container_vector',
+          containerNo: containerNo.toUpperCase(),
+          bisNumbers,
+          itemCount: items.length,
+          semanticText: vectorData.semanticText,
+          tokenWeights: vectorData.tokenWeights,
+          featureVector: vectorData.featureVector,
+          totals: {
+            totalCtn: vectorData.totalCtn,
+            totalCbm: vectorData.totalCbm,
+            totalGrossWtKg: vectorData.totalGrossWtKg,
+            totalUsd: vectorData.totalUsd,
+          },
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+  } catch {
+    // Non-fatal mirror
+  }
+}
 
 export async function GET(req: NextRequest) {
   if (!isClearanceUserAuthenticated(req)) {
@@ -34,19 +172,19 @@ export async function GET(req: NextRequest) {
     const receiptSearch = searchParams.get('search')?.trim();
 
     if (containerParam) {
+      const cleanC = containerParam.toUpperCase();
       const escaped = containerParam.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const regex = new RegExp(`^${escaped}$`, 'i');
-      const [cDoc, shList] = await Promise.all([
-        Container.findOne({ $or: [{ container: regex }, { containerNumber: regex }] })
-          .select('container containerNumber blNumber shippingLine vesselName loadingDate shippedFrom shippedTo eta')
-          .lean() as Promise<any>,
+      const [{ containerDoc: cDoc, isDelivered }, existingVecDoc, shList] = await Promise.all([
+        checkContainerDelivered(containerParam),
+        ClearanceVectorDoc.findOne({ containerNo: cleanC }).lean() as Promise<any>,
         Shipment.find({ $or: [{ container: regex }, { containerNumber: regex }] })
-          .select('receipt mainMarka subMarka english commodity quantity weight volume clearanceRiskPct bisRequired costTag costTagDetails partyProfileTag partyProfileDetails aiClearanceDetails')
+          .select('receipt mainMarka subMarka english chinese commodity quantity weight volume clearanceRiskPct bisRequired costTag costTagDetails partyProfileTag partyProfileDetails aiClearanceDetails')
           .sort({ receipt: 1 })
           .lean() as Promise<any[]>,
       ]);
 
-      const items = shList.map((s, idx) => {
+      const dbGeneratedItems = shList.map((s, idx) => {
         const ctn = parseInt(String(s.quantity || '1'), 10) || 1;
         const gw = parseMetricNumber(s.weight) || ctn * 16;
         const nw = Number((gw * 0.91).toFixed(2));
@@ -96,9 +234,14 @@ export async function GET(req: NextRequest) {
         };
       });
 
+      const hasSavedVectorItems = Array.isArray(existingVecDoc?.items) && existingVecDoc.items.length > 0;
+      const items = hasSavedVectorItems ? existingVecDoc.items : dbGeneratedItems;
+
       return NextResponse.json({
         success: true,
         container: cDoc || { container: containerParam },
+        isDelivered,
+        vectorDoc: existingVecDoc || null,
         items,
       });
     }
@@ -163,12 +306,17 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: true, items });
     }
 
-    const [savedTemplates, recentContainers] = await Promise.all([
+    const [savedTemplates, recentContainers, savedVectorDocs] = await Promise.all([
       ClearanceTemplate.find({}).sort({ updatedAt: -1 }).lean(),
       Container.find({})
         .sort({ loadingDate: -1, createdAt: -1 })
         .limit(40)
-        .select('container containerNumber blNumber shippingLine vesselName loadingDate shipmentCount status')
+        .select('container containerNumber blNumber shippingLine vesselName loadingDate shipmentCount status isDelivered deliveryDate')
+        .lean(),
+      ClearanceVectorDoc.find({})
+        .sort({ updatedAt: -1 })
+        .limit(40)
+        .select('containerNo status isDelivered revisionCount bisNumbers vectorData.totalCtn vectorData.totalCbm vectorData.totalUsd updatedAt')
         .lean(),
     ]);
 
@@ -183,6 +331,7 @@ export async function GET(req: NextRequest) {
       finalDestinations: partyPresets.finalDestinations,
       savedTemplates,
       recentContainers,
+      savedVectorDocs,
     });
   } catch (err: any) {
     console.error('[Clearance GET Error]:', err);
@@ -205,7 +354,26 @@ export async function POST(req: NextRequest) {
       const formData = await req.formData();
       const action = String(formData.get('action') || 'process_unstructured');
       if (action === 'process_unstructured') {
-        const containerNoInput = String(formData.get('containerNo') || '').trim();
+        const containerNoInput = String(formData.get('containerNo') || '').trim().toUpperCase();
+        const docRole = (String(formData.get('docRole') || 'chinese_excel').trim() as
+          | 'chinese_excel'
+          | 'india_clearance_pdf'
+          | 'bis_doc'
+          | 'supplemental');
+        const bisInput = String(formData.get('bisNumbers') || '').trim();
+        const supplementalNotes = String(formData.get('supplementalNotes') || '').trim();
+        const saveToVector = String(formData.get('saveToVector') || 'true') === 'true';
+
+        if (containerNoInput) {
+          const { isDelivered } = await checkContainerDelivered(containerNoInput);
+          if (isDelivered) {
+            return NextResponse.json(
+              { error: `Container ${containerNoInput} is DELIVERED — editing and uploading documents is locked permanently.` },
+              { status: 403 }
+            );
+          }
+        }
+
         const pastedText = String(formData.get('pastedText') || '');
         const uploadedFiles: Array<{ name: string; buffer: Buffer; mime: string }> = [];
         for (const entry of formData.getAll('files')) {
@@ -221,12 +389,76 @@ export async function POST(req: NextRequest) {
         }
         const parsedRes = await parseAndEnrichUnstructuredClearanceInputs({
           files: uploadedFiles,
-          pastedText,
+          pastedText: [pastedText, supplementalNotes, bisInput].filter(Boolean).join('\n'),
           containerNo: containerNoInput,
         });
+
+        const regexBis = Array.from(
+          new Set(
+            `${bisInput} ${supplementalNotes} ${pastedText}`
+              .toUpperCase()
+              .match(/R-\d{6,10}/g) || []
+          )
+        );
+        const manualBis = bisInput
+          .split(/[\s,;]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter((s) => s.length >= 4);
+        const mergedBis = Array.from(new Set([...regexBis, ...manualBis]));
+
+        if (mergedBis.length > 0 && Array.isArray(parsedRes.items)) {
+          parsedRes.items = parsedRes.items.map((it: any, idx: number) => ({
+            ...it,
+            bisRNumber: it.bisRNumber || (idx === 0 || /LED|LIGHT|CAMERA|ELECTRONIC|TOY/i.test(it.description || '') ? mergedBis[0] : ''),
+          }));
+        }
+
+        let vectorDoc = null;
+        if (saveToVector && containerNoInput) {
+          const existing = (await ClearanceVectorDoc.findOne({ containerNo: containerNoInput }).lean()) as any;
+          const replaceItems = String(formData.get('replaceExisting') || '') === 'true';
+          const combinedItems = (
+            replaceItems ? parsedRes.items : [...(existing?.items || []), ...(parsedRes.items || [])]
+          ).map((r: any, idx: number) => ({ ...r, sno: idx + 1 }));
+          const allBis = Array.from(new Set([...(existing?.bisNumbers || []), ...mergedBis]));
+          const combinedNotes = [existing?.supplementalNotes, supplementalNotes].filter(Boolean).join('\n').trim();
+          const newDocs = uploadedFiles.map((f) => ({
+            fileName: f.name,
+            docRole,
+            uploadedAt: new Date(),
+            uploadedBy: user?.username || 'clearance_user',
+            itemCount: parsedRes.items?.length || 0,
+            summary: `${(parsedRes.formatsDetected || []).join(', ')} (${parsedRes.items?.length || 0} rows)`,
+          }));
+          const allSourceDocs = [...(existing?.sourceDocuments || []), ...newDocs];
+          const vectorData = buildClearanceVectorPayload(containerNoInput, combinedItems, allBis, combinedNotes);
+
+          vectorDoc = await ClearanceVectorDoc.findOneAndUpdate(
+            { containerNo: containerNoInput },
+            {
+              $set: {
+                containerNo: containerNoInput,
+                isDelivered: false,
+                bisNumbers: allBis,
+                supplementalNotes: combinedNotes,
+                sourceDocuments: allSourceDocs,
+                items: combinedItems,
+                vectorData,
+                updatedBy: user?.username || 'clearance_user',
+                revisionCount: Number(existing?.revisionCount || 0) + 1,
+              },
+            },
+            { upsert: true, new: true }
+          ).lean();
+
+          await mirrorClearanceVectorToMlCollection(containerNoInput, combinedItems, vectorData, allBis);
+        }
+
         return NextResponse.json({
           success: true,
           containerNo: containerNoInput,
+          bisNumbers: mergedBis,
+          vectorDoc,
           ...parsedRes,
         });
       }
@@ -261,6 +493,118 @@ export async function POST(req: NextRequest) {
       ).lean();
 
       return NextResponse.json({ success: true, template: doc });
+    }
+
+    if (action === 'save_and_run_ml_ai') {
+      const containerNo = String(body.containerNo || '').trim().toUpperCase();
+      if (!containerNo) {
+        return NextResponse.json({ error: 'Container Number is required to save Packing List & Invoice to Vector DB.' }, { status: 400 });
+      }
+      const { isDelivered } = await checkContainerDelivered(containerNo);
+      if (isDelivered) {
+        return NextResponse.json(
+          { error: `Container ${containerNo} is DELIVERED — editing & re-submission are locked permanently.` },
+          { status: 403 }
+        );
+      }
+
+      const existing = (await ClearanceVectorDoc.findOne({ containerNo }).lean()) as any;
+      let items: any[] = Array.isArray(body.items) ? body.items : existing?.items || [];
+      const bisNumbers: string[] = Array.isArray(body.bisNumbers)
+        ? body.bisNumbers.map((s: any) => String(s || '').trim().toUpperCase()).filter(Boolean)
+        : existing?.bisNumbers || [];
+      const supplementalNotes = String(body.supplementalNotes ?? existing?.supplementalNotes ?? '').trim();
+
+      if (body.runMlAi) {
+        items = items.map((it: any, idx: number) => {
+          const orig = String(it.originalDescription || it.description || 'GENERAL MERCHANDISE').trim();
+          const curDesc = String(it.description || orig).trim();
+          const mlSug = lookupCustomsRenameSuggestion(curDesc) || lookupCustomsRenameSuggestion(orig);
+          const expImg = lookupPackingExpansionAndImage(curDesc) || lookupPackingExpansionAndImage(orig);
+          const costTag = resolveRowCostTag({ receipt: it.receipt, commodity: curDesc, hsnCode: it.hsnCode });
+          return {
+            ...it,
+            sno: idx + 1,
+            originalDescription: orig,
+            suggestedCustomsName: mlSug?.suggestedCustomsName || it.suggestedCustomsName || '',
+            suggestedSplitParts: mlSug?.splitParts || it.suggestedSplitParts || [],
+            suggestedSubItems: expImg.rule?.subItems || it.suggestedSubItems || [],
+            description:
+              it.description && !/[\u4e00-\u9fff]/.test(curDesc)
+                ? curDesc
+                : mlSug?.suggestedCustomsName || curDesc,
+            hsnCode: it.hsnCode || costTag.costTagDetails?.hsnCode || mlSug?.hsnCode || '',
+            uqc: it.uqc || mlSug?.uqc || expImg.rule?.commonUnit || 'PCS',
+            material: it.material || expImg.rule?.typicalMaterial || '',
+            modelNo: it.modelNo || expImg.rule?.subItems?.[0]?.modelNo || '',
+            useFor: it.useFor || expImg.rule?.typicalUseFor || '',
+            bisRNumber: it.bisRNumber || mlSug?.bisRNumber || bisNumbers[0] || '',
+            unitPriceUsd:
+              Number(it.unitPriceUsd || 0) > 0
+                ? Number(it.unitPriceUsd)
+                : Number(expImg.rule?.medianUnitPriceUsd || 1.15),
+          };
+        });
+      }
+
+      let aiSummary = existing?.aiSummary || '';
+      if (body.runMlAi && items.length > 0) {
+        const aiRes = await Promise.race([
+          executeDualAiCompletion({
+            systemPrompt:
+              'You are a Senior India Customs Packing List & Commercial Invoice Reviewer. Summarize container BIS compliance, detailed description completeness, HSN alignment, and invoice value checks in 3 concise bullet points.',
+            userPrompt: `Container: ${containerNo}\nBIS Numbers: ${bisNumbers.join(', ') || 'None'}\nNotes: ${supplementalNotes || 'None'}\nItems (${items.length}): ${items
+              .slice(0, 15)
+              .map((i) => `${i.description} [HSN ${i.hsnCode || '-'}, ${i.ctn} CTN, ${i.grossWtKg}kg, $${i.unitPriceUsd}, BIS:${i.bisRNumber || '-'}]`)
+              .join(' | ')}`,
+            temperature: 0.2,
+            maxTokens: 280,
+            actionContext: 'clearance_pl_ci_review',
+          }).catch(() => ({ text: '', provider: 'none' as const })),
+          new Promise<{ text: string; provider: string }>((r) => setTimeout(() => r({ text: '', provider: 'timeout' }), 3200)),
+        ]);
+        if (aiRes.text) {
+          aiSummary = aiRes.text;
+        } else {
+          aiSummary = `• Vectorized ${items.length} PL/CI line(s) for ${containerNo} (${bisNumbers.length} BIS ref).\n• ML customs HSN/UQC/pricing & expanded item descriptions applied.\n• Ready for live Excel-grid review, edits, and final export (editable anytime until delivery).`;
+        }
+      }
+
+      const vectorData = buildClearanceVectorPayload(containerNo, items, bisNumbers, supplementalNotes);
+      const isFinalize = Boolean(body.finalize);
+      const nextStatus: 'Draft' | 'Finalized' = isFinalize ? 'Finalized' : 'Draft';
+      const updated = await ClearanceVectorDoc.findOneAndUpdate(
+        { containerNo },
+        {
+          $set: {
+            containerNo,
+            status: nextStatus,
+            isDelivered: false,
+            header: body.header || existing?.header || {},
+            bisNumbers,
+            supplementalNotes,
+            items,
+            vectorData,
+            aiSummary,
+            revisionCount: Number(existing?.revisionCount || 0) + 1,
+            updatedBy: user?.username || 'clearance_user',
+            ...(isFinalize ? { finalizedAt: new Date(), finalizedBy: user?.username || 'clearance_user' } : {}),
+          },
+        },
+        { upsert: true, new: true }
+      ).lean();
+
+      await mirrorClearanceVectorToMlCollection(containerNo, items, vectorData, bisNumbers);
+
+      return NextResponse.json({
+        success: true,
+        vectorDoc: updated,
+        items,
+        aiSummary,
+        message: isFinalize
+          ? `Container ${containerNo} Finalized & saved to Vector DB (Rev #${(updated as any)?.revisionCount}). Still editable until Container is marked Delivered.`
+          : `Saved Container ${containerNo} into Vector DB (Rev #${(updated as any)?.revisionCount}) with ML/AI PL & Invoice preview ready.`,
+      });
     }
 
     if (action === 'generate_xlsx') {

@@ -38,6 +38,7 @@ export type PredictorAnalyticsSection =
 
 interface MlLoadingPlanPredictorProps {
   readOnly?: boolean;
+  canApplyToDb?: boolean;
   onPlanApplied?: () => void;
   onOpenPlansTab?: () => void;
   onOpenAnalyticsTab?: (section?: PredictorAnalyticsSection) => void;
@@ -332,7 +333,7 @@ function HistoricalParameterScaleCard({
   );
 }
 
-export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied, onOpenPlansTab, onOpenAnalyticsTab, onSendPlanToClearance }: MlLoadingPlanPredictorProps) {
+export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb = true, onPlanApplied, onOpenPlansTab, onOpenAnalyticsTab, onSendPlanToClearance }: MlLoadingPlanPredictorProps) {
   const [loading, setLoading] = useState(true);
   const [training, setTraining] = useState(false);
   const [predicting, setPredicting] = useState(false);
@@ -379,15 +380,33 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
   >(null);
   const [paramPresetMode, setParamPresetMode] = useState<'histAvg' | 'median' | 'mode' | 'min' | 'max' | 'mlBest' | 'custom'>('histAvg');
   const [mandatoryParties, setMandatoryParties] = useState<string[]>([]);
+  const [mandatoryPartyRules, setMandatoryPartyRules] = useState<
+    Record<string, { mode: 'FULLY' | 'PARTLY'; targetContainerSlot: number }>
+  >({});
   const [mandatoryReceiptIds, setMandatoryReceiptIds] = useState<string[]>([]);
   const [mandatoryReceiptOverrides, setMandatoryReceiptOverrides] = useState<
-    Record<string, { plannedQty: number; plannedCbm: number; plannedWeightKg: number }>
+    Record<
+      string,
+      {
+        plannedQty: number;
+        plannedCbm: number;
+        plannedWeightKg: number;
+        mode?: 'FULLY' | 'PARTLY';
+        targetContainerSlot?: number;
+      }
+    >
   >({});
+  const [blockedReceiptIds, setBlockedReceiptIds] = useState<string[]>([]);
+  const [blockedParties, setBlockedParties] = useState<string[]>([]);
+  const [blockedCommodities, setBlockedCommodities] = useState<string[]>([]);
+  const [blockedCommodityInput, setBlockedCommodityInput] = useState<string>('');
+  const [blockSearch, setBlockSearch] = useState<string>('');
+  const [runningNightlyOpt, setRunningNightlyOpt] = useState<boolean>(false);
   const [partySearch, setPartySearch] = useState<string>('');
   const [receiptSearch, setReceiptSearch] = useState<string>('');
   const [dbSearchedReceipts, setDbSearchedReceipts] = useState<any[]>([]);
   const [searchingReceiptDb, setSearchingReceiptDb] = useState<boolean>(false);
-  const [compulsoryTab, setCompulsoryTab] = useState<'receipts' | 'customers'>('receipts');
+  const [compulsoryTab, setCompulsoryTab] = useState<'receipts' | 'customers' | 'blocked'>('receipts');
   const hasAppliedHistDefaultsRef = useRef<boolean>(false);
 
   // Inline editable planned quantities & apply alias
@@ -928,8 +947,12 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
           spaceWeightBalance,
           maxRiskyCbmRatio,
           mandatoryParties,
+          mandatoryPartyRules,
           mandatoryReceiptIds,
           mandatoryReceiptOverrides,
+          blockedReceiptIds,
+          blockedParties,
+          blockedCommodities,
           bestLoadingPlanAutopilot: paramPresetMode === 'mlBest',
           riskSplitEnabled,
           containersPerGroup,
@@ -1541,7 +1564,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         return `Not Included: Container ${plansToMark.map((_, i) => `P${i + 1}`).join('/')} capacity filled by higher-FIFO/optimal-density cargo`;
       };
 
-      // Build OP1, OP2, OP3... overflow plans warehouse-wise across all remaining balance stock
+      // Build EP1, EP2, EP3... extra overflow plans warehouse-wise across all remaining balance stock (excluding BLOCKED goods)
       const opPlans = computeOverflowContainersWarehouseWise(
         plansToMark,
         editedQtyMap,
@@ -1577,6 +1600,41 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
         const bRiskScore = b.riskScore ?? rwAllocs[0]?.item?.riskScore ?? 15;
         const bCargoType = b.cargoType || rwAllocs[0]?.item?.cargoType || 'normal';
 
+        const bBlockReason = isBlockedBalanceItem(b);
+        if (bBlockReason) {
+          unallocatedStats.items += 1;
+          unallocatedStats.ctn += Number(b.availableQty || 0);
+          unallocatedStats.wt += Number(b.availableWeightKg || 0);
+          unallocatedStats.cbm += Number(b.availableCbm || 0);
+          rowRecords.push({
+            sortMs,
+            tagOrder: 950,
+            receipt: String(b.receipt || ''),
+            riskLevel: bRiskLevel,
+            riskScore: bRiskScore,
+            row: {
+              'Container Number': 'BLOCKED',
+              'Allocation Status': 'BLOCKED (Excluded by Special Rule)',
+              'Shipping Line': 'HOLD-WH',
+              'Receipt / Bill No': b.receipt || '',
+              'Receipt Date': b.date || '',
+              'Party / Client': b.party || '',
+              'Chinese Commodity (中文品名)': b.chinese || '',
+              'Item Description': b.english || '',
+              'Packaging': b.packaging || 'Carton',
+              'Quantity (Cartons)': b.availableQty || 0,
+              'Weight (KG)': Math.round(Number(b.availableWeightKg || 0) * 100) / 100,
+              'Volume (CBM)': Math.round(Number(b.availableCbm || 0) * 1000) / 1000,
+              'Main Marka': b.mainMarka || '',
+              'Sub Marka': b.subMarka || '',
+              'Warehouse Origin': b.warehouse || '',
+              'Risk Level': formatRiskCol(bRiskLevel, bRiskScore, bCargoType),
+              'Include / Exclude Reason': bBlockReason,
+            },
+          });
+          continue;
+        }
+
         if (rwAllocs.length === 0) {
           const opAllocs =
             opByKey.get(`id:${String(b.receiptId)}`) ||
@@ -1593,7 +1651,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                 riskScore: bRiskScore,
                 row: {
                   'Container Number': opA.opTag,
-                  'Allocation Status': `OTHER ML PLAN (${opA.opTag})`,
+                  'Allocation Status': `EXTRA PLAN (${opA.opTag})`,
                   'Shipping Line': 'OPT-WAREHOUSE',
                   'Receipt / Bill No': b.receipt || '',
                   'Receipt Date': b.date || '',
@@ -1709,7 +1767,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                   riskScore: bRiskScore,
                   row: {
                     'Container Number': opA.opTag,
-                    'Allocation Status': `OTHER ML PLAN (${opA.opTag} Split Rem)`,
+                    'Allocation Status': `EXTRA PLAN (${opA.opTag} Split Rem)`,
                     'Shipping Line': 'OPT-WAREHOUSE',
                     'Receipt / Bill No': b.receipt || '',
                     'Receipt Date': b.date || '',
@@ -1994,6 +2052,50 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       );
     } catch (err: any) {
       setBannerMsg({ type: 'error', text: err?.message || 'Failed to download combined balance & predicted Excel' });
+    }
+  };
+
+  const isBlockedBalanceItem = (b: any): string | null => {
+    const rNoU = String(b?.receipt || '').toUpperCase().trim();
+    const rIdU = String(b?.receiptId || '').toUpperCase().trim();
+    const partyU = String(b?.party || '').toUpperCase().trim();
+    const markaU = String(b?.mainMarka || '').toUpperCase().trim();
+    const subMarkaU = String(b?.subMarka || '').toUpperCase().trim();
+    if (blockedReceiptIds.some((x) => x.toUpperCase().trim() === rNoU || x.toUpperCase().trim() === rIdU)) {
+      return `BLOCKED: Receipt #${b.receipt} blocked by user rule`;
+    }
+    if (blockedParties.some((p) => {
+      const pu = p.toUpperCase().trim();
+      return pu && (pu === partyU || pu === markaU || pu === subMarkaU);
+    })) {
+      return `BLOCKED: Party/Marka "${b.party || b.mainMarka}" blocked by user rule`;
+    }
+    const textU = `${b?.english || ''} ${b?.commodity || ''} ${b?.chinese || ''} ${b?.itemUse || ''}`.toUpperCase();
+    const hitKw = blockedCommodities.find((kw) => kw.trim().length >= 2 && textU.includes(kw.toUpperCase().trim()));
+    if (hitKw) {
+      return `BLOCKED: Keyword "${hitKw}" blocked by user rule`;
+    }
+    return null;
+  };
+
+  const handleRunNightlyFullWhOpt = async () => {
+    setRunningNightlyOpt(true);
+    setBannerMsg(null);
+    try {
+      const res = await fetch('/api/ml/loading-plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'run-nightly-optimization', force: true }),
+      });
+      const data = await safeParseJson(res);
+      if (!res.ok) throw new Error(data.error || 'Nightly optimization failed');
+      if (data.modelState) setModelState(data.modelState);
+      if (Array.isArray(data.predictions)) setPredictions(data.predictions);
+      setBannerMsg({ type: 'success', text: data.message || 'Nightly full-warehouse optimization complete.' });
+    } catch (err: any) {
+      setBannerMsg({ type: 'error', text: err?.message || 'Nightly baseline optimization failed' });
+    } finally {
+      setRunningNightlyOpt(false);
     }
   };
 
@@ -2360,7 +2462,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       .slice(0, 60);
   }, [allSearchableReceipts, selectedWarehouses, receiptSearch]);
 
-  // Pack all remaining unallocated balance stock (warehouse-wise) into OP1, OP2, OP3... containers
+  // Pack all remaining unallocated balance stock (warehouse-wise) into EP1, EP2, EP3... containers (excluding BLOCKED goods)
   const computeOverflowContainersWarehouseWise = (
     plansToExclude: any[],
     editsMap: Record<string, number>,
@@ -2393,6 +2495,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
 
     const leftovers: any[] = [];
     for (const b of balanceRows) {
+      if (isBlockedBalanceItem(b)) continue;
       const whU = String(b.warehouse || '').trim().toUpperCase();
       if (scopeSet.size > 0 && whU && !scopeSet.has(whU)) continue;
       const totQ = Number(b.availableQty || 0);
@@ -2448,7 +2551,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       const pool = sorted.slice();
       while (pool.length > 0) {
         const cont = {
-          tag: `OP${opIdx++}`,
+          tag: `EP${opIdx++}`,
           cluster,
           warehouses: Array.from(new Set(pool.map((x) => String(x.warehouse || '').toUpperCase()).filter(Boolean))),
           totalCbm: 0,
@@ -2499,7 +2602,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
       hardMaxPayloadKg || 28750,
       Math.max(0.25, maxRiskyCbmRatio || 0.35)
     );
-  }, [activeBatchPlans, editedQtyMap, selectedWarehouses, stockSummary, targetCbm, hardMaxPayloadKg, maxRiskyCbmRatio]);
+  }, [activeBatchPlans, editedQtyMap, selectedWarehouses, stockSummary, targetCbm, hardMaxPayloadKg, maxRiskyCbmRatio, blockedReceiptIds, blockedParties, blockedCommodities]);
 
   if (loading && !modelState) {
     return (
@@ -2842,35 +2945,72 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
 
       {/* 3. Simplified One-Click Make New Loading Plan Workflow */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4">
+        {/* Nightly Auto-Optimization vs Morning User Re-Optimization Banner */}
+        <div className="rounded-xl bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2 py-0.5 rounded bg-indigo-500/30 border border-indigo-400/40 font-mono font-black text-indigo-200">
+              🌙 Nightly Full-WH Optimizer
+            </span>
+            <span className="text-slate-300">
+              {modelState?.driftStatus?.lastNightlyOptimizedAt
+                ? `Last night full warehouse auto-optimized: ${new Date(modelState.driftStatus.lastNightlyOptimizedAt).toLocaleString()} (${modelState.driftStatus.lastNightlyPlanCount || 0} slots)`
+                : 'Runs automatically every night across all warehouse stock; re-optimizes fresh on your morning inputs.'}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={runningNightlyOpt || predicting}
+              onClick={handleRunNightlyFullWhOpt}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[10px] font-bold text-slate-200 disabled:opacity-50 transition"
+              title="Run full-warehouse baseline optimization across all warehouses now"
+            >
+              {runningNightlyOpt ? 'Running Nightly Opt...' : '🌙 Refresh Night Baseline'}
+            </button>
+          </div>
+        </div>
+
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <h4 className="text-sm font-black text-slate-900 flex items-center space-x-2">
               <Sparkles className="w-4 h-4 text-indigo-600" />
-              <span>Configure &amp; Generate Predicted Loading Plan</span>
+              <span>☀️ Morning Loading Plan Optimizer (P1, P2... + Remaining Stock EP1, EP2, EP3...)</span>
             </h4>
             <p className="text-[11px] text-slate-500">
-              1. Pick Warehouse &amp; Container Count • 2. Set FIFO, Risk &amp; Space/Weight Priority • 3. Click One Button to Train, Learn &amp; Predict
+              1. Pick Warehouse &amp; Container Count (e.g. 2 → P1, P2) • 2. Set Special Rules (Fully/Partly, Container, Party, Block) • 3. Click Optimize &amp; Download All WH Data (.xlsx)
             </p>
           </div>
 
-          <button
-            type="button"
-            disabled={predicting}
-            onClick={handlePredict}
-            className="flex items-center justify-center space-x-2 px-5 py-3 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-emerald-600 hover:from-indigo-700 hover:to-emerald-700 disabled:opacity-50 text-white text-xs sm:text-sm font-black shadow-lg transition active:scale-95"
-          >
-            {predicting ? (
-              <>
-                <RefreshCw className="w-4 h-4 animate-spin" />
-                <span>Training, Learning &amp; Calculating Plans...</span>
-              </>
-            ) : (
-              <>
-                <Bot className="w-4 h-4" />
-                <span>Train ML, Reflect All Learning &amp; Predict Plan</span>
-              </>
+          <div className="flex flex-wrap items-center gap-2">
+            {activeBatchPlans.length > 0 && (
+              <button
+                type="button"
+                onClick={handleDownloadCombinedBalancePlanExcel}
+                className="flex items-center space-x-1.5 px-3.5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-black shadow transition"
+              >
+                <Download className="w-4 h-4" />
+                <span>Download All WH (P1..Pn + EP1..EP{overflowOpPlans.length})</span>
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              disabled={predicting}
+              onClick={handlePredict}
+              className="flex items-center justify-center space-x-2 px-5 py-3 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-emerald-600 hover:from-indigo-700 hover:to-emerald-700 disabled:opacity-50 text-white text-xs sm:text-sm font-black shadow-lg transition active:scale-95"
+            >
+              {predicting ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                  <span>Re-Optimizing Morning Plan...</span>
+                </>
+              ) : (
+                <>
+                  <Bot className="w-4 h-4" />
+                  <span>☀️ Re-Optimize &amp; Predict Plan</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Warehouse Selector + Container Count */}
@@ -2940,40 +3080,56 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
           </div>
         </div>
 
-        {/* 1B. Compulsory Receipt(s) & Customer(s) Lock — Step 1 Before Setting Scale Parameters & Predicting */}
+        {/* 1B. Special Loading Plan Rules: Compulsory (Fully/Partly + Container), Party Rules & Block Goods */}
         <div className="bg-slate-950 text-white rounded-xl p-3.5 border border-slate-800 space-y-2.5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center space-x-2 flex-wrap">
               <Lock className="w-4 h-4 text-amber-400" />
               <span className="text-[11px] font-black uppercase tracking-wider text-white">
-                1B. Compulsory Loading Lock (Select Receipts OR Customers to Load First)
+                1B. Special Loading Plan &amp; Block Goods Rules
               </span>
               <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[9px] font-mono font-black">
-                {mandatoryReceiptIds.length} Receipts &bull; {mandatoryParties.length} Customers Locked
+                {mandatoryReceiptIds.length} Receipts &bull; {mandatoryParties.length} Parties &bull; {blockedReceiptIds.length + blockedParties.length + blockedCommodities.length} Blocked
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
-              {(['receipts', 'customers'] as const).map((tab) => (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['receipts', 'Compulsory Receipts (Full / Partly)'],
+                  ['customers', 'Party / Marka Rules'],
+                  ['blocked', '🚫 Block Goods'],
+                ] as const
+              ).map(([tab, lbl]) => (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => setCompulsoryTab(tab)}
                   className={`px-2.5 py-1 rounded-lg text-[10px] font-black border transition ${
                     compulsoryTab === tab
-                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      ? tab === 'blocked'
+                        ? 'bg-rose-600 text-white border-rose-400'
+                        : 'bg-amber-500 text-slate-950 border-amber-400'
                       : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
                   }`}
                 >
-                  {tab === 'receipts' ? 'By Receipt #' : 'By Customer / Party'}
+                  {lbl}
                 </button>
               ))}
-              {(mandatoryReceiptIds.length > 0 || mandatoryParties.length > 0) && (
+              {(mandatoryReceiptIds.length > 0 ||
+                mandatoryParties.length > 0 ||
+                blockedReceiptIds.length > 0 ||
+                blockedParties.length > 0 ||
+                blockedCommodities.length > 0) && (
                 <button
                   type="button"
                   onClick={() => {
                     setMandatoryReceiptIds([]);
                     setMandatoryReceiptOverrides({});
                     setMandatoryParties([]);
+                    setMandatoryPartyRules({});
+                    setBlockedReceiptIds([]);
+                    setBlockedParties([]);
+                    setBlockedCommodities([]);
                   }}
                   className="text-[10px] font-bold text-rose-400 underline ml-1"
                 >
@@ -2983,67 +3139,82 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
             </div>
           </div>
 
-          {/* Locked Badges + Per-Receipt Altered CTN / CBM / Weight Editor */}
+          {/* Locked Badges + Per-Receipt Compulsory FULLY/PARTLY & Target Container (P1/P2/Auto) Editor */}
           {(mandatoryReceiptIds.length > 0 || mandatoryParties.length > 0) && (
             <div className="space-y-2">
               <div className="flex flex-wrap gap-1.5">
-                {mandatoryReceiptIds.map((rid) => (
-                  <span
-                    key={rid}
-                    className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-mono font-black"
-                  >
-                    <Lock className="w-3 h-3" />
-                    <span>RECEIPT #{rid}</span>
-                    {mandatoryReceiptOverrides[rid] && (
+                {mandatoryReceiptIds.map((rid) => {
+                  const ov = mandatoryReceiptOverrides[rid];
+                  const modeLbl = ov?.mode === 'PARTLY' ? `PARTLY (${ov.plannedQty} CTN)` : 'FULLY';
+                  const slotLbl = ov?.targetContainerSlot ? `→ P${ov.targetContainerSlot}` : '→ Auto';
+                  return (
+                    <span
+                      key={rid}
+                      className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-mono font-black"
+                    >
+                      <Lock className="w-3 h-3" />
+                      <span>#{rid}</span>
                       <span className="px-1 py-0.2 rounded bg-black/30 text-amber-200 text-[9px]">
-                        {mandatoryReceiptOverrides[rid].plannedQty} CTN
+                        {modeLbl} {slotLbl}
                       </span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMandatoryReceiptIds((prev) => prev.filter((x) => x !== rid));
-                        setMandatoryReceiptOverrides((prev) => {
-                          const next = { ...prev };
-                          delete next[rid];
-                          return next;
-                        });
-                      }}
-                      className="ml-1 hover:text-emerald-200 font-bold"
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMandatoryReceiptIds((prev) => prev.filter((x) => x !== rid));
+                          setMandatoryReceiptOverrides((prev) => {
+                            const next = { ...prev };
+                            delete next[rid];
+                            return next;
+                          });
+                        }}
+                        className="ml-1 hover:text-emerald-200 font-bold"
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  );
+                })}
+                {mandatoryParties.map((mp) => {
+                  const pr = mandatoryPartyRules[mp];
+                  const modeLbl = pr?.mode === 'PARTLY' ? 'PARTLY' : 'FULL';
+                  const slotLbl = pr?.targetContainerSlot ? `→ P${pr.targetContainerSlot}` : '→ Auto';
+                  return (
+                    <span
+                      key={mp}
+                      className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[10px] font-black"
                     >
-                      ✕
-                    </button>
-                  </span>
-                ))}
-                {mandatoryParties.map((mp) => (
-                  <span
-                    key={mp}
-                    className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[10px] font-black"
-                  >
-                    <Lock className="w-3 h-3" />
-                    <span>CUSTOMER: {mp}</span>
-                    <button
-                      type="button"
-                      onClick={() => setMandatoryParties((prev) => prev.filter((x) => x !== mp))}
-                      className="ml-1 hover:text-slate-700 font-bold"
-                    >
-                      ✕
-                    </button>
-                  </span>
-                ))}
+                      <Lock className="w-3 h-3" />
+                      <span>PARTY: {mp} ({modeLbl} {slotLbl})</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMandatoryParties((prev) => prev.filter((x) => x !== mp));
+                          setMandatoryPartyRules((prev) => {
+                            const next = { ...prev };
+                            delete next[mp];
+                            return next;
+                          });
+                        }}
+                        className="ml-1 hover:text-slate-700 font-bold"
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  );
+                })}
               </div>
 
               {mandatoryReceiptIds.length > 0 && (
                 <div className="bg-slate-900/95 border border-emerald-700/50 rounded-xl p-2.5 space-y-1.5">
-                  <div className="flex items-center justify-between text-[10px]">
+                  <div className="flex items-center justify-between text-[10px] flex-wrap gap-1">
                     <span className="font-black uppercase text-emerald-300 tracking-wide">
-                      Alter Locked Receipt Quantity / CBM / Weight (or leave 100% Full)
+                      Special Loading Controls: Compulsory (FULLY vs PARTLY) &amp; Target Container (P1 / P2 / Auto)
                     </span>
                     <span className="text-slate-400 font-mono text-[9px]">
-                      Editing CTN, CBM, or KG auto-syncs proportionally
+                      PARTLY keeps remaining CTNs in warehouse → flows into EP1, EP2, EP3...
                     </span>
                   </div>
-                  <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
                     {mandatoryReceiptIds.map((rid) => {
                       const rec = allSearchableReceipts.find(
                         (r: any) =>
@@ -3056,98 +3227,183 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                       const cbmPerCtn = maxCbm / maxQty;
                       const wtPerCtn = maxWt / maxQty;
                       const ov = mandatoryReceiptOverrides[rid];
+                      const activeMode: 'FULLY' | 'PARTLY' = ov?.mode || (ov && ov.plannedQty < maxQty ? 'PARTLY' : 'FULLY');
+                      const targetSlot = Number(ov?.targetContainerSlot || 0) || 0;
                       const curQty = ov ? ov.plannedQty : maxQty;
                       const curCbm = ov ? ov.plannedCbm : Math.round(maxCbm * 100) / 100;
                       const curWt = ov ? ov.plannedWeightKg : Math.round(maxWt);
 
-                      const updateByQty = (qVal: number) => {
-                        const safeQty = Math.max(1, Math.min(maxQty, Math.round(qVal || 1)));
-                        if (safeQty >= maxQty) {
-                          setMandatoryReceiptOverrides((prev) => {
-                            const next = { ...prev };
-                            delete next[rid];
-                            return next;
-                          });
-                        } else {
-                          setMandatoryReceiptOverrides((prev) => ({
-                            ...prev,
-                            [rid]: {
-                              plannedQty: safeQty,
-                              plannedCbm: Math.round(safeQty * cbmPerCtn * 1000) / 1000,
-                              plannedWeightKg: Math.round(safeQty * wtPerCtn * 10) / 10,
-                            },
-                          }));
-                        }
+                      const setRuleState = (nextQty: number, nextMode: 'FULLY' | 'PARTLY', nextSlot: number) => {
+                        const safeQty = Math.max(1, Math.min(maxQty, Math.round(nextQty || 1)));
+                        setMandatoryReceiptOverrides((prev) => ({
+                          ...prev,
+                          [rid]: {
+                            plannedQty: nextMode === 'FULLY' ? maxQty : safeQty,
+                            plannedCbm: nextMode === 'FULLY' ? Math.round(maxCbm * 1000) / 1000 : Math.round(safeQty * cbmPerCtn * 1000) / 1000,
+                            plannedWeightKg: nextMode === 'FULLY' ? Math.round(maxWt * 10) / 10 : Math.round(safeQty * wtPerCtn * 10) / 10,
+                            mode: nextMode,
+                            targetContainerSlot: nextSlot,
+                          },
+                        }));
                       };
+
+                      const totalSlotChoices = Math.max(2, yiwuContainersCount, gzContainersCount, containersPerGroup);
 
                       return (
                         <div
                           key={rid}
                           className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center bg-slate-950/90 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[10px]"
                         >
-                          <div className="md:col-span-5 min-w-0">
+                          <div className="md:col-span-4 min-w-0">
                             <div className="font-mono font-black text-emerald-300 truncate">
                               #{rec.receipt} ({rec.warehouse}) &bull; {rec.party || 'General'}
                             </div>
                             <div className="text-[9px] text-slate-400 truncate">
-                              {rec.english || rec.chinese || 'Cargo'} &bull; Full Balance: {maxQty} CTN / {maxCbm.toFixed(2)} m³ / {Math.round(maxWt)} kg
+                              {rec.english || rec.chinese || 'Cargo'} &bull; Stock: {maxQty} CTN / {maxCbm.toFixed(2)} m³ / {Math.round(maxWt)} kg
                             </div>
                           </div>
-                          <div className="md:col-span-2 flex items-center space-x-1">
-                            <span className="text-[9px] text-slate-400 uppercase font-bold">CTN</span>
+
+                          {/* Compulsory Mode: FULLY vs PARTLY */}
+                          <div className="md:col-span-2 flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setRuleState(maxQty, 'FULLY', targetSlot)}
+                              className={`flex-1 py-1 rounded text-[9px] font-black border ${
+                                activeMode === 'FULLY'
+                                  ? 'bg-emerald-600 border-emerald-400 text-white'
+                                  : 'bg-slate-900 border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              FULLY
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRuleState(
+                                  curQty < maxQty ? curQty : Math.max(1, Math.floor(maxQty * 0.5)),
+                                  'PARTLY',
+                                  targetSlot
+                                )
+                              }
+                              className={`flex-1 py-1 rounded text-[9px] font-black border ${
+                                activeMode === 'PARTLY'
+                                  ? 'bg-amber-500 border-amber-400 text-slate-950'
+                                  : 'bg-slate-900 border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              PARTLY
+                            </button>
+                          </div>
+
+                          {/* Target Container Slot (Auto / P1 / P2 ...) */}
+                          <div className="md:col-span-2">
+                            <select
+                              value={targetSlot}
+                              onChange={(e) => setRuleState(curQty, activeMode, Number(e.target.value) || 0)}
+                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-indigo-500/50 text-indigo-200 font-mono font-bold text-[10px]"
+                            >
+                              <option value={0}>Slot: Auto</option>
+                              {Array.from({ length: totalSlotChoices }, (_, idx) => idx + 1).map((s) => (
+                                <option key={s} value={s}>
+                                  Only P{s}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="md:col-span-1 flex items-center space-x-1">
+                            <span className="text-[9px] text-slate-400 font-bold">CTN</span>
                             <input
                               type="number"
                               min={1}
                               max={maxQty}
-                              value={curQty}
-                              onChange={(e) => updateByQty(Number(e.target.value))}
-                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 text-white font-mono font-bold text-[10px]"
+                              disabled={activeMode === 'FULLY'}
+                              value={activeMode === 'FULLY' ? maxQty : curQty}
+                              onChange={(e) => setRuleState(Number(e.target.value), 'PARTLY', targetSlot)}
+                              className="w-full px-1 py-1 rounded bg-slate-900 border border-slate-700 text-white font-mono font-bold text-[10px] disabled:opacity-50"
                             />
                           </div>
-                          <div className="md:col-span-2 flex items-center space-x-1">
-                            <span className="text-[9px] text-cyan-300 uppercase font-bold">CBM</span>
+                          <div className="md:col-span-1 flex items-center space-x-1">
+                            <span className="text-[9px] text-cyan-300 font-bold">m³</span>
                             <input
                               type="number"
                               step="0.01"
                               min={0.01}
                               max={maxCbm}
-                              value={curCbm}
+                              disabled={activeMode === 'FULLY'}
+                              value={activeMode === 'FULLY' ? Math.round(maxCbm * 100) / 100 : curCbm}
                               onChange={(e) => {
                                 const cbmInput = Number(e.target.value);
-                                if (cbmInput > 0) updateByQty(cbmInput / cbmPerCtn);
+                                if (cbmInput > 0) setRuleState(cbmInput / cbmPerCtn, 'PARTLY', targetSlot);
                               }}
-                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 text-cyan-200 font-mono font-bold text-[10px]"
+                              className="w-full px-1 py-1 rounded bg-slate-900 border border-slate-700 text-cyan-200 font-mono font-bold text-[10px] disabled:opacity-50"
                             />
                           </div>
                           <div className="md:col-span-2 flex items-center space-x-1">
-                            <span className="text-[9px] text-amber-300 uppercase font-bold">KG</span>
+                            <span className="text-[9px] text-amber-300 font-bold">KG</span>
                             <input
                               type="number"
                               step="1"
                               min={1}
                               max={Math.round(maxWt)}
-                              value={Math.round(curWt)}
+                              disabled={activeMode === 'FULLY'}
+                              value={activeMode === 'FULLY' ? Math.round(maxWt) : Math.round(curWt)}
                               onChange={(e) => {
                                 const wtInput = Number(e.target.value);
-                                if (wtInput > 0) updateByQty(wtInput / wtPerCtn);
+                                if (wtInput > 0) setRuleState(wtInput / wtPerCtn, 'PARTLY', targetSlot);
                               }}
-                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 text-amber-200 font-mono font-bold text-[10px]"
+                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 text-amber-200 font-mono font-bold text-[10px] disabled:opacity-50"
                             />
                           </div>
-                          <div className="md:col-span-1 flex justify-end">
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {mandatoryParties.length > 0 && (
+                <div className="bg-slate-900/95 border border-amber-600/40 rounded-xl p-2.5 space-y-1.5">
+                  <div className="text-[10px] font-black uppercase text-amber-300">
+                    Locked Party / Marka Container Assignment &amp; Mode
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {mandatoryParties.map((mp) => {
+                      const pr = mandatoryPartyRules[mp] || { mode: 'FULLY', targetContainerSlot: 0 };
+                      const totalSlotChoices = Math.max(2, yiwuContainersCount, gzContainersCount, containersPerGroup);
+                      return (
+                        <div key={mp} className="flex items-center justify-between gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[10px]">
+                          <span className="font-mono font-black text-amber-200 truncate">{mp}</span>
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
-                              onClick={() => updateByQty(maxQty)}
-                              disabled={!ov}
-                              className={`px-2 py-1 rounded text-[9px] font-black border ${
-                                ov
-                                  ? 'bg-emerald-600/30 border-emerald-500 text-emerald-200 hover:bg-emerald-600/50'
-                                  : 'bg-slate-900 border-slate-800 text-slate-500 cursor-default'
+                              onClick={() =>
+                                setMandatoryPartyRules((prev) => ({
+                                  ...prev,
+                                  [mp]: { ...pr, mode: pr.mode === 'PARTLY' ? 'FULLY' : 'PARTLY' },
+                                }))
+                              }
+                              className={`px-1.5 py-0.5 rounded font-black text-[9px] ${
+                                pr.mode === 'PARTLY' ? 'bg-amber-500 text-slate-950' : 'bg-emerald-600 text-white'
                               }`}
-                              title="Reset to 100% Full Receipt Quantity"
                             >
-                              {ov ? 'Full' : '100%'}
+                              {pr.mode === 'PARTLY' ? 'PARTLY' : 'FULL'}
                             </button>
+                            <select
+                              value={pr.targetContainerSlot || 0}
+                              onChange={(e) =>
+                                setMandatoryPartyRules((prev) => ({
+                                  ...prev,
+                                  [mp]: { ...pr, targetContainerSlot: Number(e.target.value) || 0 },
+                                }))
+                              }
+                              className="px-1 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-200 font-mono text-[9px]"
+                            >
+                              <option value={0}>Auto</option>
+                              {Array.from({ length: totalSlotChoices }, (_, idx) => idx + 1).map((s) => (
+                                <option key={s} value={s}>P{s}</option>
+                              ))}
+                            </select>
                           </div>
                         </div>
                       );
@@ -3203,13 +3459,13 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                 })}
               </div>
             </div>
-          ) : (
+          ) : compulsoryTab === 'customers' ? (
             <div className="space-y-2">
               <input
                 type="text"
                 value={partySearch}
                 onChange={(e) => setPartySearch(e.target.value)}
-                placeholder="Search customer / party name to lock compulsorily..."
+                placeholder="Search customer / party name to lock compulsorily (Full Party / Container)..."
                 className="w-full sm:w-80 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-900 text-xs text-white placeholder:text-slate-400"
               />
               <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
@@ -3235,6 +3491,140 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          ) : (
+            /* 3rd Tab: Block Goods from Loading Plan */
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={blockedCommodityInput}
+                  onChange={(e) => setBlockedCommodityInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && blockedCommodityInput.trim().length >= 2) {
+                      e.preventDefault();
+                      const kw = blockedCommodityInput.trim().toUpperCase();
+                      setBlockedCommodities((prev) => (prev.includes(kw) ? prev : [...prev, kw]));
+                      setBlockedCommodityInput('');
+                    }
+                  }}
+                  placeholder="Block item / keyword (e.g. BATTERY, LIQUID, LED)... press Enter"
+                  className="w-full sm:w-80 px-3 py-1.5 rounded-lg border border-rose-700/60 bg-slate-900 text-xs text-rose-100 placeholder:text-slate-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const kw = blockedCommodityInput.trim().toUpperCase();
+                    if (kw.length >= 2) {
+                      setBlockedCommodities((prev) => (prev.includes(kw) ? prev : [...prev, kw]));
+                      setBlockedCommodityInput('');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-black"
+                >
+                  + Block Item Keyword
+                </button>
+                <input
+                  type="text"
+                  value={blockSearch}
+                  onChange={(e) => setBlockSearch(e.target.value)}
+                  placeholder="Filter receipts or parties to block..."
+                  className="w-full sm:w-64 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-900 text-xs text-white placeholder:text-slate-400"
+                />
+              </div>
+
+              {(blockedCommodities.length > 0 || blockedParties.length > 0 || blockedReceiptIds.length > 0) && (
+                <div className="flex flex-wrap gap-1.5">
+                  {blockedCommodities.map((kw) => (
+                    <span key={kw} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-700 text-white text-[10px] font-mono font-bold">
+                      🚫 ITEM: {kw}
+                      <button type="button" onClick={() => setBlockedCommodities((prev) => prev.filter((x) => x !== kw))}>✕</button>
+                    </span>
+                  ))}
+                  {blockedParties.map((bp) => (
+                    <span key={bp} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-700 text-white text-[10px] font-mono font-bold">
+                      🚫 PARTY: {bp}
+                      <button type="button" onClick={() => setBlockedParties((prev) => prev.filter((x) => x !== bp))}>✕</button>
+                    </span>
+                  ))}
+                  {blockedReceiptIds.map((br) => (
+                    <span key={br} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-700 text-white text-[10px] font-mono font-bold">
+                      🚫 RECEIPT #{br}
+                      <button type="button" onClick={() => setBlockedReceiptIds((prev) => prev.filter((x) => x !== br))}>✕</button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold text-rose-300">Block Specific Receipts:</div>
+                  <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                    {allSearchableReceipts
+                      .filter((r: any) => {
+                        const q = blockSearch.trim().toLowerCase();
+                        return (
+                          !q ||
+                          String(r.receipt || '').toLowerCase().includes(q) ||
+                          String(r.party || '').toLowerCase().includes(q) ||
+                          String(r.english || r.commodity || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .slice(0, 18)
+                      .map((r: any) => {
+                        const rCode = String(r.receipt || '').trim();
+                        const isBlk = blockedReceiptIds.includes(rCode);
+                        return (
+                          <button
+                            key={r.receiptId}
+                            type="button"
+                            onClick={() =>
+                              setBlockedReceiptIds((prev) =>
+                                prev.includes(rCode) ? prev.filter((x) => x !== rCode) : [...prev, rCode]
+                              )
+                            }
+                            className={`px-2 py-1 rounded text-[10px] font-mono border ${
+                              isBlk
+                                ? 'bg-rose-600 border-rose-400 text-white font-black'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            {isBlk ? '🚫 ' : ''}{rCode} ({r.warehouse})
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold text-rose-300">Block Specific Party / Marka:</div>
+                  <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                    {availablePartiesForSelection
+                      .filter((p) => !blockSearch.trim() || p.party.toLowerCase().includes(blockSearch.trim().toLowerCase()))
+                      .slice(0, 18)
+                      .map((p) => {
+                        const isBlk = blockedParties.includes(p.party);
+                        return (
+                          <button
+                            key={p.party}
+                            type="button"
+                            onClick={() =>
+                              setBlockedParties((prev) =>
+                                prev.includes(p.party) ? prev.filter((x) => x !== p.party) : [...prev, p.party]
+                              )
+                            }
+                            className={`px-2 py-1 rounded text-[10px] font-mono border ${
+                              isBlk
+                                ? 'bg-rose-600 border-rose-400 text-white font-black'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            {isBlk ? '🚫 ' : ''}{p.party}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -4092,7 +4482,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
             </div>
           )}
 
-          {/* Other Warehouse-Wise Auto-Optimized Containers (OP1, OP2, OP3...) for All Remaining Stock */}
+          {/* Other Warehouse-Wise Auto-Optimized Containers (EP1, EP2, EP3...) for All Remaining Stock */}
           {overflowOpPlans.length > 0 && (
             <div className="bg-sky-50/80 border border-sky-200 rounded-2xl p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4100,12 +4490,12 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                   <h4 className="text-xs font-black text-sky-950 uppercase tracking-wider flex items-center gap-1.5">
                     <Boxes className="w-4 h-4 text-sky-600" />
                     <span>
-                      Other Warehouse-Wise ML Optimized Plans for Remaining Stock ({overflowOpPlans.length}:{' '}
+                      Remaining Warehouse Containers (EP1..EP{overflowOpPlans.length}:{' '}
                       {overflowOpPlans.map((o) => o.tag).join(', ')})
                     </span>
                   </h4>
                   <p className="text-[11px] text-sky-800">
-                    All remaining unloaded warehouse stock packed warehouse-wise (Yiwu vs Guangzhou separated) into balanced 40ft containers — included automatically inside Sheet 1 &amp; Summary_Analytics when you download!
+                    All remaining unblocked warehouse stock beyond requested containers is auto-packed into balanced 40ft containers ({overflowOpPlans.map((o) => o.tag).join(', ')}) — included cleanly in Sheet 1 + Summary when you download!
                   </p>
                 </div>
                 <button
@@ -4114,7 +4504,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                   className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-black shadow-xs transition flex items-center gap-1"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Download All P1..Pn + OP1..OP{overflowOpPlans.length} Sheet (.xlsx)</span>
+                  <span>Download All P1..Pn + EP1..EP{overflowOpPlans.length} Sheet (.xlsx)</span>
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -4134,10 +4524,31 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
                       <span><strong>{Math.round(op.totalWt).toLocaleString()}</strong> kg</span>
                       <span><strong>{op.totalCtn}</strong> CTN</span>
                     </div>
-                    <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                    <div className="text-[10px] text-slate-500 flex items-center justify-between gap-1">
                       <span>{op.items.length} lots • WH: {op.warehouses.join(', ')}</span>
                       <span>BIS: {op.bisCnt}</span>
                     </div>
+                    {onSendPlanToClearance && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSendPlanToClearance({
+                            optionKey: op.tag,
+                            suggestedPlanAlias: op.tag,
+                            warehouses: op.warehouses,
+                            items: op.items.map((it: any) => ({
+                              ...it,
+                              plannedQty: it.remQty,
+                              plannedCbm: it.remCbm,
+                              plannedWeightKg: it.remWt,
+                            })),
+                          })
+                        }
+                        className="w-full mt-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black transition"
+                      >
+                        Send {op.tag} to PL/CI →
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -4814,7 +5225,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, onPlanApplied
 
               {/* Action Footer: Apply to DB + Manual Feedback Match */}
               <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                {!readOnly && activePrediction.status !== 'Confirmed' ? (
+                {!readOnly && canApplyToDb && activePrediction.status !== 'Confirmed' ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <input
                       type="text"

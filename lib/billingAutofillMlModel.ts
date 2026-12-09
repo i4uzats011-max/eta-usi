@@ -10,34 +10,108 @@ import { convertBillToEWayEntry, extractPincode, normalizeNicUqcUnit, sanitizeVe
 export interface VehicleTypeProfile {
   vehicleTypeKey: string;
   label: string;
+  feet: string;
   capacityKg: number;
+  maxCartonsApprox: number;
   valueScaleFactor: number;
   defaultDistanceKm: number;
+  utilizationPct?: number;
+  detectionReason?: string;
 }
 
 export const VEHICLE_TYPE_PROFILES: VehicleTypeProfile[] = [
-  { vehicleTypeKey: '3W_ERICKSHAW', label: '3-Wheeler / E-Rickshaw (<600kg)', capacityKg: 600, valueScaleFactor: 0.82, defaultDistanceKm: 22 },
-  { vehicleTypeKey: 'TATA_ACE', label: 'Tata Ace / Chhota Hathi / Pickup', capacityKg: 1200, valueScaleFactor: 0.90, defaultDistanceKm: 38 },
-  { vehicleTypeKey: 'TATA_407_14FT', label: 'Tata 407 / Canter 14ft', capacityKg: 2800, valueScaleFactor: 0.98, defaultDistanceKm: 75 },
-  { vehicleTypeKey: 'EICHER_17FT_19FT', label: 'Eicher 17ft / 19ft Truck', capacityKg: 7000, valueScaleFactor: 1.06, defaultDistanceKm: 210 },
-  { vehicleTypeKey: 'TRUCK_20FT_22FT', label: '20ft / 22ft Closed Container', capacityKg: 14000, valueScaleFactor: 1.14, defaultDistanceKm: 380 },
-  { vehicleTypeKey: 'CONTAINER_32FT', label: '32ft SXL / MXL Container', capacityKg: 18000, valueScaleFactor: 1.22, defaultDistanceKm: 680 },
-  { vehicleTypeKey: 'TRAILER_40FT', label: '40ft Heavy Trailer', capacityKg: 28000, valueScaleFactor: 1.30, defaultDistanceKm: 920 },
+  { vehicleTypeKey: '3W_ERICKSHAW', label: '3-Wheeler / E-Rickshaw (<600kg)', feet: '6 ft', capacityKg: 600, maxCartonsApprox: 28, valueScaleFactor: 0.82, defaultDistanceKm: 22 },
+  { vehicleTypeKey: 'TATA_ACE', label: 'Tata Ace / Chhota Hathi / Pickup', feet: '8 ft', capacityKg: 1200, maxCartonsApprox: 65, valueScaleFactor: 0.90, defaultDistanceKm: 38 },
+  { vehicleTypeKey: 'TATA_407_14FT', label: 'Tata 407 / Canter 14ft', feet: '14 ft', capacityKg: 2800, maxCartonsApprox: 150, valueScaleFactor: 0.98, defaultDistanceKm: 75 },
+  { vehicleTypeKey: 'EICHER_17FT_19FT', label: 'Eicher 17ft / 19ft Truck', feet: '17-19 ft', capacityKg: 7000, maxCartonsApprox: 340, valueScaleFactor: 1.06, defaultDistanceKm: 210 },
+  { vehicleTypeKey: 'TRUCK_20FT_22FT', label: '20ft / 22ft Closed Container', feet: '20-22 ft', capacityKg: 14000, maxCartonsApprox: 650, valueScaleFactor: 1.14, defaultDistanceKm: 380 },
+  { vehicleTypeKey: 'CONTAINER_32FT', label: '32ft SXL / MXL Container', feet: '32 ft SXL/MXL', capacityKg: 18000, maxCartonsApprox: 950, valueScaleFactor: 1.22, defaultDistanceKm: 680 },
+  { vehicleTypeKey: 'TRAILER_40FT', label: '40ft Heavy Trailer', feet: '40 ft', capacityKg: 28000, maxCartonsApprox: 1450, valueScaleFactor: 1.30, defaultDistanceKm: 920 },
 ];
 
-export function inferVehicleTypeProfile(rawType?: string, rawVehicleNo?: string): VehicleTypeProfile {
+export function inferVehicleTypeProfile(
+  rawType?: string,
+  rawVehicleNo?: string,
+  hints?: {
+    totalCartons?: number;
+    weightKg?: number;
+    pastBillsSample?: Array<{ vehicleNumber?: string; totalCartons?: number; quantityPcs?: number; distance?: number }>;
+  }
+): VehicleTypeProfile {
   const s = `${String(rawType || '')} ${String(rawVehicleNo || '')}`.trim().toUpperCase();
+  const cleanPlate = String(rawVehicleNo || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
   const explicit = String(rawType || '').trim().toUpperCase();
-  const exact = VEHICLE_TYPE_PROFILES.find((v) => v.vehicleTypeKey === explicit);
-  if (exact) return exact;
-  if (/3W|RICKSHAW|AUTO|TEMPO\s*SMALL/.test(s)) return VEHICLE_TYPE_PROFILES[0];
-  if (/ACE|HATHI|PICKUP|BOLERO|DOST/.test(s)) return VEHICLE_TYPE_PROFILES[1];
-  if (/407|14\s*FT|CANTER|DL1G|DL1L/.test(s)) return VEHICLE_TYPE_PROFILES[2];
-  if (/EICHER|17\s*FT|19\s*FT/.test(s)) return VEHICLE_TYPE_PROFILES[3];
-  if (/20\s*FT|22\s*FT/.test(s)) return VEHICLE_TYPE_PROFILES[4];
-  if (/32\s*FT|SXL|MXL|CONTAINER/.test(s)) return VEHICLE_TYPE_PROFILES[5];
-  if (/40\s*FT|TRAILER|NL0|HR55|MH46/.test(s)) return VEHICLE_TYPE_PROFILES[6];
-  return VEHICLE_TYPE_PROFILES[2]; // safe default: Tata 407 / 14ft
+  const exact = explicit && explicit !== 'AUTO' ? VEHICLE_TYPE_PROFILES.find((v) => v.vehicleTypeKey === explicit) : undefined;
+  const estWeightKg = Number(hints?.weightKg || 0) || Number(hints?.totalCartons || 0) * 18;
+  const withLoad = (prof: VehicleTypeProfile, detectionReason: string): VehicleTypeProfile => {
+    const util = estWeightKg > 0 ? Math.min(100, Math.round((estWeightKg / prof.capacityKg) * 100)) : undefined;
+    return { ...prof, utilizationPct: util, detectionReason };
+  };
+
+  if (exact) return withLoad(exact, 'Manual Vehicle Type Selection');
+
+  // 1. Check historical bills where this exact Vehicle Number appeared
+  if (cleanPlate.length >= 6 && Array.isArray(hints?.pastBillsSample) && hints!.pastBillsSample!.length > 0) {
+    const matched = hints!.pastBillsSample!.filter(
+      (b) => String(b.vehicleNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase() === cleanPlate
+    );
+    if (matched.length > 0) {
+      const avgCtn =
+        matched.reduce((acc, b) => acc + (Number(b.totalCartons || 0) || Number(b.quantityPcs || 0) || 40), 0) /
+        matched.length;
+      const avgDist = matched.reduce((acc, b) => acc + (Number(b.distance || 0) || 40), 0) / matched.length;
+      let idx = 2;
+      if (avgCtn <= 28 && avgDist <= 30) idx = 0;
+      else if (avgCtn <= 65 && avgDist <= 60) idx = 1;
+      else if (avgCtn <= 150) idx = 2;
+      else if (avgCtn <= 340) idx = 3;
+      else if (avgCtn <= 650) idx = 4;
+      else if (avgCtn <= 950) idx = 5;
+      else idx = 6;
+      return withLoad(VEHICLE_TYPE_PROFILES[idx], `ML Plate History (${matched.length} past bills, avg ~${Math.round(avgCtn)} CTN)`);
+    }
+  }
+
+  // 2. Determine baseline profile from Commercial RTO Registration Series
+  let detectedIdx: number | null = null;
+  let seriesReason = '';
+  if (/3W|RICKSHAW|AUTO|TEMPO\s*SMALL|DL1RE|DL1ER/.test(s)) {
+    detectedIdx = 0; seriesReason = 'RTO 3W / E-Cart Series';
+  } else if (/ACE|HATHI|PICKUP|BOLERO|DOST|DL0?1L[A-K]|UP16[A-Z]T|HR55[A-D]/.test(s)) {
+    detectedIdx = 1; seriesReason = 'RTO LCV Pickup Series (8 ft)';
+  } else if (/407|14\s*FT|CANTER|DL0?1L|DL0?1G[A-B]|HR38|PB08|RJ14G/.test(s)) {
+    detectedIdx = 2; seriesReason = 'RTO 14ft Canter / LCV Commercial Series';
+  } else if (/EICHER|17\s*FT|19\s*FT|DL0?1G[C-Z]|HR55[E-H]|UP14[A-Z]T/.test(s)) {
+    detectedIdx = 3; seriesReason = 'RTO Medium Commercial 17-19ft Series';
+  } else if (/20\s*FT|22\s*FT|HR55[J-P]|MH46|GJ05/.test(s)) {
+    detectedIdx = 4; seriesReason = 'RTO Heavy Closed Container 20-22ft Series';
+  } else if (/32\s*FT|SXL|MXL|CONTAINER|NL0?1|HR55[Q-Z]|MH43/.test(s)) {
+    detectedIdx = 5; seriesReason = 'RTO National Permit 32ft Container Series';
+  } else if (/40\s*FT|TRAILER|NL0?2|HR47/.test(s)) {
+    detectedIdx = 6; seriesReason = 'RTO Heavy Trailer 40ft Series';
+  }
+
+  // 3. Cross-validate against Load Weight (KG) & Cartons so undersized vehicle isn't suggested for heavy loads
+  let loadIdx = 2;
+  if (estWeightKg > 0) {
+    if (estWeightKg <= 600) loadIdx = 0;
+    else if (estWeightKg <= 1200) loadIdx = 1;
+    else if (estWeightKg <= 2800) loadIdx = 2;
+    else if (estWeightKg <= 7000) loadIdx = 3;
+    else if (estWeightKg <= 14000) loadIdx = 4;
+    else if (estWeightKg <= 18000) loadIdx = 5;
+    else loadIdx = 6;
+  }
+
+  const finalIdx = detectedIdx !== null ? Math.max(detectedIdx, loadIdx) : loadIdx;
+  const reason =
+    detectedIdx !== null && finalIdx === detectedIdx
+      ? seriesReason
+      : estWeightKg > 0
+      ? `ML Cargo Weight (${Math.round(estWeightKg)} kg) & Plate Match`
+      : 'Default Commercial 14ft Baseline';
+
+  return withLoad(VEHICLE_TYPE_PROFILES[finalIdx], reason);
 }
 
 function inferItemCategoryBenchmark(itemText: string, hsnCode?: string): {
@@ -96,9 +170,14 @@ export function computeMlTaxableValuePrediction(params: {
   }>;
   marka?: string;
   learnedBias?: number;
+  weightKg?: number;
 }) {
   const qty = Math.max(1, Number(params.quantity) || 1);
-  const vehProf = inferVehicleTypeProfile(params.vehicleType, params.vehicleNumber);
+  const vehProf = inferVehicleTypeProfile(params.vehicleType, params.vehicleNumber, {
+    totalCartons: qty,
+    weightKg: params.weightKg,
+    pastBillsSample: params.pastBillsSample,
+  });
   const itemBench = inferItemCategoryBenchmark(params.itemName, params.hsnCode);
   const qTokens = new Set(tokenize(params.itemName));
   const cleanMarka = String(params.marka || '').trim().toLowerCase();
@@ -267,6 +346,7 @@ export async function predictBillingAndEwayAutofill(params: {
     pastBillsSample: pastBills as any[],
     marka: markaClean,
     learnedBias,
+    weightKg: totalShipmentWeight > 0 ? Math.round(totalShipmentWeight * ratio) : undefined,
   });
 
   // Compute exact ML recommended rate per chosen unit (CTN / PCS / KGS) so Qty * Rate === Taxable Value

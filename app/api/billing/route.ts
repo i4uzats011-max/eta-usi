@@ -604,7 +604,8 @@ export async function POST(req: NextRequest) {
           dispatchStatus: 'Pending Dispatch',
           isDownloaded: Boolean(item.isDownloaded),
           downloadedAt: item.isDownloaded ? new Date() : null,
-          autoDeleteAt: item.isDownloaded ? new Date(Date.now() + 60 * 60 * 1000) : null,
+          isHidden: false,
+          autoDeleteAt: null,
           eWayBillNo,
           deliveryNote,
           modeOfPayment,
@@ -725,19 +726,46 @@ export async function PATCH(req: NextRequest) {
 
     if (action === 'mark_downloaded' || markDownloaded) {
       const now = new Date();
-      const autoDeleteAt = new Date(now.getTime() + 60 * 60 * 1000); // 1 hour after download
       await Bill.updateMany(
         { _id: { $in: idsToUpdate } },
         {
-          $set: { isDownloaded: true, downloadedAt: now, autoDeleteAt },
+          $set: { isDownloaded: true, downloadedAt: now, autoDeleteAt: null },
           $inc: { downloadCount: 1 },
         }
       );
       return NextResponse.json({
         success: true,
-        message: 'Marked bills as downloaded (Auto-delete scheduled 1 hour after download)',
+        message: 'Marked bills as downloaded (Stored permanently — never deleted)',
         downloadedAt: now,
-        autoDeleteAt,
+      });
+    }
+
+    if (action === 'hide' || action === 'unhide') {
+      const hideFlag = action === 'hide';
+      await Bill.updateMany(
+        { _id: { $in: idsToUpdate } },
+        {
+          $set: {
+            isHidden: hideFlag,
+            hiddenAt: hideFlag ? new Date() : null,
+            hiddenBy: hideFlag ? authUser.username : '',
+            autoDeleteAt: null,
+          },
+        }
+      );
+      await recordEditLog(req, {
+        action: 'UPDATE',
+        entityType: 'Bill',
+        entityId: idsToUpdate.join(', '),
+        description: `${hideFlag ? 'Archived / Hid' : 'Unhid / Restored'} ${idsToUpdate.length} bill(s) safely`,
+        details: { ids: idsToUpdate, isHidden: hideFlag },
+      });
+      return NextResponse.json({
+        success: true,
+        isHidden: hideFlag,
+        message: hideFlag
+          ? 'Bill hidden from active view (stored safely — can be unhidden anytime).'
+          : 'Bill restored (unhidden) to active view.',
       });
     }
 
@@ -1021,34 +1049,36 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: 'Bill ID is required' }, { status: 400 });
     }
 
-    // Rule: Cannot delete bill if it has an active Government E-Way Bill. Must cancel E-Way Bill first!
-    const billToDelete = await Bill.findById(id);
-    if (!billToDelete) {
+    const billToHide = await Bill.findById(id);
+    if (!billToHide) {
       return NextResponse.json({ error: 'Bill not found' }, { status: 404 });
     }
 
-    if (billToDelete.eWayBillNo && billToDelete.eWayBillStatus !== 'CANCELLED') {
-      return NextResponse.json(
-        {
-          error: `Cannot delete bill #${billToDelete.billNumber || billToDelete.receipt}: Active Government E-Way Bill #${billToDelete.eWayBillNo} is attached. Please officially cancel the E-Way Bill first before deleting this bill.`,
-          code: 'ACTIVE_EWAY_BILL_EXISTS',
-          eWayBillNo: billToDelete.eWayBillNo,
-        },
-        { status: 400 }
-      );
-    }
-
-    const deletedBill = await Bill.findByIdAndDelete(id);
+    const authUser = getAuthenticatedUser(req);
+    const now = new Date();
+    // STRICT DATA RETENTION POLICY: Never delete any bill (with or without E-Way Bill); hide/archive instead!
+    await Bill.findByIdAndUpdate(id, {
+      $set: {
+        isHidden: true,
+        hiddenAt: now,
+        hiddenBy: authUser.username,
+        autoDeleteAt: null,
+      },
+    });
     await recordEditLog(req, {
-      action: 'DELETE',
+      action: 'UPDATE',
       entityType: 'Bill',
       entityId: String(id),
-      description: `Deleted bill ${deletedBill?.billNumber || id} (Marka: ${deletedBill?.buyerMarka || deletedBill?.mainMarka || 'N/A'})`,
-      details: { id, billNumber: deletedBill?.billNumber, buyerMarka: deletedBill?.buyerMarka },
+      description: `Hid bill ${billToHide.billNumber || id} (Marka: ${billToHide.buyerMarka || billToHide.mainMarka || 'N/A'}) — never deleted`,
+      details: { id, billNumber: billToHide.billNumber, isHidden: true },
     });
-    return NextResponse.json({ success: true, message: 'Bill deleted successfully' });
+    return NextResponse.json({
+      success: true,
+      isHidden: true,
+      message: 'Bill hidden (stored permanently — never deleted; use Unhide to restore anytime).',
+    });
   } catch (error: any) {
-    console.error('Error deleting bill:', error);
-    return NextResponse.json({ error: error?.message || 'Failed to delete bill' }, { status: 500 });
+    console.error('Error hiding bill:', error);
+    return NextResponse.json({ error: error?.message || 'Failed to hide bill' }, { status: 500 });
   }
 }

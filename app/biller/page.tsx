@@ -114,6 +114,9 @@ interface SellerItem {
 
 interface BillItem {
   _id: string;
+  isHidden?: boolean;
+  hiddenAt?: string | null;
+  hiddenBy?: string;
   isDownloaded?: boolean;
   downloadedAt?: string | null;
   downloadCount?: number;
@@ -407,7 +410,7 @@ export default function BillerPortalPage() {
   const [lineAmount, setLineAmount] = useState<string>('');
   const [shipmentTotalCbm, setShipmentTotalCbm] = useState<number>(0);
   const [shipmentTotalCartons, setShipmentTotalCartons] = useState<number>(0);
-  const [downloadFilter, setDownloadFilter] = useState<'undownloaded' | 'downloaded' | 'all'>('undownloaded');
+  const [downloadFilter, setDownloadFilter] = useState<'undownloaded' | 'downloaded' | 'hidden' | 'all'>('undownloaded');
   const [autoDownloadOnGenerate, setAutoDownloadOnGenerate] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('biller_auto_download_on_generate');
@@ -449,10 +452,25 @@ export default function BillerPortalPage() {
   const [mlSuggestedRate, setMlSuggestedRate] = useState<number>(0);
   const [mlConfidencePct, setMlConfidencePct] = useState<number>(0);
   const [mlVehicleLabel, setMlVehicleLabel] = useState<string>('');
+  const [mlVehicleMeta, setMlVehicleMeta] = useState<{
+    feet?: string;
+    capacityKg?: number;
+    utilizationPct?: number;
+    detectionReason?: string;
+    label?: string;
+  } | null>(null);
+  const [mlHsnInfo, setMlHsnInfo] = useState<{
+    hsnCode: string;
+    source: string;
+    confidencePct?: number;
+    gstRate?: number;
+    description?: string;
+  } | null>(null);
   const [mlRateNote, setMlRateNote] = useState<string>('');
   const [mlTaxableBusy, setMlTaxableBusy] = useState<boolean>(false);
   const [isRateManuallyOverridden, setIsRateManuallyOverridden] = useState<boolean>(false);
   const mlAutoFillTimerRef = useRef<any>(null);
+  const hsnAutoTimerRef = useRef<any>(null);
 
   // Marka Multiple Addresses (Sending / Dispatch Locations)
   const [currentMarkaAddresses, setCurrentMarkaAddresses] = useState<any[]>([]);
@@ -914,11 +932,11 @@ export default function BillerPortalPage() {
     const contVal = (overrides?.container ?? singleContainer).trim();
     const markaVal = (overrides?.marka ?? (mainMarka || singleSelectedMarka)).trim();
     const itemVal = (overrides?.itemDesc ?? (lineDescription || commodity)).trim();
-    if (!markaVal && !itemVal && !contVal) return;
+    const vehNoVal = (overrides?.vehicleNo ?? formVehicleNumber).trim();
+    if (!markaVal && !itemVal && !contVal && vehNoVal.length < 4) return;
 
     const unitVal = (overrides?.unit ?? lineUnit ?? 'CTN').trim().toUpperCase();
     const qtyNum = parseFloat(overrides?.quantity ?? (lineQuantity || totalCartons || '1')) || 1;
-    const vehNoVal = (overrides?.vehicleNo ?? formVehicleNumber).trim();
     const rawVehType = overrides?.vehicleType ?? formVehicleType;
     const vehTypeParam = rawVehType && rawVehType !== 'AUTO' ? rawVehType : undefined;
 
@@ -947,7 +965,18 @@ export default function BillerPortalPage() {
         setMlSuggestedRate(recRate);
       }
       if (data.mlMeta?.confidencePct) setMlConfidencePct(Number(data.mlMeta.confidencePct));
-      if (data.mlMeta?.vehicleProfile?.label) setMlVehicleLabel(String(data.mlMeta.vehicleProfile.label));
+      if (data.mlMeta?.vehicleProfile) {
+        setMlVehicleMeta({
+          label: data.mlMeta.vehicleProfile.label,
+          feet: data.mlMeta.vehicleProfile.feet,
+          capacityKg: data.mlMeta.vehicleProfile.capacityKg,
+          utilizationPct: data.mlMeta.vehicleProfile.utilizationPct,
+          detectionReason: data.mlMeta.vehicleProfile.detectionReason,
+        });
+        if (data.mlMeta.vehicleProfile.label) {
+          setMlVehicleLabel(String(data.mlMeta.vehicleProfile.label));
+        }
+      }
       if (data.mlMeta?.learnedPatternSummary) setMlRateNote(String(data.mlMeta.learnedPatternSummary));
 
       // Apply ML Rate & Taxable Value automatically unless user manually overrode rate
@@ -970,7 +999,8 @@ export default function BillerPortalPage() {
   useEffect(() => {
     const activeMarka = (mainMarka || singleSelectedMarka).trim();
     const activeItem = (lineDescription || commodity).trim();
-    if (!activeMarka && !activeItem) return;
+    const activeVehicleNo = formVehicleNumber.trim();
+    if (!activeMarka && !activeItem && activeVehicleNo.length < 4) return;
     if (mlAutoFillTimerRef.current) clearTimeout(mlAutoFillTimerRef.current);
     mlAutoFillTimerRef.current = setTimeout(() => {
       runBillerMlPrediction();
@@ -979,7 +1009,7 @@ export default function BillerPortalPage() {
       if (mlAutoFillTimerRef.current) clearTimeout(mlAutoFillTimerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [singleContainer, singleSelectedMarka, mainMarka, formVehicleNumber, formVehicleType, lineUnit, lineDescription]);
+  }, [singleContainer, singleSelectedMarka, mainMarka, formVehicleNumber, formVehicleType, lineUnit, lineDescription, totalCartons, quantityKg]);
 
   // Two-way reactive auto calculation between Rate, Amount, Quantity and Cartons
   const handleLineQuantityChange = (val: string) => {
@@ -1067,7 +1097,7 @@ export default function BillerPortalPage() {
     return Number(prop.toFixed(3));
   }, [shipmentTotalCbm, shipmentTotalCartons, totalCartons, lineUnit, lineQuantity, quantityPcs, quantityKg]);
 
-  // 1-Hour Auto-Delete Management Helpers (Auto-deletes 1 hour after download)
+  // Permanent Download Archive Helpers (Bills are never auto-deleted)
   const ONE_HOUR_MS = 60 * 60 * 1000;
 
   const isArchivedDownloaded = (b: any) => {
@@ -1389,39 +1419,91 @@ export default function BillerPortalPage() {
     setShowHsnSearchModal(false);
   };
 
-  // Item Selection Handler: Auto-fills name, HSN and quantities, while keeping name and HSN editable
+  const isGenericHsnFallback = (code?: string) => {
+    const clean = String(code || '').trim();
+    return !clean || clean === '39269099' || clean === '9997' || clean === '999799';
+  };
+
+  // Helper to resolve exact HSN using trained Customs BOE ML (6,946+ items) + Saved User Overrides + Catalog
+  const resolveMlHsnForItem = async (itemDesc: string, customHsn?: string) => {
+    const cleanDesc = String(itemDesc || '').trim();
+    if (!cleanDesc || cleanDesc.length < 2) {
+      if (customHsn) {
+        setLineHsn(customHsn);
+        setHsnCode(customHsn);
+      }
+      return;
+    }
+    try {
+      const res = await fetch(`/api/hsn?q=${encodeURIComponent(cleanDesc)}`);
+      if (res.ok) {
+        const data = await res.json();
+        const best = Array.isArray(data.suggestions) && data.suggestions.length > 0 ? data.suggestions[0] : null;
+        const resolvedCode = best?.hsnCode || data.inferredHsn || '';
+        if (resolvedCode && (!isGenericHsnFallback(resolvedCode) || isGenericHsnFallback(customHsn))) {
+          setLineHsn(resolvedCode);
+          setHsnCode(resolvedCode);
+          setMlHsnInfo({
+            hsnCode: resolvedCode,
+            source: best?.source || 'customs_ml_boe',
+            confidencePct: best?.confidencePct,
+            gstRate: best?.gstRate,
+            description: best?.description || cleanDesc,
+          });
+          return;
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+
+    if (customHsn && !isGenericHsnFallback(customHsn)) {
+      setLineHsn(customHsn);
+      setHsnCode(customHsn);
+      setMlHsnInfo({ hsnCode: customHsn, source: 'shipment_hsn', description: cleanDesc });
+      return;
+    }
+
+    const inferred = inferHsnByItemName(cleanDesc);
+    if (inferred) {
+      setLineHsn(inferred.hsnCode);
+      setHsnCode(inferred.hsnCode);
+      setMlHsnInfo({
+        hsnCode: inferred.hsnCode,
+        source: 'catalog_inferred',
+        gstRate: inferred.gstRate,
+        description: inferred.description,
+      });
+    } else if (customHsn) {
+      setLineHsn(customHsn);
+      setHsnCode(customHsn);
+    }
+  };
+
+  // Auto-update HSN dynamically whenever user edits or types item description
+  useEffect(() => {
+    const clean = (lineDescription || '').trim();
+    if (clean.length < 3) return;
+    if (hsnAutoTimerRef.current) clearTimeout(hsnAutoTimerRef.current);
+    hsnAutoTimerRef.current = setTimeout(() => {
+      resolveMlHsnForItem(clean);
+    }, 280);
+    return () => {
+      if (hsnAutoTimerRef.current) clearTimeout(hsnAutoTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineDescription]);
+
+  // Item Selection Handler: Auto-fills name, exact ML HSN and quantities, while keeping name and HSN editable
   const handleChooseCargoItem = async (itemDesc: string, customHsn?: string) => {
     setSelectedCargoDropdown(itemDesc);
     setLineDescription(itemDesc);
     setCommodity(itemDesc);
-    if (customHsn) {
+    if (itemDesc.trim()) {
+      await resolveMlHsnForItem(itemDesc, customHsn);
+    } else if (customHsn) {
       setLineHsn(customHsn);
       setHsnCode(customHsn);
-    } else if (itemDesc.trim()) {
-      // Auto-fetch HSN based on nature of item or previously saved mappings!
-      try {
-        const res = await fetch(`/api/hsn?q=${encodeURIComponent(itemDesc.trim())}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.suggestions && data.suggestions.length > 0) {
-            const best = data.suggestions[0];
-            setLineHsn(best.hsnCode);
-            setHsnCode(best.hsnCode);
-          } else {
-            const inferred = inferHsnByItemName(itemDesc);
-            if (inferred) {
-              setLineHsn(inferred.hsnCode);
-              setHsnCode(inferred.hsnCode);
-            }
-          }
-        }
-      } catch (err) {
-        const inferred = inferHsnByItemName(itemDesc);
-        if (inferred) {
-          setLineHsn(inferred.hsnCode);
-          setHsnCode(inferred.hsnCode);
-        }
-      }
     }
 
     const found = markaCargoItems.find(
@@ -1606,8 +1688,10 @@ export default function BillerPortalPage() {
           setSelectedCargoDropdown(first.description);
           setLineDescription(first.description);
           setCommodity(first.description);
-          setLineHsn(first.hsnCode || '39269099');
-          setHsnCode(first.hsnCode || '39269099');
+          if (first.hsnCode && first.hsnCode !== '39269099') {
+            setLineHsn(first.hsnCode);
+            setHsnCode(first.hsnCode);
+          }
 
           // Base quantities
           setCurrentBasePcs(first.pcs);
@@ -1733,8 +1817,11 @@ export default function BillerPortalPage() {
         setSelectedCargoDropdown(first.description);
         setLineDescription(first.description);
         setCommodity(first.description);
-        setLineHsn(first.hsnCode || '39269099');
-        setHsnCode(first.hsnCode || '39269099');
+        if (first.hsnCode && first.hsnCode !== '39269099') {
+          setLineHsn(first.hsnCode);
+          setHsnCode(first.hsnCode);
+        }
+        handleChooseCargoItem(first.description, first.hsnCode);
         setCurrentBasePcs(first.pcs);
         setCurrentBaseKg(first.weightKg);
         setCurrentBaseCtn(first.cartons);
@@ -3734,6 +3821,17 @@ export default function BillerPortalPage() {
         handleInstantSaveMarkaAddress().catch((err: any) => console.warn('Background marka save:', err));
       }
 
+      // Feed generated bill + vehicle pattern back into Billing ML Model so future predictions & auto-billing improve
+      fetch('/api/billing/ml-autofill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'tune',
+          iterations: 12,
+          triggerSource: 'biller_bill_created',
+        }),
+      }).catch(() => {});
+
       // Check if container should be prompted for delivery (Single Bill Mode)
       const effectiveContainer = singleContainer || containerAlias;
       if (effectiveContainer && effectiveContainer !== 'all') {
@@ -3757,7 +3855,7 @@ export default function BillerPortalPage() {
 
       setManualSuccessMsg(
         autoDownloadOnGenerate
-          ? `✓ Bill generated and downloaded successfully! Bill No #${finalBillNumber} (Receipt #${finalReceiptNo}) — Auto-deletes in 1 hour`
+          ? `✓ Bill generated and downloaded successfully! Bill No #${finalBillNumber} (Receipt #${finalReceiptNo}) — Saved permanently in DB`
           : `✓ Bill generated successfully! Bill No #${finalBillNumber} (Receipt #${finalReceiptNo})`
       );
       // Reset form
@@ -4038,49 +4136,59 @@ export default function BillerPortalPage() {
     }
   };
 
-  // Delete Bill (Strict Rule: Cannot delete if bill has an active E-Way Bill. Cancel E-Way Bill first!)
-  const handleDeleteBill = async (id: string, rNo: string) => {
-    const target = bills.find((b) => b._id === id);
-    if (target && target.eWayBillNo && target.eWayBillStatus !== 'CANCELLED') {
-      alert(
-        `❌ CANNOT DELETE BILL #${target.billNumber || rNo}!\n\nThis bill has an active Government E-Way Bill (#${target.eWayBillNo}).\n\nUnder government rules, you cannot delete a bill while its E-Way Bill is active.\n\nPlease officially CANCEL the E-Way Bill first (using the AGENT / CANCEL button), then you will be able to delete this bill.`
-      );
-      return;
-    }
-
-    if (!confirm(`Are you sure you want to delete bill for Receipt #${rNo}?`)) return;
-
+  // Soft Hide / Unhide Bill (Bills are NEVER permanently deleted from database, even if E-Way Bill is attached)
+  const handleToggleHideBill = async (id: string, rNo: string, currentlyHidden?: boolean) => {
+    const action = currentlyHidden ? 'unhide' : 'hide';
     try {
-      const res = await fetch(`/api/billing?id=${id}`, { method: 'DELETE' });
+      const res = await fetch('/api/billing', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, action }),
+      });
       const data = await res.json();
       if (!res.ok) {
-        alert(data.error || 'Failed to delete bill');
+        alert(data.error || `Failed to ${action} bill`);
         return;
       }
-      setBills((prev) => prev.filter((b) => b._id !== id));
+      setBills((prev) =>
+        prev.map((b) => (b._id === id ? { ...b, isHidden: !currentlyHidden } : b))
+      );
     } catch (err: any) {
-      console.error('Failed to delete:', err);
-      alert(err?.message || 'Network error while deleting bill');
+      console.error(`Failed to ${action} bill:`, err);
+      alert(err?.message || `Network error while updating bill #${rNo}`);
     }
   };
 
-  // Counts for Bill Tab Management (Active vs Downloaded Archive)
+  // Counts for Bill Tab Management (Active vs Downloaded Archive vs Hidden — Never Deleted)
   const undownloadedCount = useMemo(() => {
-    return bills.filter((b) => !b.isDownloaded && !b.downloadedAt).length;
+    return bills.filter((b) => !b.isHidden && !b.isDownloaded && !b.downloadedAt).length;
   }, [bills]);
 
   const downloadedCount = useMemo(() => {
-    return bills.filter((b) => b.isDownloaded || b.downloadedAt).length;
+    return bills.filter((b) => !b.isHidden && (b.isDownloaded || b.downloadedAt)).length;
+  }, [bills]);
+
+  const hiddenCount = useMemo(() => {
+    return bills.filter((b) => Boolean(b.isHidden)).length;
+  }, [bills]);
+
+  const visibleBillsCount = useMemo(() => {
+    return bills.filter((b) => !b.isHidden).length;
   }, [bills]);
 
   // Filtered Bills: Preserves all bills in database permanently!
-  // Active bills in "undownloaded" tab, completed/downloaded bills in "downloaded" archive tab
   const filteredBills = useMemo(() => {
     return bills.filter((b) => {
       const isBillDone = Boolean(b.isDownloaded || b.downloadedAt);
+      const isBillHidden = Boolean(b.isHidden);
 
-      if (downloadFilter === 'undownloaded' && isBillDone) return false;
-      if (downloadFilter === 'downloaded' && !isBillDone) return false;
+      if (downloadFilter === 'hidden') {
+        if (!isBillHidden) return false;
+      } else {
+        if (isBillHidden) return false;
+        if (downloadFilter === 'undownloaded' && isBillDone) return false;
+        if (downloadFilter === 'downloaded' && !isBillDone) return false;
+      }
 
       if (statusFilter === 'pending' && b.isDispatched) return false;
       if (statusFilter === 'dispatched' && !b.isDispatched) return false;
@@ -4110,6 +4218,7 @@ export default function BillerPortalPage() {
     let pendingCount = 0;
 
     for (const b of bills) {
+      if (b.isHidden) continue;
       totalPcs += Number(b.quantityPcs) || 0;
       totalKg += Number(b.quantityKg) || 0;
       totalTaxable += Number(b.taxableValue) || 0;
@@ -4117,7 +4226,7 @@ export default function BillerPortalPage() {
     }
 
     return {
-      totalBills: bills.length,
+      totalBills: visibleBillsCount,
       pendingCount,
       totalPcs,
       totalKg,
@@ -5592,6 +5701,29 @@ export default function BillerPortalPage() {
                       <option value="CONTAINER_32FT">32ft SXL / MXL Container</option>
                       <option value="TRAILER_40FT">40ft Heavy Trailer</option>
                     </select>
+                    {(mlVehicleMeta || mlVehicleLabel) && (
+                      <div className="px-2 py-1 bg-emerald-950/60 border border-emerald-500/30 rounded-lg text-[10px] text-emerald-300 flex flex-wrap items-center gap-1.5">
+                        <span className="font-black text-emerald-200">
+                          🚛 {mlVehicleMeta?.label || mlVehicleLabel}
+                        </span>
+                        {mlVehicleMeta?.feet && (
+                          <span className="px-1.5 py-0.2 bg-emerald-500/20 rounded font-mono font-bold text-emerald-100">
+                            {mlVehicleMeta.feet}
+                          </span>
+                        )}
+                        {mlVehicleMeta?.capacityKg && (
+                          <span className="px-1.5 py-0.2 bg-cyan-500/20 rounded font-mono font-bold text-cyan-200">
+                            Max {mlVehicleMeta.capacityKg.toLocaleString()} KG
+                            {typeof mlVehicleMeta.utilizationPct === 'number' ? ` (${mlVehicleMeta.utilizationPct}% load)` : ''}
+                          </span>
+                        )}
+                        {mlVehicleMeta?.detectionReason && (
+                          <span className="text-[9px] text-slate-400 truncate max-w-full">
+                            • {mlVehicleMeta.detectionReason}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Destination */}
@@ -5809,6 +5941,19 @@ export default function BillerPortalPage() {
                         placeholder="e.g. 39269099"
                         className="w-full px-3 py-2 bg-slate-900 border border-amber-500/50 rounded-xl text-xs text-amber-200 font-mono font-bold focus:outline-none focus:ring-2 focus:ring-amber-500"
                       />
+                      {mlHsnInfo && mlHsnInfo.hsnCode === lineHsn && (
+                        <div className="mt-1 flex items-center justify-between gap-1 text-[9px] text-amber-300/90 font-semibold truncate">
+                          <span className="truncate">
+                            🤖 {mlHsnInfo.source === 'user_saved' ? 'Saved HSN' : mlHsnInfo.source === 'customs_ml_boe' ? 'BOE ML Match' : 'ML Catalog'}
+                            {mlHsnInfo.confidencePct ? ` · ${mlHsnInfo.confidencePct}%` : ''}
+                          </span>
+                          {mlHsnInfo.gstRate !== undefined && (
+                            <span className="px-1 py-0.2 rounded bg-amber-500/20 text-amber-200 shrink-0">
+                              {mlHsnInfo.gstRate}% GST
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {/* Cartons */}
@@ -7017,15 +7162,28 @@ export default function BillerPortalPage() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setDownloadFilter('hidden')}
+                  className={`px-3 py-1.5 rounded-lg transition flex items-center space-x-1.5 ${
+                    downloadFilter === 'hidden'
+                      ? 'bg-amber-600 text-white font-bold shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                  title="Hidden bills (preserved safely in DB, never deleted)"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Hidden ({hiddenCount})</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setDownloadFilter('all')}
                   className={`px-3 py-1.5 rounded-lg transition ${
                     downloadFilter === 'all'
                       ? 'bg-slate-700 text-white font-bold'
                       : 'text-slate-400 hover:text-white'
                   }`}
-                  title="All historical generated bills"
+                  title="All active & archived bills (excluding hidden)"
                 >
-                  <span>All Bills ({bills.length})</span>
+                  <span>All Bills ({visibleBillsCount})</span>
                 </button>
               </div>
 
@@ -7326,14 +7484,14 @@ export default function BillerPortalPage() {
                             </span>
                           )}
 
-                          {/* 1-Hour Auto-Delete Download Status Chip with Live Countdown */}
+                          {/* Permanent Download Archive Status Chip (Bills are Never Deleted) */}
                           {b.downloadedAt ? (
                             <span
-                              className="inline-flex items-center space-x-1 px-2 py-0.5 bg-purple-500/20 text-purple-300 border border-purple-500/40 rounded-full text-[10px] font-bold animate-pulse"
-                              title={`Downloaded at: ${new Date(b.downloadedAt).toLocaleTimeString()} | Auto-deletes 1 hour after download`}
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 bg-purple-500/20 text-purple-300 border border-purple-500/40 rounded-full text-[10px] font-bold"
+                              title={`Downloaded at: ${new Date(b.downloadedAt).toLocaleTimeString()} | Stored permanently in DB`}
                             >
-                              <Clock className="w-3 h-3 text-purple-400" />
-                              <span>⏳ Deletes in {getDownloadCountdown(b) || '0m 0s'}</span>
+                              <CheckCircle2 className="w-3 h-3 text-purple-400" />
+                              <span>📦 Archived</span>
                             </span>
                           ) : (
                             <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 bg-slate-800 text-slate-400 border border-slate-700/60 rounded-full text-[9px] font-medium">
@@ -7447,22 +7605,18 @@ export default function BillerPortalPage() {
                             <span className="hidden xl:inline text-[9px] font-bold text-emerald-300">JSON</span>
                           </button>
 
-                          {/* Delete Bill - Protected: Blocked if Active E-Way Bill is attached */}
+                          {/* Hide / Unhide Bill (Bills are NEVER deleted from database) */}
                           <button
                             type="button"
-                            onClick={() => handleDeleteBill(b._id, b.receipt)}
-                            title={
-                              b.eWayBillNo && b.eWayBillStatus !== 'CANCELLED'
-                                ? `Cannot delete: Active E-Way Bill #${b.eWayBillNo} is attached. Cancel E-Way Bill first.`
-                                : 'Delete Bill'
-                            }
+                            onClick={() => handleToggleHideBill(b._id, b.receipt, Boolean(b.isHidden))}
+                            title={b.isHidden ? 'Unhide Bill (restore to active list)' : 'Hide Bill (saved permanently in DB)'}
                             className={`p-1.5 rounded-lg transition ${
-                              b.eWayBillNo && b.eWayBillStatus !== 'CANCELLED'
-                                ? 'bg-slate-900/60 text-slate-600 hover:text-amber-400 hover:bg-slate-800'
-                                : 'bg-slate-800 hover:bg-red-500/20 hover:text-red-400 text-slate-400'
+                              b.isHidden
+                                ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                                : 'bg-slate-800 hover:bg-amber-500/20 hover:text-amber-300 text-slate-400'
                             }`}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            {b.isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                           </button>
                         </div>
                       </td>
@@ -7700,22 +7854,18 @@ export default function BillerPortalPage() {
                       <Edit3 className="w-3.5 h-3.5" />
                     </button>
 
-                    {/* Delete Bill - Protected: Blocked if Active E-Way Bill is attached */}
+                    {/* Hide / Unhide Bill (Bills are NEVER deleted from database) */}
                     <button
                       type="button"
-                      onClick={() => handleDeleteBill(b._id, b.receipt)}
+                      onClick={() => handleToggleHideBill(b._id, b.receipt, Boolean(b.isHidden))}
                       className={`p-2 rounded-xl border transition ${
-                        b.eWayBillNo && b.eWayBillStatus !== 'CANCELLED'
-                          ? 'bg-slate-900/60 border-slate-800 text-slate-600 hover:text-amber-400'
-                          : 'bg-slate-800 hover:bg-red-500/20 border-slate-700 text-red-400'
+                        b.isHidden
+                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30'
+                          : 'bg-slate-800 hover:bg-amber-500/20 border-slate-700 text-amber-300'
                       }`}
-                      title={
-                        b.eWayBillNo && b.eWayBillStatus !== 'CANCELLED'
-                          ? `Cannot delete: Active E-Way Bill #${b.eWayBillNo} is attached. Cancel E-Way Bill first.`
-                          : 'Delete Bill'
-                      }
+                      title={b.isHidden ? 'Unhide Bill (restore to active list)' : 'Hide Bill (saved permanently in DB)'}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      {b.isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                     </button>
                   </div>
                 </div>

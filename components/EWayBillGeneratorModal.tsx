@@ -88,6 +88,8 @@ export default function EWayBillGeneratorModal({
   const [toPincode, setToPincode] = useState<string>('110006');
   const [isCalculatingDistance, setIsCalculatingDistance] = useState<boolean>(false);
   const [distanceMethodNote, setDistanceMethodNote] = useState<string | null>(null);
+  const [fromPinArea, setFromPinArea] = useState<string>('');
+  const [toPinArea, setToPinArea] = useState<string>('');
   const [testMode, setTestMode] = useState<boolean>(false);
   const [saveForFuture, setSaveForFuture] = useState<boolean>(true);
 
@@ -527,7 +529,10 @@ export default function EWayBillGeneratorModal({
       }
 
       // Calculate distance using Agent (0 paid API credits used)
-      const originPin = billData.sellerPincode || fromPincode || '110006';
+      const originPin = String(billData.sellerPincode || fromPincode || '110006');
+      if (billData.sellerPincode) {
+        setFromPincode(String(billData.sellerPincode));
+      }
       handleCalculateDistance(originPin, destPin, false);
     } else if (ewayBillsList.length > 0 && !selectedManageBillId) {
       handleSelectManageBill(ewayBillsList[0]._id);
@@ -539,18 +544,31 @@ export default function EWayBillGeneratorModal({
   }, [isOpen, billData]);
 
   const handleCalculateDistance = async (fromPin: string, toPin: string, forceApi: boolean = false) => {
-    if (!fromPin || !toPin) return;
+    const cleanFrom = String(fromPin || '').replace(/\D/g, '').slice(0, 6);
+    const cleanTo = String(toPin || '').replace(/\D/g, '').slice(0, 6);
+    if (cleanFrom.length !== 6 || cleanTo.length !== 6) return;
     setIsCalculatingDistance(true);
     try {
       const res = await fetch(
-        `/api/billing/ewaybill/distance?from=${encodeURIComponent(fromPin)}&to=${encodeURIComponent(toPin)}&force_api=${forceApi}`
+        `/api/billing/ewaybill/distance?from=${encodeURIComponent(cleanFrom)}&to=${encodeURIComponent(cleanTo)}&force_api=${forceApi}`
       );
       if (res.ok) {
         const data = await res.json();
+        if (data.fromArea) setFromPinArea(String(data.fromArea));
+        if (data.toArea) setToPinArea(String(data.toArea));
         if (data.distanceKm) {
           setTransDistance(data.distanceKm);
-          setDistanceMethodNote(data.note || `Calculated ${data.distanceKm} KM`);
-          setParsedJsonPayload((prev: any) => (prev ? { ...prev, transDistance: data.distanceKm } : prev));
+          setDistanceMethodNote(data.note || `Auto-calculated ${data.distanceKm} KM`);
+          setParsedJsonPayload((prev: any) =>
+            prev
+              ? {
+                  ...prev,
+                  fromPincode: Number(cleanFrom),
+                  toPincode: Number(cleanTo),
+                  transDistance: data.distanceKm,
+                }
+              : prev
+          );
         }
       }
     } catch (err) {
@@ -559,6 +577,19 @@ export default function EWayBillGeneratorModal({
       setIsCalculatingDistance(false);
     }
   };
+
+  // Automatic Pin-to-Pin address & distance calculation whenever 6-digit PINs change
+  useEffect(() => {
+    if (!isOpen) return;
+    const cleanFrom = String(fromPincode || '').replace(/\D/g, '');
+    const cleanTo = String(toPincode || '').replace(/\D/g, '');
+    if (cleanFrom.length !== 6 || cleanTo.length !== 6) return;
+    const timer = setTimeout(() => {
+      handleCalculateDistance(cleanFrom, cleanTo, false);
+    }, 350);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, fromPincode, toPincode]);
 
   const fetchInitialData = async () => {
     try {
@@ -1468,18 +1499,34 @@ export default function EWayBillGeneratorModal({
                       <Navigation className="w-4 h-4" />
                     </div>
                     <div>
-                      <h5 className="font-black text-white text-xs">Transit Distance (Pin to Pin)</h5>
-                      <span className="text-[10px] text-slate-400">
-                        From PIN <strong className="text-white font-mono">{fromPincode || '110006'}</strong> ➔ To PIN <strong className="text-white font-mono">{toPincode || '110006'}</strong>
-                      </span>
+                      <h5 className="font-black text-white text-xs">Automatic Pin-to-Pin Address &amp; Distance</h5>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[10px] text-slate-300">
+                        <span className="text-slate-400">From:</span>
+                        <input
+                          type="text"
+                          maxLength={6}
+                          value={fromPincode}
+                          onChange={(e) => setFromPincode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          className="w-16 px-1.5 py-0.5 bg-slate-900 border border-slate-700 rounded text-white font-mono text-center text-[11px]"
+                        />
+                        {fromPinArea && <span className="text-cyan-300 font-semibold">({fromPinArea})</span>}
+                        <span className="text-amber-400 font-black">➔</span>
+                        <span className="text-slate-400">To:</span>
+                        <input
+                          type="text"
+                          maxLength={6}
+                          value={toPincode}
+                          onChange={(e) => setToPincode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          className="w-16 px-1.5 py-0.5 bg-slate-900 border border-slate-700 rounded text-white font-mono text-center text-[11px]"
+                        />
+                        {toPinArea && <span className="text-emerald-300 font-semibold">({toPinArea})</span>}
+                      </div>
                     </div>
                   </div>
 
-                  {distanceMethodNote && (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-bold self-start sm:self-auto">
-                      ⚡ {distanceMethodNote}
-                    </span>
-                  )}
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-bold self-start sm:self-auto">
+                    {isCalculatingDistance ? '🔄 Calculating Pin-to-Pin...' : `⚡ ${distanceMethodNote || `Auto ${transDistance} KM`}`}
+                  </span>
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">

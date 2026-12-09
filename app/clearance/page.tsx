@@ -42,7 +42,8 @@ export default function ClearanceDashboardPage() {
   const [authReady, setAuthReady] = useState(false);
   const [userName, setUserName] = useState('');
   const [userRole, setUserRole] = useState('');
-  const [activeTab, setActiveTab] = useState<'docs' | 'loading' | 'ml'>('docs');
+  const [activeTab, setActiveTab] = useState<'loading' | 'docs' | 'ml'>('loading');
+  const [importedPlanLabel, setImportedPlanLabel] = useState<string>('');
 
   // Presets & Containers
   const [presets, setPresets] = useState<any[]>([]);
@@ -50,7 +51,15 @@ export default function ClearanceDashboardPage() {
   const [consigneeOptions, setConsigneeOptions] = useState<any[]>([]);
   const [savedTemplates, setSavedTemplates] = useState<any[]>([]);
   const [recentContainers, setRecentContainers] = useState<any[]>([]);
+  const [savedVectorDocs, setSavedVectorDocs] = useState<any[]>([]);
   const [selectedContainer, setSelectedContainer] = useState('');
+  const [isContainerDelivered, setIsContainerDelivered] = useState(false);
+  const [vectorDocMeta, setVectorDocMeta] = useState<any | null>(null);
+  const [docRole, setDocRole] = useState<'chinese_excel' | 'india_clearance_pdf' | 'bis_doc' | 'supplemental'>('chinese_excel');
+  const [bisNumbersInput, setBisNumbersInput] = useState('');
+  const [supplementalNotes, setSupplementalNotes] = useState('');
+  const [savingVector, setSavingVector] = useState(false);
+  const [plCiViewMode, setPlCiViewMode] = useState<'preview_ci' | 'preview_pl' | 'editor'>('preview_ci');
   const [searchQuery, setSearchQuery] = useState('');
   const [loadingSource, setLoadingSource] = useState(false);
   const [unstructuredFiles, setUnstructuredFiles] = useState<File[]>([]);
@@ -136,6 +145,7 @@ export default function ClearanceDashboardPage() {
         setConsigneeOptions(data.consigneeOptions || []);
         setSavedTemplates(data.savedTemplates || []);
         setRecentContainers(data.recentContainers || []);
+        setSavedVectorDocs(data.savedVectorDocs || []);
         if (allP.length > 0) applyPreset(allP[0]);
       }
     } catch (e) {
@@ -169,14 +179,40 @@ export default function ClearanceDashboardPage() {
       const data = await res.json();
       if (data.success) {
         const c = data.container || {};
+        const delivered = Boolean(data.isDelivered);
+        setIsContainerDelivered(delivered);
+        setVectorDocMeta(data.vectorDoc || null);
         setContainerNo(c.containerNumber || c.container || cName);
-        setBlNo(c.blNumber || '');
-        setVessel(c.vesselName || '');
-        setInvoiceNo(`${String(c.container || cName).replace(/[^A-Z0-9]/gi, '')}`);
+        setBlNo(data.vectorDoc?.header?.blNo || c.blNumber || '');
+        setVessel(data.vectorDoc?.header?.vessel || c.vesselName || '');
+        setInvoiceNo(
+          data.vectorDoc?.header?.invoiceNo || `${String(c.container || cName).replace(/[^A-Z0-9]/gi, '')}`
+        );
+        if (data.vectorDoc?.header) {
+          const h = data.vectorDoc.header;
+          if (h.formatId) setFormatId(h.formatId);
+          if (h.exporterText) setExporterText(h.exporterText);
+          if (h.consigneeText) setConsigneeText(h.consigneeText);
+          if (h.portOfDischarge) setPortOfDischarge(h.portOfDischarge);
+          if (h.finalDestination) setFinalDestination(h.finalDestination);
+          if (h.exchangeRate) setExchangeRate(Number(h.exchangeRate));
+          if (h.stampTitle) setStampTitle(h.stampTitle);
+          if (h.stampSubtitle) setStampSubtitle(h.stampSubtitle);
+        }
+        setBisNumbersInput(
+          Array.isArray(data.vectorDoc?.bisNumbers) ? data.vectorDoc.bisNumbers.join(', ') : ''
+        );
+        setSupplementalNotes(String(data.vectorDoc?.supplementalNotes || ''));
         if (Array.isArray(data.items) && data.items.length > 0) {
           setItems(data.items);
         }
-        setStatusMsg(`Loaded ${data.items?.length || 0} item(s) from ${cName} with ML Cost & Party Tags.`);
+        setStatusMsg(
+          delivered
+            ? `🔒 Container ${cName} is DELIVERED — Preview & Excel Download active (Editing Locked).`
+            : data.vectorDoc
+            ? `Loaded saved Vector DB Draft (${data.vectorDoc.status}, Rev #${data.vectorDoc.revisionCount}) with ${data.items?.length || 0} items for ${cName}.`
+            : `Loaded ${data.items?.length || 0} item(s) from ${cName} with ML Cost & Party Tags.`
+        );
       }
     } finally {
       setLoadingSource(false);
@@ -294,8 +330,12 @@ export default function ClearanceDashboardPage() {
   }
 
   async function handleProcessUnstructuredData(replaceExisting = false) {
-    if (unstructuredFiles.length === 0 && !unstructuredText.trim()) {
-      setStatusMsg('Upload supplier Excel (.xlsx/.xlsm/.xls), PDF, Images, CSV, or paste raw text first.');
+    if (isContainerDelivered) {
+      setStatusMsg('🔒 Container is Delivered — uploading/modifying clearance documents is locked.');
+      return;
+    }
+    if (unstructuredFiles.length === 0 && !unstructuredText.trim() && !bisNumbersInput.trim() && !supplementalNotes.trim()) {
+      setStatusMsg('Upload Chinese Excel / India BIS PDF / Images, or enter BIS No. / Clearance Notes first.');
       return;
     }
     setProcessingUnstructured(true);
@@ -304,6 +344,11 @@ export default function ClearanceDashboardPage() {
       const fd = new FormData();
       fd.append('action', 'process_unstructured');
       fd.append('containerNo', containerNo || selectedContainer || '');
+      fd.append('docRole', docRole);
+      fd.append('bisNumbers', bisNumbersInput);
+      fd.append('supplementalNotes', supplementalNotes);
+      fd.append('saveToVector', 'true');
+      fd.append('replaceExisting', String(replaceExisting));
       fd.append('pastedText', unstructuredText);
       for (const f of unstructuredFiles) {
         fd.append('files', f);
@@ -311,27 +356,100 @@ export default function ClearanceDashboardPage() {
       const res = await fetch('/api/clearance', { method: 'POST', body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to process unstructured supplier files');
+      if (data.vectorDoc) {
+        setVectorDocMeta(data.vectorDoc);
+      }
+      if (Array.isArray(data.bisNumbers) && data.bisNumbers.length > 0) {
+        setBisNumbersInput(data.bisNumbers.join(', '));
+      }
       const incoming: LineItem[] = (data.items || []).map((it: any, idx: number) => ({
         ...it,
         sno: idx + 1,
       }));
-      if (incoming.length === 0) {
+      if (incoming.length === 0 && !data.vectorDoc) {
         setStatusMsg('No structured rows detected in upload — try selecting exact Excel/CSV/Text or add rows below.');
       } else {
-        setItems((prev) => {
-          const base = replaceExisting ? [] : prev;
-          return [...base, ...incoming].map((row, idx) => ({ ...row, sno: idx + 1 }));
-        });
+        if (incoming.length > 0) {
+          setItems((prev) => {
+            const base = replaceExisting ? [] : prev;
+            return [...base, ...incoming].map((row, idx) => ({ ...row, sno: idx + 1 }));
+          });
+        }
         setStatusMsg(
-          `Processed ${incoming.length} items (${(data.formatsDetected || []).join(', ')}) • Embedded Excel Images: ${data.extractedExcelImagesCount || 0} • Uploaded Photos: ${data.uploadedPhotosCount || 0} • AI Translated: ${data.aiTranslatedCount || 0} (Zero Blocking — Clearance Ready).`
+          `✅ Saved to Vector DB (${data.vectorDoc ? `Rev #${data.vectorDoc.revisionCount}` : 'Memory'}) · Parsed ${incoming.length} items (${(data.formatsDetected || []).join(', ') || docRole}) • Excel Images: ${data.extractedExcelImagesCount || 0} • AI Translated: ${data.aiTranslatedCount || 0}`
         );
         setUnstructuredFiles([]);
         setUnstructuredText('');
+        loadWorkspaceData();
       }
     } catch (e: any) {
       setStatusMsg(`Unstructured Parse Error: ${e.message}`);
     } finally {
       setProcessingUnstructured(false);
+    }
+  }
+
+  async function handleSaveVectorAndRunMlAi(runMlAi = true, finalize = false) {
+    if (isContainerDelivered) {
+      setStatusMsg('🔒 Container is Delivered — editing & re-submission are locked permanently.');
+      return;
+    }
+    const targetCont = (containerNo || selectedContainer || '').trim().toUpperCase();
+    if (!targetCont) {
+      setStatusMsg('Enter or select a Container No. first before saving to Vector DB.');
+      return;
+    }
+    setSavingVector(true);
+    setStatusMsg('');
+    try {
+      const bisList = bisNumbersInput
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => s.length >= 4);
+      const res = await fetch('/api/clearance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save_and_run_ml_ai',
+          containerNo: targetCont,
+          runMlAi,
+          finalize,
+          bisNumbers: bisList,
+          supplementalNotes,
+          header: {
+            formatId,
+            templateKey,
+            invoiceNo,
+            invoiceDate,
+            blNo,
+            vessel,
+            exporterText,
+            consigneeText,
+            portOfDischarge,
+            finalDestination,
+            paymentTerms,
+            preCarriageBy,
+            currencyLabel,
+            exchangeRate,
+            autoStamp,
+            includeReceiptMappingSheet,
+            stampTitle,
+            stampSubtitle,
+            stampColorHex,
+          },
+          items,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save container vector document');
+      if (data.vectorDoc) setVectorDocMeta(data.vectorDoc);
+      if (Array.isArray(data.items) && data.items.length > 0) setItems(data.items);
+      setStatusMsg(data.message || 'Saved into Vector DB & refreshed ML/AI Packing List + Invoice.');
+      loadWorkspaceData();
+    } catch (e: any) {
+      setStatusMsg(`Error: ${e.message}`);
+    } finally {
+      setSavingVector(false);
     }
   }
 
@@ -570,35 +688,53 @@ export default function ClearanceDashboardPage() {
           </div>
         </header>
 
-        {/* Workspace Tabs */}
-        <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => setActiveTab('docs')}
-            className={`px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
-              activeTab === 'docs' ? 'bg-cyan-600 text-white' : 'bg-slate-900 border border-slate-800 text-slate-300'
-            }`}
-          >
-            <Stamp className="w-4 h-4" />
-            <span>1. Packing List, Commercial Invoice &amp; Auto-Stamp</span>
-          </button>
-          <button
-            onClick={() => setActiveTab('loading')}
-            className={`px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
-              activeTab === 'loading' ? 'bg-cyan-600 text-white' : 'bg-slate-900 border border-slate-800 text-slate-300'
-            }`}
-          >
-            <Truck className="w-4 h-4" />
-            <span>2. ML Loading List Generator</span>
-          </button>
-          <button
-            onClick={() => setActiveTab('ml')}
-            className={`px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
-              activeTab === 'ml' ? 'bg-cyan-600 text-white' : 'bg-slate-900 border border-slate-800 text-slate-300'
-            }`}
-          >
-            <Sparkles className="w-4 h-4" />
-            <span>3. Customs ML HSN, Duty &amp; Risk Audit</span>
-          </button>
+        {/* Redesigned Clearance Workflow Tabs: 1. Loading Plans -> 2. Packing List & Invoice Workflow -> 3. Customs Audit */}
+        <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setActiveTab('loading')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition ${
+                activeTab === 'loading'
+                  ? 'bg-gradient-to-r from-indigo-600 to-cyan-600 text-white shadow-lg shadow-cyan-950/50'
+                  : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Truck className="w-4 h-4" />
+              <span>1. Loading Plans (Warehouse → P1, P2 + EP1..EPk)</span>
+            </button>
+            <button
+              onClick={() => setActiveTab('docs')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition ${
+                activeTab === 'docs'
+                  ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-950/50'
+                  : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Stamp className="w-4 h-4" />
+              <span>2. Packing List &amp; Invoice Workflow</span>
+              {importedPlanLabel && (
+                <span className="px-1.5 py-0.5 rounded bg-black/30 text-emerald-200 font-mono text-[10px]">
+                  {importedPlanLabel}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => setActiveTab('ml')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition ${
+                activeTab === 'ml'
+                  ? 'bg-cyan-600 text-white'
+                  : 'bg-slate-950 border border-slate-800 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>3. Customs ML HSN, Duty &amp; Risk Audit</span>
+            </button>
+          </div>
+          <div className="hidden lg:flex items-center gap-2 text-[11px] text-slate-400 px-2">
+            <span className={activeTab === 'loading' ? 'text-cyan-300 font-bold' : ''}>Step 1: Optimize &amp; Download WH Plan</span>
+            <span>➔</span>
+            <span className={activeTab === 'docs' ? 'text-emerald-300 font-bold' : ''}>Step 2: Generate PL &amp; Commercial Invoice</span>
+          </div>
         </div>
 
         {statusMsg && (
@@ -609,10 +745,43 @@ export default function ClearanceDashboardPage() {
 
         {activeTab === 'docs' && (
           <div className="space-y-4">
+            {/* Step 2 Packing List & Invoice Workflow Stepper */}
+            <div className="bg-gradient-to-r from-emerald-950/50 via-slate-900 to-cyan-950/40 border border-emerald-700/40 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-black text-[10px]">STEP 2 WORKFLOW</span>
+                <span className="font-bold text-white">Packing List &amp; Commercial Invoice Generator</span>
+                {importedPlanLabel && (
+                  <span className="px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 font-mono text-[10px]">
+                    Active Source: {importedPlanLabel}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('loading')}
+                className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-cyan-300"
+              >
+                ← Back to 1. Loading Plans
+              </button>
+            </div>
+            {/* Delivery Status Lock Banner */}
+            {isContainerDelivered && (
+              <div className="p-3.5 rounded-2xl bg-rose-950/70 border border-rose-500/60 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100">
+                <div>
+                  <strong className="font-black text-rose-300">🔒 CONTAINER DELIVERED — EDITING PERMANENTLY LOCKED</strong>
+                  <div className="text-[11px] text-rose-200/80 mt-0.5">
+                    Container <strong>{containerNo || selectedContainer}</strong> is marked Delivered in system. You can inspect the Commercial Invoice &amp; Packing List Excel Preview and Download (.xlsx), but edits/uploads are disabled.
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Source Loader + Format Switcher */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 bg-slate-900 border border-slate-800 rounded-2xl p-4">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-400 mb-1">Load From Container</label>
+                <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                  Select Container (Loads Saved Vector Draft / DB Stock)
+                </label>
                 <div className="flex gap-2">
                   <select
                     value={selectedContainer}
@@ -620,11 +789,18 @@ export default function ClearanceDashboardPage() {
                     className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white"
                   >
                     <option value="">Select Container...</option>
-                    {recentContainers.map((c) => (
-                      <option key={c.container} value={c.container}>
-                        {c.container} ({c.shipmentCount || 0} items · {c.blNumber || 'No BL'})
+                    {savedVectorDocs.map((vd: any) => (
+                      <option key={`vec_${vd.containerNo}`} value={vd.containerNo}>
+                        ★ {vd.containerNo} [{vd.status} Rev#{vd.revisionCount} · {vd.vectorData?.totalCtn || 0} CTN]{vd.isDelivered ? ' 🔒 DELIVERED' : ''}
                       </option>
                     ))}
+                    {recentContainers
+                      .filter((c) => !savedVectorDocs.some((vd: any) => String(vd.containerNo || '').toUpperCase() === String(c.container || '').toUpperCase()))
+                      .map((c) => (
+                        <option key={c.container} value={c.container}>
+                          {c.container} ({c.shipmentCount || 0} items · {c.blNumber || 'No BL'}){c.isDelivered || /deliver/i.test(String(c.status || '')) ? ' 🔒 DELIVERED' : ''}
+                        </option>
+                      ))}
                   </select>
                 </div>
               </div>
@@ -668,77 +844,143 @@ export default function ClearanceDashboardPage() {
               </div>
             </div>
 
-            {/* Step 2: Post-Loading Unstructured Supplier Data + Images Upload (ZERO Blocking) */}
+            {/* Step 2A: Container Document Intake -> Save to Vector DB -> Run ML & AI */}
             <div className="bg-slate-900 border border-emerald-700/50 rounded-2xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-bold text-emerald-300 flex items-center gap-2">
                     <Sparkles className="w-4 h-4" />
-                    <span>Step 2 Clearance Studio: Upload Unstructured Supplier Data &amp; Embedded Excel / Product Photos</span>
+                    <span>Step 2A · Intake &amp; Vector Submission: Final Chinese Excel + India BIS / PDF Docs → Vector DB</span>
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Supports <strong className="text-slate-200">.xlsx / .xlsm (WPS DISPIMG &amp; floating Excel photos)</strong>, <strong className="text-slate-200">.xls / .xlsb / .csv</strong>, <strong className="text-slate-200">.pdf</strong>, <strong className="text-slate-200">.jpg / .png / .webp</strong> &amp; raw WeChat/WhatsApp text — auto-translates, extracts embedded images &amp; maps HSN/BIS with <strong>zero blocking</strong>.
+                    Upload Final Chinese Loading Excel and incrementally add India Clearance info (BIS R-Numbers, PDFs, detailed specs, photos) over time — saved in MongoDB Vector format until Container is Delivered.
                   </p>
                 </div>
-                <div className="flex items-center gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="text-slate-400">Container #:</span>
                   <input
                     value={containerNo}
-                    onChange={(e) => setContainerNo(e.target.value)}
+                    onChange={(e) => setContainerNo(e.target.value.toUpperCase())}
                     placeholder="e.g. CMAU7817342 / USI-350"
-                    className="w-48 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
+                    className="w-44 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
                   />
+                  <select
+                    value={docRole}
+                    disabled={isContainerDelivered}
+                    onChange={(e) => setDocRole(e.target.value as any)}
+                    className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs text-amber-300 disabled:opacity-50"
+                  >
+                    <option value="chinese_excel">📄 Final Chinese Excel</option>
+                    <option value="india_clearance_pdf">📑 India Clearance PDF / BOE</option>
+                    <option value="bis_doc">🛡️ BIS Registration / Test Doc</option>
+                    <option value="supplemental">📎 Supplemental Info / Images</option>
+                  </select>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
-                <label className="lg:col-span-5 flex flex-col justify-center items-center border-2 border-dashed border-slate-700 hover:border-emerald-500 rounded-xl p-3 cursor-pointer bg-slate-950/70 transition text-center">
+                <label className={`lg:col-span-4 flex flex-col justify-center items-center border-2 border-dashed border-slate-700 rounded-xl p-3 bg-slate-950/70 transition text-center ${isContainerDelivered ? 'opacity-50 cursor-not-allowed' : 'hover:border-emerald-500 cursor-pointer'}`}>
                   <span className="text-xs font-semibold text-white">
                     {unstructuredFiles.length > 0
                       ? `${unstructuredFiles.length} file(s) ready: ${unstructuredFiles.map((f) => f.name).join(', ').slice(0, 80)}`
-                      : 'Click or Drop Excel (.xlsx/.xlsm/.xls), PDF, CSV & Product Images'}
+                      : 'Upload Chinese Excel (.xlsx/.xlsm/.xls), BIS PDF, CSV & Photos'}
                   </span>
                   <span className="text-[10px] text-slate-400 mt-1">
-                    Extracts both WPS DISPIMG() &amp; floating drawing images row-by-row automatically
+                    Saves incrementally into Container Vector Store (editable until Delivery)
                   </span>
                   <input
                     type="file"
                     multiple
+                    disabled={isContainerDelivered}
                     accept=".xlsx,.xlsm,.xls,.xlsb,.csv,.pdf,.txt,.json,.png,.jpg,.jpeg,.webp"
                     className="hidden"
                     onChange={(e) => setUnstructuredFiles(Array.from(e.target.files || []))}
                   />
                 </label>
 
-                <div className="lg:col-span-5">
+                <div className="lg:col-span-3 space-y-1.5">
+                  <input
+                    value={bisNumbersInput}
+                    disabled={isContainerDelivered}
+                    onChange={(e) => setBisNumbersInput(e.target.value)}
+                    placeholder="India BIS R-Numbers (e.g. R-41256226, R-41243272)"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-amber-200 placeholder:text-slate-500 disabled:opacity-50"
+                  />
+                  <textarea
+                    rows={2}
+                    disabled={isContainerDelivered}
+                    value={supplementalNotes}
+                    onChange={(e) => setSupplementalNotes(e.target.value)}
+                    placeholder="Additional India clearance specs / customs notes..."
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 disabled:opacity-50"
+                  />
+                </div>
+
+                <div className="lg:col-span-3">
                   <textarea
                     rows={3}
+                    disabled={isContainerDelivered}
                     value={unstructuredText}
                     onChange={(e) => setUnstructuredText(e.target.value)}
                     placeholder="Or paste messy WhatsApp / WeChat / Supplier PL lines (English or Chinese)..."
-                    className="w-full h-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white placeholder:text-slate-500"
+                    className="w-full h-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white placeholder:text-slate-500 disabled:opacity-50"
                   />
                 </div>
 
                 <div className="lg:col-span-2 flex flex-col gap-1.5 justify-center">
                   <button
                     type="button"
-                    disabled={processingUnstructured}
+                    disabled={processingUnstructured || isContainerDelivered}
                     onClick={() => handleProcessUnstructuredData(false)}
                     className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white"
                   >
-                    {processingUnstructured ? 'Processing...' : '+ Append to PL/CI'}
+                    {processingUnstructured ? 'Vectorizing...' : '+ Upload & Save Vector'}
                   </button>
                   <button
                     type="button"
-                    disabled={processingUnstructured}
+                    disabled={processingUnstructured || isContainerDelivered}
                     onClick={() => handleProcessUnstructuredData(true)}
                     className="w-full py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-[11px] font-semibold text-cyan-300 border border-slate-700"
                   >
-                    Replace &amp; Auto-Fill
+                    Replace &amp; Save Vector
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingVector || isContainerDelivered}
+                    onClick={() => handleSaveVectorAndRunMlAi(true, false)}
+                    className="w-full py-1.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-[11px] font-bold text-white"
+                  >
+                    {savingVector ? 'Running ML/AI...' : '🤖 Run ML & AI PL/CI'}
                   </button>
                 </div>
               </div>
+
+              {/* Vector Store & Uploaded Docs History Strip */}
+              {vectorDocMeta && (
+                <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`px-2 py-0.5 rounded font-black text-[10px] ${vectorDocMeta.status === 'Finalized' ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-slate-950'}`}>
+                        {vectorDocMeta.status} · Rev #{vectorDocMeta.revisionCount || 1}
+                      </span>
+                      <span className="text-cyan-300 font-mono">
+                        Vector Dim: {vectorDocMeta.vectorData?.featureVector?.length || 10} · Tokens: {Object.keys(vectorDocMeta.vectorData?.tokenWeights || {}).length}
+                      </span>
+                      {Array.isArray(vectorDocMeta.bisNumbers) && vectorDocMeta.bisNumbers.length > 0 && (
+                        <span className="text-amber-300 font-mono">BIS: {vectorDocMeta.bisNumbers.join(', ')}</span>
+                      )}
+                    </div>
+                    <span className="text-slate-400">
+                      Files Logged: {(vectorDocMeta.sourceDocuments || []).length}
+                    </span>
+                  </div>
+                  {vectorDocMeta.aiSummary && (
+                    <div className="text-[11px] text-emerald-200 whitespace-pre-line border-t border-slate-800 pt-1.5">
+                      {vectorDocMeta.aiSummary}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Excel Layout Selector + Seller/Consignee Pre-filled Header */}
@@ -900,13 +1142,49 @@ export default function ClearanceDashboardPage() {
               </div>
             </div>
 
-            {/* Line Items Editor + Action Bar */}
+            {/* Step 2B: Excel-Like Interactive Preview (Commercial Invoice & Packing List) + Line Items Editor */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-white">Line Items ({items.length})</h2>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPlCiViewMode('preview_ci')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-black transition ${
+                      plCiViewMode === 'preview_ci'
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    📊 Excel Sheet: Commercial Invoice
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPlCiViewMode('preview_pl')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-black transition ${
+                      plCiViewMode === 'preview_pl'
+                        ? 'bg-cyan-400 text-slate-950'
+                        : 'bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    📦 Excel Sheet: Packing List
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPlCiViewMode('editor')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                      plCiViewMode === 'editor'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    📝 Full Row Details ({items.length})
+                  </button>
+                </div>
+
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
+                    disabled={isContainerDelivered}
                     onClick={() =>
                       setItems((prev) => [
                         ...prev,
@@ -927,15 +1205,16 @@ export default function ClearanceDashboardPage() {
                         },
                       ])
                     }
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1"
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold flex items-center gap-1"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add Row</span>
                   </button>
                   <button
                     type="button"
+                    disabled={isContainerDelivered}
                     onClick={handleExpandGroupsFromMl}
-                    className="px-3 py-1.5 rounded-lg bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600/35 text-xs font-semibold flex items-center gap-1"
+                    className="px-3 py-1.5 rounded-lg bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600/35 disabled:opacity-40 text-xs font-semibold flex items-center gap-1"
                     title="Expands short loading-list group names into detailed multi-line Customs Packing List items using learned rules"
                   >
                     <Split className="w-3.5 h-3.5" />
@@ -944,11 +1223,28 @@ export default function ClearanceDashboardPage() {
                   <button
                     type="button"
                     onClick={handleRunCustomsMl}
-                    disabled={customsPredBusy}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold flex items-center gap-1"
+                    disabled={customsPredBusy || isContainerDelivered}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-semibold flex items-center gap-1"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
                     <span>{customsPredBusy ? 'Running ML...' : 'Auto-Predict HSN / $ / BIS (ML)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingVector || isContainerDelivered}
+                    onClick={() => handleSaveVectorAndRunMlAi(false, false)}
+                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-xs font-bold text-white flex items-center gap-1"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{savingVector ? 'Saving...' : 'Save Draft'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingVector || isContainerDelivered}
+                    onClick={() => handleSaveVectorAndRunMlAi(true, true)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-black text-white flex items-center gap-1"
+                  >
+                    <span>✅ Finalize &amp; Submit</span>
                   </button>
                   <button
                     type="button"
@@ -979,6 +1275,319 @@ export default function ClearanceDashboardPage() {
                   </button>
                 </div>
               </div>
+
+              {/* LIVE EXCEL-LIKE SHEET PREVIEW (COMMERCIAL INVOICE OR PACKING LIST) */}
+              {(plCiViewMode === 'preview_ci' || plCiViewMode === 'preview_pl') && (
+                <div className="bg-white text-slate-900 rounded-xl border-2 border-slate-300 overflow-x-auto shadow-inner">
+                  {/* Simulated Excel Sheet Header Strip */}
+                  <div className="bg-emerald-800 text-white px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                    <span className="font-black">
+                      {plCiViewMode === 'preview_ci' ? 'SHEET 1: COMMERCIAL INVOICE (LIVE EDITABLE EXCEL PREVIEW)' : 'SHEET 2: PACKING LIST (LIVE EDITABLE EXCEL PREVIEW)'}
+                    </span>
+                    <span>
+                      INV #{invoiceNo} · CONTAINER {containerNo || 'PENDING'} · {isContainerDelivered ? '🔒 DELIVERED (READ-ONLY)' : '✏️ CLICK ANY CELL TO EDIT'}
+                    </span>
+                  </div>
+
+                  {/* Invoice / PL Party Header Grid */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 border-b border-slate-300 text-[11px] bg-slate-50">
+                    <div className="p-2.5 border-b md:border-b-0 md:border-r border-slate-300 whitespace-pre-line">
+                      <div className="font-bold text-slate-500 text-[9px] uppercase">Exporter / Seller</div>
+                      <div className="font-semibold text-slate-900">{exporterText || 'Exporter not set'}</div>
+                    </div>
+                    <div className="p-2.5 whitespace-pre-line">
+                      <div className="font-bold text-slate-500 text-[9px] uppercase">Consignee / Buyer</div>
+                      <div className="font-semibold text-slate-900">{consigneeText || 'Consignee not set'}</div>
+                    </div>
+                  </div>
+
+                  {plCiViewMode === 'preview_ci' ? (
+                    <table className="w-full text-[11px] border-collapse">
+                      <thead>
+                        <tr className="bg-slate-200 text-slate-700 font-mono text-[10px]">
+                          <th className="border border-slate-300 p-1.5 w-10">A · S#</th>
+                          <th className="border border-slate-300 p-1.5">B · Mark</th>
+                          <th className="border border-slate-300 p-1.5">C · HSN</th>
+                          <th className="border border-slate-300 p-1.5 min-w-[220px]">D · Description of Goods</th>
+                          <th className="border border-slate-300 p-1.5">E · Material / Model</th>
+                          <th className="border border-slate-300 p-1.5 text-right">F · Qty</th>
+                          <th className="border border-slate-300 p-1.5 text-center">G · Unit</th>
+                          <th className="border border-slate-300 p-1.5 text-right">H · Rate ({currencyLabel})</th>
+                          <th className="border border-slate-300 p-1.5 text-right">I · Amount USD</th>
+                          <th className="border border-slate-300 p-1.5 text-center">J · Split / Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {items.map((it, idx) => {
+                          const amt = Number((Number(it.qty || 0) * Number(it.unitPriceUsd || 0)).toFixed(2));
+                          return (
+                            <tr key={idx} className="hover:bg-sky-50">
+                              <td className="border border-slate-300 p-1 text-center font-mono text-slate-500">{idx + 1}</td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  disabled={isContainerDelivered}
+                                  value={it.mark}
+                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, mark: e.target.value } : x)))}
+                                  className="w-full px-1.5 py-1 bg-transparent font-mono font-bold outline-none focus:bg-amber-50"
+                                />
+                              </td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  disabled={isContainerDelivered}
+                                  value={it.hsnCode}
+                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, hsnCode: e.target.value } : x)))}
+                                  className="w-20 px-1.5 py-1 bg-transparent font-mono text-indigo-700 font-bold outline-none focus:bg-amber-50"
+                                />
+                              </td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  disabled={isContainerDelivered}
+                                  value={it.description}
+                                  onChange={(e) =>
+                                    setItems((p) =>
+                                      p.map((x, i) =>
+                                        i === idx ? { ...x, originalDescription: x.originalDescription || x.description, description: e.target.value } : x
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-1.5 py-1 bg-transparent font-semibold outline-none focus:bg-amber-50"
+                                />
+                              </td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  disabled={isContainerDelivered}
+                                  value={`${it.material || ''}${it.modelNo ? ` / ${it.modelNo}` : ''}`}
+                                  onChange={(e) => {
+                                    const [mat, mod] = e.target.value.split('/').map((s) => s.trim());
+                                    setItems((p) => p.map((x, i) => (i === idx ? { ...x, material: mat || '', modelNo: mod || '' } : x)));
+                                  }}
+                                  className="w-full px-1.5 py-1 bg-transparent text-slate-700 outline-none focus:bg-amber-50"
+                                />
+                              </td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  type="number"
+                                  disabled={isContainerDelivered}
+                                  value={it.qty}
+                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, qty: Number(e.target.value) } : x)))}
+                                  className="w-20 px-1.5 py-1 bg-transparent text-right font-mono font-bold outline-none focus:bg-amber-50"
+                                />
+                              </td>
+                              <td className="border border-slate-300 p-1 text-center font-mono">{it.uqc}</td>
+                              <td className="border border-slate-300 p-0.5">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  disabled={isContainerDelivered}
+                                  value={it.unitPriceUsd}
+                                  onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, unitPriceUsd: Number(e.target.value) } : x)))}
+                                  className="w-20 px-1.5 py-1 bg-transparent text-right font-mono font-bold text-emerald-800 outline-none focus:bg-amber-50"
+                                />
+                              </td>
+                              <td className="border border-slate-300 p-1.5 text-right font-mono font-black text-slate-900 bg-emerald-50/60">
+                                ${amt.toFixed(2)}
+                              </td>
+                              <td className="border border-slate-300 p-1 text-center whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={isContainerDelivered}
+                                    onClick={() => handleSplitLineItem(idx, 2)}
+                                    className="px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] disabled:opacity-40"
+                                    title="Split row into 2 custom lines (e.g. Car -> Steering / Component)"
+                                  >
+                                    2×
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isContainerDelivered}
+                                    onClick={() => handleSplitLineItem(idx, 3)}
+                                    className="px-1.5 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-[10px] disabled:opacity-40"
+                                    title="Split row into 3 lines"
+                                  >
+                                    3×
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isContainerDelivered}
+                                    onClick={() => {
+                                      const n = parseInt(prompt(`Split "${it.description}" into how many lines?`, '4') || '0', 10);
+                                      if (n >= 2 && n <= 12) handleSplitLineItem(idx, n);
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-900 font-bold text-[10px] disabled:opacity-40"
+                                    title="Custom N-way split"
+                                  >
+                                    N×
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isContainerDelivered}
+                                    onClick={() => setItems((p) => p.filter((_, i) => i !== idx))}
+                                    className="px-1 py-0.5 text-rose-600 hover:text-rose-800 font-bold text-[10px] disabled:opacity-40"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        <tr className="bg-slate-100 font-mono font-black text-slate-900">
+                          <td colSpan={5} className="border border-slate-300 p-2 text-right">TOTAL INVOICE ({items.length} Lines):</td>
+                          <td className="border border-slate-300 p-2 text-right">
+                            {items.reduce((s, x) => s + Number(x.qty || 0), 0).toLocaleString()}
+                          </td>
+                          <td className="border border-slate-300 p-2 text-center">—</td>
+                          <td className="border border-slate-300 p-2 text-right">@{exchangeRate}₹</td>
+                          <td className="border border-slate-300 p-2 text-right text-emerald-800">
+                            ${items.reduce((s, x) => s + Number(x.qty || 0) * Number(x.unitPriceUsd || 0), 0).toFixed(2)}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  ) : (
+                    <table className="w-full text-[11px] border-collapse">
+                      <thead>
+                        <tr className="bg-slate-200 text-slate-700 font-mono text-[10px]">
+                          <th className="border border-slate-300 p-1.5 w-10">A · S#</th>
+                          <th className="border border-slate-300 p-1.5">B · Receipt</th>
+                          <th className="border border-slate-300 p-1.5">C · Mark</th>
+                          <th className="border border-slate-300 p-1.5 min-w-[200px]">D · Detailed Packing Description</th>
+                          <th className="border border-slate-300 p-1.5">E · Orig / Chinese</th>
+                          <th className="border border-slate-300 p-1.5">F · BIS R-No</th>
+                          <th className="border border-slate-300 p-1.5 text-right">G · CTN</th>
+                          <th className="border border-slate-300 p-1.5 text-right">H · Total Qty</th>
+                          <th className="border border-slate-300 p-1.5 text-right">I · Net Wt (KG)</th>
+                          <th className="border border-slate-300 p-1.5 text-right">J · Gross Wt (KG)</th>
+                          <th className="border border-slate-300 p-1.5 text-right">K · CBM</th>
+                          <th className="border border-slate-300 p-1.5 text-center">L · Split / Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {items.map((it, idx) => (
+                          <tr key={idx} className="hover:bg-sky-50">
+                            <td className="border border-slate-300 p-1 text-center font-mono text-slate-500">{idx + 1}</td>
+                            <td className="border border-slate-300 p-1 font-mono text-cyan-700">{it.receipt || '—'}</td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                disabled={isContainerDelivered}
+                                value={it.mark}
+                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, mark: e.target.value } : x)))}
+                                className="w-20 px-1 py-1 bg-transparent font-mono font-bold outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                disabled={isContainerDelivered}
+                                value={it.description}
+                                onChange={(e) =>
+                                  setItems((p) =>
+                                    p.map((x, i) =>
+                                      i === idx ? { ...x, originalDescription: x.originalDescription || x.description, description: e.target.value } : x
+                                    )
+                                  )
+                                }
+                                className="w-full px-1 py-1 bg-transparent font-semibold outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-1 text-[10px] text-slate-600">{it.chineseName || it.originalDescription || '—'}</td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                disabled={isContainerDelivered}
+                                value={it.bisRNumber}
+                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, bisRNumber: e.target.value } : x)))}
+                                className="w-24 px-1 py-1 bg-transparent font-mono text-amber-800 outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                type="number"
+                                disabled={isContainerDelivered}
+                                value={it.ctn}
+                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, ctn: Number(e.target.value) } : x)))}
+                                className="w-16 px-1 py-1 bg-transparent text-right font-mono font-bold outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                type="number"
+                                disabled={isContainerDelivered}
+                                value={it.qty}
+                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, qty: Number(e.target.value) } : x)))}
+                                className="w-16 px-1 py-1 bg-transparent text-right font-mono outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                type="number"
+                                disabled={isContainerDelivered}
+                                value={it.netWtKg}
+                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, netWtKg: Number(e.target.value) } : x)))}
+                                className="w-16 px-1 py-1 bg-transparent text-right font-mono outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                type="number"
+                                disabled={isContainerDelivered}
+                                value={it.grossWtKg}
+                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, grossWtKg: Number(e.target.value) } : x)))}
+                                className="w-16 px-1 py-1 bg-transparent text-right font-mono outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-0.5">
+                              <input
+                                type="number"
+                                step="0.01"
+                                disabled={isContainerDelivered}
+                                value={it.cbm}
+                                onChange={(e) => setItems((p) => p.map((x, i) => (i === idx ? { ...x, cbm: Number(e.target.value) } : x)))}
+                                className="w-16 px-1 py-1 bg-transparent text-right font-mono font-bold text-indigo-800 outline-none focus:bg-amber-50"
+                              />
+                            </td>
+                            <td className="border border-slate-300 p-1 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={isContainerDelivered}
+                                  onClick={() => handleSplitLineItem(idx, 2)}
+                                  className="px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[10px] disabled:opacity-40"
+                                >
+                                  2×
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isContainerDelivered}
+                                  onClick={() => handleSplitLineItem(idx, 3)}
+                                  className="px-1.5 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-[10px] disabled:opacity-40"
+                                >
+                                  3×
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isContainerDelivered}
+                                  onClick={() => setItems((p) => p.filter((_, i) => i !== idx))}
+                                  className="px-1 py-0.5 text-rose-600 hover:text-rose-800 font-bold text-[10px] disabled:opacity-40"
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                        <tr className="bg-slate-100 font-mono font-black text-slate-900">
+                          <td colSpan={6} className="border border-slate-300 p-2 text-right">TOTAL PACKING LIST:</td>
+                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.ctn || 0), 0)}</td>
+                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.qty || 0), 0)}</td>
+                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.netWtKg || 0), 0).toFixed(1)}</td>
+                          <td className="border border-slate-300 p-2 text-right">{items.reduce((s, x) => s + Number(x.grossWtKg || 0), 0).toFixed(1)}</td>
+                          <td className="border border-slate-300 p-2 text-right text-indigo-800">{items.reduce((s, x) => s + Number(x.cbm || 0), 0).toFixed(2)}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
 
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
@@ -1205,39 +1814,56 @@ export default function ClearanceDashboardPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
               <div>
                 <h2 className="text-base font-black text-slate-900">
-                  ML Container Loading Plan Studio (P1..Pn + Warehouse-Wise OP1..OPm)
+                  1. Loading Plans Studio — Warehouse Optimizer (P1, P2... + Remaining Stock EP1, EP2, EP3...)
                 </h2>
                 <p className="text-xs text-slate-600">
-                  Same Admin ML Loading Table, Historical Benchmarks, Compulsory Receipt Search &amp; Single-Sheet Warehouse Excel Export. Click <strong>Send to PL/CI →</strong> on any predicted container to lock receipts and auto-fill Tab 1.
+                  Select Warehouse &amp; Container Count (e.g. 2 → <strong>P1</strong>, <strong>P2</strong>; extra warehouse containers auto-marked <strong>EP1, EP2, EP3...</strong>), set Special Compulsory Rules (<strong>Fully / Partly</strong>, Party, Container Slot, <strong>Block Goods</strong>), download Full Warehouse Loading List (.xlsx), or click <strong>Send to PL/CI →</strong> for Step 2.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('docs')}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-sm"
+              >
+                Go to 2. Packing List &amp; Invoice →
+              </button>
             </div>
             <MlLoadingPlanPredictor
-              readOnly={userRole === 'clearance_user'}
+              readOnly={false}
+              canApplyToDb={userRole === 'admin' || userRole === 'developer'}
               onSendPlanToClearance={(plan: any) => {
                 const mapped: LineItem[] = (plan?.items || []).map((it: any, idx: number) => {
                   const origDesc = it.english || it.commodity || 'CARGO';
+                  const planQty = Number(it.plannedQty || it.remQty || 1);
+                  const planWt = Number(it.plannedWeightKg || it.remWt || 10);
+                  const planCbm = Number(it.plannedCbm || it.remCbm || 0.5);
                   return {
                     sno: idx + 1,
                     receipt: it.receipt || '',
                     mark: it.mainMarka || it.subMarka || '',
                     originalDescription: origDesc,
                     description: origDesc,
+                    chineseName: it.chinese || '',
                     hsnCode: it.hsnCode || '',
                     uqc: 'PCS',
-                    ctn: Number(it.plannedQty || 1),
-                    qty: Number(it.plannedQty || 1),
-                    netWtKg: Number((Number(it.plannedWeightKg || 10) * 0.91).toFixed(2)),
-                    grossWtKg: Number(it.plannedWeightKg || 10),
-                    cbm: Number(it.plannedCbm || 0.5),
+                    ctn: planQty,
+                    qty: planQty,
+                    netWtKg: Number((planWt * 0.91).toFixed(2)),
+                    grossWtKg: planWt,
+                    cbm: planCbm,
                     unitPriceUsd: 1.0,
                     bisRNumber: '',
                   };
                 });
+                const planLabel = plan?.optionKey || plan?.suggestedPlanAlias || 'ML Plan';
                 setItems(mapped);
+                setImportedPlanLabel(planLabel);
+                if (planLabel && !containerNo) {
+                  setContainerNo(String(plan?.suggestedPlanAlias || planLabel));
+                }
                 setActiveTab('docs');
                 setStatusMsg(
-                  `Imported ${mapped.length} items from ${plan?.optionKey || plan?.suggestedPlanAlias || 'ML Plan'} into PL/CI Generator (Original Receipt Names & Receipt # locked for tracking).`
+                  `Imported ${mapped.length} items from ${planLabel} into 2. Packing List & Invoice Workflow (Receipt #s & Original Names preserved).`
                 );
               }}
             />

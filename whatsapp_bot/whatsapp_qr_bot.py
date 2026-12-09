@@ -509,14 +509,15 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
                 "messageText": q_text,
                 "imageBase64": img_b64,
             })
-            if bill_res.get("matched") and bill_res.get("replySummary"):
+            if bill_res.get("autoBillApproved") and bill_res.get("matched") and bill_res.get("replySummary"):
                 state.setdefault("replied_sigs", {})[msg_sig] = time.time()
                 if _can_send_under_antiban_quota(state):
                     time.sleep(random.uniform(2.8, 6.2))
                     if _human_type_and_send(page, bill_res["replySummary"]):
                         _record_sent_timestamp(state)
                         state.setdefault("last_reply_ts", {})[header_title] = time.time()
-                        events = _append_event(events, "DISPATCHER_AUTOBILL", header_title, q_text or "[Vehicle Image]", bill_res["replySummary"], 0.98, "BILL_GROUP_ML")
+                        conf_pct = float(bill_res.get("billConfidence", 0.95) or 0.95)
+                        events = _append_event(events, "DISPATCHER_AUTOBILL", header_title, q_text or "[Vehicle Image]", bill_res["replySummary"], conf_pct, "BILL_GROUP_ML")
                         _save_bot_state(state)
                         return True
         except Exception:

@@ -575,6 +575,30 @@ export function lookupCustomsRenameSuggestion(itemName?: string): {
   }
   const hit = cachedRenameMap.mappings[key];
   if (hit) return hit;
+
+  // Handle short/generic loading-list phrases (e.g. "CAR", "CAR COMPONENT", "CAR FRONT COMPONENT", "STEERING WHEEL")
+  if (/\b(?:CAR|AUTO|VEHICLE|STEERING|WHEEL|BUMPER|FENDER)\b/.test(key)) {
+    const isSteering = /STEERING/.test(key);
+    const isWheel = /WHEEL|RIM|ALLOY/.test(key) && !isSteering;
+    const isFront = /FRONT|BUMPER|GRILLE/.test(key);
+    return {
+      suggestedCustomsName: isSteering
+        ? 'CAR STEERING WHEEL ASSEMBLY (PLASTIC / ALLOY AUTO PART)'
+        : isWheel
+        ? 'AUTOMOBILE WHEEL HUB / RIM COMPONENT'
+        : isFront
+        ? 'CAR FRONT BUMPER & GRILLE PLASTIC COMPONENT'
+        : 'CAR INTERIOR & BODY COMPONENT PARTS (PLASTIC / METAL)',
+      hsnCode: isSteering ? '87089400' : isWheel ? '87087000' : isFront ? '87081090' : '87089900',
+      uqc: 'PCS',
+      splitParts: [
+        'CAR STEERING WHEEL COVER & HUB PART (HSN 87089400)',
+        'CAR FRONT BUMPER GRILLE & TRIM COMPONENT (HSN 87081090)',
+        'CAR WHEEL & HUB ACCESSORY SET (HSN 87087000)',
+      ],
+    };
+  }
+
   // Soft partial match if key starts with or shares strong prefix
   const tokens = key.split(/\s+/).filter((t) => t.length >= 3);
   if (tokens.length >= 2) {

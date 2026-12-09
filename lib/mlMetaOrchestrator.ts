@@ -64,6 +64,21 @@ export interface IMlMetaOrchestratorDoc extends Document {
     valMae: number;
     weights: number[];
   }>;
+  centralTrainingPolicy?: {
+    globalTrainingPaused: boolean;
+    lastEvaluatedAt: Date;
+    modelsStoppedCount: number;
+    modelsActiveCount: number;
+    modelStates: Record<
+      string,
+      {
+        status: 'ACTIVE' | 'AUTO_STOPPED_OVERFIT' | 'PAUSED_BY_DEV' | 'NEEDS_TRAINING';
+        overfitGapPct: number;
+        reason: string;
+        evaluatedAt: Date;
+      }
+    >;
+  };
   lastNightlySyncAt?: Date;
 }
 
@@ -81,6 +96,7 @@ const MlMetaOrchestratorSchema = new Schema<IMlMetaOrchestratorDoc>(
     metaLearningCurveGainPct: { type: Number, default: 0 },
     metaOverfitGapPct: { type: Number, default: 0 },
     iterationLogs: { type: Schema.Types.Mixed, default: [] },
+    centralTrainingPolicy: { type: Schema.Types.Mixed, default: {} },
     lastNightlySyncAt: { type: Date },
   },
   { timestamps: true }
@@ -546,39 +562,176 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
 }
 
 /**
+ * Central Model Monitoring & Overfitting Auto-Stop Controller:
+ * Evaluates all registered ML models & local Python daemon metrics;
+ * automatically stops training for models showing overfitting or zero new data,
+ * while keeping under-trained models active and WhatsApp/Billing live locally.
+ */
+export async function evaluateCentralTrainingMonitor() {
+  const ApiUsageLog = (await import('@/models/ApiUsageLog')).default;
+  const fs = await import('fs');
+  const path = await import('path');
+
+  const [hubDoc, lpDoc, excState, ctrlLog, localDaemonLog]: any[] = await Promise.all([
+    MlMetaOrchestratorState.findOne({ hubKey: 'master_ml_orchestrator_v1' }).lean().catch(() => null),
+    LoadingPlanModelState.findOne({ modelKey: 'primary_loading_plan_model' }).lean().catch(() => null),
+    getExceptionMlModelState().catch(() => null),
+    ApiUsageLog.findOne({ apiName: 'ml_local_24x7_daemon_control' }).sort({ createdAt: -1 }).lean().catch(() => null),
+    ApiUsageLog.findOne({ apiName: 'ml_local_24x7_daemon' }).sort({ createdAt: -1 }).lean().catch(() => null),
+  ]);
+
+  const stopFlagPath = path.join(process.cwd(), 'ml_customs', 'data', 'daemon_stop_requested.flag');
+  const localStopFileExists = process.env.VERCEL !== '1' && fs.existsSync(stopFlagPath);
+  const globalTrainingPaused = Boolean(ctrlLog?.metadata?.stopRequested) || localStopFileExists;
+
+  const manualOverrides: Record<string, string> = hubDoc?.centralTrainingPolicy?.manualOverrides || {};
+  const modelStates: Record<
+    string,
+    { status: 'ACTIVE' | 'AUTO_STOPPED_OVERFIT' | 'PAUSED_BY_DEV' | 'NEEDS_TRAINING'; overfitGapPct: number; reason: string; evaluatedAt: Date }
+  > = {};
+
+  const now = new Date();
+  const evaluateOne = (
+    modelId: string,
+    overfitGapPct: number,
+    gapCeilingPct: number,
+    needsDataReason?: string,
+    convergedWithoutNewData?: boolean
+  ) => {
+    const manual = manualOverrides[modelId];
+    if (globalTrainingPaused || manual === 'PAUSED_BY_DEV') {
+      modelStates[modelId] = {
+        status: 'PAUSED_BY_DEV',
+        overfitGapPct: Number(overfitGapPct.toFixed(2)),
+        reason: 'Training stopped by Developer Control (WhatsApp & Billing remain active).',
+        evaluatedAt: now,
+      };
+      return;
+    }
+    if (manual !== 'FORCE_ACTIVE' && (overfitGapPct >= gapCeilingPct || convergedWithoutNewData)) {
+      modelStates[modelId] = {
+        status: 'AUTO_STOPPED_OVERFIT',
+        overfitGapPct: Number(overfitGapPct.toFixed(2)),
+        reason:
+          overfitGapPct >= gapCeilingPct
+            ? `Auto-stopped by Central Monitor: train/val gap ${overfitGapPct.toFixed(1)}% >= ${gapCeilingPct}% limit.`
+            : 'Auto-stopped by Central Monitor: model already converged on existing data (zero new records).',
+        evaluatedAt: now,
+      };
+      return;
+    }
+    modelStates[modelId] = {
+      status: needsDataReason ? 'NEEDS_TRAINING' : 'ACTIVE',
+      overfitGapPct: Number(overfitGapPct.toFixed(2)),
+      reason: needsDataReason || 'Healthy generalization — training allowed when new data arrives.',
+      evaluatedAt: now,
+    };
+  };
+
+  const excGap = Number(excState?.overfitGapPct ?? 0);
+  const hubGap = Number(hubDoc?.metaOverfitGapPct ?? 0);
+  const localMeta = localDaemonLog?.metadata || {};
+  const hsnGapPct = Number(localMeta?.hsnOverfitGap ?? 0) * 100;
+  const pythonNoNewDataConverged =
+    Boolean(localMeta?.overfitAlert) ||
+    (Number(localMeta?.hsnCvAcc ?? 0) >= 0.74 && Number(localMeta?.newFolders ?? 0) === 0 && Number(localMeta?.newFiles ?? 0) === 0);
+
+  evaluateOne('exception_report_ml', excGap, 5, excState ? undefined : 'Initial training required');
+  evaluateOne('master_ml_hub', hubGap, 5, hubDoc ? undefined : 'Hub meta-sync required');
+  evaluateOne('python_customs_hsn_suite', hsnGapPct, 8, Number(localMeta?.newFiles || 0) > 0 ? 'New uploaded documents detected' : undefined, pythonNoNewDataConverged);
+
+  const fw: any = lpDoc?.featureWeights || {};
+  evaluateOne('loading_plan_optimizer', 0, 5, lpDoc?.driftStatus?.status === 'DRIFT_ALERT' ? 'Drift detected — retrain needed' : undefined);
+  evaluateOne('clearance_hs_tax_model', 0, 5, fw?.clearanceRiskMlState ? undefined : 'Clearance risk baseline pending');
+  evaluateOne('sales_rate_cost_ml', 0, 5, fw?.salesRateCostMlState ? undefined : 'Rate/Cost calibration pending');
+  evaluateOne('warehouse_entry_anomaly_ml', 0, 5);
+  evaluateOne('whatsapp_vector_ml', 0, 5, fw?.whatsappVectorMlState ? undefined : 'Background WhatsApp Q&A vectors pending');
+  evaluateOne('actual_cost_sheet_ml', Number(fw?.actualCostSheetMlState?.overfitGapPct ?? 0), 6);
+  evaluateOne('billing_autofill_ml', Number(fw?.billingAutofillMlState?.overfitGapPct ?? 0), 6, fw?.billingAutofillMlState ? undefined : 'Billing baseline pending');
+
+  const vals = Object.values(modelStates);
+  const centralTrainingPolicy = {
+    globalTrainingPaused,
+    manualOverrides,
+    lastEvaluatedAt: now,
+    modelsStoppedCount: vals.filter((v) => v.status === 'AUTO_STOPPED_OVERFIT' || v.status === 'PAUSED_BY_DEV').length,
+    modelsActiveCount: vals.filter((v) => v.status === 'ACTIVE' || v.status === 'NEEDS_TRAINING').length,
+    modelStates,
+  };
+
+  await MlMetaOrchestratorState.findOneAndUpdate(
+    { hubKey: 'master_ml_orchestrator_v1' },
+    { $set: { centralTrainingPolicy } },
+    { upsert: true }
+  ).catch(() => null);
+
+  return centralTrainingPolicy;
+}
+
+/**
  * Full Nightly Inter-Model Cycle (runs 4x nightly between 12 AM - 8 AM IST):
- * Tunes ALL 9 Models (Clearance HS/Tax, AI Failsafe Balancer, Container Status Guard + Future-ETA Reconcile,
- * Public Reply Verifier, Audit Log Learner, Master Meta-Orchestrator) and repairs stale/wrong public replies.
+ * Tunes ALL Models while respecting Central Monitor Auto-Stop Overfit Guard & Developer Stop Toggle.
  */
 export async function runNightlyInterModelSynchronization(triggerSource = 'nightly_4x_sync') {
+  const policy = await evaluateCentralTrainingMonitor();
+  const isManualTrigger = triggerSource.includes('developer_manual');
+  if (policy.globalTrainingPaused && !isManualTrigger) {
+    return {
+      pausedByCentralMonitor: true,
+      reason: 'ML Training paused by Developer Control (WhatsApp automation & live billing continue unaffected).',
+      centralTrainingPolicy: policy,
+    };
+  }
+
+  const canTrain = (id: string) =>
+    isManualTrigger || policy.modelStates[id]?.status !== 'AUTO_STOPPED_OVERFIT';
+
   const statusGuardReconcile = await reconcileContainerStatusesAndFutureEtas({ triggeredBy: 'nightly_meta_sync' }).catch(() => null);
   const replyRepairRes = await auditAndRepairPublicTrackingReplies().catch(() => null);
-  const etaEnsembleRes = await buildHistoricalCarrierStats({ forceRetrain: true }).catch(() => null);
-  const loadingPlanRes = await detectFeatureDriftAndAutoRetrain({
-    autoRetrainIfNeeded: true,
-    forceRetrain: true,
-    triggerSource,
-  }).catch(() => null);
-  const exceptionMlRes = await tuneExceptionReportMlModel({ iterations: 25, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
+  const etaEnsembleRes = await buildHistoricalCarrierStats({ forceRetrain: false }).catch(() => null);
+  const loadingPlanRes = canTrain('loading_plan_optimizer')
+    ? await detectFeatureDriftAndAutoRetrain({
+        autoRetrainIfNeeded: true,
+        forceRetrain: false,
+        triggerSource,
+      }).catch(() => null)
+    : { skipped: true, reason: policy.modelStates.loading_plan_optimizer?.reason };
+  const exceptionMlRes = canTrain('exception_report_ml')
+    ? await tuneExceptionReportMlModel({ iterations: 25, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null)
+    : { skipped: true, reason: policy.modelStates.exception_report_ml?.reason };
   const chinaSyncMlRes = await tuneChinaSyncProcessMlModel({ iterations: 10, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
   const multiSiteEtaMlRes = await tuneMultiSiteEtaTrackingMlModel({ iterations: 15, trainedSource: triggerSource, triggeredBy: 'Master ML Hub' }).catch(() => null);
-  const clearanceRes = await tuneClearanceRiskMlModel({ iterations: 150, triggerSource }).catch(() => null);
-  const salesRateMlRes = await tuneSalesRateCostMlModel({ iterations: 50, triggerSource, backfillDb: true }).catch(() => null);
+  const clearanceRes = canTrain('clearance_hs_tax_model')
+    ? await tuneClearanceRiskMlModel({ iterations: 150, triggerSource }).catch(() => null)
+    : { skipped: true, reason: policy.modelStates.clearance_hs_tax_model?.reason };
+  const salesRateMlRes = canTrain('sales_rate_cost_ml')
+    ? await tuneSalesRateCostMlModel({ iterations: 50, triggerSource, backfillDb: true }).catch(() => null)
+    : { skipped: true, reason: policy.modelStates.sales_rate_cost_ml?.reason };
   const accessControlMlRes = await tuneMlAccessControlFirewall({ iterations: 50, triggerSource }).catch(() => null);
   const warehouseEntryMlRes = await tuneWarehouseEntryMlModel({ iterations: 50, triggerSource }).catch(() => null);
   const whatsappVectorMlRes = await tuneWhatsappVectorMlModel({ iterations: 25, triggerSource }).catch(() => null);
-  const actualCostSheetMlRes = await tuneActualCostSheetMlModel({ iterations: 50, triggerSource }).catch(() => null);
-  const billingAutofillMlRes = await tuneBillingAutofillMlModel({ iterations: 50, triggerSource }).catch(() => null);
+  const actualCostSheetMlRes = canTrain('actual_cost_sheet_ml')
+    ? await tuneActualCostSheetMlModel({ iterations: 50, triggerSource }).catch(() => null)
+    : { skipped: true, reason: policy.modelStates.actual_cost_sheet_ml?.reason };
+  const billingAutofillMlRes = canTrain('billing_autofill_ml')
+    ? await tuneBillingAutofillMlModel({ iterations: 50, triggerSource }).catch(() => null)
+    : { skipped: true, reason: policy.modelStates.billing_autofill_ml?.reason };
   const aiBalancerRes = await tuneAiGatewayBalancerModel({ iterations: 50, triggerSource }).catch(() => null);
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
   const auditLearnerRes = await tuneAuditLogLearningModel({ iterations: 5, triggerSource }).catch(() => null);
-  const metaRes = await tuneMasterMetaOrchestrator({ iterations: 10, triggerSource });
+  const metaRes = canTrain('master_ml_hub')
+    ? await tuneMasterMetaOrchestrator({ iterations: 10, triggerSource })
+    : { skipped: true, reason: policy.modelStates.master_ml_hub?.reason };
+
+  await evaluateCentralTrainingMonitor().catch(() => null);
+
   return {
+    centralTrainingPolicy: policy,
     statusGuardReconcile,
     replyRepairRes,
     etaEnsemble: etaEnsembleRes ? { telemetry: etaEnsembleRes.telemetry, driftMonitor: etaEnsembleRes.driftMonitor } : null,
-    loadingPlanOptimizer: loadingPlanRes ? { status: loadingPlanRes.status, overallDriftPct: loadingPlanRes.overallDriftPct, triggerSource: loadingPlanRes.triggerSource } : null,
+    loadingPlanOptimizer: loadingPlanRes ? { status: (loadingPlanRes as any).status, overallDriftPct: (loadingPlanRes as any).overallDriftPct, triggerSource: (loadingPlanRes as any).triggerSource, skipped: (loadingPlanRes as any).skipped } : null,
     exceptionMlRes,
     chinaSyncMlRes,
     multiSiteEtaMlRes,

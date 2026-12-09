@@ -26,6 +26,14 @@ import {
 import { parseSalesHeadRemarkSignals } from '@/lib/salesClearanceRemarkEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
 
+export interface ICompulsoryLoadingRule {
+  plannedQty?: number;
+  plannedCbm?: number;
+  plannedWeightKg?: number;
+  mode?: 'FULLY' | 'PARTLY';
+  targetContainerSlot?: number; // 1 = P1, 2 = P2, ...; undefined/0 = AUTO
+}
+
 export interface IPredictLoadingPlanOptions {
   warehouseGroup?: 'ALL' | 'YIWU_GROUP' | 'GUANGZHOU_GROUP' | string;
   selectedWarehouses?: string[]; // Exact warehouse names chosen by user (e.g. ['AS-14', 'YW-55'] or ['RS-21'])
@@ -44,14 +52,16 @@ export interface IPredictLoadingPlanOptions {
   riskSplitEnabled?: boolean;
   maxRiskyCbmRatio?: number;
   mandatoryParties?: string[]; // Customer/Party names locked to be loaded first compulsorily
+  mandatoryPartyRules?: Record<string, { mode?: 'FULLY' | 'PARTLY'; targetContainerSlot?: number }>;
   mandatoryReceiptIds?: string[]; // Exact WarehouseReceipt IDs or receipt numbers locked to load first
-  mandatoryReceiptOverrides?: Record<
-    string,
-    { plannedQty?: number; plannedCbm?: number; plannedWeightKg?: number }
-  >; // Optional user-edited CTN / CBM / Weight overrides for locked compulsory receipts
+  mandatoryReceiptOverrides?: Record<string, ICompulsoryLoadingRule>; // Optional CTN/CBM/Weight + FULLY/PARTLY + Target Container rules
+  blockedReceiptIds?: string[]; // Receipts explicitly blocked from loading in P1..Pn
+  blockedParties?: string[]; // Parties/Markas explicitly blocked from loading in P1..Pn
+  blockedCommodities?: string[]; // Commodity/item keywords explicitly blocked from loading in P1..Pn
   bestLoadingPlanAutopilot?: boolean; // Autonomous zero-manual-parameter Best ML Plan mode
   targetWeightDensityKgPerCbm?: number; // Target cargo Weight Density (kg/m³, ideal 412 kg/m³ = 28t/68m³)
   containersPerGroup?: number; // exact number of containers user wants (1..10)
+  batchPrefix?: string; // e.g. 'NIGHTLY-AUTO' vs default 'LP-BATCH'
   createdBy?: string;
 }
 
@@ -1669,16 +1679,66 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
   const mandatoryPartySet = new Set(
     (options.mandatoryParties || []).map((p) => String(p || '').toUpperCase().trim()).filter(Boolean)
   );
+  const mandatoryPartyRuleMap = new Map<string, { mode: 'FULLY' | 'PARTLY'; targetContainerSlot: number }>();
+  if (options.mandatoryPartyRules && typeof options.mandatoryPartyRules === 'object') {
+    for (const [k, v] of Object.entries(options.mandatoryPartyRules)) {
+      const cleanK = String(k || '').toUpperCase().trim();
+      if (cleanK && v) {
+        mandatoryPartyRuleMap.set(cleanK, {
+          mode: v.mode === 'PARTLY' ? 'PARTLY' : 'FULLY',
+          targetContainerSlot: Number(v.targetContainerSlot || 0) || 0,
+        });
+        mandatoryPartySet.add(cleanK);
+      }
+    }
+  }
   const mandatoryReceiptSet = new Set(
     (options.mandatoryReceiptIds || []).map((r) => String(r || '').toUpperCase().trim()).filter(Boolean)
   );
-  const receiptOverrideMap = new Map<string, { plannedQty?: number; plannedCbm?: number; plannedWeightKg?: number }>();
+  const receiptOverrideMap = new Map<string, ICompulsoryLoadingRule>();
   if (options.mandatoryReceiptOverrides && typeof options.mandatoryReceiptOverrides === 'object') {
     for (const [k, v] of Object.entries(options.mandatoryReceiptOverrides)) {
       const cleanK = String(k || '').toUpperCase().trim();
       if (cleanK && v) receiptOverrideMap.set(cleanK, v);
     }
   }
+  const blockedReceiptSet = new Set(
+    (options.blockedReceiptIds || []).map((r) => String(r || '').toUpperCase().trim()).filter(Boolean)
+  );
+  const blockedPartySet = new Set(
+    (options.blockedParties || []).map((p) => String(p || '').toUpperCase().trim()).filter(Boolean)
+  );
+  const blockedCommodityKeywords = (options.blockedCommodities || [])
+    .map((k) => String(k || '').toUpperCase().trim())
+    .filter((k) => k.length >= 2);
+
+  const isCandidateBlocked = (c: IEnrichedBalanceCandidate): string | null => {
+    const rIdU = String(c.receiptId || '').toUpperCase().trim();
+    const rNoU = String(c.receipt || '').toUpperCase().trim();
+    const partyU = String(c.party || '').toUpperCase().trim();
+    const markaU = String(c.mainMarka || '').toUpperCase().trim();
+    const subMarkaU = String(c.subMarka || '').toUpperCase().trim();
+    if (blockedReceiptSet.has(rNoU) || blockedReceiptSet.has(rIdU)) {
+      return `Blocked by Special Rule: Receipt #${c.receipt} excluded from plan`;
+    }
+    if (partyU && blockedPartySet.has(partyU)) {
+      return `Blocked by Special Rule: Party "${c.party}" excluded from plan`;
+    }
+    if (markaU && blockedPartySet.has(markaU)) {
+      return `Blocked by Special Rule: Marka "${c.mainMarka}" excluded from plan`;
+    }
+    if (subMarkaU && blockedPartySet.has(subMarkaU)) {
+      return `Blocked by Special Rule: SubMarka "${c.subMarka}" excluded from plan`;
+    }
+    if (blockedCommodityKeywords.length > 0) {
+      const text = `${c.english || ''} ${c.commodity || ''} ${c.chinese || ''} ${c.itemUse || ''}`.toUpperCase();
+      const hit = blockedCommodityKeywords.find((kw) => text.includes(kw));
+      if (hit) {
+        return `Blocked by Special Rule: Item matches "${hit}"`;
+      }
+    }
+    return null;
+  };
 
   const filteredCandidates = selectedWhSet
     ? candidates.filter((c) => selectedWhSet.has(c.warehouse.trim().toUpperCase()))
@@ -1689,37 +1749,17 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
       ? [options.warehouseGroup]
       : Array.from(new Set(filteredCandidates.map((c) => c.warehouseGroup))).sort();
 
-  const batchId = `LP-BATCH-${Date.now()}`;
+  const batchPrefix = String(options.batchPrefix || 'LP-BATCH').trim();
+  const batchId = `${batchPrefix}-${Date.now()}`;
   const generatedPlans: any[] = [];
   const rlPolicy = modelState?.rlPolicy || {};
 
   for (const groupKey of targetGroups) {
     // Deep copy mutable remaining balances for multi-container sequential planning in this group
-    // Respect exact user CTN / CBM / Weight overrides on compulsory locked receipts
+    // Preserve full availableQty in pool so PARTLY splits leave remainders for EP1, EP2, EP3...
     const pool = filteredCandidates
       .filter((c) => c.warehouseGroup === groupKey)
-      .map((c) => {
-        const clone = { ...c };
-        const rIdKey = String(clone.receiptId || '').toUpperCase().trim();
-        const rNoKey = String(clone.receipt || '').toUpperCase().trim();
-        const ov = receiptOverrideMap.get(rNoKey) || receiptOverrideMap.get(rIdKey);
-        if (ov) {
-          let customQty = clone.availableQty;
-          if (ov.plannedQty !== undefined && Number(ov.plannedQty) > 0) {
-            customQty = Math.max(1, Math.min(clone.availableQty, Math.round(Number(ov.plannedQty))));
-          } else if (ov.plannedCbm !== undefined && Number(ov.plannedCbm) > 0) {
-            customQty = Math.max(1, Math.min(clone.availableQty, Math.round(Number(ov.plannedCbm) / Math.max(0.001, clone.cbmPerCtn))));
-          } else if (ov.plannedWeightKg !== undefined && Number(ov.plannedWeightKg) > 0) {
-            customQty = Math.max(1, Math.min(clone.availableQty, Math.round(Number(ov.plannedWeightKg) / Math.max(0.1, clone.wtPerCtn))));
-          }
-          if (customQty < clone.availableQty) {
-            clone.availableQty = customQty;
-            clone.availableCbm = Math.round(customQty * clone.cbmPerCtn * 1000) / 1000;
-            clone.availableWeightKg = Math.round(customQty * clone.wtPerCtn * 100) / 100;
-          }
-        }
-        return clone;
-      });
+      .map((c) => ({ ...c }));
 
     if (pool.length === 0) continue;
 
@@ -1898,13 +1938,37 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
 
           for (const cand of remainingPool) {
             if (cand.availableQty <= 0 || chosenReceiptSet.has(cand.receiptId)) continue;
-            const isMandatoryReceipt =
-              mandatoryReceiptSet.has(String(cand.receiptId || '').toUpperCase().trim()) ||
-              mandatoryReceiptSet.has(String(cand.receipt || '').toUpperCase().trim());
-            const isMandatoryCustomer =
-              isMandatoryReceipt || mandatoryPartySet.has(String(cand.party || '').toUpperCase().trim());
 
-            // Check customs container concentration limits (bypassed only if user explicitly marked customer compulsory)
+            const blockReason = isCandidateBlocked(cand);
+            if (blockReason) {
+              skipReasons.set(cand.receiptId, blockReason);
+              continue;
+            }
+
+            const rIdKey = String(cand.receiptId || '').toUpperCase().trim();
+            const rNoKey = String(cand.receipt || '').toUpperCase().trim();
+            const partyKey = String(cand.party || '').toUpperCase().trim();
+            const receiptOv = receiptOverrideMap.get(rNoKey) || receiptOverrideMap.get(rIdKey);
+            const partyRule = partyKey ? mandatoryPartyRuleMap.get(partyKey) : undefined;
+
+            const isMandatoryReceipt = mandatoryReceiptSet.has(rIdKey) || mandatoryReceiptSet.has(rNoKey);
+            const isMandatoryCustomer = isMandatoryReceipt || (partyKey ? mandatoryPartySet.has(partyKey) : false);
+
+            // Honor targetContainerSlot assignment (e.g. load compulsory item specifically into P1 vs P2)
+            const targetSlot = Number(receiptOv?.targetContainerSlot || partyRule?.targetContainerSlot || 0) || 0;
+            if (targetSlot > 0 && targetSlot <= groupContainersCount && targetSlot !== seq) {
+              skipReasons.set(cand.receiptId, `Reserved by Special Loading Plan for Container P${targetSlot}`);
+              continue;
+            }
+
+            // Determine compulsory loading mode ('FULLY' vs 'PARTLY')
+            const compulsoryMode: 'FULLY' | 'PARTLY' | null = isMandatoryReceipt
+              ? receiptOv?.mode || (receiptOv?.plannedQty && receiptOv.plannedQty < cand.availableQty ? 'PARTLY' : 'FULLY')
+              : isMandatoryCustomer
+              ? partyRule?.mode || 'FULLY'
+              : null;
+
+            // Check customs container concentration limits (bypassed only if user explicitly marked customer/receipt compulsory)
             if (!isMandatoryCustomer) {
               if (cand.cargoType === 'custom' && curCustomCount >= slotCustomCap) {
                 skipReasons.set(cand.receiptId, `Deferred: Container already has ${curCustomCount} CUSTOM items (India/China RMS limit)`);
@@ -1929,7 +1993,19 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
             // Compute maximum cartons allowed for this item in THIS container
             let allowedQty = cand.availableQty;
 
-            if (!isMandatoryCustomer) {
+            if (isMandatoryReceipt && compulsoryMode === 'PARTLY') {
+              let reqPartial = Math.max(1, Math.floor(cand.availableQty * 0.5));
+              if (receiptOv?.plannedQty !== undefined && Number(receiptOv.plannedQty) > 0) {
+                reqPartial = Math.max(1, Math.min(cand.availableQty, Math.round(Number(receiptOv.plannedQty))));
+              } else if (receiptOv?.plannedCbm !== undefined && Number(receiptOv.plannedCbm) > 0) {
+                reqPartial = Math.max(1, Math.min(cand.availableQty, Math.round(Number(receiptOv.plannedCbm) / Math.max(0.001, cand.cbmPerCtn))));
+              } else if (receiptOv?.plannedWeightKg !== undefined && Number(receiptOv.plannedWeightKg) > 0) {
+                reqPartial = Math.max(1, Math.min(cand.availableQty, Math.round(Number(receiptOv.plannedWeightKg) / Math.max(0.1, cand.wtPerCtn))));
+              }
+              allowedQty = reqPartial;
+            } else if (isMandatoryCustomer && compulsoryMode === 'PARTLY' && cand.availableQty > 2) {
+              allowedQty = Math.max(1, Math.floor(cand.availableQty * 0.5));
+            } else if (!isMandatoryCustomer) {
               const maxRiskyCbmLeft = effectiveRiskCbmCeiling - curRiskyCbm;
               // Rule A: Risky item partial loading rule ("jis time risk hai usko ek sath load nahi kar")
               if (riskSplitEnabled && cand.requiresPartialLoad && effectiveRiskRatio < 0.9) {
@@ -2088,8 +2164,15 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
               bestGnnAff = gnnAff;
 
               const reasons: string[] = [];
-              if (isMandatoryReceipt) reasons.push(`★ COMPULSORY RECEIPT #${cand.receipt}`);
-              else if (isMandatoryCustomer) reasons.push(`★ COMPULSORY CUSTOMER (${cand.party})`);
+              if (isMandatoryReceipt) {
+                reasons.push(
+                  `★ COMPULSORY ${compulsoryMode === 'PARTLY' ? 'PARTLY' : 'FULLY'} RECEIPT #${cand.receipt}${targetSlot > 0 ? ` → P${targetSlot}` : ''}`
+                );
+              } else if (isMandatoryCustomer) {
+                reasons.push(
+                  `★ COMPULSORY ${compulsoryMode === 'PARTLY' ? 'PARTLY' : 'FULL'} PARTY (${cand.party})${targetSlot > 0 ? ` → P${targetSlot}` : ''}`
+                );
+              }
               if (cand.fifoRank <= 15) reasons.push(`FIFO #${cand.fifoRank} (${cand.fifoAgeDays}d in WH)`);
               if (cand.isAlreadyPartial) reasons.push('Carry-forward partial balance');
               if (cand.customerVelocityScore >= 0.62) reasons.push('Fast-moving customer');
@@ -3650,4 +3733,57 @@ export async function detectFeatureDriftAndAutoRetrain(options?: {
   );
 
   return driftStatus;
+}
+
+/**
+ * Runs Nightly Full-Warehouse Loading Optimization (packs entire available warehouse stock
+ * across optimal container slots so morning Clearance users start from pre-optimized baselines
+ * and can re-optimize interactively with container counts, compulsory rules, and blocked goods).
+ */
+export async function runNightlyFullWarehouseOptimization(options?: { force?: boolean }) {
+  const recentCutoff = new Date(Date.now() - 6 * 3600 * 1000);
+  if (!options?.force) {
+    const existingNightly = await LoadingPlanPrediction.findOne({
+      predictionBatchId: { $regex: /^NIGHTLY-AUTO-/ },
+      createdAt: { $gte: recentCutoff },
+      status: { $ne: 'Archived' },
+    })
+      .select('predictionBatchId createdAt')
+      .lean();
+    if (existingNightly) {
+      return { skipped: true, reason: 'Nightly optimization already ran within last 6 hours', existingBatch: existingNightly };
+    }
+  }
+
+  // Archive superseded nightly baseline batches so the UI stays uncluttered
+  await LoadingPlanPrediction.updateMany(
+    { predictionBatchId: { $regex: /^NIGHTLY-AUTO-/ }, status: 'Predicted' },
+    { $set: { status: 'Archived', archivedAt: new Date() } }
+  ).catch(() => null);
+
+  const result = await predictNewLoadingPlans({
+    warehouseGroup: 'ALL',
+    containersPerGroup: 4,
+    riskSplitEnabled: true,
+    bestLoadingPlanAutopilot: true,
+    batchPrefix: 'NIGHTLY-AUTO',
+    createdBy: 'nightly_cron',
+  });
+
+  await LoadingPlanModelState.findOneAndUpdate(
+    { modelKey: 'primary_loading_plan_model' },
+    {
+      $set: {
+        'driftStatus.lastNightlyOptimizedAt': new Date(),
+        'driftStatus.lastNightlyBatchId': result.batchId,
+        'driftStatus.lastNightlyPlanCount': result.plans?.length || 0,
+      },
+    }
+  ).catch(() => null);
+
+  return {
+    skipped: false,
+    batchId: result.batchId,
+    planCount: result.plans?.length || 0,
+  };
 }

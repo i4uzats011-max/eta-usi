@@ -43,11 +43,22 @@ export default function CustomsMlPage() {
   const [vecLoading, setVecLoading] = useState(false);
   const [vecResult, setVecResult] = useState<any>(null);
 
-  // ZIP / Folder Training
+  // ZIP / Multi-Document Categorized Developer Trainer
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [zipPrefix, setZipPrefix] = useState('');
+  const [docCategory, setDocCategory] = useState<'cost_sheet' | 'actual_packing_list' | 'actual_chinese_sheet' | 'other_learning_doc'>('cost_sheet');
+  const [trainingFiles, setTrainingFiles] = useState<File[]>([]);
   const [trainBusy, setTrainBusy] = useState(false);
   const [trainLog, setTrainLog] = useState<any>(null);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t === 'teach' || t === 'vector' || t === 'predict') {
+        setActiveTab(t);
+      }
+    }
+  }, []);
 
   async function fetchStatus() {
     setLoadingStatus(true);
@@ -133,10 +144,34 @@ export default function CustomsMlPage() {
     try {
       const fd = new FormData();
       fd.append('file', zipFile);
+      fd.append('docCategory', 'zip_archive');
       if (zipPrefix.trim()) fd.append('prefix', zipPrefix.trim());
       const res = await fetch('/api/customs-ml/ingest-zip', { method: 'POST', body: fd });
       const data = await res.json();
       setTrainLog(data);
+      await fetchStatus();
+    } catch (e: any) {
+      setTrainLog({ ok: false, error: e.message });
+    } finally {
+      setTrainBusy(false);
+    }
+  }
+
+  async function handleMultiDocTrainerUpload() {
+    if (trainingFiles.length === 0) return;
+    setTrainBusy(true);
+    setTrainLog(null);
+    try {
+      const fd = new FormData();
+      fd.append('docCategory', docCategory);
+      if (zipPrefix.trim()) fd.append('prefix', zipPrefix.trim());
+      for (const f of trainingFiles) {
+        fd.append('files', f);
+      }
+      const res = await fetch('/api/customs-ml/ingest-zip', { method: 'POST', body: fd });
+      const data = await res.json();
+      setTrainLog(data);
+      if (data.ok) setTrainingFiles([]);
       await fetchStatus();
     } catch (e: any) {
       setTrainLog({ ok: false, error: e.message });
@@ -658,30 +693,78 @@ export default function CustomsMlPage() {
         {/* TAB 3: TEACH & UPDATE ML */}
         {activeTab === 'teach' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-              <h2 className="text-lg font-semibold text-white">Upload ZIP Folder to Teach & Update Models</h2>
+            <div className="bg-slate-900 border border-emerald-700/50 rounded-xl p-5 space-y-4">
+              <h2 className="text-lg font-semibold text-emerald-300">
+                Developer Multi-Document Trainer (Any Time Upload)
+              </h2>
               <p className="text-xs text-slate-400">
-                Package one or more shipment folders (containing Excel Packing List, Commercial Invoice, BOE PDF, BL PDF, EWAY_BILL.json, BIS/Test Reports) into a `.zip`. Uploading automatically extracts, updates SQLite + Vector Index + MongoDB Atlas, and retrains every ML model.
+                Upload <strong>Cost Sheets</strong>, <strong>Actual Packing Lists</strong>, <strong>Actual Chinese Loading Sheets</strong>, or <strong>Other Learning Documents (PDF/Excel/Images)</strong> directly anytime to extract vectors &amp; retrain models immediately.
               </p>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {(
+                  [
+                    ['cost_sheet', '💰 Actual Cost Sheet'],
+                    ['actual_packing_list', '📦 Actual Packing List / CI'],
+                    ['actual_chinese_sheet', '🇨🇳 Actual Chinese Sheet'],
+                    ['other_learning_doc', '📚 Other Learning Docs'],
+                  ] as const
+                ).map(([catKey, catLbl]) => (
+                  <button
+                    key={catKey}
+                    type="button"
+                    onClick={() => setDocCategory(catKey)}
+                    className={`px-3 py-2 rounded-lg font-bold border text-left transition ${
+                      docCategory === catKey
+                        ? 'bg-emerald-600 border-emerald-400 text-white'
+                        : 'bg-slate-950 border-slate-700 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    {catLbl}
+                  </button>
+                ))}
+              </div>
               <input
                 type="file"
-                accept=".zip"
-                onChange={(e) => setZipFile(e.target.files?.[0] || null)}
-                className="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600 file:text-white hover:file:bg-indigo-500"
+                multiple
+                accept=".xlsx,.xlsm,.xls,.xlsb,.csv,.pdf,.txt,.json,.png,.jpg,.jpeg,.webp"
+                onChange={(e) => setTrainingFiles(Array.from(e.target.files || []))}
+                className="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-emerald-600 file:text-white hover:file:bg-emerald-500"
               />
+              {trainingFiles.length > 0 && (
+                <div className="text-[11px] text-cyan-300 font-mono">
+                  {trainingFiles.length} file(s): {trainingFiles.map((f) => f.name).join(', ')}
+                </div>
+              )}
               <input
                 value={zipPrefix}
                 onChange={(e) => setZipPrefix(e.target.value)}
-                placeholder="Optional Shipment ID prefix (leave blank to use folder name)"
+                placeholder="Optional Container / Shipment ID (e.g. USSI-365)"
                 className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
               />
               <button
-                onClick={handleZipUpload}
-                disabled={!zipFile || trainBusy}
+                onClick={handleMultiDocTrainerUpload}
+                disabled={trainingFiles.length === 0 || trainBusy}
                 className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm disabled:opacity-40"
               >
-                {trainBusy ? 'Ingesting ZIP & Retraining Models...' : 'Upload ZIP, Save Vectors & Retrain ML'}
+                {trainBusy ? 'Extracting Vectors & Training Models...' : `Upload ${docCategory.replace(/_/g, ' ').toUpperCase()}, Save Vectors & Train`}
               </button>
+
+              <div className="border-t border-slate-800 pt-4 space-y-3">
+                <h3 className="text-sm font-semibold text-white">Or Upload Full `.zip` Folder Archive</h3>
+                <input
+                  type="file"
+                  accept=".zip"
+                  onChange={(e) => setZipFile(e.target.files?.[0] || null)}
+                  className="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600 file:text-white hover:file:bg-indigo-500"
+                />
+                <button
+                  onClick={handleZipUpload}
+                  disabled={!zipFile || trainBusy}
+                  className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm disabled:opacity-40"
+                >
+                  {trainBusy ? 'Ingesting ZIP & Retraining Models...' : 'Upload ZIP Archive, Save Vectors & Retrain ML'}
+                </button>
+              </div>
             </div>
 
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
