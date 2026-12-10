@@ -3,6 +3,7 @@ import mongoose, { Schema, Document } from 'mongoose';
 export type LoadingRiskTier = 'SAFE' | 'MODERATE' | 'HIGH_RISK';
 export type LoadingZone = 'FRONT_SAFE' | 'MID_MODERATE' | 'DOOR_RISKY';
 export type SplitPreferenceMode = 'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT';
+export type GoodsOrderMode = 'BALANCED' | 'LIFO_RECENT' | 'FIFO_OLDEST';
 
 export interface ILoadingSequenceItem {
   sequence_no: number;
@@ -125,6 +126,23 @@ export interface IDraftLoadingPlan extends Document {
   split_mode: SplitPreferenceMode;
   target_cbm: number;
   max_weight_kg: number;
+  strict_target_cbm?: boolean;
+  goods_order_mode?: GoodsOrderMode;
+  recent_days_only?: number;
+  china_synced_only?: boolean;
+  include_rnf_receipts?: boolean;
+  stock_diagnostics?: {
+    raw_matched_docs: number;
+    available_receipts: number;
+    available_cbm: number;
+    excluded_shipped_or_zero: number;
+    excluded_frozen_in_process: number;
+    excluded_unsynced_legacy: number;
+    excluded_rnf_placeholders: number;
+    excluded_outside_recent_days: number;
+    frozen_plans_active: number;
+    frozen_cbm_locked: number;
+  };
   historical_profile: {
     containers_analyzed: number;
     learned_safe_cbm_pct: number;
@@ -163,6 +181,12 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
     split_mode: { type: String, enum: ['EXCEPTION_ONLY', 'NO_SPLIT', 'ALLOW_SPLIT'], default: 'EXCEPTION_ONLY' },
     target_cbm: { type: Number, default: 68.0 },
     max_weight_kg: { type: Number, default: 28000 },
+    strict_target_cbm: { type: Boolean, default: true },
+    goods_order_mode: { type: String, enum: ['BALANCED', 'LIFO_RECENT', 'FIFO_OLDEST'], default: 'LIFO_RECENT' },
+    recent_days_only: { type: Number, default: 0 },
+    china_synced_only: { type: Boolean, default: true },
+    include_rnf_receipts: { type: Boolean, default: false },
+    stock_diagnostics: { type: Schema.Types.Mixed, default: {} },
     historical_profile: { type: Schema.Types.Mixed, default: {} },
     summary: { type: Schema.Types.Mixed, default: {} },
     containers: { type: Schema.Types.Mixed, default: [] },
