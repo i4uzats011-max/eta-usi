@@ -161,7 +161,17 @@ interface LiveDraftPlan {
   unassigned_warehouse_goods: UnassignedItem[];
 }
 
-export default function LiveAutoLoadingPlanPanel() {
+export interface LiveAutoLoadingPlanPanelProps {
+  readOnly?: boolean;
+  onOpenAnalyticsTab?: () => void;
+  onSendPlanToClearance?: (plan: any) => void;
+}
+
+export default function LiveAutoLoadingPlanPanel({
+  readOnly = false,
+  onOpenAnalyticsTab,
+  onSendPlanToClearance,
+}: LiveAutoLoadingPlanPanelProps = {}) {
   const [plan, setPlan] = useState<LiveDraftPlan | null>(null);
   const [availableReceipts, setAvailableReceipts] = useState<AvailableReceiptOption[]>([]);
   const [availableWarehouses, setAvailableWarehouses] = useState<string[]>([]);
@@ -613,6 +623,15 @@ export default function LiveAutoLoadingPlanPanel() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {onOpenAnalyticsTab && (
+            <button
+              type="button"
+              onClick={onOpenAnalyticsTab}
+              className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold transition"
+            >
+              Analytics →
+            </button>
+          )}
           {plan && plan.containers.length > 0 && (
             <button
               type="button"
@@ -985,6 +1004,44 @@ export default function LiveAutoLoadingPlanPanel() {
                       <span className="text-rose-700">Door Risky {c.high_risk_cbm_pct}%</span>
                     </div>
                   </div>
+                  {onSendPlanToClearance && (
+                    <div className="pt-1">
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSendPlanToClearance({
+                            optionKey: c.container_no,
+                            suggestedPlanAlias: c.container_no,
+                            warehouseGroup: c.warehouse || 'ALL',
+                            warehouses: c.warehouses_included || (c.warehouse ? [c.warehouse] : []),
+                            items: c.loading_sequence.map((row) => ({
+                              receipt: row.receipt,
+                              mainMarka: row.main_marka,
+                              subMarka: row.sub_marka,
+                              english: row.english,
+                              commodity: row.commodity,
+                              chinese: row.chinese,
+                              hsnCode: row.hsn_code,
+                              plannedQty: row.loaded_cartons,
+                              plannedWeightKg: row.loaded_weight_kg,
+                              plannedCbm: row.loaded_cbm,
+                            })),
+                          });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }
+                        }}
+                        className="inline-flex w-full justify-center items-center px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black transition"
+                      >
+                        Send {c.container_no} to PL/CI →
+                      </span>
+                    </div>
+                  )}
                 </button>
               );
             })}
