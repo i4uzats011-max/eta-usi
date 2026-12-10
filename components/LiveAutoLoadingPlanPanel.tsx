@@ -62,6 +62,7 @@ interface LoadingSequenceItem {
   document_remarks?: string;
   other_remarks?: string;
   why_risky?: string;
+  ai_clearance_summary?: string;
   risk_score: number;
   risk_tier: 'SAFE' | 'MODERATE' | 'HIGH_RISK';
   risk_reasons: string[];
@@ -421,6 +422,7 @@ export default function LiveAutoLoadingPlanPanel({
   const [savingArrangement, setSavingArrangement] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
   const [expandedDocKey, setExpandedDocKey] = useState<string | null>(null);
+  const [inspectComplianceRow, setInspectComplianceRow] = useState<LoadingSequenceItem | null>(null);
   const [bulkMoveTarget, setBulkMoveTarget] = useState<string>('');
   const [dragInfo, setDragInfo] = useState<{ containerNo: string; itemIdx: number } | null>(null);
   const [manualPins, setManualPins] = useState<
@@ -3821,6 +3823,14 @@ export default function LiveAutoLoadingPlanPanel({
                                   </span>
                                 );
                               })()}
+                              <button
+                                type="button"
+                                onClick={() => setInspectComplianceRow(row)}
+                                title="Click (?) to view all Sales Head & Customs tags, Risk %, BIS, HSN, Copy ML & Remarks"
+                                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[10px] font-black text-white shadow-2xs hover:bg-indigo-700"
+                              >
+                                ?
+                              </button>
                             </div>
                             {subDesc && (
                               <div className="mt-0.5 whitespace-normal break-words text-[11px] leading-snug text-slate-600">
@@ -4287,6 +4297,151 @@ export default function LiveAutoLoadingPlanPanel({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ? Compliance, Sales Head Tagging & Risk Inspector Modal */}
+      {inspectComplianceRow && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4 backdrop-blur-sm"
+          onClick={() => setInspectComplianceRow(null)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 bg-slate-900 px-5 py-3.5 text-white">
+              <div>
+                <h3 className="text-sm font-black">
+                  Receipt #{inspectComplianceRow.receipt} • {inspectComplianceRow.english || inspectComplianceRow.commodity}
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-300">
+                  {inspectComplianceRow.warehouse} · Marka: {inspectComplianceRow.main_marka || '-'}
+                  {inspectComplianceRow.sub_marka ? ` / ${inspectComplianceRow.sub_marka}` : ''} · Date: {inspectComplianceRow.date || '-'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectComplianceRow(null)}
+                className="rounded-lg bg-slate-800 p-1.5 text-slate-200 hover:bg-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs text-slate-800">
+              {/* Tag Summary Strip */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                    inspectComplianceRow.zone === 'FRONT_SAFE'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : inspectComplianceRow.zone === 'MID_MODERATE'
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-rose-100 text-rose-800'
+                  }`}
+                >
+                  #{inspectComplianceRow.sequence_no} {inspectComplianceRow.zone_label || inspectComplianceRow.zone}
+                </span>
+                <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-800">
+                  Risk {Math.round(inspectComplianceRow.risk_score * 100)}% ({inspectComplianceRow.risk_tier})
+                </span>
+                <span
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                    inspectComplianceRow.bis_required ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  {inspectComplianceRow.bis_required ? 'BIS Mandatory' : 'No BIS'}
+                </span>
+                {inspectComplianceRow.hsn_code && (
+                  <span className="rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-bold text-indigo-800">
+                    HSN {inspectComplianceRow.hsn_code} · {inspectComplianceRow.gst_rate ?? 18}% GST
+                  </span>
+                )}
+              </div>
+
+              {/* Description & Copy ML */}
+              {inspectComplianceRow.customer_description && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-[10px] font-bold uppercase text-slate-500">Description &amp; Copy ML Tag</div>
+                  <div className="mt-1 font-semibold text-slate-900">{inspectComplianceRow.customer_description}</div>
+                </div>
+              )}
+
+              {/* Loading vs Balance vs Received */}
+              <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-200 bg-white p-3 text-center">
+                <div className="rounded-lg bg-indigo-50/70 p-2">
+                  <div className="text-[10px] font-bold uppercase text-indigo-700">Loading Now</div>
+                  <div className="mt-0.5 font-bold text-slate-900">
+                    {inspectComplianceRow.loaded_cartons} ctn · {inspectComplianceRow.loaded_cbm.toFixed(2)} m³ ·{' '}
+                    {Math.round(inspectComplianceRow.loaded_weight_kg)} kg
+                  </div>
+                </div>
+                <div className="rounded-lg bg-emerald-50/70 p-2">
+                  <div className="text-[10px] font-bold uppercase text-emerald-700">WH Balance</div>
+                  <div className="mt-0.5 font-bold text-slate-900">
+                    {inspectComplianceRow.available_cartons} ctn · {inspectComplianceRow.available_cbm.toFixed(2)} m³ ·{' '}
+                    {Math.round(inspectComplianceRow.available_weight_kg)} kg
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2">
+                  <div className="text-[10px] font-bold uppercase text-slate-500">Total Received</div>
+                  <div className="mt-0.5 font-bold text-slate-900">
+                    {inspectComplianceRow.received_cartons ?? inspectComplianceRow.available_cartons} ctn ·{' '}
+                    {(inspectComplianceRow.received_cbm ?? inspectComplianceRow.available_cbm).toFixed(2)} m³ ·{' '}
+                    {Math.round(inspectComplianceRow.received_weight_kg ?? inspectComplianceRow.available_weight_kg)} kg
+                  </div>
+                </div>
+              </div>
+
+              {/* Risk Reasons & Customs Rules */}
+              <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3">
+                <div className="text-[11px] font-black text-amber-950">Risk &amp; Special Cargo Reasons</div>
+                <ul className="list-disc space-y-1 pl-4 text-[11px] text-slate-700">
+                  {(inspectComplianceRow.risk_reasons || []).map((r, i) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>
+              </div>
+
+              {/* China & India Customs + Documents */}
+              <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 text-[11px]">
+                <div>
+                  <span className="font-bold text-rose-800">China Customs:</span>{' '}
+                  {inspectComplianceRow.china_customs_remarks || 'Standard Export Declaration'}
+                </div>
+                <div>
+                  <span className="font-bold text-emerald-800">India Customs:</span>{' '}
+                  {inspectComplianceRow.india_customs_remarks || 'Standard CBIC Assessment'}
+                </div>
+                {inspectComplianceRow.document_remarks && (
+                  <div>
+                    <span className="font-bold text-indigo-900">Documents:</span> {inspectComplianceRow.document_remarks}
+                  </div>
+                )}
+              </div>
+
+              {/* Warehouse & Sales Head Remarks */}
+              {(inspectComplianceRow.sales_remarks || inspectComplianceRow.warehouse_remarks || inspectComplianceRow.warehouse_notes || inspectComplianceRow.ai_clearance_summary) && (
+                <div className="space-y-1.5 rounded-xl border border-slate-200 bg-white p-3 text-[11px]">
+                  {inspectComplianceRow.sales_remarks && (
+                    <div>
+                      <span className="font-bold text-slate-900">Sales Head Note:</span> {inspectComplianceRow.sales_remarks}
+                    </div>
+                  )}
+                  {(inspectComplianceRow.warehouse_remarks || inspectComplianceRow.warehouse_notes) && (
+                    <div>
+                      <span className="font-bold text-slate-700">Warehouse Note:</span>{' '}
+                      {inspectComplianceRow.warehouse_remarks || inspectComplianceRow.warehouse_notes}
+                    </div>
+                  )}
+                  {inspectComplianceRow.ai_clearance_summary && (
+                    <div className="whitespace-pre-line text-slate-600">{inspectComplianceRow.ai_clearance_summary}</div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

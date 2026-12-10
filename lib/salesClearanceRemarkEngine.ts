@@ -126,8 +126,8 @@ export function buildSimpleEnglishClearanceRemark(
     (opts.isLoaded ||
       Boolean(contNameCleanPre) ||
       Boolean(opts.isDelivered ?? doc.isDelivered) ||
-      /^(delivered|fully loaded)$/i.test(String(doc.status || '')) ||
-      /transit|processing|delivered/i.test(contStatCleanPre));
+      /^delivered$/i.test(String(doc.status || '')) ||
+      /^delivered$/i.test(contStatCleanPre));
 
   // STRICT DATE RULE:
   // - Loaded / Delivered items: evaluate rules as per Container Loading Date

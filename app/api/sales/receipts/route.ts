@@ -434,9 +434,15 @@ export async function GET(req: NextRequest) {
         const cInfo = containerInfoMap.get(r.receipt);
         const cStage = containerStageMap.get(r.receipt);
         const remQtyVal = r.remainingQuantity !== undefined && r.remainingQuantity !== null ? Number(r.remainingQuantity) : null;
-        const hasWarehouseBalance = !r.isDelivered && !/^delivered$/i.test(String(r.status || '')) && (remQtyVal === null || remQtyVal > 0);
-        const isRowLoadedNoBalance = Boolean(cInfo?.container) && !hasWarehouseBalance;
-        const resolvedDelivered = Boolean(r.isDelivered || /^delivered$/i.test(String(r.status || '')) || (!hasWarehouseBalance && cStage?.isDelivered));
+        const hasActualContainer = Boolean(cInfo?.container && String(cInfo.container).trim());
+        // STRICT RULE: Only receipts ACTUALLY loaded into a Container Shipment use loading_date.
+        // Any receipt WITHOUT a container (or with remaining warehouse balance) is UNLOADED and updates DAILY using today's rules!
+        const hasWarehouseBalance =
+          !r.isDelivered &&
+          !/^delivered$/i.test(String(r.status || '')) &&
+          (!hasActualContainer || remQtyVal === null || remQtyVal > 0);
+        const isRowLoadedNoBalance = hasActualContainer && !hasWarehouseBalance;
+        const resolvedDelivered = Boolean(r.isDelivered || /^delivered$/i.test(String(r.status || '')) || (hasActualContainer && !hasWarehouseBalance && cStage?.isDelivered));
         const existingRemark = r.salesRemarks || '';
         const isLockedBySalesHead =
           Boolean(r.salesRemarksLockedBySalesHead) ||

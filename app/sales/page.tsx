@@ -3321,11 +3321,11 @@ export default function SalesPortalPage() {
       {/* INTERACTIVE FLAG & ? QUESTION MARK COMPLIANCE MODAL */}
       {activeFlagInfo && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
           onClick={() => setActiveFlagInfo(null)}
         >
           <div
-            className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+            className="w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[88vh]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-2">
