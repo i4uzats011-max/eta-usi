@@ -135,6 +135,10 @@ export async function POST(req: NextRequest) {
       : [];
     // Default false: ML always builds warehouse-wise plans unless user explicitly enables mix_warehouses
     const mix_warehouses = Boolean(body?.mix_warehouses);
+    const split_mode =
+      body?.split_mode === 'NO_SPLIT' || body?.split_mode === 'ALLOW_SPLIT'
+        ? body.split_mode
+        : 'EXCEPTION_ONLY';
 
     const target_cbm =
       Number.isFinite(Number(body?.target_cbm)) && Number(body.target_cbm) >= 20 && Number(body.target_cbm) <= 76
@@ -150,6 +154,7 @@ export async function POST(req: NextRequest) {
       exclude_receipts,
       warehouse_filter,
       mix_warehouses,
+      split_mode,
       target_cbm,
       max_weight_kg,
       trigger_source: 'make_loading_plan_user_action',

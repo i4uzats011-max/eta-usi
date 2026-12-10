@@ -80,6 +80,7 @@ interface LoadingSequenceItem {
   loaded_weight_kg: number;
   density_kg_per_cbm: number;
   is_partial_split: boolean;
+  split_reason?: string;
   mandatory_included: boolean;
 }
 
@@ -135,12 +136,17 @@ interface LiveDraftPlan {
   exclude_receipts: string[];
   warehouse_filter: string[];
   mix_warehouses?: boolean;
+  split_mode?: 'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT';
   historical_profile: {
     containers_analyzed: number;
     learned_safe_cbm_pct: number;
     learned_risky_cbm_pct: number;
     learned_safe_to_risk_ratio: number;
     risk_cap_per_container_cbm: number;
+    learned_avg_cbm?: number;
+    learned_avg_weight_kg?: number;
+    learned_split_rate_pct?: number;
+    learned_top_markas?: string[];
   };
   summary: {
     total_containers: number;
@@ -163,9 +169,11 @@ export default function LiveAutoLoadingPlanPanel() {
   const [excludeReceipts, setExcludeReceipts] = useState<string[]>([]);
   const [warehouseFilter, setWarehouseFilter] = useState<string[]>([]);
   const [mixWarehouses, setMixWarehouses] = useState<boolean>(false);
+  const [splitMode, setSplitMode] = useState<'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT'>('EXCEPTION_ONLY');
   const [includeSearch, setIncludeSearch] = useState('');
   const [excludeSearch, setExcludeSearch] = useState('');
-  const [selectedContainerIdx, setSelectedContainerIdx] = useState(0);
+  // -1 = ALL PLANS COMBINED view, 0..N = individual container sheet view
+  const [selectedContainerIdx, setSelectedContainerIdx] = useState(-1);
   const [showUnassigned, setShowUnassigned] = useState(false);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
@@ -185,6 +193,9 @@ export default function LiveAutoLoadingPlanPanel() {
       if (Array.isArray(data.plan?.exclude_receipts)) setExcludeReceipts(data.plan.exclude_receipts);
       if (Array.isArray(data.plan?.warehouse_filter)) setWarehouseFilter(data.plan.warehouse_filter);
       if (typeof data.plan?.mix_warehouses === 'boolean') setMixWarehouses(data.plan.mix_warehouses);
+      if (data.plan?.split_mode === 'NO_SPLIT' || data.plan?.split_mode === 'ALLOW_SPLIT' || data.plan?.split_mode === 'EXCEPTION_ONLY') {
+        setSplitMode(data.plan.split_mode);
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to load live auto-updated container plan');
     } finally {
@@ -208,6 +219,7 @@ export default function LiveAutoLoadingPlanPanel() {
           exclude_receipts: excludeReceipts,
           warehouse_filter: warehouseFilter,
           mix_warehouses: mixWarehouses,
+          split_mode: splitMode,
           target_cbm: 68.0,
           max_weight_kg: 28000,
           persist_draft: true,
@@ -218,7 +230,7 @@ export default function LiveAutoLoadingPlanPanel() {
       setPlan(data.plan || null);
       setAvailableReceipts(Array.isArray(data.available_receipts) ? data.available_receipts : availableReceipts);
       setAvailableWarehouses(Array.isArray(data.available_warehouses) ? data.available_warehouses : availableWarehouses);
-      setSelectedContainerIdx(0);
+      setSelectedContainerIdx(-1);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to generate container loading plan');
     } finally {
@@ -276,7 +288,17 @@ export default function LiveAutoLoadingPlanPanel() {
       .slice(0, 8);
   }, [availableReceipts, excludeReceipts, excludeSearch]);
 
-  const activeContainer = plan?.containers?.[selectedContainerIdx] || plan?.containers?.[0] || null;
+  const activeContainer =
+    selectedContainerIdx >= 0 ? plan?.containers?.[selectedContainerIdx] || null : null;
+  const visibleRows: Array<LoadingSequenceItem & { container_no: string }> = useMemo(() => {
+    if (!plan) return [];
+    if (activeContainer) {
+      return activeContainer.loading_sequence.map((r) => ({ ...r, container_no: activeContainer.container_no }));
+    }
+    return plan.containers.flatMap((c) =>
+      c.loading_sequence.map((r) => ({ ...r, container_no: c.container_no }))
+    );
+  }, [plan, activeContainer]);
 
   const handleDownloadFullLoadingExcel = async () => {
     if (!plan || !plan.containers.length) return;
@@ -569,18 +591,22 @@ export default function LiveAutoLoadingPlanPanel() {
           <h3 className="text-base sm:text-lg font-black text-slate-900 mt-1.5">
             Automated 40ft Container Loading Plan &amp; Risk-Distribution Engine
           </h3>
-          <p className="text-xs text-slate-600">
-            Continuously recalculated when China warehouse inventory updates.{' '}
+          <p className="text-xs text-slate-600 mt-0.5">
+            Auto-updated on every China warehouse change •{' '}
             {plan?.computed_at && (
               <span>
-                Last updated: <strong>{new Date(plan.computed_at).toLocaleString()}</strong> ({plan.trigger_source})
+                Updated <strong>{new Date(plan.computed_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</strong>
               </span>
             )}
             {plan?.historical_profile && (
               <span>
                 {' '}
-                • Learned Risk Cap: <strong>{plan.historical_profile.learned_risky_cbm_pct}%</strong> risky CBM (
-                {plan.historical_profile.containers_analyzed} past containers)
+                • Learned from <strong>{plan.historical_profile.containers_analyzed}</strong> past loading plans (Risk Cap{' '}
+                <strong>{plan.historical_profile.learned_risky_cbm_pct}%</strong>
+                {plan.historical_profile.learned_split_rate_pct !== undefined && (
+                  <> • Past Split Rate <strong>{plan.historical_profile.learned_split_rate_pct}%</strong></>
+                )}
+                )
               </span>
             )}
           </p>
@@ -797,10 +823,35 @@ export default function LiveAutoLoadingPlanPanel() {
             <span className="text-[11px] font-bold text-slate-700">
               Mix Warehouses Manually{' '}
               <span className="font-normal text-slate-500">
-                ({mixWarehouses ? 'ON — combining selected warehouses' : 'OFF — ML keeps each warehouse separate to save trucking cost'})
+                ({mixWarehouses ? 'ON — combining selected warehouses' : 'OFF — Warehouse-Wise Only'})
               </span>
             </span>
           </label>
+          <div className="pt-1 space-y-1">
+            <div className="text-[10px] font-black uppercase text-slate-600">Goods Split Preference</div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  ['EXCEPTION_ONLY', 'Exception Only'],
+                  ['NO_SPLIT', 'No Split'],
+                  ['ALLOW_SPLIT', 'Allow Split'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setSplitMode(mode)}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                    splitMode === mode
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           {plan?.summary && (
             <div className="grid grid-cols-3 gap-1.5 pt-1 text-center">
               <div className="rounded-lg bg-indigo-50 border border-indigo-200 p-1.5">
@@ -831,9 +882,37 @@ export default function LiveAutoLoadingPlanPanel() {
         </div>
       )}
 
-      {/* Container Symmetry Cards */}
+      {/* Container Symmetry Cards + All Plans Switcher */}
       {plan && plan.containers.length > 0 && (
         <div className="space-y-3">
+          <div className="flex items-center flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedContainerIdx(-1)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-black border transition ${
+                selectedContainerIdx === -1
+                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+              }`}
+            >
+              Sheet 1: All Plans ({plan.containers.length})
+            </button>
+            {plan.containers.map((c, idx) => (
+              <button
+                key={`tab-${c.container_no}`}
+                type="button"
+                onClick={() => setSelectedContainerIdx(idx)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold font-mono border transition ${
+                  selectedContainerIdx === idx
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {c.container_no} ({c.total_cbm}m³)
+              </button>
+            ))}
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
             {plan.containers.map((c, idx) => {
               const isSelected = idx === selectedContainerIdx;
@@ -911,31 +990,38 @@ export default function LiveAutoLoadingPlanPanel() {
             })}
           </div>
 
-          {/* Active Container Physical Loading Sequence Table (Safe -> Risky) */}
-          {activeContainer && (
+          {/* Active Container OR All-Plans Physical Loading Sequence Table (Color-Coded Safe -> Risky) */}
+          {visibleRows.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
               <div className="px-4 py-2.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-black">
                   <ShieldCheck className="w-4 h-4 text-emerald-400" />
                   <span>
-                    {activeContainer.container_no} Physical Loading Sequence (Safe Nose → Risky Door)
+                    {activeContainer
+                      ? `${activeContainer.container_no} Sheet-Wise Plan (Safe Front → Risky Door)`
+                      : `All Plans Combined (${plan.containers.length} Containers • Color-Coded Safe → Risky)`}
                   </span>
                 </div>
                 <div className="flex items-center gap-3 text-[11px] font-mono text-slate-300">
                   <span className="flex items-center gap-1">
                     <Scale className="w-3.5 h-3.5 text-sky-400" />
-                    {Math.round(activeContainer.total_weight_kg).toLocaleString()} / 28,000 kg
+                    {activeContainer
+                      ? `${Math.round(activeContainer.total_weight_kg).toLocaleString()} / 28,000 kg`
+                      : `${Math.round(plan.summary.total_assigned_weight_kg).toLocaleString()} kg total`}
                   </span>
                   <span>
                     <CheckCircle2 className="w-3.5 h-3.5 inline text-emerald-400 mr-1" />
-                    {activeContainer.total_cbm} / {activeContainer.target_cbm} CBM
+                    {activeContainer
+                      ? `${activeContainer.total_cbm} / ${activeContainer.target_cbm} CBM`
+                      : `${plan.summary.total_assigned_cbm} CBM total`}
                   </span>
                 </div>
               </div>
-              <div className="overflow-x-auto max-h-[460px]">
+              <div className="overflow-x-auto max-h-[480px]">
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-900 text-white sticky top-0 text-[10px] uppercase z-10">
                     <tr>
+                      {!activeContainer && <th className="px-2.5 py-2.5 whitespace-nowrap">Plan</th>}
                       <th className="px-2.5 py-2.5 whitespace-nowrap">Remark</th>
                       <th className="px-2.5 py-2.5 whitespace-nowrap">Receipt No.</th>
                       <th className="px-2.5 py-2.5 whitespace-nowrap">Receipt Date</th>
@@ -954,7 +1040,7 @@ export default function LiveAutoLoadingPlanPanel() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {activeContainer.loading_sequence.map((row) => {
+                    {visibleRows.map((row, rIdx) => {
                       const whRemark = [row.warehouse_remarks, row.warehouse_notes, row.sales_remarks]
                         .filter(Boolean)
                         .join(' • ');
@@ -968,7 +1054,7 @@ export default function LiveAutoLoadingPlanPanel() {
                           : (row.risk_reasons || []).join(' • ') || `${row.risk_tier} (${Math.round(row.risk_score * 100)}%)`);
                       return (
                         <tr
-                          key={`${row.receipt}-${row.sequence_no}`}
+                          key={`${row.container_no}-${row.receipt}-${row.sequence_no}-${rIdx}`}
                           className={`align-top border-l-4 transition ${
                             row.risk_tier === 'HIGH_RISK'
                               ? 'bg-rose-50/70 hover:bg-rose-100/70 border-l-rose-500'
@@ -977,6 +1063,11 @@ export default function LiveAutoLoadingPlanPanel() {
                                 : 'bg-emerald-50/50 hover:bg-emerald-100/60 border-l-emerald-500'
                           }`}
                         >
+                          {!activeContainer && (
+                            <td className="px-2.5 py-2 font-mono font-black text-indigo-800 whitespace-nowrap">
+                              {row.container_no}
+                            </td>
+                          )}
                           <td className="px-2.5 py-2 whitespace-nowrap">
                             <span
                               className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-black ${
@@ -1003,8 +1094,11 @@ export default function LiveAutoLoadingPlanPanel() {
                               </span>
                             )}
                             {row.is_partial_split && (
-                              <span className="ml-1 px-1 py-0.5 rounded bg-sky-100 text-sky-800 text-[9px] font-black">
-                                SPLIT
+                              <span
+                                className="ml-1 px-1 py-0.5 rounded bg-sky-100 text-sky-800 text-[9px] font-black"
+                                title={row.split_reason || 'Exception Split'}
+                              >
+                                EXP SPLIT
                               </span>
                             )}
                           </td>

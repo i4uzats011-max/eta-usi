@@ -26,7 +26,7 @@ export function triggerLiveLoadingPlanRecalculation(
   const run = async () => {
     try {
       const existing: any = await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' })
-        .select('include_receipts exclude_receipts warehouse_filter mix_warehouses')
+        .select('include_receipts exclude_receipts warehouse_filter mix_warehouses split_mode')
         .lean()
         .catch(() => null);
 
@@ -35,6 +35,7 @@ export function triggerLiveLoadingPlanRecalculation(
         exclude_receipts: Array.isArray(existing?.exclude_receipts) ? existing.exclude_receipts : [],
         warehouse_filter: Array.isArray(existing?.warehouse_filter) ? existing.warehouse_filter : [],
         mix_warehouses: Boolean(existing?.mix_warehouses),
+        split_mode: existing?.split_mode || 'EXCEPTION_ONLY',
         trigger_source: triggerSource,
         persist_draft: true,
       });

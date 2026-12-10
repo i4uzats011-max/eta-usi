@@ -24,6 +24,7 @@ import DraftLoadingPlan, {
   IUnassignedWarehouseItem,
   LoadingRiskTier,
   LoadingZone,
+  SplitPreferenceMode,
 } from '@/models/DraftLoadingPlan';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { canonicalizeMlWarehouseName, evaluateItemCustomsRisk } from '@/lib/customsRulesEngine';
@@ -82,14 +83,20 @@ export interface HistoricalRiskProfile {
   learned_risky_cbm_pct: number;
   learned_safe_to_risk_ratio: number;
   risk_cap_per_container_cbm: number;
+  learned_avg_cbm: number;
+  learned_avg_weight_kg: number;
+  learned_split_rate_pct: number;
+  learned_top_markas: string[];
   item_risk_priors: Record<string, number>;
+  party_priority_priors: Record<string, number>;
 }
 
 export interface LoadingOptimizerOptions {
   include_receipts?: string[];
   exclude_receipts?: string[];
   warehouse_filter?: string[];
-  mix_warehouses?: boolean; // Default false: strictly warehouse-wise containers (no expensive cross-warehouse mixing unless explicitly requested)
+  mix_warehouses?: boolean; // Default false: strictly warehouse-wise containers
+  split_mode?: SplitPreferenceMode; // Default 'EXCEPTION_ONLY': keep goods whole, split ONLY as exception (68 CBM gap / risk cap / oversized)
   target_cbm?: number;
   max_weight_kg?: number;
   trigger_source?: string;
@@ -106,7 +113,8 @@ export interface LoadingPlanResult {
   exclude_receipts: string[];
   warehouse_filter: string[];
   mix_warehouses: boolean;
-  historical_profile: Omit<HistoricalRiskProfile, 'item_risk_priors'>;
+  split_mode: SplitPreferenceMode;
+  historical_profile: Omit<HistoricalRiskProfile, 'item_risk_priors' | 'party_priority_priors'>;
   summary: {
     total_containers: number;
     total_assigned_cbm: number;
@@ -161,17 +169,16 @@ export async function learnHistoricalRiskProfile(targetCbm = TARGET_CBM): Promis
     .map((c) => String(c.container || '').trim())
     .filter(Boolean);
 
-  // Use the indexed `container` + `_id` fields AND allowDiskUse(true) so MongoDB never hits the 32MB in-memory sort cap
   const pastShipments: any[] =
     containerNames.length > 0
       ? await Shipment.find({ container: { $in: containerNames } })
-          .select('container commodity english chinese volume weight clearanceRiskPct bisRequired remarks')
+          .select('container commodity english chinese volume weight clearanceRiskPct bisRequired remarks isSplit mainMarka party')
           .sort({ _id: -1 })
           .limit(3000)
           .allowDiskUse(true)
           .lean()
       : await Shipment.find({})
-          .select('container commodity english chinese volume weight clearanceRiskPct bisRequired remarks')
+          .select('container commodity english chinese volume weight clearanceRiskPct bisRequired remarks isSplit mainMarka party')
           .sort({ _id: -1 })
           .limit(2000)
           .allowDiskUse(true)
@@ -181,13 +188,15 @@ export async function learnHistoricalRiskProfile(targetCbm = TARGET_CBM): Promis
     (pastContainers as any[]).map((c) => normalizeReceiptKey(c.container)).filter(Boolean)
   );
 
-  const byContainer = new Map<string, { safeCbm: number; riskyCbm: number; totalCbm: number }>();
+  const byContainer = new Map<string, { safeCbm: number; riskyCbm: number; totalCbm: number; totalWt: number; splitCount: number; itemCount: number }>();
   const itemRiskAccum = new Map<string, { sum: number; count: number }>();
+  const markaCounts = new Map<string, number>();
 
   for (const s of pastShipments as any[]) {
     const cKey = normalizeReceiptKey(s.container);
     if (!cKey || (validContainers.size > 0 && !validContainers.has(cKey))) continue;
     const cbm = Math.max(0.05, parseMetricNumber(s.volume));
+    const wt = Math.max(0, parseMetricNumber(s.weight));
     const evalRes = evaluateItemCustomsRisk({
       commodity: s.commodity,
       english: s.english,
@@ -204,8 +213,11 @@ export async function learnHistoricalRiskProfile(targetCbm = TARGET_CBM): Promis
       )
     );
     const isRisky = combinedScore >= 0.55;
-    const bucket = byContainer.get(cKey) || { safeCbm: 0, riskyCbm: 0, totalCbm: 0 };
+    const bucket = byContainer.get(cKey) || { safeCbm: 0, riskyCbm: 0, totalCbm: 0, totalWt: 0, splitCount: 0, itemCount: 0 };
     bucket.totalCbm += cbm;
+    bucket.totalWt += wt;
+    bucket.itemCount += 1;
+    if (s.isSplit) bucket.splitCount += 1;
     if (isRisky) bucket.riskyCbm += cbm;
     else bucket.safeCbm += cbm;
     byContainer.set(cKey, bucket);
@@ -217,15 +229,27 @@ export async function learnHistoricalRiskProfile(targetCbm = TARGET_CBM): Promis
       prev.count += 1;
       itemRiskAccum.set(itemKey, prev);
     }
+
+    const markaKey = String(s.mainMarka || s.party || '').trim().toUpperCase();
+    if (markaKey.length >= 2) {
+      markaCounts.set(markaKey, (markaCounts.get(markaKey) || 0) + 1);
+    }
   }
 
   const analyzed = Array.from(byContainer.values()).filter((b) => b.totalCbm >= 15);
-  let learnedRiskyPct = 24.0; // safe domain prior when history is sparse
+  let learnedRiskyPct = 24.0;
+  let learnedAvgCbm = targetCbm;
+  let learnedAvgWt = 19500;
+  let learnedSplitRatePct = 6.0;
   if (analyzed.length > 0) {
     const ratios = analyzed.map((b) => (b.riskyCbm / b.totalCbm) * 100).sort((a, b) => a - b);
-    // Use 65th percentile (clamped 12%..38%) so we match proven cleared containers without over-concentrating risk
     const p65 = ratios[Math.min(ratios.length - 1, Math.floor(ratios.length * 0.65))];
     learnedRiskyPct = Math.max(12, Math.min(38, round2(p65)));
+    learnedAvgCbm = round2(analyzed.reduce((s, b) => s + b.totalCbm, 0) / analyzed.length);
+    learnedAvgWt = round2(analyzed.reduce((s, b) => s + b.totalWt, 0) / analyzed.length);
+    const totItems = analyzed.reduce((s, b) => s + b.itemCount, 0);
+    const totSplits = analyzed.reduce((s, b) => s + b.splitCount, 0);
+    learnedSplitRatePct = totItems > 0 ? round2((totSplits / totItems) * 100) : 6.0;
   }
   const learnedSafePct = round2(100 - learnedRiskyPct);
   const ratio = round2(learnedSafePct / Math.max(1, learnedRiskyPct));
@@ -235,13 +259,25 @@ export async function learnHistoricalRiskProfile(targetCbm = TARGET_CBM): Promis
     if (v.count >= 2) item_risk_priors[k] = round3(v.sum / v.count);
   });
 
+  const sortedMarkas = Array.from(markaCounts.entries()).sort((a, b) => b[1] - a[1]);
+  const maxMarkaCount = Math.max(1, sortedMarkas[0]?.[1] || 1);
+  const party_priority_priors: Record<string, number> = {};
+  for (const [m, cnt] of sortedMarkas.slice(0, 120)) {
+    party_priority_priors[m] = round3(cnt / maxMarkaCount);
+  }
+
   return {
     containers_analyzed: analyzed.length,
     learned_safe_cbm_pct: learnedSafePct,
     learned_risky_cbm_pct: learnedRiskyPct,
     learned_safe_to_risk_ratio: ratio,
     risk_cap_per_container_cbm: round2((targetCbm * learnedRiskyPct) / 100),
+    learned_avg_cbm: learnedAvgCbm,
+    learned_avg_weight_kg: learnedAvgWt,
+    learned_split_rate_pct: learnedSplitRatePct,
+    learned_top_markas: sortedMarkas.slice(0, 8).map(([m]) => m),
     item_risk_priors,
+    party_priority_priors,
   };
 }
 
@@ -349,10 +385,20 @@ export function scoreWarehouseReceipt(
 
 interface WorkingBin {
   index: number;
-  items: Array<OptimizerReceiptInput & { loaded_cartons: number; loaded_cbm: number; loaded_weight_kg: number; is_partial_split: boolean; mandatory_included: boolean }>;
+  items: Array<
+    OptimizerReceiptInput & {
+      loaded_cartons: number;
+      loaded_cbm: number;
+      loaded_weight_kg: number;
+      is_partial_split: boolean;
+      split_reason: string;
+      mandatory_included: boolean;
+    }
+  >;
   cbm: number;
   weight_kg: number;
   risky_cbm: number;
+  exception_splits: number;
 }
 
 /**
@@ -364,10 +410,12 @@ export function solveContainerLoadingPlan(params: {
   include_receipts?: string[];
   exclude_receipts?: string[];
   mix_warehouses?: boolean;
+  split_mode?: SplitPreferenceMode;
   container_prefix?: string;
   target_cbm?: number;
   max_weight_kg?: number;
-  historical_profile?: Omit<HistoricalRiskProfile, 'item_risk_priors'>;
+  historical_profile?: Omit<HistoricalRiskProfile, 'item_risk_priors' | 'party_priority_priors'>;
+  party_priority_priors?: Record<string, number>;
 }): {
   containers: IOptimizedContainerManifest[];
   unassigned_warehouse_goods: IUnassignedWarehouseItem[];
@@ -409,6 +457,8 @@ export function solveContainerLoadingPlan(params: {
 
   const targetCbm = params.target_cbm ?? TARGET_CBM;
   const maxWeightKg = params.max_weight_kg ?? MAX_WEIGHT_KG;
+  const splitMode: SplitPreferenceMode = params.split_mode ?? 'EXCEPTION_ONLY';
+  const partyPriors = params.party_priority_priors || {};
   const includeSet = new Set((params.include_receipts || []).map(normalizeReceiptKey).filter(Boolean));
   const excludeSet = new Set((params.exclude_receipts || []).map(normalizeReceiptKey).filter(Boolean));
   // Explicit include wins only if not excluded; spec says strictly exclude any receipt in exclude_receipts
@@ -479,7 +529,7 @@ export function solveContainerLoadingPlan(params: {
 
   const bins: WorkingBin[] = [];
   const createBin = (): WorkingBin => {
-    const bin: WorkingBin = { index: bins.length + 1, items: [], cbm: 0, weight_kg: 0, risky_cbm: 0 };
+    const bin: WorkingBin = { index: bins.length + 1, items: [], cbm: 0, weight_kg: 0, risky_cbm: 0, exception_splits: 0 };
     bins.push(bin);
     return bin;
   };
@@ -496,7 +546,8 @@ export function solveContainerLoadingPlan(params: {
     loadCtn: number,
     loadCbm: number,
     loadWt: number,
-    isSplit: boolean
+    isSplit: boolean,
+    splitReason = ''
   ) => {
     const cleanCbm = round3(Math.min(loadCbm, entry.cbm));
     const cleanWt = round2(Math.min(loadWt, entry.weight_kg));
@@ -508,8 +559,10 @@ export function solveContainerLoadingPlan(params: {
       loaded_cbm: cleanCbm,
       loaded_weight_kg: cleanWt,
       is_partial_split: isSplit,
+      split_reason: isSplit ? splitReason || 'Exception Split: Closed 68 CBM gap' : '',
       mandatory_included: Boolean(entry.item.mandatory),
     });
+    if (isSplit) bin.exception_splits += 1;
     bin.cbm = round3(bin.cbm + cleanCbm);
     bin.weight_kg = round2(bin.weight_kg + cleanWt);
     if (entry.item.risk_tier === 'HIGH_RISK') {
@@ -629,7 +682,11 @@ export function solveContainerLoadingPlan(params: {
             ? 0.35
             : 0.25;
 
-        const score = cbmUtilizationGain * 3.2 + gapBonus + weightBalanceScore + weightHeadroomPenalty + riskBonus;
+        // Learned historical party/marka preference bonus from existing finalized loading plans
+        const markaPriorKey = String(entry.item.main_marka || entry.item.party || '').trim().toUpperCase();
+        const learnedPartyBonus = (partyPriors[markaPriorKey] || 0) * 0.45;
+
+        const score = cbmUtilizationGain * 3.2 + gapBonus + weightBalanceScore + weightHeadroomPenalty + riskBonus + learnedPartyBonus;
         if (!bestWhole || score > bestWhole.score) {
           bestWhole = { entry, score };
         }
@@ -641,18 +698,33 @@ export function solveContainerLoadingPlan(params: {
         continue;
       }
 
-      // Pass 2: Smart partial carton split to hit the 68.0 CBM symmetry rule cleanly (avoid dead space)
-      let bestSplit: { entry: typeof pool[0]; fitCtn: number; fitCbm: number; fitWt: number; score: number } | null = null;
+      // Pass 2: Exception-Only Split Policy (Respects User Loading Plan Preference!)
+      // - NO_SPLIT: never split normal lots (keep 100% whole lots).
+      // - EXCEPTION_ONLY (default): split at most 1 receipt per container ONLY as an exception when
+      //   no whole lot fits and a gap >= 1.5 CBM prevents hitting mandatory 68.0 CBM (or a high-risk lot must be capped).
+      // - ALLOW_SPLIT: allow smart partial carton splits whenever needed.
+      if (splitMode === 'NO_SPLIT') {
+        break;
+      }
+      if (splitMode === 'EXCEPTION_ONLY' && (bin.exception_splits >= 1 || cbmLeft < 1.5)) {
+        break;
+      }
+
+      let bestSplit: { entry: typeof pool[0]; fitCtn: number; fitCbm: number; fitWt: number; score: number; reason: string } | null = null;
       for (const entry of pool) {
         if (entry.cartons <= 1 || entry.cbm <= 0) continue;
         const cbmPerCtn = entry.cbm / entry.cartons;
         const wtPerCtn = entry.weight_kg / entry.cartons;
         const isHighRisk = entry.item.risk_tier === 'HIGH_RISK';
         let maxCbmAllowed = cbmLeft;
+        let reason = 'Exception Split: Closed 68.0 CBM symmetry gap';
         if (enforceRiskCap && isHighRisk) {
           const riskRoom = perContainerRiskCapCbm - bin.risky_cbm;
           if (riskRoom < cbmPerCtn) continue;
-          maxCbmAllowed = Math.min(maxCbmAllowed, riskRoom);
+          if (riskRoom < maxCbmAllowed) {
+            maxCbmAllowed = riskRoom;
+            reason = 'Exception Split: High-risk lot capped proportionally across containers';
+          }
         }
         const byCbm = Math.floor((maxCbmAllowed + 0.05) / cbmPerCtn);
         const byWt = wtPerCtn > 0 ? Math.floor(wtLeft / wtPerCtn) : entry.cartons;
@@ -669,12 +741,12 @@ export function solveContainerLoadingPlan(params: {
         const densityScore = Math.max(0, 1 - Math.abs(projectedDensity - poolAvgDensity) / 350) * 2.5;
         const score = (10 - residualGap) * 2.5 + densityScore + (isHighRisk ? -0.3 : 0.3);
         if (!bestSplit || score > bestSplit.score) {
-          bestSplit = { entry, fitCtn, fitCbm, fitWt, score };
+          bestSplit = { entry, fitCtn, fitCbm, fitWt, score, reason };
         }
       }
 
       if (bestSplit) {
-        assignToBin(bin, bestSplit.entry, bestSplit.fitCtn, bestSplit.fitCbm, bestSplit.fitWt, true);
+        assignToBin(bin, bestSplit.entry, bestSplit.fitCtn, bestSplit.fitCbm, bestSplit.fitWt, true, bestSplit.reason);
         continue;
       }
 
@@ -942,6 +1014,7 @@ export function solveContainerLoadingPlan(params: {
         loaded_weight_kg: it.loaded_weight_kg,
         density_kg_per_cbm: it.loaded_cbm > 0 ? round2(it.loaded_weight_kg / it.loaded_cbm) : 0,
         is_partial_split: it.is_partial_split,
+        split_reason: it.split_reason || '',
         mandatory_included: it.mandatory_included,
       };
     });
@@ -1008,6 +1081,10 @@ export async function generateLiveContainerLoadingPlan(
     new Set((options.warehouse_filter || []).map((w) => canonicalizeMlWarehouseName(w)).filter(Boolean))
   );
   const mixWarehouses = Boolean(options.mix_warehouses);
+  const splitMode: SplitPreferenceMode =
+    options.split_mode === 'NO_SPLIT' || options.split_mode === 'ALLOW_SPLIT'
+      ? options.split_mode
+      : 'EXCEPTION_ONLY';
 
   // Step 1: Fetch all active receipts currently in Chinese warehouses (IN_WAREHOUSE / Received / Partially Loaded)
   const rawReceipts = await WarehouseReceipt.find({
@@ -1094,15 +1171,17 @@ export async function generateLiveContainerLoadingPlan(
     });
   }
 
-  const { item_risk_priors: _omit, ...publicProfile } = histProfile;
+  const { item_risk_priors: _omit, party_priority_priors: partyPriors, ...publicProfile } = histProfile;
   const solved = solveContainerLoadingPlan({
     inventory,
     include_receipts: includeReceipts,
     exclude_receipts: excludeReceipts,
     mix_warehouses: mixWarehouses,
+    split_mode: splitMode,
     target_cbm: targetCbm,
     max_weight_kg: maxWeightKg,
     historical_profile: publicProfile,
+    party_priority_priors: partyPriors,
   });
 
   const totalAssignedCbm = round3(solved.containers.reduce((s, c) => s + c.total_cbm, 0));
@@ -1125,6 +1204,7 @@ export async function generateLiveContainerLoadingPlan(
     exclude_receipts: excludeReceipts,
     warehouse_filter: warehouseFilter,
     mix_warehouses: mixWarehouses,
+    split_mode: splitMode,
     historical_profile: publicProfile,
     summary: {
       total_containers: solved.containers.length,

@@ -353,6 +353,7 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
   // Prediction Parameters (Warehouse-first + Exact Container Count)
   const [warehouseGroup, setWarehouseGroup] = useState<string>('ALL');
   const [selectedWarehouses, setSelectedWarehouses] = useState<string[]>(['AS-14', 'YW-55', 'RS-21']);
+  const [showAdvancedLegacyUi, setShowAdvancedLegacyUi] = useState<boolean>(false);
   const [yiwuContainersCount, setYiwuContainersCount] = useState<number>(1);
   const [gzContainersCount, setGzContainersCount] = useState<number>(1);
   const [spaceUtilizationPct, setSpaceUtilizationPct] = useState<number>(100);
@@ -2618,10 +2619,31 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
   const fbLogs = modelState?.feedbackCalibration?.recentMatchLogs || [];
 
   return (
-    <div className="space-y-6">
-      {/* Live Automated 40ft Container Loading Plan (68 CBM / 28T • Safe->Risky • No Freezing) */}
+    <div className="space-y-4">
+      {/* Primary Simple Workspace: Live Automated 40ft Container Loading Plan (68 CBM / 28T • Warehouse-Wise • Exception-Only Split • Safe->Risky) */}
       <LiveAutoLoadingPlanPanel />
 
+      {/* Clean Toggle to Keep Legacy Advanced ML Controls Out of the Way */}
+      <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 flex items-center justify-between gap-3 shadow-2xs">
+        <div>
+          <div className="text-xs font-black text-slate-800">
+            Advanced ML Controls, Historical Analytics &amp; Legacy Optimizer
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Optional — expand only if you need manual parameter scales, historical charts, or legacy P1/P2/P3 tools.
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowAdvancedLegacyUi((v) => !v)}
+          className="px-3.5 py-1.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-bold whitespace-nowrap transition"
+        >
+          {showAdvancedLegacyUi ? 'Hide Advanced Controls ▲' : 'Show Advanced Controls ▼'}
+        </button>
+      </div>
+
+      {showAdvancedLegacyUi && (
+        <div className="space-y-6">
       {/* Banner Notification */}
       {bannerMsg && (
         <div
@@ -5614,6 +5636,8 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
               </div>
             ))}
           </div>
+        </div>
+      )}
         </div>
       )}
     </div>

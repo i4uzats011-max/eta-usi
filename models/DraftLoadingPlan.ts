@@ -2,6 +2,7 @@ import mongoose, { Schema, Document } from 'mongoose';
 
 export type LoadingRiskTier = 'SAFE' | 'MODERATE' | 'HIGH_RISK';
 export type LoadingZone = 'FRONT_SAFE' | 'MID_MODERATE' | 'DOOR_RISKY';
+export type SplitPreferenceMode = 'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT';
 
 export interface ILoadingSequenceItem {
   sequence_no: number;
@@ -54,6 +55,7 @@ export interface ILoadingSequenceItem {
   loaded_weight_kg: number;
   density_kg_per_cbm: number;
   is_partial_split: boolean;
+  split_reason: string;
   mandatory_included: boolean;
 }
 
@@ -116,6 +118,7 @@ export interface IDraftLoadingPlan extends Document {
   exclude_receipts: string[];
   warehouse_filter: string[];
   mix_warehouses: boolean;
+  split_mode: SplitPreferenceMode;
   target_cbm: number;
   max_weight_kg: number;
   historical_profile: {
@@ -124,6 +127,10 @@ export interface IDraftLoadingPlan extends Document {
     learned_risky_cbm_pct: number;
     learned_safe_to_risk_ratio: number;
     risk_cap_per_container_cbm: number;
+    learned_avg_cbm?: number;
+    learned_avg_weight_kg?: number;
+    learned_split_rate_pct?: number;
+    learned_top_markas?: string[];
   };
   summary: {
     total_containers: number;
@@ -149,6 +156,7 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
     exclude_receipts: { type: [String], default: [] },
     warehouse_filter: { type: [String], default: [] },
     mix_warehouses: { type: Boolean, default: false },
+    split_mode: { type: String, enum: ['EXCEPTION_ONLY', 'NO_SPLIT', 'ALLOW_SPLIT'], default: 'EXCEPTION_ONLY' },
     target_cbm: { type: Number, default: 68.0 },
     max_weight_kg: { type: Number, default: 28000 },
     historical_profile: { type: Schema.Types.Mixed, default: {} },
