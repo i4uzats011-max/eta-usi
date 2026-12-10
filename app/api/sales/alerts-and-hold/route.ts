@@ -129,7 +129,7 @@ export async function GET(req: NextRequest) {
         ],
       })
         .select(
-          'receipt warehouse date party mainMarka subMarka commodity english chinese quantity remainingQuantity volume remainingVolume weight remainingWeight remarks notes bisRequired salesStatus holdReason holdUpdatedBy holdUpdatedAt loadingHold loadingHoldReason loadingHoldBy loadingHoldByRole loadingHoldAt restrictedApprovedBySalesHead restrictedApprovedBy'
+          'receipt warehouse date party mainMarka subMarka commodity english chinese quantity remainingQuantity volume remainingVolume weight remainingWeight remarks notes bisRequired salesStatus holdReason holdUpdatedBy holdUpdatedAt loadingHold loadingHoldReason loadingHoldBy loadingHoldByRole loadingHoldAt restrictedApprovedBySalesHead restrictedApprovedBy salesAlertAcknowledged salesAlertAcknowledgedBy salesAlertAcknowledgedAt'
         )
         .sort({ _id: -1 })
         .limit(1200)
@@ -183,11 +183,13 @@ export async function GET(req: NextRequest) {
         });
       }
 
+      const showAcknowledged = new URL(req.url).searchParams.get('showAcknowledged') === 'true';
       if (
-        cls.matched_rules.length > 0 ||
-        cls.is_restricted_block ||
-        cls.is_copy_shoes_alert ||
-        cls.copy_ml.copy_probability_pct >= 35
+        (!doc.salesAlertAcknowledged || showAcknowledged) &&
+        (cls.matched_rules.length > 0 ||
+          cls.is_restricted_block ||
+          cls.is_copy_shoes_alert ||
+          cls.copy_ml.copy_probability_pct >= 35)
       ) {
         alerts.push({
           receipt_id: String(doc._id),
@@ -202,6 +204,8 @@ export async function GET(req: NextRequest) {
           cbm: remCbm,
           weight_kg: remWt,
           is_held: isHeld,
+          is_acknowledged: Boolean(doc.salesAlertAcknowledged),
+          acknowledged_by: String(doc.salesAlertAcknowledgedBy || ''),
           held_by: isHeld ? String(doc.loadingHoldBy || doc.holdUpdatedBy || 'Sales Head') : '',
           held_by_role: isHeld ? String(doc.loadingHoldByRole || 'sales_head') : '',
           can_release: isHeld ? releaseCheck.allowed : false,
@@ -437,6 +441,31 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         message: `Released Loading Hold on #${receipt} with permission (${actorName}). Now eligible for Loading Plan.`,
+      });
+    }
+
+    if (action === 'acknowledge_alert') {
+      if (!canManageAlertRules(user)) {
+        return NextResponse.json({ error: 'Only Sales Head or Admin can dismiss alerts.' }, { status: 403 });
+      }
+      const receipt = String(body?.receipt || '').trim();
+      if (!receipt) return NextResponse.json({ error: 'Receipt number is required.' }, { status: 400 });
+      const ack = body?.acknowledged !== false;
+      await WarehouseReceipt.updateOne(
+        { receipt },
+        {
+          $set: {
+            salesAlertAcknowledged: ack,
+            salesAlertAcknowledgedBy: actorName,
+            salesAlertAcknowledgedAt: ack ? new Date() : null,
+          },
+        }
+      );
+      return NextResponse.json({
+        success: true,
+        message: ack
+          ? `Alert for #${receipt} marked OK & removed from active alerts.`
+          : `Alert for #${receipt} restored to active alerts.`,
       });
     }
 

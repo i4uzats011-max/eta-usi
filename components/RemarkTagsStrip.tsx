@@ -20,6 +20,10 @@ interface RemarkTagsStripProps {
       hindiAlertLabel?: string;
       reasonSummary?: string;
     } | null;
+    copyProbabilityPct?: number;
+    copyVerdict?: 'CONFIRMED_COPY' | 'POSSIBLE_COPY' | 'CLEAN';
+    hasCpMarka?: boolean;
+    copyReasons?: string[];
   };
   onOpenModal: (tab: 'all' | 'present' | 'history') => void;
 }
@@ -37,63 +41,55 @@ export default function RemarkTagsStrip({ row, onOpenModal }: RemarkTagsStripPro
     ? (pp.deliveredHistoryItems || []).filter((x) => !row.receipt || x.receipt !== row.receipt).length
     : 0;
 
+  const lowCbm = ct ? fmtInr(ct.estRangeLowCbm || ct.totalEstPerCbm || ct.displayCostPerCbm) : '';
+  const highCbm = ct ? fmtInr(ct.estRangeHighCbm || ct.totalEstPerCbm || ct.displayCostPerCbm) : '';
+  const lowKg = ct ? Math.round(Number(ct.estRangeLowKg || ct.totalEstPerKg || ct.displayCostPerKg || 0)) : 0;
+  const highKg = ct ? Math.round(Number(ct.estRangeHighKg || ct.totalEstPerKg || ct.displayCostPerKg || 0)) : 0;
+
+  const copyPct = Number(row.copyProbabilityPct || 0);
+  const copyVerdict = row.copyVerdict || 'CLEAN';
+  const showCopyBadge = copyVerdict !== 'CLEAN' && copyPct >= 35;
+
+  if (!pp && !ct && !showCopyBadge) return null;
+
+  const hasHistory = historyDoneCount > 0;
+  const estTooltip = ct
+    ? `Est: ${lowCbm}–${highCbm}/m³ (₹${lowKg}–₹${highKg}/kg) · Duty ${fmtInr(ct.dutyPerCbm || 0)} + Other ${fmtInr(ct.otherPerCbm || 0)} + Risk ${fmtInr(ct.riskPerCbm || 0)}`
+    : '';
+  const plTooltip = row.warehouseEntryAnomaly?.isPackingAnomaly
+    ? ` | ${row.warehouseEntryAnomaly.shortTag || 'PL Anomaly'}`
+    : '';
+
   return (
-    <div className="space-y-1">
-      {/* Row of Clickable Pills: Tight Estimated Cost Range + Present + History */}
-      {(ct || pp) && (
-        <div className="flex flex-wrap items-center gap-1 text-[10px]">
-          {ct && (
-            <button
-              type="button"
-              onClick={() => onOpenModal('all')}
-              title={row.costTag || 'Click for full Estimated Duty, CHA, Shipping Line & Risk Cost Breakdown'}
-              className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
-                ct.deliveryStatus === 'DELIVERED'
-                  ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
-                  : 'bg-cyan-100 text-cyan-900 border-cyan-300 hover:bg-cyan-200'
-              }`}
-            >
-              {ct.deliveryStatus === 'DELIVERED' ? 'ESTIMATED (Delivered): ' : 'ESTIMATED: '}
-              {fmtInr(ct.estRangeLowCbm || ct.totalEstPerCbm || ct.displayCostPerCbm)}–{fmtInr(ct.estRangeHighCbm || ct.totalEstPerCbm || ct.displayCostPerCbm)}/CBM · ₹
-              {ct.estRangeLowKg || ct.totalEstPerKg || ct.displayCostPerKg}–₹{ct.estRangeHighKg || ct.totalEstPerKg || ct.displayCostPerKg}/kg
-            </button>
-          )}
-          {pp && (
-            <button
-              type="button"
-              onClick={() => onOpenModal('history')}
-              title={`Click for History (${historyDoneCount} Done) & Present (${otherActiveCount} Active)`}
-              className={`px-1.5 py-0.5 rounded font-black border cursor-pointer ${
-                historyDoneCount > 0
-                  ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
-                  : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
-              }`}
-            >
-              History: {historyDoneCount > 0 ? `${historyDoneCount} Done` : 'No Record'}
-            </button>
-          )}
-          {row.warehouseEntryAnomaly?.isPackingAnomaly && (
-            <button
-              type="button"
-              onClick={() => onOpenModal('all')}
-              title={row.warehouseEntryAnomaly.reasonSummary || row.warehouseEntryAnomaly.hindiAlertLabel}
-              className="px-1.5 py-0.5 rounded font-black border cursor-pointer bg-amber-100 text-amber-950 border-amber-400 hover:bg-amber-200 animate-pulse"
-            >
-              {row.warehouseEntryAnomaly.shortTag || `⚠️ PL Gadbadi (${row.warehouseEntryAnomaly.deviationPct}%)`}
-            </button>
-          )}
-          {ct && (
-            <button
-              type="button"
-              onClick={() => onOpenModal('all')}
-              title={`Est. Today: Duty ${fmtInr(ct.dutyPerCbm || 0)} + Other ${fmtInr(ct.otherPerCbm || 0)} + Risk ${fmtInr(ct.riskPerCbm || 0)} | Avg ${fmtInr(ct.totalAvgPerCbm || ct.pastAvgPerCbm)}/CBM | Max ${fmtInr(ct.totalMaxPerCbm || ct.pastMaxPerCbm)} | Min ${fmtInr(ct.totalMinPerCbm || ct.pastMinPerCbm)}`}
-              className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-slate-300 bg-slate-100 text-[9px] font-black text-slate-600 hover:bg-indigo-100 hover:text-indigo-700"
-            >
-              ?
-            </button>
-          )}
-        </div>
+    <>
+      {showCopyBadge && (
+        <button
+          type="button"
+          onClick={() => onOpenModal('all')}
+          title={`Copy ML ${copyPct}% (${copyVerdict.replace(/_/g, ' ')})${row.copyReasons?.length ? ` — ${row.copyReasons.join('; ')}` : ''}`}
+          className={`inline-flex h-5 items-center justify-center rounded-md px-1.5 text-[9.5px] font-black tracking-tight shadow-2xs transition cursor-pointer ${
+            copyVerdict === 'CONFIRMED_COPY'
+              ? 'bg-rose-600 text-white hover:bg-rose-700'
+              : 'bg-amber-500 text-white hover:bg-amber-600'
+          }`}
+        >
+          {copyVerdict === 'CONFIRMED_COPY' ? `COPY ${copyPct}%` : `COPY? ${copyPct}%`}
+        </button>
       )}
-    </div>
+      {(pp || ct) && (
+        <button
+          type="button"
+          onClick={() => onOpenModal('history')}
+          title={`${hasHistory ? `History Found (${historyDoneCount} Done)` : 'History Not Found'} · Present: ${otherActiveCount} Active${estTooltip ? ` | ${estTooltip}` : ''}${plTooltip}`}
+          className={`inline-flex h-5 min-w-[20px] items-center justify-center rounded-md px-1.5 text-[10px] font-black tracking-tight shadow-2xs transition cursor-pointer ${
+            hasHistory
+              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+              : 'bg-rose-600 text-white hover:bg-rose-700'
+          }`}
+        >
+          H
+        </button>
+      )}
+    </>
   );
 }

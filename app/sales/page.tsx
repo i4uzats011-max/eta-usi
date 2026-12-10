@@ -118,6 +118,46 @@ export default function SalesPortalPage() {
 
   const [holdModalOpen, setHoldModalOpen] = useState(false);
   const [holdTarget, setHoldTarget] = useState<any | null>(null);
+  const [togglingLoadingHold, setTogglingLoadingHold] = useState<Record<string, boolean>>({});
+
+  const handleToggleLoadingHold = async (row: any) => {
+    const rNo = String(row.receipt || '').trim();
+    if (!rNo || togglingLoadingHold[rNo]) return;
+    const currentlyHeld = Boolean(row.loadingHold);
+    setTogglingLoadingHold((prev) => ({ ...prev, [rNo]: true }));
+    try {
+      const res = await fetch('/api/sales/alerts-and-hold', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: currentlyHeld ? 'release_receipt' : 'hold_receipt',
+          receipt: rNo,
+          reason: currentlyHeld ? 'Released from Sales Head sheet' : 'Loading Hold from Sales Head sheet',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        alert(data?.error || 'Could not toggle Loading Hold');
+        return;
+      }
+      setReceipts((prev) =>
+        prev.map((item) =>
+          item.receipt === rNo
+            ? {
+                ...item,
+                loadingHold: !currentlyHeld,
+                loadingHoldBy: !currentlyHeld ? (currentUser?.username || 'Sales Head') : item.loadingHoldBy,
+                loadingHoldByRole: !currentlyHeld ? (currentUser?.role || 'sales_head') : item.loadingHoldByRole,
+              }
+            : item
+        )
+      );
+    } catch (e: any) {
+      alert(e?.message || 'Network error while updating Loading Hold');
+    } finally {
+      setTogglingLoadingHold((prev) => ({ ...prev, [rNo]: false }));
+    }
+  };
   const [activeFlagInfo, setActiveFlagInfo] = useState<{
     row: any;
     tab: 'location' | 'risk' | 'bis' | 'movement' | 'all' | 'present' | 'history';
@@ -2493,10 +2533,11 @@ export default function SalesPortalPage() {
                                     CN Export Tax{row.aiClearanceDetails?.chinaExportTaxSince ? ` (${row.aiClearanceDetails.chinaExportTaxSince.slice(0, 7)})` : ''}
                                   </button>
                                 )}
+                                <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
                                 <button
                                   type="button"
                                   onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
-                                  title={row.aiClearanceSummary || 'View all AI China-India clearance remarks & rule dates'}
+                                  title={row.aiClearanceSummary || 'View Estimated Price, PL Anomaly, HSN, History & AI Clearance Remarks'}
                                   className="w-5 h-5 inline-flex items-center justify-center rounded-full bg-indigo-600 text-white font-black text-[11px] hover:bg-indigo-700 shadow-xs cursor-pointer"
                                 >
                                   ?
@@ -2508,7 +2549,6 @@ export default function SalesPortalPage() {
                                 )}
                               </div>
                             </div>
-                            <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
                             {isSalesHeadOrDev ? (
                               <div className="flex items-start space-x-1">
                                 <textarea
@@ -3010,10 +3050,11 @@ export default function SalesPortalPage() {
                                           CN Export Tax{row.aiClearanceDetails?.chinaExportTaxSince ? ` (${row.aiClearanceDetails.chinaExportTaxSince.slice(0, 7)})` : ''}
                                         </button>
                                       )}
+                                      <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
                                       <button
                                         type="button"
                                         onClick={() => setActiveFlagInfo({ row, tab: 'all' })}
-                                        title={row.aiClearanceSummary || 'Click (?) for point-by-point China/India AI remarks & date rules'}
+                                        title={row.aiClearanceSummary || 'Click (?) for Estimated Price, PL Anomaly, HSN, History & AI Remarks'}
                                         className="w-5 h-5 inline-flex items-center justify-center rounded-full bg-indigo-600 text-white font-black text-[11px] hover:bg-indigo-700 shadow-xs cursor-pointer"
                                       >
                                         ?
@@ -3028,7 +3069,6 @@ export default function SalesPortalPage() {
                                       </span>
                                     )}
                                   </div>
-                                  <RemarkTagsStrip row={row} onOpenModal={(tab) => setActiveFlagInfo({ row, tab })} />
                                   <div className="flex items-start space-x-1">
                                     <textarea
                                       rows={2}
@@ -3124,6 +3164,37 @@ export default function SalesPortalPage() {
                               {row.holdReason && isHold && (
                                 <div className="text-[9px] text-rose-700 truncate max-w-[120px] mx-auto mt-0.5">
                                   {row.holdReason}
+                                </div>
+                              )}
+                              {isSalesHeadOrDev && (
+                                <div className="mt-1">
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(togglingLoadingHold[row.receipt])}
+                                    onClick={() => handleToggleLoadingHold(row)}
+                                    title={
+                                      row.loadingHold
+                                        ? `HELD for Loading by ${row.loadingHoldBy || 'Sales Head'} — Click to Unhold (Allow Loading)`
+                                        : 'Loading Allowed — Click to put on Loading Hold (Blocks from Loading Plan)'
+                                    }
+                                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold shadow-2xs transition inline-flex items-center space-x-1 cursor-pointer disabled:opacity-50 ${
+                                      row.loadingHold
+                                        ? 'bg-rose-600 text-white hover:bg-rose-700'
+                                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                    }`}
+                                  >
+                                    {row.loadingHold ? (
+                                      <>
+                                        <Lock className="w-2.5 h-2.5" />
+                                        <span>Loading Hold</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Check className="w-2.5 h-2.5" />
+                                        <span>Load OK</span>
+                                      </>
+                                    )}
+                                  </button>
                                 </div>
                               )}
                             </td>

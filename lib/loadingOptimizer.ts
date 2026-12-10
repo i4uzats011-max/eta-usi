@@ -1289,10 +1289,19 @@ export function solveContainerLoadingPlan(params: {
         it.is_labbler_goods ? 'Labbler Goods' : '',
         whyRiskyText,
       ].filter(Boolean);
+      const copyReasonTag = (it.risk_reasons || []).find((r) => /^Copy ML /i.test(r));
+      const lastPriorityTag = (it.risk_reasons || []).find((r) => /^LAST PRIORITY/i.test(r));
+      const copyStatusTag = copyReasonTag
+        ? copyReasonTag.includes('CONFIRMED COPY')
+          ? `[COPY — ${copyReasonTag.replace(/^Copy ML\s*/i, '').replace(/\s*\(CONFIRMED COPY\)/i, '')}]`
+          : `[POSSIBLE COPY — ${copyReasonTag.replace(/^Copy ML\s*/i, '').replace(/\s*\(POSSIBLE COPY\)/i, '')}]`
+        : '[NON-COPY]';
       const customerDesc = [
+        copyStatusTag,
         it.english || it.commodity,
         it.packaging && it.packaging !== 'Carton' ? `(${it.packaging})` : '',
         it.chinese && it.chinese !== it.english ? `[${it.chinese}]` : '',
+        lastPriorityTag ? `• ${lastPriorityTag}` : '',
       ]
         .filter(Boolean)
         .join(' ')

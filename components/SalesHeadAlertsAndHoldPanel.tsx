@@ -44,6 +44,8 @@ interface LiveAlertItem {
   cbm: number;
   weight_kg: number;
   is_held: boolean;
+  is_acknowledged?: boolean;
+  acknowledged_by?: string;
   held_by: string;
   held_by_role: string;
   can_release: boolean;
@@ -470,6 +472,20 @@ export default function SalesHeadAlertsAndHoldPanel() {
                               </button>
                             )
                           )}
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              runAction(
+                                { action: 'acknowledge_alert', receipt: a.receipt, acknowledged: !a.is_acknowledged },
+                                `ack_${a.receipt}`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300"
+                            title="Mark alert understood / action taken and remove from active list"
+                          >
+                            <CheckCircle2 className="h-3 w-3" /> {a.is_acknowledged ? 'Restore' : 'OK / Remove'}
+                          </button>
                           {a.is_restricted_block && currentUser?.can_manage_rules && (
                             <button
                               type="button"

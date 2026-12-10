@@ -121,6 +121,9 @@ export interface IWarehouseReceipt extends Document {
   restrictedApprovedBySalesHead?: boolean; // Sales Head explicit approval for restricted items (lighter parts, sex toys)
   restrictedApprovedBy?: string;
   restrictedApprovedAt?: Date;
+  salesAlertAcknowledged?: boolean;
+  salesAlertAcknowledgedBy?: string;
+  salesAlertAcknowledgedAt?: Date;
   goodsReceivedStatus?: 'full' | 'partial' | 'not_received'; // Full, Partial, Not Received by Party
   receivedQuantity?: number;    // Cartons received by party if partial
   goodsReceivedRemarks?: string;// Remarks on delivery/receipt
@@ -306,6 +309,9 @@ const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
     restrictedApprovedBySalesHead: { type: Boolean, default: false },
     restrictedApprovedBy: { type: String, default: '', trim: true },
     restrictedApprovedAt: { type: Date, default: null },
+    salesAlertAcknowledged: { type: Boolean, default: false, index: true },
+    salesAlertAcknowledgedBy: { type: String, default: '', trim: true },
+    salesAlertAcknowledgedAt: { type: Date, default: null },
     salesDiscrepancy: { type: Schema.Types.Mixed, default: null },
     unloadStatus: {
       type: String,

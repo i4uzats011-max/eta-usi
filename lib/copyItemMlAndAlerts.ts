@@ -548,8 +548,8 @@ export function classifySpecialLoadingGoods(
     matchedGroups.add('Hinges');
     isLastPriority = true;
   }
-  if (/\b(drawer\s*slide|drawer\s*channel|telescopic\s*channel|chanla|drwagsl|ball\s*bearing\s*slide|cabinet\s*slide)\b|滑轨|导轨/i.test(textLower)) {
-    matchedGroups.add('Channel / Drawer Slides');
+  if (/\b(drawer\s*slide|drawer\s*channel|telescopic\s*channel|chanla|drwagsl|ball\s*bearing\s*slide|cabinet\s*slide|chaining|chains?)\b|滑轨|导轨|链条/i.test(textLower)) {
+    matchedGroups.add('Channel / Drawer Slides / Chaining');
     isLastPriority = true;
   }
   if (/\b(aluminium|aluminum|alluminim|aluminim)\b|铝型材|铝制品/i.test(textLower)) {

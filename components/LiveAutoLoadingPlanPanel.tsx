@@ -3799,12 +3799,32 @@ export default function LiveAutoLoadingPlanPanel({
 
                           {/* Item -> Description -> Toggleable Other Description (NEVER hidden!) */}
                           <td className="min-w-[210px] max-w-[270px] px-2.5 py-2 align-middle">
-                            <div className="whitespace-normal break-words font-semibold leading-snug text-slate-900">
-                              {itemTitle}
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="whitespace-normal break-words font-semibold leading-snug text-slate-900">
+                                {itemTitle}
+                              </span>
+                              {(() => {
+                                const descStr = row.customer_description || '';
+                                const isConfirmedCopy = /^\[COPY\b/i.test(descStr);
+                                const isPossibleCopy = /^\[POSSIBLE COPY\b/i.test(descStr);
+                                return (
+                                  <span
+                                    className={`inline-block rounded px-1.5 py-0.2 text-[9px] font-bold ${
+                                      isConfirmedCopy
+                                        ? 'bg-rose-600 text-white'
+                                        : isPossibleCopy
+                                          ? 'bg-amber-500 text-white'
+                                          : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                                    }`}
+                                  >
+                                    {isConfirmedCopy ? 'COPY' : isPossibleCopy ? 'POSSIBLE COPY' : 'NON-COPY'}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             {subDesc && (
                               <div className="mt-0.5 whitespace-normal break-words text-[11px] leading-snug text-slate-600">
-                                {subDesc}
+                                {subDesc.replace(/^\[(COPY[^\]]*|POSSIBLE COPY[^\]]*|NON-COPY)\]\s*/i, '')}
                               </div>
                             )}
                             {showOtherDescription && (

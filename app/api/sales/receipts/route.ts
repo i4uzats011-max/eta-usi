@@ -19,6 +19,7 @@ import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { getAsOnTodayCostContext, validateSalesRateAgainstTodayCost } from '@/lib/salesRateCostMlModel';
 import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 import { enqueuePartyRateNotifications } from '@/lib/whatsappVectorMlModel';
+import { evaluateCopyItemMl, learnCopyItemMlPriors } from '@/lib/copyItemMlAndAlerts';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -34,7 +35,10 @@ export async function GET(req: NextRequest) {
 
   try {
     await connectToDatabase();
-    await ensureWarehouseEntryDbPriorsLoaded();
+    const [, copyPriors] = await Promise.all([
+      ensureWarehouseEntryDbPriorsLoaded(),
+      learnCopyItemMlPriors().catch(() => null),
+    ]);
     const { searchParams } = new URL(req.url);
     const mode = searchParams.get('mode') || 'warehouse_date'; // 'warehouse_date' | 'container' | 'marka'
 
@@ -311,6 +315,31 @@ export async function GET(req: NextRequest) {
           cargoLocationStatus: finalLocationStatus,
           salesStatus: s.salesStatus || wh.salesStatus || 'Normal',
           holdReason: s.holdReason || wh.holdReason || '',
+          loadingHold: Boolean(wh.loadingHold || s.loadingHold),
+          loadingHoldReason: wh.loadingHoldReason || s.loadingHoldReason || '',
+          loadingHoldBy: wh.loadingHoldBy || s.loadingHoldBy || '',
+          loadingHoldByRole: wh.loadingHoldByRole || s.loadingHoldByRole || '',
+          ...(() => {
+            const cm = evaluateCopyItemMl(
+              {
+                mainMarka: s.mainMarka || wh.mainMarka || '',
+                subMarka: s.subMarka || wh.subMarka || '',
+                party: s.party || wh.party || '',
+                commodity: s.commodity || wh.commodity || '',
+                english: s.english || wh.english || '',
+                chinese: s.chinese || wh.chinese || '',
+                remarks: s.remarks || wh.remarks || '',
+                notes: s.notes || wh.notes || '',
+              },
+              copyPriors
+            );
+            return {
+              copyProbabilityPct: cm.copy_probability_pct,
+              copyVerdict: cm.copy_verdict,
+              hasCpMarka: cm.has_cp_marka,
+              copyReasons: cm.copy_reasons,
+            };
+          })(),
           salesDiscrepancy: s.salesDiscrepancy || wh.salesDiscrepancy || null,
           party: s.party || wh.party || '',
           ...resolveRowCostTag({
@@ -566,6 +595,31 @@ export async function GET(req: NextRequest) {
           cargoLocationStatus: comp.cargoLocationStatus,
           salesStatus: r.salesStatus || 'Normal',
           holdReason: r.holdReason || '',
+          loadingHold: Boolean(r.loadingHold),
+          loadingHoldReason: r.loadingHoldReason || '',
+          loadingHoldBy: r.loadingHoldBy || '',
+          loadingHoldByRole: r.loadingHoldByRole || '',
+          ...(() => {
+            const cm = evaluateCopyItemMl(
+              {
+                mainMarka: r.mainMarka || '',
+                subMarka: r.subMarka || '',
+                party: r.party || '',
+                commodity: r.commodity || '',
+                english: r.english || '',
+                chinese: r.chinese || '',
+                remarks: r.remarks || '',
+                notes: r.notes || '',
+              },
+              copyPriors
+            );
+            return {
+              copyProbabilityPct: cm.copy_probability_pct,
+              copyVerdict: cm.copy_verdict,
+              hasCpMarka: cm.has_cp_marka,
+              copyReasons: cm.copy_reasons,
+            };
+          })(),
           salesDiscrepancy: r.salesDiscrepancy || null,
           party: r.party || '',
           ...resolveRowCostTag({
