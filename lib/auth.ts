@@ -210,8 +210,8 @@ export function isOperationsHeadAuthenticated(req: NextRequest): boolean {
 }
 
 /**
- * Clearance User Authentication:
- * Accessible by Developer, Clearance User, and Admin (with access).
+ * Clearance Portal Authentication:
+ * STRICTLY restricted to Admin and Developer ONLY.
  */
 export function isClearanceUserAuthenticated(req: NextRequest): boolean {
   const token = getAdminTokenFromRequest(req);
@@ -219,11 +219,7 @@ export function isClearanceUserAuthenticated(req: NextRequest): boolean {
   const payload = verifyAdminToken(token);
   if (!payload) return false;
 
-  return (
-    payload.role === 'developer' ||
-    payload.role === 'clearance_user' ||
-    (payload.role === 'admin' && payload.adminAccessGranted === true)
-  );
+  return payload.role === 'developer' || payload.role === 'admin';
 }
 
 /**

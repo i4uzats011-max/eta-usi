@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import ReceiptTracking from '@/models/ReceiptTracking';
 import { resolveLiveReceiptsForTrackingDoc } from '@/lib/liveTrackingResolver';
+import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -88,8 +89,26 @@ export async function GET(
     }
 
     // Resolve 100% LIVE DB data across Shipment, Container, and WarehouseReceipt
-    const publicReceipts = await resolveLiveReceiptsForTrackingDoc(trackingDoc, {
+    const rawPublicReceipts = await resolveLiveReceiptsForTrackingDoc(trackingDoc, {
       includeAdminFields: false
+    });
+
+    // Mask all container numbers with 6-letter SUNDAYKITE salted code for external public tracking links
+    const publicReceipts = (rawPublicReceipts || []).map((r: any) => {
+      const masked = maskContainerForPublic(r.containerNo || r.container);
+      return {
+        ...r,
+        ...(r.container ? { container: masked } : {}),
+        ...(r.containerNo ? { containerNo: masked } : {}),
+        ...(Array.isArray(r.loadedItems)
+          ? {
+              loadedItems: r.loadedItems.map((li: any) => ({
+                ...li,
+                ...(li.container ? { container: maskContainerForPublic(li.container) } : {}),
+              })),
+            }
+          : {}),
+      };
     });
 
     return NextResponse.json(

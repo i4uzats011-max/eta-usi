@@ -31,6 +31,11 @@ import DraftLoadingPlan, {
   SplitPreferenceMode,
 } from '@/models/DraftLoadingPlan';
 import { calculateReceiptBalance, parseMetricNumber } from '@/lib/metricUtils';
+import {
+  classifySpecialLoadingGoods,
+  ensureDefaultSalesHeadAlertRules,
+  learnCopyItemMlPriors,
+} from '@/lib/copyItemMlAndAlerts';
 import { canonicalizeMlWarehouseName, evaluateItemCustomsRisk } from '@/lib/customsRulesEngine';
 
 export const TARGET_CBM = 68.0;
@@ -1510,7 +1515,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       : 0;
   const itemRiskPriors = params?.item_risk_priors || {};
 
-  const [rawReceipts, unresolvedLogs, activeFrozenPlans, pendingChinaMismatches] = await Promise.all([
+  const [rawReceipts, unresolvedLogs, activeFrozenPlans, pendingChinaMismatches, salesAlertRules, copyMlPriors] = await Promise.all([
     WarehouseReceipt.find({
       quantity: { $gt: 0 },
       isDelivered: { $ne: true },
@@ -1523,7 +1528,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       ],
     })
       .select(
-        'receipt warehouse warehouseEntry date chinaRawDate uploadedAt createdAt updatedAt lastChinaSyncAt party phone partyPhone mainMarka subMarka packaging commodity english chinese quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume remarks notes salesRemarks rate isLabblerGoods clearanceRiskPct bisRequired aiClearanceSummary aiClearanceDetails costTagDetails status stockstatus isDelivered chinaStockState hasMismatch salesDiscrepancy'
+        'receipt warehouse warehouseEntry date chinaRawDate uploadedAt createdAt updatedAt lastChinaSyncAt party phone partyPhone mainMarka subMarka packaging commodity english chinese quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume remarks notes salesRemarks rate isLabblerGoods clearanceRiskPct bisRequired aiClearanceSummary aiClearanceDetails costTagDetails status stockstatus isDelivered chinaStockState hasMismatch salesDiscrepancy salesStatus holdReason holdUpdatedBy loadingHold loadingHoldReason loadingHoldBy loadingHoldByRole restrictedApprovedBySalesHead'
       )
       .sort({ _id: 1 })
       .allowDiskUse(true)
@@ -1546,6 +1551,8 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       .select('receipt mismatchType portalData dbData diffSummary')
       .lean()
       .catch(() => []),
+    ensureDefaultSalesHeadAlertRules().catch(() => []),
+    learnCopyItemMlPriors().catch(() => null),
   ]);
 
   const unresolvedSet = new Set(
@@ -1690,6 +1697,48 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
           : bal.balanceWeight
         : origWt * baseRatio;
 
+    // STRICT HARD BLOCK 1: Holding List for Loading (Sales Head or Clearance User Hold)
+    // Nobody can load a held receipt — not even manual include_receipts — until its owner releases it!
+    const isHeldForLoading = Boolean(doc.loadingHold) || doc.salesStatus === 'Hold';
+    const specialCls = classifySpecialLoadingGoods(doc, salesAlertRules as any[], copyMlPriors);
+    const isRestrictedBlocked = specialCls.is_restricted_block && !doc.restrictedApprovedBySalesHead;
+
+    if (isHeldForLoading || isRestrictedBlocked) {
+      excludedShippedOrZero++;
+      const holdOwner = String(doc.loadingHoldBy || doc.holdUpdatedBy || 'Sales Head');
+      const holdRole = String(doc.loadingHoldByRole || (doc.salesStatus === 'Hold' ? 'sales_head' : 'sales_head'));
+      const holdWhy = isHeldForLoading
+        ? `HOLD FOR LOADING (${holdOwner} · ${holdRole}): ${doc.loadingHoldReason || doc.holdReason || 'Blocked until released with permission'}`
+        : `RESTRICTED (${specialCls.matched_groups.join(', ')}) — Sales Head Approval Required`;
+      const dbHoldCtn = Math.round(bal.balanceQty);
+      const dbHoldCbm = round2(Math.max(0, bal.balanceCbm > 0 ? bal.balanceCbm : origCbm));
+      const dbHoldWt = round2(Math.max(0, bal.balanceWeight > 0 ? bal.balanceWeight : origWt));
+      unverifiedReceipts.push({
+        receipt_id: idStr,
+        receipt: rNo,
+        warehouse: wh,
+        party: String(doc.party || doc.mainMarka || 'General Party'),
+        main_marka: String(doc.mainMarka || ''),
+        commodity: String(doc.english || doc.commodity || 'GENERAL GOODS'),
+        date: String(doc.date || ''),
+        cartons: dbHoldCtn,
+        cbm: dbHoldCbm,
+        weight_kg: dbHoldWt,
+        china_cartons: doc.chinaStockState === 0 ? dbRemQtyNum : doc.chinaStockState === 1 ? 0 : null,
+        china_cbm: doc.chinaStockState === 0 ? round2(Math.max(0, parseMetricNumber(doc.remainingVolume || doc.volume))) : doc.chinaStockState === 1 ? 0 : null,
+        china_weight_kg: doc.chinaStockState === 0 ? round2(Math.max(0, parseMetricNumber(doc.remainingWeight || doc.weight))) : doc.chinaStockState === 1 ? 0 : null,
+        china_status: isHeldForLoading ? 'HELD FOR LOADING' : 'RESTRICTED BLOCK',
+        db_cartons: dbHoldCtn,
+        db_cbm: dbHoldCbm,
+        db_weight_kg: dbHoldWt,
+        diff_cartons: null,
+        diff_cbm: null,
+        diff_weight_kg: null,
+        reason: holdWhy,
+      });
+      continue;
+    }
+
     // Detect any reason why this receipt is UNVERIFIED (system ALWAYS excludes it unless user explicitly includes it!)
     const disc = doc.salesDiscrepancy || {};
     const isChinaSynced = doc.chinaStockState === 0 && Boolean(doc.lastChinaSyncAt);
@@ -1719,9 +1768,12 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
 
       const mDoc = mismatchByReceipt.get(rKey);
       const pData = mDoc?.portalData;
-      const dbCtn = Math.round(baseAvailQty);
-      const dbCbm = round2(Math.max(0, baseAvailCbm));
-      const dbWt = round2(Math.max(0, baseAvailWt));
+      // ALWAYS show TRUE DB Shipment-ledger balance (Received − Loaded in Container) on Our DB side,
+      // NOT Math.min(db, china), so mismatches like 261201004 (DB 202 vs China 62 => -140 diff) show accurately!
+      const dbCtn = Math.round(bal.balanceQty);
+      const dbBalRatio = origQty > 0 ? Math.min(1, bal.balanceQty / origQty) : 1;
+      const dbCbm = round2(Math.max(0, bal.balanceCbm > 0 ? bal.balanceCbm : origCbm * dbBalRatio));
+      const dbWt = round2(Math.max(0, bal.balanceWeight > 0 ? bal.balanceWeight : origWt * dbBalRatio));
 
       let chinaCtn: number | null = null;
       let chinaCbm: number | null = null;
@@ -1842,6 +1894,31 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     }
 
     const scored = scoreWarehouseReceipt(doc, itemRiskPriors);
+    // Apply Last-Priority Sensitive Goods + Copy ML boost so Cosmetics, Copy (/CP), PCB, Dash Cam,
+    // Android, BIS (hold back as much as possible), Hinges, Drawer Slides/Channels, Aluminium,
+    // IP/WiFi/Security Cameras, and Copy Shoes are ALWAYS placed LAST (Door Side) in containers!
+    let finalRiskScore = scored.risk_score;
+    const finalRiskReasons = [...scored.risk_reasons];
+    if (specialCls.is_last_priority) {
+      const floorScore = specialCls.copy_ml.copy_verdict === 'CONFIRMED_COPY'
+        ? 0.96
+        : specialCls.is_copy_shoes_alert
+          ? 0.95
+          : specialCls.is_bis_back_priority
+            ? 0.92
+            : 0.90;
+      finalRiskScore = Math.max(finalRiskScore, floorScore);
+      if (specialCls.matched_groups.length > 0) {
+        finalRiskReasons.unshift(`LAST PRIORITY (Door Side): ${specialCls.matched_groups.join(', ')}`);
+      }
+    }
+    if (specialCls.copy_ml.copy_probability_pct >= 35) {
+      finalRiskReasons.push(
+        `Copy ML ${specialCls.copy_ml.copy_probability_pct}% (${specialCls.copy_ml.copy_verdict.replace(/_/g, ' ')})`
+      );
+    }
+    const finalRiskTier = classifyRiskTier(finalRiskScore);
+
     inventory.push({
       receipt_id: idStr,
       receipt: rNo,
@@ -1884,10 +1961,10 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       cartons: Math.max(1, freeQty),
       cbm: round3(Math.max(0.01, freeCbm)),
       weight_kg: round2(Math.max(1, freeWt)),
-      risk_score: scored.risk_score,
-      risk_tier: scored.risk_tier,
-      risk_reasons: scored.risk_reasons,
-      bis_required: scored.bis_required,
+      risk_score: round3(Math.min(1.0, finalRiskScore)),
+      risk_tier: finalRiskTier,
+      risk_reasons: Array.from(new Set(finalRiskReasons)),
+      bis_required: scored.bis_required || specialCls.is_bis_back_priority,
     });
   }
 

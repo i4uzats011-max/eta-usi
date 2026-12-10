@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
-import { isClearanceUserAuthenticated, isStaffOrAdminAuthenticated } from '@/lib/auth';
+import { isClearanceUserAuthenticated, isSalesHeadAuthenticated, isStaffOrAdminAuthenticated } from '@/lib/auth';
 import { runChinaWarehouseSync } from '@/lib/chinaSyncEngine';
 import { tuneChinaSyncProcessMlModel } from '@/lib/chinaSyncMlModel';
 import { trainStockBalanceMlModel } from '@/lib/stockBalanceMlEngine';
@@ -63,7 +63,7 @@ async function recomputeWithExistingPrefs(triggerSource: string) {
  *   - 'accept_all_china_dispatched': Batch-marks all CHINA_DISPATCHED_DB_OPEN receipts as Dispatched / 0 balance.
  */
 export async function POST(req: NextRequest) {
-  if (!isStaffOrAdminAuthenticated(req) && !isClearanceUserAuthenticated(req)) {
+  if (!isStaffOrAdminAuthenticated(req) && !isClearanceUserAuthenticated(req) && !isSalesHeadAuthenticated(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

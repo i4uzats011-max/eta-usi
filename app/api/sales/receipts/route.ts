@@ -163,10 +163,16 @@ export async function GET(req: NextRequest) {
           ? existingRemark
           : '';
 
-        const comp =
-          s.aiClearanceSummary && s.aiClearanceDetails && s.aiRemarksEvaluatedOnce
-            ? null
-            : buildSimpleEnglishClearanceRemark(
+        const needsLoadingDateRefresh =
+          !s.aiClearanceSummary ||
+          !s.aiClearanceDetails ||
+          !s.aiRemarksEvaluatedOnce ||
+          s.aiClearanceDetails.ruleBasis !== 'loading_date' ||
+          (resolvedLoadingDate && s.aiClearanceDetails.referenceDate !== resolvedLoadingDate);
+
+        const comp = !needsLoadingDateRefresh
+          ? null
+          : buildSimpleEnglishClearanceRemark(
                 {
                   ...wh,
                   ...s,
@@ -435,7 +441,22 @@ export async function GET(req: NextRequest) {
           Boolean(r.salesRemarks) &&
           (r.salesRemarksUpdatedBy === 'auto_ml_customs' || String(r.salesRemarks).startsWith('Risk:'));
 
-        if (!r.aiClearanceSummary || r.aiClearanceSummary !== comp.remark || needsCleanSalesRemark) {
+        const todayYmd = nowAuto.toISOString().slice(0, 10);
+        const lastEvalYmd = r.aiRemarksEvaluatedAt ? new Date(r.aiRemarksEvaluatedAt).toISOString().slice(0, 10) : '';
+        const needsDailyUnloadedRefresh = hasWarehouseBalance && lastEvalYmd !== todayYmd;
+        const needsLoadedDateRefresh =
+          isRowLoadedNoBalance &&
+          (!r.aiClearanceDetails ||
+            r.aiClearanceDetails.ruleBasis !== 'loading_date' ||
+            (cInfo?.loadingDate && r.aiClearanceDetails.referenceDate !== cInfo.loadingDate));
+
+        if (
+          !r.aiClearanceSummary ||
+          r.aiClearanceSummary !== comp.remark ||
+          needsDailyUnloadedRefresh ||
+          needsLoadedDateRefresh ||
+          needsCleanSalesRemark
+        ) {
           const whSet: Record<string, any> = {
             aiClearanceSummary: comp.remark,
             aiClearanceDetails: comp.details,

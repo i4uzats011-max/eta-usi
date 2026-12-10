@@ -43,6 +43,7 @@ import SalesTeamMaster from '@/components/SalesTeamMaster';
 import SalesDatePickerCalendar from '@/components/SalesDatePickerCalendar';
 import SearchableContainerSelect from '@/components/SearchableContainerSelect';
 import SalesExceptionReport from '@/components/SalesExceptionReport';
+import SalesHeadAlertsAndHoldPanel from '@/components/SalesHeadAlertsAndHoldPanel';
 import CustomerQueriesManager from '@/components/CustomerQueriesManager';
 import PartyProfilePanel from '@/components/PartyProfilePanel';
 import RemarkTagsStrip from '@/components/RemarkTagsStrip';
@@ -61,8 +62,8 @@ export default function SalesPortalPage() {
   const [authChecking, setAuthChecking] = useState(true);
   const [accessDenied, setAccessDenied] = useState(false);
 
-  // Active Tab: 'sheet' | 'team' | 'mismatch' | 'queries'
-  const [activeTab, setActiveTab] = useState<'sheet' | 'team' | 'mismatch' | 'queries'>('sheet');
+  // Active Tab: 'sheet' | 'team' | 'mismatch' | 'queries' | 'alerts_hold'
+  const [activeTab, setActiveTab] = useState<'sheet' | 'team' | 'mismatch' | 'queries' | 'alerts_hold'>('sheet');
   const [mismatchBadgeCount, setMismatchBadgeCount] = useState<number>(0);
   const [pendingQueriesCount, setPendingQueriesCount] = useState<number>(0);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
@@ -1069,7 +1070,30 @@ export default function SalesPortalPage() {
                     </span>
                   )}
                 </button>
+                <button
+                  onClick={() => setActiveTab('alerts_hold')}
+                  className={`px-3 py-1 rounded-md font-medium transition flex items-center space-x-1.5 shrink-0 ${
+                    activeTab === 'alerts_hold'
+                      ? 'bg-rose-600 text-white shadow-xs font-bold'
+                      : 'text-rose-300 hover:text-white'
+                  }`}
+                >
+                  <Bell className="w-3.5 h-3.5 text-rose-300" />
+                  <span>Alerts &amp; Hold</span>
+                </button>
               </div>
+            )}
+
+            {/* Employee View Quick Access Icon for Sales Head */}
+            {isSalesHeadOrDev && (
+              <Link
+                href="/admin/view"
+                className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-sky-300 hover:text-white font-semibold rounded-lg text-xs transition border border-slate-700 shrink-0"
+                title="Open Employee View (Read-Only Shipment & Container Board)"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Employee View</span>
+              </Link>
             )}
 
             {/* Exclusive Sales Head Customs, Export Tax & Rate/Buffer AI Chatbot Trigger */}
@@ -1198,6 +1222,17 @@ export default function SalesPortalPage() {
                 </span>
               )}
             </button>
+            <button
+              onClick={() => setActiveTab('alerts_hold')}
+              className={`px-3 py-1.5 rounded-lg font-bold text-xs whitespace-nowrap transition flex items-center space-x-1.5 shrink-0 ${
+                activeTab === 'alerts_hold'
+                  ? 'bg-rose-600 text-white shadow-xs font-bold'
+                  : 'text-rose-300 bg-slate-800 hover:text-white'
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5 text-rose-300" />
+              <span>Alerts &amp; Hold</span>
+            </button>
           </div>
         )}
       </header>
@@ -1210,6 +1245,8 @@ export default function SalesPortalPage() {
           <SalesExceptionReport currentUser={currentUser} />
         ) : activeTab === 'queries' && isSalesHeadOrDev ? (
           <CustomerQueriesManager currentUser={currentUser} />
+        ) : activeTab === 'alerts_hold' && isSalesHeadOrDev ? (
+          <SalesHeadAlertsAndHoldPanel />
         ) : (
           <div className="space-y-4">
             {/* GOOGLE SHEET TOOLBAR & MULTI-SELECT ON-DEMAND BAR */}
@@ -2414,14 +2451,6 @@ export default function SalesPortalPage() {
                                     Risk {row.clearanceRiskPct}%
                                   </button>
                                 )}
-                                {row.aiClearanceDetails?.hsnCode && (
-                                  <span
-                                    title={`HSN ${row.aiClearanceDetails.hsnCode} (${row.aiClearanceDetails.gstRate || 18}% GST)`}
-                                    className="px-1.5 py-0.5 rounded font-mono font-bold border bg-slate-100 text-slate-800 border-slate-300"
-                                  >
-                                    HSN {row.aiClearanceDetails.hsnCode}
-                                  </span>
-                                )}
                                 <button
                                   type="button"
                                   onClick={() => setActiveFlagInfo({ row, tab: 'bis' })}
@@ -2939,14 +2968,6 @@ export default function SalesPortalPage() {
                                       >
                                         {row.clearanceRiskPct !== undefined ? `Risk ${row.clearanceRiskPct}%` : 'Auto Risk'}
                                       </button>
-                                      {row.aiClearanceDetails?.hsnCode && (
-                                        <span
-                                          title={`HSN ${row.aiClearanceDetails.hsnCode} (${row.aiClearanceDetails.gstRate || 18}% GST)`}
-                                          className="px-1.5 py-0.5 rounded font-mono font-bold border bg-slate-100 text-slate-800 border-slate-300"
-                                        >
-                                          HSN {row.aiClearanceDetails.hsnCode}
-                                        </span>
-                                      )}
                                       <button
                                         type="button"
                                         onClick={() => setActiveFlagInfo({ row, tab: 'bis' })}

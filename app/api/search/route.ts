@@ -5,6 +5,12 @@ import {
   searchUnifiedSuggestions,
   isTypesenseAvailable,
 } from '@/lib/typesense';
+import { isAnyAuthenticated } from '@/lib/auth';
+import {
+  decodeSundayKiteContainer,
+  isRawInternalContainerQuery,
+  maskContainerForPublic,
+} from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,15 +31,47 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    const isStaff = isAnyAuthenticated(req);
     const typesenseActive = await isTypesenseAvailable();
+    const skDecoded = decodeSundayKiteContainer(q);
 
-    if (type === 'suggestions') {
-      const data = await searchUnifiedSuggestions(q, limit);
+    // STRICT PUBLIC RULE: External users cannot search internal USSI-301 / 102 container numbers
+    if (!isStaff && isRawInternalContainerQuery(q) && !skDecoded.valid) {
       return NextResponse.json({
         success: true,
         query: q,
         typesenseActive,
-        suggestions: data.suggestions,
+        count: 0,
+        results: [],
+        suggestions: [],
+        containers: [],
+        receipts: [],
+        total: 0,
+        message: 'Public search requires your 6-letter Public Container Code.',
+      });
+    }
+
+    const effectiveQuery = !isStaff && skDecoded.valid && skDecoded.numberStr ? skDecoded.numberStr : q;
+    const maskContainerHit = (c: any) =>
+      isStaff
+        ? { ...c, publicContainerCode: maskContainerForPublic(c?.container || c?.label || '') }
+        : {
+            ...c,
+            ...(c?.container ? { container: maskContainerForPublic(c.container) } : {}),
+            ...(c?.label ? { label: maskContainerForPublic(c.label) } : {}),
+            ...(c?.id ? { id: maskContainerForPublic(c.container || c.id) } : {}),
+          };
+
+    if (type === 'suggestions') {
+      if (!isStaff && !skDecoded.valid) {
+        return NextResponse.json({ success: true, query: q, typesenseActive, suggestions: [] });
+      }
+      const data = await searchUnifiedSuggestions(effectiveQuery, limit);
+      return NextResponse.json({
+        success: true,
+        query: q,
+        typesenseActive,
+        suggestions: (data.suggestions || []).map(maskContainerHit),
       });
     }
 
@@ -50,7 +88,10 @@ export async function GET(req: NextRequest) {
     }
 
     if (type === 'container') {
-      const containers = await searchContainersTypesense(q, limit);
+      if (!isStaff && !skDecoded.valid) {
+        return NextResponse.json({ success: true, query: q, typesenseActive, count: 0, results: [] });
+      }
+      const containers = (await searchContainersTypesense(effectiveQuery, limit)).map(maskContainerHit);
       return NextResponse.json({
         success: true,
         query: q,
@@ -61,7 +102,10 @@ export async function GET(req: NextRequest) {
     }
 
     // Default 'all': only return public containers (receipts are confidential documents)
-    const containers = await searchContainersTypesense(q, limit);
+    const containers =
+      !isStaff && !skDecoded.valid
+        ? []
+        : (await searchContainersTypesense(effectiveQuery, limit)).map(maskContainerHit);
 
     return NextResponse.json({
       success: true,

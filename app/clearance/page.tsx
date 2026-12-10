@@ -154,7 +154,7 @@ export default function ClearanceDashboardPage() {
 
   useEffect(() => {
     verifyOrRestoreAuthSession().then((sess) => {
-      if (!sess.authenticated || !['clearance_user', 'developer', 'admin'].includes(sess.role || '')) {
+      if (!sess.authenticated || !['developer', 'admin'].includes(sess.role || '')) {
         router.replace('/clearance/login');
         return;
       }

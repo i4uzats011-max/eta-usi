@@ -109,6 +109,18 @@ export interface IWarehouseReceipt extends Document {
   holdReason?: string;          // Reason if put on Hold
   holdUpdatedAt?: Date;         // Timestamp when hold status changed
   holdUpdatedBy?: string;       // User who updated hold status
+  loadingHold?: boolean;        // Sales Head or Clearance User: blocks receipt from Loading Plans until released by owner
+  loadingHoldReason?: string;
+  loadingHoldBy?: string;
+  loadingHoldByRole?: string;   // 'sales_head' | 'clearance_user' | 'admin' | 'developer' | 'operations_head'
+  loadingHoldAt?: Date;
+  loadingHoldPermissionReleased?: boolean;
+  loadingHoldReleasedBy?: string;
+  loadingHoldReleasedAt?: Date;
+  loadingHoldReleaseNote?: string;
+  restrictedApprovedBySalesHead?: boolean; // Sales Head explicit approval for restricted items (lighter parts, sex toys)
+  restrictedApprovedBy?: string;
+  restrictedApprovedAt?: Date;
   goodsReceivedStatus?: 'full' | 'partial' | 'not_received'; // Full, Partial, Not Received by Party
   receivedQuantity?: number;    // Cartons received by party if partial
   goodsReceivedRemarks?: string;// Remarks on delivery/receipt
@@ -282,6 +294,18 @@ const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
     holdReason: { type: String, default: '', trim: true },
     holdUpdatedAt: { type: Date, default: null },
     holdUpdatedBy: { type: String, default: '', trim: true },
+    loadingHold: { type: Boolean, default: false, index: true },
+    loadingHoldReason: { type: String, default: '', trim: true },
+    loadingHoldBy: { type: String, default: '', trim: true },
+    loadingHoldByRole: { type: String, default: '', trim: true },
+    loadingHoldAt: { type: Date, default: null },
+    loadingHoldPermissionReleased: { type: Boolean, default: false },
+    loadingHoldReleasedBy: { type: String, default: '', trim: true },
+    loadingHoldReleasedAt: { type: Date, default: null },
+    loadingHoldReleaseNote: { type: String, default: '', trim: true },
+    restrictedApprovedBySalesHead: { type: Boolean, default: false },
+    restrictedApprovedBy: { type: String, default: '', trim: true },
+    restrictedApprovedAt: { type: Date, default: null },
     salesDiscrepancy: { type: Schema.Types.Mixed, default: null },
     unloadStatus: {
       type: String,

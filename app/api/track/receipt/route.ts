@@ -9,6 +9,7 @@ import { calculateCommittedEta, getContainerForReceiptDate } from '@/lib/committ
 import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
 import { isAnyAuthenticated } from '@/lib/auth';
 import { isMarkaMatch, normalizeWhGroupCode } from '@/lib/liveTrackingResolver';
+import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
 
@@ -302,12 +303,14 @@ export async function GET(req: NextRequest) {
         !shipment.container.toLowerCase().includes('pending')
       );
       const finalContainer = hasRealContainer ? shipment.container : '';
+      const publicContainerCode = finalContainer ? maskContainerForPublic(finalContainer) : '';
 
       return {
         id: shipment._id,
         receipt: shipment.receipt,
         party: shipment.party || whItem?.party || 'General Party',
-        container: finalContainer,
+        container: isStaff ? finalContainer : publicContainerCode,
+        publicContainerCode,
         status: isItemDelivered ? 'Delivered' : (shipment.status && shipment.status !== 'Planning' ? shipment.status : 'In Transit'),
         portDate: isStaff ? (formattedPortDate || null) : undefined,
         dateOfDelivery: isItemDelivered ? formattedDeliveryDate : publicDeliveryDate,

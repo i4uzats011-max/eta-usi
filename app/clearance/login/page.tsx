@@ -38,7 +38,7 @@ export default function ClearanceLoginPage() {
 
     verifyOrRestoreAuthSession().then((sess) => {
       if (isMounted && sess.authenticated && sess.role) {
-        if (sess.role === 'clearance_user' || sess.role === 'developer' || (sess.role === 'admin' && sess.adminAccessGranted)) {
+        if (sess.role === 'developer' || sess.role === 'admin') {
           router.replace('/clearance');
         }
       }
@@ -73,9 +73,9 @@ export default function ClearanceLoginPage() {
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Authentication failed.');
       }
-      const allowedRoles = ['clearance_user', 'developer', 'admin'];
-      if (!allowedRoles.includes(data.role) || (data.role === 'admin' && !data.adminAccessGranted)) {
-        throw new Error('This login is reserved exclusively for Clearance Users (or authorized Admin/Developer).');
+      const allowedRoles = ['developer', 'admin'];
+      if (!allowedRoles.includes(data.role)) {
+        throw new Error('Clearance login is restricted exclusively to Admin.');
       }
       saveRememberedUid('clearance', cleanUsername);
       await storeBrowserCredential(cleanUsername, password, data.user?.name || cleanUsername);
@@ -103,7 +103,7 @@ export default function ClearanceLoginPage() {
             Separate Clearance Portal — Auto Packing List, Commercial Invoice, Stamping &amp; ML Loading Plans
           </p>
           <span className="mt-2 inline-block px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-[10.5px] font-semibold text-sky-300">
-            Access: Clearance User &amp; Developer Admin
+            Access: Admin Only
           </span>
         </div>
 

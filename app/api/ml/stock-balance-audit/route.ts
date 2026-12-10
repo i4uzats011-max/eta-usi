@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import {
   isClearanceUserAuthenticated,
+  isSalesHeadAuthenticated,
   isSalesPersonOrHeadAuthenticated,
   isStaffOrAdminAuthenticated,
 } from '@/lib/auth';
@@ -71,7 +72,7 @@ export async function GET(req: NextRequest) {
  *   - 'manual_verify': Updates a receipt's verified balance (CTN / CBM / KG) and resolves its mismatch.
  */
 export async function POST(req: NextRequest) {
-  if (!isStaffOrAdminAuthenticated(req) && !isClearanceUserAuthenticated(req)) {
+  if (!isStaffOrAdminAuthenticated(req) && !isClearanceUserAuthenticated(req) && !isSalesHeadAuthenticated(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

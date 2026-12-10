@@ -6,6 +6,10 @@ import { formatGlobalDate } from '@/lib/dateUtils';
 import { getCache, setCache, deleteCache, evaluateContainerEtaTTL } from '@/lib/redis';
 import { isAnyAuthenticated } from '@/lib/auth';
 import { computeContainerStatus } from '@/lib/containerStatus';
+import {
+  decodeSundayKiteContainer,
+  maskContainerForPublic,
+} from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
 
@@ -32,7 +36,22 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Container parameter is required' }, { status: 400 });
   }
 
-  const cacheKey = `public:track:container:v2:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+  const isStaff = isAnyAuthenticated(req);
+  const skDecoded = decodeSundayKiteContainer(containerQuery);
+
+  // STRICT PUBLIC RULE: External / public users can ONLY search by 6-letter SUNDAYKITE salted code.
+  // Raw internal container numbers (USSI-301, USSI-102, 301, etc.) are blocked on public search.
+  if (!isStaff && !skDecoded.valid) {
+    return NextResponse.json(
+      {
+        error:
+          'Public container search only accepts the 6-letter Public Container Code. Internal container numbers (e.g. USSI-301) are restricted to internal login.',
+      },
+      { status: 400 }
+    );
+  }
+
+  const cacheKey = `${isStaff ? 'staff' : 'public'}:track:container:sk:v3:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
 
   try {
     const cachedData = await getCache<any>(cacheKey);
@@ -44,17 +63,18 @@ export async function GET(req: NextRequest) {
 
     await connectToDatabase();
 
-    const { normalized, zeroPaddedRegex, clean, cleanEscaped } = buildContainerRegexes(containerQuery);
-
-    const orConditions: any[] = [
-      { container: clean },
-      { container: { $regex: normalized } },
-    ];
-    if (zeroPaddedRegex) {
-      orConditions.push({ container: { $regex: zeroPaddedRegex } });
+    const orConditions: any[] = [];
+    if (skDecoded.valid && skDecoded.matchRegex) {
+      orConditions.push({ container: { $regex: skDecoded.matchRegex } });
+    } else {
+      const { normalized, zeroPaddedRegex, clean, cleanEscaped } = buildContainerRegexes(containerQuery);
+      orConditions.push({ container: clean }, { container: { $regex: normalized } });
+      if (zeroPaddedRegex) {
+        orConditions.push({ container: { $regex: zeroPaddedRegex } });
+      }
+      orConditions.push({ containerNumber: { $regex: new RegExp(`^${cleanEscaped}$`, 'i') } });
+      orConditions.push({ blNumber: { $regex: new RegExp(`^${cleanEscaped}$`, 'i') } });
     }
-    orConditions.push({ containerNumber: { $regex: new RegExp(`^${cleanEscaped}$`, 'i') } });
-    orConditions.push({ blNumber: { $regex: new RegExp(`^${cleanEscaped}$`, 'i') } });
 
     // 1. Check Container fleet model first (Admin configured containers)
     const foundContainer: any = await Container.findOne({ $or: orConditions }).lean();
@@ -133,7 +153,7 @@ export async function GET(req: NextRequest) {
       (publicEta !== 'Pending' ? target.updatedAt || target.uploadedAt : null);
     const etaUpdatedAt = rawEtaUpdated ? new Date(rawEtaUpdated).toISOString() : null;
 
-    const isStaff = isAnyAuthenticated(req);
+    const publicCode = maskContainerForPublic(target.container);
 
     const computedStatus = computeContainerStatus({
       container: target.container,
@@ -151,7 +171,8 @@ export async function GET(req: NextRequest) {
 
     const payload = {
       success: true,
-      container: target.container,
+      container: isStaff ? target.container : publicCode,
+      publicContainerCode: publicCode,
       containerNumber: isStaff ? (target.containerNumber || '') : undefined,
       blNumber: isStaff ? (target.blNumber || '') : undefined,
       shippingLine: isStaff ? (target.shippingLine || '') : undefined,

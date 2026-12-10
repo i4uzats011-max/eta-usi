@@ -1,0 +1,200 @@
+/**
+ * SUNDAYKITE 6-Letter Salted External Container Numbering System
+ *
+ * Digit -> Letter Map (10 unique letters of "SUNDAYKITE"):
+ *   1 -> S, 2 -> U, 3 -> N, 4 -> D, 5 -> A,
+ *   6 -> Y, 7 -> K, 8 -> I, 9 -> T, 0 -> E
+ *
+ * Encoding (for Public / External Views, Public Links, Public Search, Public Chat):
+ *   - Takes the numeric container number (e.g. USSI-301 -> "0301" -> "ENES")
+ *   - Injects 2 deterministic-random "salty" characters from the 16 non-SUNDAYKITE letters
+ *     (B, C, F, G, H, J, L, M, O, P, Q, R, V, W, X, Z) at 2 unpredictable positions
+ *   - Produces a 6-character uppercase code (e.g. "BENVFS") so external users cannot predict
+ *     container sequences or see internal USSI-301 / USSI-102 numbers.
+ *
+ * Decoding (Public Search / Public Chat):
+ *   - Validates strictly 6 letters with exactly 4 SUNDAYKITE letters + 2 salt letters
+ *   - Strips the 2 salt letters and decodes the 4 SUNDAYKITE letters back to the 4-digit
+ *     container number (e.g. "0301" -> 301 -> matches USSI-301).
+ *
+ * Internal Users (Admin, Staff, Sales Head, Operations, etc.) continue using USSI-102 / USSI-301.
+ */
+
+const DIGIT_TO_LETTER: Record<string, string> = {
+  '1': 'S',
+  '2': 'U',
+  '3': 'N',
+  '4': 'D',
+  '5': 'A',
+  '6': 'Y',
+  '7': 'K',
+  '8': 'I',
+  '9': 'T',
+  '0': 'E',
+};
+
+const LETTER_TO_DIGIT: Record<string, string> = {
+  S: '1',
+  U: '2',
+  N: '3',
+  D: '4',
+  A: '5',
+  Y: '6',
+  K: '7',
+  I: '8',
+  T: '9',
+  E: '0',
+};
+
+// 16 alphabet letters strictly OUTSIDE {S, U, N, D, A, Y, K, I, T, E}
+const SALT_ALPHABET = 'BCFGHJLMOPQRVWXZ';
+const SALT_SET = new Set(SALT_ALPHABET.split(''));
+
+// Pure-JS deterministic FNV-1a + Murmur-mix hash (works identically on server & browser)
+function deterministicHash(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+/**
+ * Extracts the numeric portion of an internal container number (e.g. "USSI-301" -> "0301").
+ */
+export function extractContainerDigits4(internalContainerNo: string): string | null {
+  const raw = String(internalContainerNo || '').trim();
+  if (!raw) return null;
+  // Find numeric group (e.g. 301 in "USSI-301", "USSI 102", "C-1042", "301")
+  const match = raw.match(/(\d{1,4})(?!.*\d)/);
+  if (!match) return null;
+  const num = parseInt(match[1], 10);
+  if (!Number.isFinite(num) || num < 0 || num > 9999) return null;
+  return String(num).padStart(4, '0');
+}
+
+/**
+ * Encodes an internal container number (e.g. "USSI-301") into its 6-letter salted SUNDAYKITE public code.
+ * Deterministic for the same container number, yet non-sequential & unpredictable externally.
+ */
+export function encodeSundayKiteContainer(internalContainerNo: string): string {
+  const raw = String(internalContainerNo || '').trim();
+  if (!raw) return '';
+  // If it's already a valid 6-letter SUNDAYKITE code, return it normalized
+  if (decodeSundayKiteContainer(raw).valid) {
+    return raw.toUpperCase();
+  }
+  const digits4 = extractContainerDigits4(raw);
+  if (!digits4) return raw;
+
+  const core4 = digits4
+    .split('')
+    .map((d) => DIGIT_TO_LETTER[d] || 'E');
+
+  const secret = process.env.SUNDAYKITE_SALT_SECRET || 'USI_SK_2026_V1';
+  const h1 = deterministicHash(`${secret}:pos:${digits4}`);
+  const h2 = deterministicHash(`${secret}:chr:${digits4}`);
+
+  // Pick 2 distinct positions out of 6 slots (0..5)
+  const pos1 = h1 % 6;
+  let pos2 = ((h1 >>> 8) % 5);
+  if (pos2 >= pos1) pos2 += 1;
+  const [pA, pB] = pos1 < pos2 ? [pos1, pos2] : [pos2, pos1];
+
+  // Pick 2 salt characters from the 16 non-SUNDAYKITE letters
+  const salt1 = SALT_ALPHABET[h2 % SALT_ALPHABET.length];
+  const salt2 = SALT_ALPHABET[(h2 >>> 8) % SALT_ALPHABET.length];
+
+  const out: string[] = new Array(6);
+  out[pA] = salt1;
+  out[pB] = salt2;
+
+  let cIdx = 0;
+  for (let i = 0; i < 6; i++) {
+    if (i === pA || i === pB) continue;
+    out[i] = core4[cIdx++];
+  }
+
+  return out.join('');
+}
+
+/**
+ * Decodes a 6-letter salted SUNDAYKITE public container code back to its 4-digit container number.
+ * Returns { valid: false } for anything that is not a strict 6-letter code (4 SUNDAYKITE + 2 salt).
+ */
+export function decodeSundayKiteContainer(publicCode: string): {
+  valid: boolean;
+  code?: string;
+  digits4?: string;
+  numberValue?: number;
+  numberStr?: string;
+  matchRegex?: RegExp;
+} {
+  const clean = String(publicCode || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!/^[A-Z]{6}$/.test(clean)) {
+    return { valid: false };
+  }
+
+  const coreDigits: string[] = [];
+  let saltCount = 0;
+  for (const ch of clean) {
+    if (LETTER_TO_DIGIT[ch] !== undefined) {
+      coreDigits.push(LETTER_TO_DIGIT[ch]);
+    } else if (SALT_SET.has(ch)) {
+      saltCount++;
+    } else {
+      return { valid: false };
+    }
+  }
+
+  if (coreDigits.length !== 4 || saltCount !== 2) {
+    return { valid: false };
+  }
+
+  const digits4 = coreDigits.join('');
+  const numberValue = parseInt(digits4, 10);
+  const numberStr = String(numberValue);
+  // Matches "USSI-301", "USSI 301", "USSI301", "0301", "301" (without matching 1301 or 3010)
+  const matchRegex = new RegExp(`(?:^|[^0-9])0*${numberStr}(?:$|[^0-9])`, 'i');
+
+  return {
+    valid: true,
+    code: clean,
+    digits4,
+    numberValue,
+    numberStr,
+    matchRegex,
+  };
+}
+
+/**
+ * Detects if a public/external user is trying to search by raw internal container number
+ * (e.g., "USSI-301", "USSI 102", "USSI104", or short 2-4 digit container number like "301").
+ */
+export function isRawInternalContainerQuery(query: string): boolean {
+  const q = String(query || '').trim().toUpperCase();
+  if (!q) return false;
+  if (/^USSI[\s\-_]?\d{1,5}$/i.test(q)) return true;
+  if (/^[A-Z]{2,5}[\s\-_]?\d{2,4}$/.test(q) && !/^RNF/i.test(q)) return true;
+  if (/^\d{2,4}$/.test(q)) return true;
+  return false;
+}
+
+/**
+ * Masks any internal container number for public/external responses.
+ * Preserves empty / "Pending" / "N/A" / "In Warehouse" placeholders.
+ */
+export function maskContainerForPublic(internalContainerNo: string | null | undefined): string {
+  const raw = String(internalContainerNo || '').trim();
+  if (!raw) return '';
+  if (/^(pending|n\/a|none|unassigned|in\s*warehouse|tbd|-|—)$/i.test(raw)) return raw;
+  const digits4 = extractContainerDigits4(raw);
+  if (!digits4) return raw;
+  return encodeSundayKiteContainer(raw);
+}

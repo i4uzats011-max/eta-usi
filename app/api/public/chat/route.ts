@@ -15,6 +15,7 @@ import {
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
+import { decodeSundayKiteContainer, maskContainerForPublic } from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
 
@@ -203,22 +204,24 @@ function formatPublicReceiptsContext(receipts: any[], linkName?: string, userQue
   context += `Total Active Records in this Customer Profile: ${receipts.length}\n`;
   context += `Today's Date: ${todayStr}\n\n`;
 
-  // Detect if user asked about a specific container (e.g. USSI-317, 317, 304, etc.)
-  const qLower = (userQuery || '').toLowerCase();
-  const containerMatch = qLower.match(/\b(?:ussi[-_ ]?)?(\d{2,4})\b/i);
-  let targetContainerQuery = '';
-  if (containerMatch) {
-    targetContainerQuery = containerMatch[1];
+  // Detect if user asked about a specific 6-letter SUNDAYKITE Public Container Code (raw USSI-301 is disabled for public chat)
+  const skTokens = String(userQuery || '').toUpperCase().match(/\b[A-Z]{6}\b/g) || [];
+  let targetPublicCode = '';
+  for (const tok of skTokens) {
+    if (decodeSundayKiteContainer(tok).valid) {
+      targetPublicCode = tok;
+      break;
+    }
   }
 
   receipts.forEach((r, idx) => {
     const isDelivered = /deliver|arrived/i.test(r.status || '');
     const humanDeliveryEstimate = formatHumanRelativeDate(r.eta);
-    const containerClean = String(r.containerNo || '').trim();
-    const isTarget = targetContainerQuery && (containerClean.includes(targetContainerQuery) || (containerClean.replace(/\D/g, '') === targetContainerQuery));
+    const containerClean = maskContainerForPublic(r.containerNo || '');
+    const isTarget = Boolean(targetPublicCode && containerClean.toUpperCase() === targetPublicCode);
 
     context += `[Customer Shipment #${idx + 1}${isTarget ? ' ★★★ MATCHES USER QUERY FOR CONTAINER ' + containerClean + ' ★★★' : ''}]\n`;
-    context += `- Container No. (Loading Container): ${containerClean || 'In Planning / Loading'}\n`;
+    context += `- Container Code (Public): ${containerClean || 'In Planning / Loading'}\n`;
     context += `- Receipt No: ${r.receiptNo || 'N/A'}\n`;
     context += `- Shipping Mark (Marka): ${r.marka || 'Client Goods'}\n`;
     context += `- Description of Goods (Item Name): ${r.itemName || r.commodity || r.english || 'General Cargo'}\n`;
@@ -299,7 +302,7 @@ export async function POST(req: NextRequest) {
         cbm: r.cbm,
         weight: r.weight,
         status: r.status,
-        containerNo: r.containerNo || r.container,
+        containerNo: maskContainerForPublic(r.containerNo || r.container),
         date: r.date,
         markedDate: r.markedDate,
         createdAt: r.createdAt,
@@ -329,7 +332,7 @@ export async function POST(req: NextRequest) {
             cbm: s.cbm || '0',
             weight: s.weight || '0',
             status: s.status || 'In Transit',
-            containerNo: s.container || 'In Transit',
+            containerNo: s.container ? maskContainerForPublic(s.container) : 'In Transit',
             date: s.date || s.createdAt,
             eta: s.eta || s.destinationDate || 'Pending',
           }));
