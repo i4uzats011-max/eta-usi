@@ -3055,31 +3055,65 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
           <div className="lg:col-span-5 grid grid-cols-2 gap-3">
             <div>
               <label className="block text-[10px] font-black uppercase text-amber-700 mb-1">
-                Yiwu Containers
+                Yiwu Containers{' '}
+                {yiwuContainersCount === 0 && (
+                  <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-black">
+                    ML AUTO
+                  </span>
+                )}
               </label>
               <input
                 type="number"
-                min={1}
+                min={0}
                 max={10}
                 disabled={!selectedWarehouses.some((w) => w === 'AS-14' || w === 'YW-55')}
                 value={yiwuContainersCount}
-                onChange={(e) => setYiwuContainersCount(Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 1)))}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-amber-200 bg-white text-xs font-mono font-black text-slate-900 disabled:opacity-40"
+                onChange={(e) => {
+                  const v = parseInt(e.target.value, 10);
+                  setYiwuContainersCount(Number.isNaN(v) ? 0 : Math.max(0, Math.min(10, v)));
+                }}
+                placeholder="0 = ML Auto"
+                title="Enter 0 to let ML auto-estimate the optimal number of 68 CBM containers"
+                className={`w-full px-2.5 py-1.5 rounded-lg border bg-white text-xs font-mono font-black text-slate-900 disabled:opacity-40 ${
+                  yiwuContainersCount === 0 ? 'border-emerald-400 ring-1 ring-emerald-200' : 'border-amber-200'
+                }`}
               />
+              {yiwuContainersCount === 0 && selectedWarehouses.some((w) => w === 'AS-14' || w === 'YW-55') && (
+                <p className="text-[9px] font-bold text-emerald-700 mt-0.5">
+                  0 = ML Auto-Estimated Optimal Plan
+                </p>
+              )}
             </div>
             <div>
               <label className="block text-[10px] font-black uppercase text-blue-700 mb-1">
-                Guangzhou Containers
+                Guangzhou Containers{' '}
+                {gzContainersCount === 0 && (
+                  <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-black">
+                    ML AUTO
+                  </span>
+                )}
               </label>
               <input
                 type="number"
-                min={1}
+                min={0}
                 max={10}
                 disabled={!selectedWarehouses.includes('RS-21')}
                 value={gzContainersCount}
-                onChange={(e) => setGzContainersCount(Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 1)))}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs font-mono font-black text-slate-900 disabled:opacity-40"
+                onChange={(e) => {
+                  const v = parseInt(e.target.value, 10);
+                  setGzContainersCount(Number.isNaN(v) ? 0 : Math.max(0, Math.min(10, v)));
+                }}
+                placeholder="0 = ML Auto"
+                title="Enter 0 to let ML auto-estimate the optimal number of 68 CBM containers"
+                className={`w-full px-2.5 py-1.5 rounded-lg border bg-white text-xs font-mono font-black text-slate-900 disabled:opacity-40 ${
+                  gzContainersCount === 0 ? 'border-emerald-400 ring-1 ring-emerald-200' : 'border-blue-200'
+                }`}
               />
+              {gzContainersCount === 0 && selectedWarehouses.includes('RS-21') && (
+                <p className="text-[9px] font-bold text-emerald-700 mt-0.5">
+                  0 = ML Auto-Estimated Optimal Plan
+                </p>
+              )}
             </div>
           </div>
         </div>

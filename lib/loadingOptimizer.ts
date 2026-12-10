@@ -37,13 +37,35 @@ export interface OptimizerReceiptInput {
   receipt_id: string;
   receipt: string;
   warehouse: string;
+  warehouse_entry?: string;
   party: string;
+  phone?: string;
   main_marka: string;
+  sub_marka?: string;
+  packaging?: string;
   commodity: string;
   english: string;
   chinese: string;
+  item_category?: string;
+  item_use?: string;
+  cargo_type?: string;
   hsn_code: string;
+  gst_rate?: number;
+  rate?: string;
   date: string;
+  china_raw_date?: string;
+  warehouse_notes?: string;
+  warehouse_remarks?: string;
+  sales_remarks?: string;
+  is_labbler_goods?: boolean;
+  warehouse_status?: string;
+  stock_status?: string;
+  china_customs_remarks?: string;
+  india_customs_remarks?: string;
+  china_export_tax_flag?: boolean;
+  china_export_tax_reason?: string;
+  ai_clearance_summary?: string;
+  received_cartons?: number;
   cartons: number;
   cbm: number;
   weight_kg: number;
@@ -124,18 +146,34 @@ export function zoneForRiskTier(tier: LoadingRiskTier): { zone: LoadingZone; lab
  * Learn historical co-loading safe-to-risk ratios and item-level risk priors from finalized containers.
  */
 export async function learnHistoricalRiskProfile(targetCbm = TARGET_CBM): Promise<HistoricalRiskProfile> {
-  const [pastContainers, pastShipments] = await Promise.all([
-    Container.find({ $or: [{ isFinalized: true }, { isDelivered: true }, { containerNumber: { $ne: '' } }] })
-      .select('container containerNumber')
-      .sort({ updatedAt: -1 })
-      .limit(120)
-      .lean(),
-    Shipment.find({})
-      .select('container commodity english chinese volume weight clearanceRiskPct bisRequired remarks')
-      .sort({ createdAt: -1 })
-      .limit(3000)
-      .lean(),
-  ]);
+  const pastContainers: any[] = await Container.find({
+    $or: [{ isFinalized: true }, { isDelivered: true }, { containerNumber: { $ne: '' } }],
+  })
+    .select('container containerNumber')
+    .sort({ _id: -1 })
+    .limit(120)
+    .allowDiskUse(true)
+    .lean();
+
+  const containerNames = pastContainers
+    .map((c) => String(c.container || '').trim())
+    .filter(Boolean);
+
+  // Use the indexed `container` + `_id` fields AND allowDiskUse(true) so MongoDB never hits the 32MB in-memory sort cap
+  const pastShipments: any[] =
+    containerNames.length > 0
+      ? await Shipment.find({ container: { $in: containerNames } })
+          .select('container commodity english chinese volume weight clearanceRiskPct bisRequired remarks')
+          .sort({ _id: -1 })
+          .limit(3000)
+          .allowDiskUse(true)
+          .lean()
+      : await Shipment.find({})
+          .select('container commodity english chinese volume weight clearanceRiskPct bisRequired remarks')
+          .sort({ _id: -1 })
+          .limit(2000)
+          .allowDiskUse(true)
+          .lean();
 
   const validContainers = new Set(
     (pastContainers as any[]).map((c) => normalizeReceiptKey(c.container)).filter(Boolean)
@@ -211,20 +249,39 @@ export async function learnHistoricalRiskProfile(targetCbm = TARGET_CBM): Promis
 export function scoreWarehouseReceipt(
   doc: any,
   priors: Record<string, number>
-): { risk_score: number; risk_tier: LoadingRiskTier; risk_reasons: string[]; bis_required: boolean; hsn_code: string } {
+): {
+  risk_score: number;
+  risk_tier: LoadingRiskTier;
+  risk_reasons: string[];
+  bis_required: boolean;
+  hsn_code: string;
+  gst_rate: number;
+  cargo_type: string;
+  item_category: string;
+  item_use: string;
+  china_customs_remarks: string;
+  india_customs_remarks: string;
+  china_export_tax_flag: boolean;
+  china_export_tax_reason: string;
+} {
   const evalRes = evaluateItemCustomsRisk({
     commodity: doc.commodity,
     english: doc.english,
     chinese: doc.chinese,
+    notes: doc.notes,
     remarks: doc.remarks || doc.notes,
+    salesRemarks: doc.salesRemarks,
+    party: doc.party,
     type: doc.type,
+    isLabblerGoods: doc.isLabblerGoods,
     mainMarka: doc.mainMarka,
+    subMarka: doc.subMarka,
     warehouse: doc.warehouse,
     remainingQuantity: doc.remainingQuantity,
     quantity: doc.quantity,
   });
 
-  const reasons: string[] = [];
+  const reasons: string[] = [...(Array.isArray(evalRes.riskReasons) ? evalRes.riskReasons : [])];
   let score = Math.min(1, Math.max(0.05, Number(evalRes.riskScore || 15) / 100));
 
   const desc = `${doc.english || ''} ${doc.commodity || ''} ${doc.chinese || ''} ${doc.remarks || ''}`.trim();
@@ -244,12 +301,12 @@ export function scoreWarehouseReceipt(
   const bisRequired = Boolean(doc.bisRequired || /BIS|LED|TOY|BATTERY|LITHIUM|POWER\s*BANK|HELMET|FOOTWEAR|CABLE/i.test(desc));
   if (bisRequired) {
     score = Math.max(score, 0.72);
-    reasons.push('BIS / Restricted QCO category');
+    if (!reasons.some((r) => /BIS/i.test(r))) reasons.push('BIS / Restricted QCO category');
   }
 
   if (/COPY|BRAND|REPLICA|LOGO|NIKE|ADIDAS|APPLE|GUCCI/i.test(desc)) {
     score = Math.max(score, 0.88);
-    reasons.push('IPR / Branded cargo check');
+    if (!reasons.some((r) => /IPR|Brand/i.test(r))) reasons.push('IPR / Branded cargo check');
   }
 
   if (/FRAGILE|GLASS|CERAMIC|LIQUID|COSMETIC|CHEMICAL|POWDER|MAGNET/i.test(desc)) {
@@ -268,12 +325,23 @@ export function scoreWarehouseReceipt(
 
   const clamped = round3(Math.min(1.0, Math.max(0.02, score)));
   const hsnCode = String(doc.costTagDetails?.hsnCode || evalRes.hsnCode || '').trim();
+  const chinaRemarks = String(doc.aiClearanceDetails?.chinaRule || evalRes.chinaCustomsRule || '').trim();
+  const indiaRemarks = String(doc.aiClearanceDetails?.indiaRule || evalRes.indiaCustomsRule || '').trim();
+
   return {
     risk_score: clamped,
     risk_tier: classifyRiskTier(clamped),
-    risk_reasons: reasons,
+    risk_reasons: Array.from(new Set(reasons)),
     bis_required: bisRequired,
     hsn_code: hsnCode,
+    gst_rate: Number(evalRes.gstRate || 18),
+    cargo_type: String(evalRes.cargoType || 'normal'),
+    item_category: String(evalRes.itemCategory || 'General Cargo'),
+    item_use: String(evalRes.itemUse || 'Commercial Use'),
+    china_customs_remarks: chinaRemarks || 'China GACC Standard Export Declaration',
+    india_customs_remarks: indiaRemarks || 'India CBIC Standard Green-Channel Assessment',
+    china_export_tax_flag: Boolean(evalRes.chinaExportTaxFlag),
+    china_export_tax_reason: String(evalRes.chinaExportTaxReason || ''),
   };
 }
 
@@ -317,11 +385,20 @@ export function solveContainerLoadingPlan(params: {
         receipt_id: raw.receipt_id,
         receipt: raw.receipt,
         warehouse: raw.warehouse,
+        warehouse_entry: raw.warehouse_entry || '',
         party: raw.party,
+        phone: raw.phone || '',
         main_marka: raw.main_marka,
+        sub_marka: raw.sub_marka || '',
+        packaging: raw.packaging || 'Carton',
         commodity: raw.commodity,
+        chinese: raw.chinese || '',
         english: raw.english,
+        hsn_code: raw.hsn_code || '',
         date: raw.date,
+        warehouse_remarks: raw.warehouse_remarks || raw.warehouse_notes || '',
+        china_customs_remarks: raw.china_customs_remarks || 'China GACC Standard Export Declaration',
+        india_customs_remarks: raw.india_customs_remarks || 'India CBIC Standard Assessment',
         remaining_cartons: raw.cartons,
         remaining_cbm: round3(raw.cbm),
         remaining_weight_kg: round2(raw.weight_kg),
@@ -341,8 +418,15 @@ export function solveContainerLoadingPlan(params: {
   }
 
   const totalPoolCbm = activePool.reduce((s, x) => s + x.cbm, 0);
+  const totalPoolWeightKg = activePool.reduce((s, x) => s + x.weight_kg, 0);
   const totalRiskyPoolCbm = activePool.filter((x) => x.risk_tier === 'HIGH_RISK').reduce((s, x) => s + x.cbm, 0);
   const estimatedContainers = Math.max(1, Math.ceil(totalPoolCbm / targetCbm));
+
+  // Systematic Weight Target: steer EVERY 68 CBM container toward the pool's average density
+  // so heavy & light cargo are paired systematically across containers (no 18T vs 26T imbalance,
+  // and no container ever hits 28,000 kg before reaching mandatory 68.0 CBM).
+  const poolAvgDensity = totalPoolCbm > 0 ? totalPoolWeightKg / totalPoolCbm : IDEAL_DENSITY_KG_PER_CBM;
+  const targetWeightPerContainerKg = Math.min(maxWeightKg * 0.96, round2(poolAvgDensity * targetCbm));
 
   // Systematic Risk Distribution Cap:
   // Never dump all high-risk cargo in one container. Cap per container = max(proportional share, learned historical cap)
@@ -456,10 +540,19 @@ export function solveContainerLoadingPlan(params: {
       const wtLeft = maxWeightKg - bin.weight_kg;
       if (cbmLeft <= 0.15 || wtLeft <= 20) break;
 
-      const desiredDensity = cbmLeft > 0 ? wtLeft / cbmLeft : IDEAL_DENSITY_KG_PER_CBM;
+      const desiredDensity =
+        cbmLeft > 0
+          ? Math.max(
+              50,
+              Math.min(
+                wtLeft / cbmLeft,
+                Math.max(100, (targetWeightPerContainerKg - bin.weight_kg) / cbmLeft)
+              )
+            )
+          : poolAvgDensity;
       const pool = Array.from(remaining.values());
 
-      // Pass 1: Whole-receipt best-fit Multi-Dimensional Knapsack scoring
+      // Pass 1: Whole-receipt best-fit Multi-Dimensional Knapsack scoring (68 CBM mandatory + systematic weight balance)
       let bestWhole: { entry: typeof pool[0]; score: number } | null = null;
       for (const entry of pool) {
         if (entry.cbm > cbmHardCap || entry.weight_kg > wtLeft) continue;
@@ -468,14 +561,24 @@ export function solveContainerLoadingPlan(params: {
           continue;
         }
         const density = entry.cbm > 0 ? entry.weight_kg / entry.cbm : 0;
-        // Primary: CBM fit toward 68.0 CBM (larger snug fits first, exact gap closers rewarded)
+        // Primary (MANDATORY): CBM fit toward 68.0 CBM
         const cbmUtilizationGain = entry.cbm / Math.max(1, cbmLeft);
-        const gapPenalty = Math.abs(cbmLeft - entry.cbm) < 0.8 ? 1.4 : 0;
-        // Secondary: Density complementarity (pair heavy items with light items to avoid weight-out before 68 CBM)
-        const densityDelta = Math.abs(density - Math.min(desiredDensity, IDEAL_DENSITY_KG_PER_CBM));
-        const densityBalanceScore = Math.max(0, 1.0 - densityDelta / 600);
+        const gapBonus = Math.abs(cbmLeft - entry.cbm) <= CBM_TOLERANCE ? 2.2 : 0;
+        // Secondary (SYSTEMATIC WEIGHT): pull running container density directly toward targetWeightPerContainerKg / 68 CBM
+        const projectedCbm = bin.cbm + entry.cbm;
+        const projectedWt = bin.weight_kg + entry.weight_kg;
+        const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
+        const projectedDensityErr = Math.abs(projectedDensity - poolAvgDensity);
+        const stepDensityErr = Math.abs(density - desiredDensity);
+        const weightBalanceScore =
+          Math.max(0, 1.0 - projectedDensityErr / 350) * 2.2 +
+          Math.max(0, 1.0 - stepDensityErr / 450) * 1.2;
+        // Guard against packing too heavy too early (leave weight headroom so container still hits 68 CBM)
+        const remainingWtAfter = maxWeightKg - projectedWt;
+        const remainingCbmAfter = Math.max(0, targetCbm - projectedCbm);
+        const weightHeadroomPenalty =
+          remainingCbmAfter > 1.0 && remainingWtAfter / remainingCbmAfter < 180 ? -3.0 : 0;
         // Systematic risk distribution: pull high-risk items proportionally into EVERY container
-        // up to proportionalRiskShare (capped at perContainerRiskCapCbm) so no container gets 0% while another gets overloaded
         const targetRiskForBin = Math.min(perContainerRiskCapCbm, Math.max(0, proportionalRiskShare));
         const riskBonus = isHighRisk
           ? bin.risky_cbm < targetRiskForBin * 0.9
@@ -487,7 +590,7 @@ export function solveContainerLoadingPlan(params: {
             ? 0.35
             : 0.25;
 
-        const score = cbmUtilizationGain * 3.0 + gapPenalty + densityBalanceScore * 1.4 + riskBonus;
+        const score = cbmUtilizationGain * 3.2 + gapBonus + weightBalanceScore + weightHeadroomPenalty + riskBonus;
         if (!bestWhole || score > bestWhole.score) {
           bestWhole = { entry, score };
         }
@@ -521,9 +624,11 @@ export function solveContainerLoadingPlan(params: {
         if (bin.cbm + fitCbm > targetCbm + CBM_TOLERANCE || bin.weight_kg + fitWt > maxWeightKg) continue;
 
         const residualGap = Math.abs(targetCbm - (bin.cbm + fitCbm));
-        const density = fitCbm > 0 ? fitWt / fitCbm : 0;
-        const densityScore = Math.max(0, 1 - Math.abs(density - desiredDensity) / 600);
-        const score = (10 - residualGap) * 2.0 + densityScore + (isHighRisk ? -0.3 : 0.3);
+        const projectedCbm = bin.cbm + fitCbm;
+        const projectedWt = bin.weight_kg + fitWt;
+        const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
+        const densityScore = Math.max(0, 1 - Math.abs(projectedDensity - poolAvgDensity) / 350) * 2.5;
+        const score = (10 - residualGap) * 2.5 + densityScore + (isHighRisk ? -0.3 : 0.3);
         if (!bestSplit || score > bestSplit.score) {
           bestSplit = { entry, fitCtn, fitCbm, fitWt, score };
         }
@@ -594,11 +699,20 @@ export function solveContainerLoadingPlan(params: {
             receipt_id: it.receipt_id,
             receipt: it.receipt,
             warehouse: it.warehouse,
+            warehouse_entry: it.warehouse_entry || '',
             party: it.party,
+            phone: it.phone || '',
             main_marka: it.main_marka,
+            sub_marka: it.sub_marka || '',
+            packaging: it.packaging || 'Carton',
             commodity: it.commodity,
+            chinese: it.chinese || '',
             english: it.english,
+            hsn_code: it.hsn_code || '',
             date: it.date,
+            warehouse_remarks: it.warehouse_remarks || it.warehouse_notes || '',
+            china_customs_remarks: it.china_customs_remarks || 'China GACC Standard Export Declaration',
+            india_customs_remarks: it.india_customs_remarks || 'India CBIC Standard Assessment',
             remaining_cartons: it.loaded_cartons,
             remaining_cbm: it.loaded_cbm,
             remaining_weight_kg: it.loaded_weight_kg,
@@ -621,11 +735,20 @@ export function solveContainerLoadingPlan(params: {
       receipt_id: entry.item.receipt_id,
       receipt: entry.item.receipt,
       warehouse: entry.item.warehouse,
+      warehouse_entry: entry.item.warehouse_entry || '',
       party: entry.item.party,
+      phone: entry.item.phone || '',
       main_marka: entry.item.main_marka,
+      sub_marka: entry.item.sub_marka || '',
+      packaging: entry.item.packaging || 'Carton',
       commodity: entry.item.commodity,
+      chinese: entry.item.chinese || '',
       english: entry.item.english,
+      hsn_code: entry.item.hsn_code || '',
       date: entry.item.date,
+      warehouse_remarks: entry.item.warehouse_remarks || entry.item.warehouse_notes || '',
+      china_customs_remarks: entry.item.china_customs_remarks || 'China GACC Standard Export Declaration',
+      india_customs_remarks: entry.item.india_customs_remarks || 'India CBIC Standard Assessment',
       remaining_cartons: entry.cartons,
       remaining_cbm: round3(entry.cbm),
       remaining_weight_kg: round2(entry.weight_kg),
@@ -634,6 +757,66 @@ export function solveContainerLoadingPlan(params: {
       excluded_by_user: false,
       reason: 'Remaining warehouse stock queued for subsequent 40ft container',
     });
+  }
+
+  // Step 4B: Systematic Cross-Container Weight Equalization Pass
+  // Swap compatible same-risk-tier receipts between heavier & lighter containers while keeping
+  // mandatory 68.0 CBM (+/- 0.5 CBM), <= 28,000 kg weight cap, and mandatory locks intact.
+  if (bins.length >= 2) {
+    for (let pass = 0; pass < 16; pass++) {
+      let improved = false;
+      for (let i = 0; i < bins.length; i++) {
+        for (let j = i + 1; j < bins.length; j++) {
+          const heavyBin = bins[i].weight_kg >= bins[j].weight_kg ? bins[i] : bins[j];
+          const lightBin = heavyBin === bins[i] ? bins[j] : bins[i];
+          const curDiff = heavyBin.weight_kg - lightBin.weight_kg;
+          if (curDiff < 800) continue;
+
+          let bestSwap: { hi: number; li: number; newDiff: number } | null = null;
+          for (let hi = 0; hi < heavyBin.items.length; hi++) {
+            const a = heavyBin.items[hi];
+            if (a.mandatory_included) continue;
+            for (let li = 0; li < lightBin.items.length; li++) {
+              const b = lightBin.items[li];
+              if (b.mandatory_included || a.risk_tier !== b.risk_tier) continue;
+              if (a.loaded_weight_kg <= b.loaded_weight_kg + 100) continue;
+
+              const newHeavyCbm = heavyBin.cbm - a.loaded_cbm + b.loaded_cbm;
+              const newLightCbm = lightBin.cbm - b.loaded_cbm + a.loaded_cbm;
+              const newHeavyWt = heavyBin.weight_kg - a.loaded_weight_kg + b.loaded_weight_kg;
+              const newLightWt = lightBin.weight_kg - b.loaded_weight_kg + a.loaded_weight_kg;
+
+              // Strictly preserve mandatory 68 CBM symmetry (+/- 0.5) & <= 28,000 kg cap
+              if (
+                Math.abs(newHeavyCbm - targetCbm) > CBM_TOLERANCE ||
+                Math.abs(newLightCbm - targetCbm) > CBM_TOLERANCE ||
+                newHeavyWt > maxWeightKg ||
+                newLightWt > maxWeightKg
+              ) {
+                continue;
+              }
+              const newDiff = Math.abs(newHeavyWt - newLightWt);
+              if (newDiff < curDiff - 100 && (!bestSwap || newDiff < bestSwap.newDiff)) {
+                bestSwap = { hi, li, newDiff };
+              }
+            }
+          }
+
+          if (bestSwap) {
+            const a = heavyBin.items[bestSwap.hi];
+            const b = lightBin.items[bestSwap.li];
+            heavyBin.items[bestSwap.hi] = b;
+            lightBin.items[bestSwap.li] = a;
+            heavyBin.cbm = round3(heavyBin.cbm - a.loaded_cbm + b.loaded_cbm);
+            lightBin.cbm = round3(lightBin.cbm - b.loaded_cbm + a.loaded_cbm);
+            heavyBin.weight_kg = round2(heavyBin.weight_kg - a.loaded_weight_kg + b.loaded_weight_kg);
+            lightBin.weight_kg = round2(lightBin.weight_kg - b.loaded_weight_kg + a.loaded_weight_kg);
+            improved = true;
+          }
+        }
+      }
+      if (!improved) break;
+    }
   }
 
   // Step 5: Sort Internal Loading Sequence STRICTLY Safe -> Risky (Zone 1 FRONT_SAFE -> Zone 2 MID_MODERATE -> Zone 3 DOOR_RISKY)
@@ -659,16 +842,39 @@ export function solveContainerLoadingPlan(params: {
         receipt_id: it.receipt_id,
         receipt: it.receipt,
         warehouse: it.warehouse,
-        party: it.party,
-        main_marka: it.main_marka,
-        commodity: it.commodity,
-        english: it.english,
-        hsn_code: it.hsn_code,
+        warehouse_entry: it.warehouse_entry || '',
         date: it.date,
+        china_raw_date: it.china_raw_date || '',
+        party: it.party,
+        phone: it.phone || '',
+        main_marka: it.main_marka,
+        sub_marka: it.sub_marka || '',
+        packaging: it.packaging || 'Carton',
+        commodity: it.commodity,
+        chinese: it.chinese || '',
+        english: it.english,
+        item_category: it.item_category || 'General Cargo',
+        item_use: it.item_use || 'Commercial Use',
+        cargo_type: it.cargo_type || 'normal',
+        hsn_code: it.hsn_code,
+        gst_rate: Number(it.gst_rate ?? 18),
+        rate: it.rate || '',
+        warehouse_notes: it.warehouse_notes || '',
+        warehouse_remarks: it.warehouse_remarks || '',
+        sales_remarks: it.sales_remarks || '',
+        is_labbler_goods: Boolean(it.is_labbler_goods),
+        warehouse_status: it.warehouse_status || 'IN_WAREHOUSE',
+        stock_status: it.stock_status || 'In Stock',
+        china_customs_remarks: it.china_customs_remarks || 'China GACC Standard Export Declaration',
+        india_customs_remarks: it.india_customs_remarks || 'India CBIC Standard Green-Channel Assessment',
+        china_export_tax_flag: Boolean(it.china_export_tax_flag),
+        china_export_tax_reason: it.china_export_tax_reason || '',
+        ai_clearance_summary: it.ai_clearance_summary || '',
         risk_score: it.risk_score,
         risk_tier: it.risk_tier,
         risk_reasons: it.risk_reasons,
         bis_required: it.bis_required,
+        received_cartons: it.received_cartons ?? it.cartons,
         loaded_cartons: it.loaded_cartons,
         available_cartons: it.cartons,
         loaded_cbm: it.loaded_cbm,
@@ -741,9 +947,10 @@ export async function generateLiveContainerLoadingPlan(
     $or: [{ remainingQuantity: { $gt: 0 } }, { remainingQuantity: { $exists: false } }],
   })
     .select(
-      'receipt warehouse date party mainMarka subMarka commodity english chinese quantity remainingQuantity weight remainingWeight volume remainingVolume remarks notes clearanceRiskPct bisRequired costTagDetails status chinaStockState'
+      'receipt warehouse warehouseEntry date chinaRawDate party phone partyPhone mainMarka subMarka packaging commodity english chinese quantity loadedQuantity remainingQuantity weight remainingWeight volume remainingVolume remarks notes salesRemarks rate isLabblerGoods clearanceRiskPct bisRequired aiClearanceSummary aiClearanceDetails costTagDetails status stockstatus chinaStockState'
     )
-    .sort({ date: 1, createdAt: 1 })
+    .sort({ _id: 1 })
+    .allowDiskUse(true)
     .lean();
 
   // Step 2: Learn historical risk distribution & item priors
@@ -779,13 +986,35 @@ export async function generateLiveContainerLoadingPlan(
       receipt_id: String(doc._id || doc.receipt),
       receipt: String(doc.receipt || '').trim(),
       warehouse: wh || String(doc.warehouse || 'CHINA'),
+      warehouse_entry: String(doc.warehouseEntry || ''),
       party: String(doc.party || ''),
+      phone: String(doc.partyPhone || doc.phone || ''),
       main_marka: String(doc.mainMarka || ''),
+      sub_marka: String(doc.subMarka || ''),
+      packaging: String(doc.packaging || 'Carton'),
       commodity: String(doc.commodity || doc.english || 'GENERAL GOODS'),
       english: String(doc.english || doc.commodity || 'GENERAL GOODS'),
       chinese: String(doc.chinese || ''),
+      item_category: scored.item_category,
+      item_use: scored.item_use,
+      cargo_type: scored.cargo_type,
       hsn_code: scored.hsn_code,
+      gst_rate: scored.gst_rate,
+      rate: String(doc.rate || ''),
       date: String(doc.date || ''),
+      china_raw_date: String(doc.chinaRawDate || ''),
+      warehouse_notes: String(doc.notes || ''),
+      warehouse_remarks: String(doc.remarks || ''),
+      sales_remarks: String(doc.salesRemarks || ''),
+      is_labbler_goods: Boolean(doc.isLabblerGoods),
+      warehouse_status: String(doc.status || 'Received in Warehouse'),
+      stock_status: String(doc.stockstatus || 'In Stock'),
+      china_customs_remarks: scored.china_customs_remarks,
+      india_customs_remarks: scored.india_customs_remarks,
+      china_export_tax_flag: scored.china_export_tax_flag,
+      china_export_tax_reason: scored.china_export_tax_reason,
+      ai_clearance_summary: String(doc.aiClearanceSummary || ''),
+      received_cartons: Math.max(1, Math.round(totalQty)),
       cartons: Math.max(1, Math.round(remQty)),
       cbm: round3(Math.max(0.01, remCbm)),
       weight_kg: round2(Math.max(1, remWt)),

@@ -77,10 +77,12 @@ def run_tests() -> None:
             if seq[i]["zone"] == seq[i - 1]["zone"]:
                 assert scores[i] >= scores[i - 1], f"Risk scores not ascending within zone in {c['container_no']}"
 
-    # Primary containers hit ~68 CBM symmetry
+    # Primary containers hit mandatory 68.0 CBM symmetry AND systematic weight balance
     assert abs(containers[0]["total_cbm"] - TARGET_CBM) <= CBM_TOLERANCE, f"C1 CBM {containers[0]['total_cbm']} not ~68.0"
     assert abs(containers[1]["total_cbm"] - TARGET_CBM) <= CBM_TOLERANCE, f"C2 CBM {containers[1]['total_cbm']} not ~68.0"
-    print(f"[PASS] 68 CBM symmetry & <=28T weight cap: C1={containers[0]['total_cbm']} CBM/{containers[0]['total_weight_kg']} kg, C2={containers[1]['total_cbm']} CBM/{containers[1]['total_weight_kg']} kg")
+    wt_spread = abs(containers[0]["total_weight_kg"] - containers[1]["total_weight_kg"])
+    assert wt_spread <= 3500.0, f"Containers not systematically weight-balanced: spread={wt_spread} kg"
+    print(f"[PASS] Mandatory 68 CBM & systematic weight balance (spread {wt_spread:.0f} kg): C1={containers[0]['total_cbm']} CBM/{containers[0]['total_weight_kg']} kg, C2={containers[1]['total_cbm']} CBM/{containers[1]['total_weight_kg']} kg")
 
     # Verify systematic risk distribution (high-risk not all dumped into Container 1)
     assert containers[0]["risk_ratio_pct"] < 40.0 and containers[1]["risk_ratio_pct"] < 40.0, (

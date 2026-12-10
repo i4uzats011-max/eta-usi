@@ -79,7 +79,8 @@ export async function GET(req: NextRequest) {
             .select(
               'receipt receiptId party container containerNumber shippingLine quantity originalTotalQuantity isSplit splitIndex weight volume commodity chinese english packaging mainMarka subMarka warehouse date loadingDate deliveryDate daysToDeliver isDelivered rawEta eta destinationDate etaBufferDays etaUpdatedAt status rate rateFixed totalCost cost remarks isLabblerGoods goodsItems'
             )
-            .sort({ createdAt: -1 })
+            .sort({ _id: -1 })
+            .allowDiskUse(true)
             .lean();
 
     const shipmentMap = new Map<string, any[]>();

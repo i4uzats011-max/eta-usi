@@ -21,8 +21,9 @@ async function fetchActiveWarehouseOptions() {
     $or: [{ remainingQuantity: { $gt: 0 } }, { remainingQuantity: { $exists: false } }],
   })
     .select('receipt warehouse party mainMarka commodity english date quantity remainingQuantity weight remainingWeight volume remainingVolume chinaStockState')
-    .sort({ date: 1 })
+    .sort({ _id: 1 })
     .limit(500)
+    .allowDiskUse(true)
     .lean();
 
   const receipts = [];

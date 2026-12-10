@@ -124,8 +124,11 @@ def optimize_loading_plan(
         return {"containers": [], "unassigned_warehouse_goods": unassigned}
 
     total_cbm = sum(e["cbm"] for e in pool)
+    total_wt = sum(e["weight_kg"] for e in pool)
     total_risky_cbm = sum(e["cbm"] for e in pool if e["item"].risk_tier == "HIGH_RISK")
     est_containers = max(1, math.ceil(total_cbm / target_cbm))
+    pool_avg_density = total_wt / max(0.01, total_cbm)
+    target_wt_per_container = min(max_weight_kg * 0.96, round(pool_avg_density * target_cbm, 2))
     base_cap = learned_risk_cap_cbm if learned_risk_cap_cbm is not None else round(target_cbm * 0.25, 2)
     prop_risk = total_risky_cbm / est_containers
     risk_cap = max(prop_risk * 1.15, min(base_cap, prop_risk + 2.5)) if est_containers > 1 else max(base_cap, target_cbm * 0.45)
@@ -191,7 +194,7 @@ def optimize_loading_plan(
             wt_left = max_weight_kg - b["weight_kg"]
             if cbm_left <= 0.15 or wt_left <= 20:
                 break
-            desired_density = wt_left / max(0.1, cbm_left)
+            desired_density = max(50.0, min(wt_left / max(0.1, cbm_left), max(100.0, (target_wt_per_container - b["weight_kg"]) / max(0.1, cbm_left))))
 
             best_whole = None
             for e in rem.values():
@@ -202,14 +205,20 @@ def optimize_loading_plan(
                     continue
                 density = e["weight_kg"] / max(0.01, e["cbm"])
                 gain = e["cbm"] / max(1.0, cbm_left)
-                gap_bonus = 1.4 if abs(cbm_left - e["cbm"]) < 0.8 else 0.0
-                dens_score = max(0.0, 1.0 - abs(density - min(desired_density, IDEAL_DENSITY)) / 600.0)
+                gap_bonus = 2.2 if abs(cbm_left - e["cbm"]) <= CBM_TOLERANCE else 0.0
+                proj_cbm = b["cbm"] + e["cbm"]
+                proj_wt = b["weight_kg"] + e["weight_kg"]
+                proj_density = proj_wt / max(0.01, proj_cbm)
+                wt_balance = max(0.0, 1.0 - abs(proj_density - pool_avg_density) / 350.0) * 2.2 + max(0.0, 1.0 - abs(density - desired_density) / 450.0) * 1.2
+                rem_wt_after = max_weight_kg - proj_wt
+                rem_cbm_after = max(0.0, target_cbm - proj_cbm)
+                headroom_pen = -3.0 if (rem_cbm_after > 1.0 and (rem_wt_after / rem_cbm_after) < 180.0) else 0.0
                 target_risk_for_bin = min(risk_cap, max(0.0, prop_risk))
                 if is_hr:
                     risk_bonus = 2.2 if b["risky_cbm"] < target_risk_for_bin * 0.9 else (0.4 if b["risky_cbm"] < risk_cap * 0.9 else -1.5)
                 else:
                     risk_bonus = 0.35 if e["item"].risk_tier == "SAFE" else 0.25
-                score = gain * 3.0 + gap_bonus + dens_score * 1.4 + risk_bonus
+                score = gain * 3.2 + gap_bonus + wt_balance + headroom_pen + risk_bonus
                 if best_whole is None or score > best_whole[0]:
                     best_whole = (score, e)
 
@@ -238,7 +247,9 @@ def optimize_loading_plan(
                 if b["cbm"] + fit_cbm > target_cbm + CBM_TOLERANCE or b["weight_kg"] + fit_wt > max_weight_kg:
                     continue
                 residual = abs(target_cbm - (b["cbm"] + fit_cbm))
-                score = (10.0 - residual) * 2.0 + (-0.3 if is_hr else 0.3)
+                proj_dens = (b["weight_kg"] + fit_wt) / max(0.01, b["cbm"] + fit_cbm)
+                dens_bonus = max(0.0, 1.0 - abs(proj_dens - pool_avg_density) / 350.0) * 2.5
+                score = (10.0 - residual) * 2.5 + dens_bonus + (-0.3 if is_hr else 0.3)
                 if best_split is None or score > best_split[0]:
                     best_split = (score, e, fit, fit_cbm, fit_wt)
 
@@ -297,6 +308,51 @@ def optimize_loading_plan(
             "excluded_by_user": False,
             "reason": "Remaining warehouse stock queued for next 40ft container",
         })
+
+    # Systematic cross-container weight equalization pass (preserves mandatory 68 CBM & <=28T & locks)
+    if len(bins) >= 2:
+        for _ in range(16):
+            improved = False
+            for i in range(len(bins)):
+                for j in range(i + 1, len(bins)):
+                    heavy, light = (bins[i], bins[j]) if bins[i]["weight_kg"] >= bins[j]["weight_kg"] else (bins[j], bins[i])
+                    cur_diff = heavy["weight_kg"] - light["weight_kg"]
+                    if cur_diff < 800.0:
+                        continue
+                    best_swap = None
+                    for hi, a in enumerate(heavy["items"]):
+                        if a["mandatory_included"]:
+                            continue
+                        for li, b_item in enumerate(light["items"]):
+                            if b_item["mandatory_included"] or a["item"].risk_tier != b_item["item"].risk_tier:
+                                continue
+                            if a["loaded_weight_kg"] <= b_item["loaded_weight_kg"] + 100.0:
+                                continue
+                            nh_cbm = heavy["cbm"] - a["loaded_cbm"] + b_item["loaded_cbm"]
+                            nl_cbm = light["cbm"] - b_item["loaded_cbm"] + a["loaded_cbm"]
+                            nh_wt = heavy["weight_kg"] - a["loaded_weight_kg"] + b_item["loaded_weight_kg"]
+                            nl_wt = light["weight_kg"] - b_item["loaded_weight_kg"] + a["loaded_weight_kg"]
+                            if (
+                                abs(nh_cbm - target_cbm) > CBM_TOLERANCE
+                                or abs(nl_cbm - target_cbm) > CBM_TOLERANCE
+                                or nh_wt > max_weight_kg
+                                or nl_wt > max_weight_kg
+                            ):
+                                continue
+                            new_diff = abs(nh_wt - nl_wt)
+                            if new_diff < cur_diff - 100.0 and (best_swap is None or new_diff < best_swap[0]):
+                                best_swap = (new_diff, hi, li)
+                    if best_swap is not None:
+                        _, hi, li = best_swap
+                        a, b_item = heavy["items"][hi], light["items"][li]
+                        heavy["items"][hi], light["items"][li] = b_item, a
+                        heavy["cbm"] = round(heavy["cbm"] - a["loaded_cbm"] + b_item["loaded_cbm"], 3)
+                        light["cbm"] = round(light["cbm"] - b_item["loaded_cbm"] + a["loaded_cbm"], 3)
+                        heavy["weight_kg"] = round(heavy["weight_kg"] - a["loaded_weight_kg"] + b_item["loaded_weight_kg"], 2)
+                        light["weight_kg"] = round(light["weight_kg"] - b_item["loaded_weight_kg"] + a["loaded_weight_kg"], 2)
+                        improved = True
+            if not improved:
+                break
 
     tier_order = {"SAFE": 0, "MODERATE": 1, "HIGH_RISK": 2}
     containers: List[Dict[str, Any]] = []

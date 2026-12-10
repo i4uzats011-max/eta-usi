@@ -1763,10 +1763,29 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
 
     if (pool.length === 0) continue;
 
+    const explicitGroupCount = options.warehouseContainerCounts?.[groupKey];
     const groupCountRaw =
-      options.warehouseContainerCounts?.[groupKey] ??
-      pool.reduce((mx, p) => Math.max(mx, Number(options.warehouseContainerCounts?.[p.warehouse.toUpperCase()] || 0)), 0);
-    const groupContainersCount = Math.max(1, Math.min(10, groupCountRaw > 0 ? groupCountRaw : containersPerGroup));
+      explicitGroupCount !== undefined
+        ? Number(explicitGroupCount)
+        : pool.reduce((mx, p) => Math.max(mx, Number(options.warehouseContainerCounts?.[p.warehouse.toUpperCase()] || 0)), 0);
+
+    // If user explicitly enters 0, run ML Auto-Estimate to compute the optimal number of 68 CBM / 28T containers
+    const isMlAutoEstimateMode = explicitGroupCount !== undefined && Number(explicitGroupCount) === 0;
+    let groupContainersCount: number;
+    if (isMlAutoEstimateMode) {
+      const totalGroupCbm = pool.reduce((s, p) => s + Number(p.availableCbm || 0), 0);
+      const totalGroupWt = pool.reduce((s, p) => s + Number(p.availableWeightKg || 0), 0);
+      const effTargetCbm = Math.max(40, targetCbm || 68.0);
+      const effMaxWt = Math.max(12000, targetMaxPayloadKg || 28000);
+      const fullByCbm = Math.floor(totalGroupCbm / effTargetCbm);
+      const remCbm = totalGroupCbm - fullByCbm * effTargetCbm;
+      const byCbm = fullByCbm + (remCbm >= effTargetCbm * 0.45 || fullByCbm === 0 ? 1 : 0);
+      const byWt = Math.ceil(totalGroupWt / effMaxWt);
+      const maxSensibleByCbm = Math.max(1, Math.ceil(totalGroupCbm / Math.max(30, effTargetCbm * 0.65)));
+      groupContainersCount = Math.max(1, Math.min(10, Math.max(byCbm, Math.min(byWt, maxSensibleByCbm))));
+    } else {
+      groupContainersCount = Math.max(1, Math.min(10, groupCountRaw > 0 ? groupCountRaw : containersPerGroup));
+    }
 
     const existingSeqCount = await LoadingPlanPrediction.countDocuments({ warehouseGroup: groupKey });
     const classifyTier = (it: { riskLevel?: string; riskScore?: number; cargoType?: string }): 'SAFE' | 'MODERATE' | 'RISKY' | 'VERY_RISKY' => {
@@ -2470,7 +2489,9 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
         containerSlot: seq,
         containerSlotLabel: `P${seq}`,
         optionKey: `P${seq}`,
-        optionStrategyLabel: `Container P${seq} • ${effectiveClearanceRegime} Clearance + Proportional Risk ML`,
+        optionStrategyLabel: isMlAutoEstimateMode
+          ? `ML Auto-Estimated Container P${seq}/${groupContainersCount} • ${effectiveClearanceRegime} Clearance + 68 CBM Balanced ML`
+          : `Container P${seq} • ${effectiveClearanceRegime} Clearance + Proportional Risk ML`,
         status: 'Predicted',
         createdBy: options.createdBy || 'admin',
         modelVersion: modelState.modelVersion || 'lp-sklearn-rl-nlp-cluster-v3.0',
