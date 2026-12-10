@@ -121,6 +121,8 @@ export interface IDraftLoadingPlan extends Document {
   trigger_source: string;
   include_receipts: string[];
   exclude_receipts: string[];
+  include_markas?: string[];
+  exclude_markas?: string[];
   warehouse_filter: string[];
   mix_warehouses: boolean;
   split_mode: SplitPreferenceMode;
@@ -176,6 +178,8 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
     trigger_source: { type: String, default: 'auto_warehouse_sync' },
     include_receipts: { type: [String], default: [] },
     exclude_receipts: { type: [String], default: [] },
+    include_markas: { type: [String], default: [] },
+    exclude_markas: { type: [String], default: [] },
     warehouse_filter: { type: [String], default: [] },
     mix_warehouses: { type: Boolean, default: false },
     split_mode: { type: String, enum: ['EXCEPTION_ONLY', 'NO_SPLIT', 'ALLOW_SPLIT'], default: 'EXCEPTION_ONLY' },

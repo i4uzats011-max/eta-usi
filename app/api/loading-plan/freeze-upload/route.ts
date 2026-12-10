@@ -185,7 +185,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Cross-match with WarehouseReceipt in MongoDB to hydrate receipt_id, warehouse, and fallback full balance CTN/CBM/Weight if blank
+    // Always check live available balance (after subtracting Shipments & existing Frozen plans) before freezing!
+    const liveBalanceSnapshot = await fetchTrueAvailableWarehouseInventory({
+      china_synced_only: false,
+      include_rnf_receipts: true,
+      recent_days_only: 0,
+    });
+    const liveBalByNo = new Map<string, (typeof liveBalanceSnapshot.available_receipts)[0]>();
+    for (const r of liveBalanceSnapshot.available_receipts) {
+      liveBalByNo.set(r.receipt.trim().toUpperCase(), r);
+    }
+
+    // Also load WarehouseReceipt fallback metadata for any receipt not in active balance (to detect 0-balance vs unknown)
     const receiptNos = Array.from(new Set(extractedRaw.map((x) => x.receipt)));
     const dbReceipts = await WarehouseReceipt.find({
       receipt: { $in: receiptNos },
@@ -198,34 +209,73 @@ export async function POST(req: NextRequest) {
       dbByNo.set(String(d.receipt || '').trim().toUpperCase(), d);
     }
 
-    const items: IFrozenPlanItem[] = extractedRaw.map((row) => {
-      const dbDoc = dbByNo.get(row.receipt.toUpperCase());
-      const origQty = dbDoc ? Math.max(1, Number(dbDoc.quantity || 1)) : 1;
-      const dbRemQty =
-        dbDoc && dbDoc.remainingQuantity !== undefined && dbDoc.remainingQuantity !== null
-          ? Math.max(1, Number(dbDoc.remainingQuantity))
-          : origQty;
-      const loadedCtn = row.loaded_cartons > 0 ? row.loaded_cartons : dbRemQty;
-      const ratio = origQty > 0 ? Math.min(1, loadedCtn / origQty) : 1;
-      const dbCbm = dbDoc ? parseMetricNumber(dbDoc.volume) * ratio : 0;
-      const dbWt = dbDoc ? parseMetricNumber(dbDoc.weight) * ratio : 0;
+    const balanceWarnings: string[] = [];
+    const items: IFrozenPlanItem[] = [];
 
-      const wh = canonicalizeMlWarehouseName(row.warehouse || dbDoc?.warehouse || customWarehouse || '') || 'CHINA';
-      return {
-        receipt_id: dbDoc?._id ? String(dbDoc._id) : undefined,
+    for (const row of extractedRaw) {
+      const rKey = row.receipt.trim().toUpperCase();
+      const liveBal = liveBalByNo.get(rKey);
+      const dbDoc = dbByNo.get(rKey);
+
+      if (dbDoc && !liveBal) {
+        balanceWarnings.push(`Skipped ${row.receipt}: 0 balance remaining (already loaded or frozen in another plan).`);
+        continue;
+      }
+
+      const maxAvailCtn = liveBal ? liveBal.cartons : Math.max(1, row.loaded_cartons || 1);
+      const maxAvailCbm = liveBal ? liveBal.cbm : Math.max(0, row.loaded_cbm);
+      const maxAvailWt = liveBal ? liveBal.weight_kg : Math.max(0, row.loaded_weight_kg);
+
+      let loadedCtn = row.loaded_cartons > 0 ? row.loaded_cartons : maxAvailCtn;
+      if (liveBal && loadedCtn > maxAvailCtn) {
+        balanceWarnings.push(
+          `Capped ${row.receipt}: requested ${loadedCtn} CTN, adjusted to live available balance ${maxAvailCtn} CTN.`
+        );
+        loadedCtn = maxAvailCtn;
+      }
+
+      const ratio = maxAvailCtn > 0 ? Math.min(1, loadedCtn / maxAvailCtn) : 1;
+      let loadedCbm = row.loaded_cbm > 0 ? row.loaded_cbm : maxAvailCbm * ratio;
+      let loadedWt = row.loaded_weight_kg > 0 ? row.loaded_weight_kg : maxAvailWt * ratio;
+
+      if (liveBal && loadedCbm > maxAvailCbm + 0.05) {
+        loadedCbm = maxAvailCbm * ratio;
+      }
+      if (liveBal && loadedWt > maxAvailWt + 1) {
+        loadedWt = maxAvailWt * ratio;
+      }
+
+      const wh =
+        canonicalizeMlWarehouseName(row.warehouse || liveBal?.warehouse || dbDoc?.warehouse || customWarehouse || '') ||
+        'CHINA';
+      items.push({
+        receipt_id: liveBal?.receipt_id || (dbDoc?._id ? String(dbDoc._id) : undefined),
         receipt: row.receipt,
         warehouse: wh,
-        main_marka: row.main_marka || String(dbDoc?.mainMarka || ''),
-        sub_marka: row.sub_marka || String(dbDoc?.subMarka || ''),
-        party: String(dbDoc?.party || ''),
-        commodity: row.commodity || String(dbDoc?.english || dbDoc?.commodity || 'GENERAL GOODS'),
-        english: String(dbDoc?.english || row.commodity || ''),
-        date: row.date || String(dbDoc?.date || ''),
+        main_marka: row.main_marka || liveBal?.main_marka || String(dbDoc?.mainMarka || ''),
+        sub_marka: row.sub_marka || liveBal?.sub_marka || String(dbDoc?.subMarka || ''),
+        party: liveBal?.party || String(dbDoc?.party || ''),
+        commodity: row.commodity || liveBal?.commodity || String(dbDoc?.english || dbDoc?.commodity || 'GENERAL GOODS'),
+        english: String(dbDoc?.english || liveBal?.commodity || row.commodity || ''),
+        date: row.date || liveBal?.date || String(dbDoc?.date || ''),
         loaded_cartons: Math.max(1, Math.round(loadedCtn)),
-        loaded_cbm: Math.round((row.loaded_cbm > 0 ? row.loaded_cbm : dbCbm) * 1000) / 1000,
-        loaded_weight_kg: Math.round((row.loaded_weight_kg > 0 ? row.loaded_weight_kg : dbWt) * 100) / 100,
-      };
-    });
+        loaded_cbm: Math.round(loadedCbm * 1000) / 1000,
+        loaded_weight_kg: Math.round(loadedWt * 100) / 100,
+      });
+    }
+
+    if (items.length === 0) {
+      return NextResponse.json(
+        {
+          error:
+            balanceWarnings.length > 0
+              ? `All uploaded receipts already have 0 available balance: ${balanceWarnings.slice(0, 3).join(' ')}`
+              : 'No valid balance receipts found to freeze.',
+          balance_warnings: balanceWarnings,
+        },
+        { status: 400 }
+      );
+    }
 
     const defaultName = file.name.replace(/\.(xlsx|xls|csv)$/i, '');
     const frozenRecord = await freezeUploadedPlanItems({
@@ -241,6 +291,8 @@ export async function POST(req: NextRequest) {
     const plan = await generateLiveContainerLoadingPlan({
       include_receipts: Array.isArray(existing?.include_receipts) ? existing.include_receipts : [],
       exclude_receipts: Array.isArray(existing?.exclude_receipts) ? existing.exclude_receipts : [],
+      include_markas: Array.isArray(existing?.include_markas) ? existing.include_markas : [],
+      exclude_markas: Array.isArray(existing?.exclude_markas) ? existing.exclude_markas : [],
       warehouse_filter: Array.isArray(existing?.warehouse_filter) ? existing.warehouse_filter : [],
       mix_warehouses: Boolean(existing?.mix_warehouses),
       split_mode: existing?.split_mode || 'EXCEPTION_ONLY',
@@ -269,6 +321,7 @@ export async function POST(req: NextRequest) {
       frozen_record: frozenRecord,
       matched_in_db: dbByNo.size,
       total_rows_frozen: items.length,
+      balance_warnings: balanceWarnings,
       plan,
       available_receipts: stock.available_receipts,
       available_warehouses: stock.available_warehouses,

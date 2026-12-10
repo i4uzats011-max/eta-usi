@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import { isClearanceUserAuthenticated, isStaffOrAdminAuthenticated } from '@/lib/auth';
 import DraftLoadingPlan, { GoodsOrderMode, IOptimizedContainerManifest } from '@/models/DraftLoadingPlan';
+import { ensureBackgroundChinaSyncAndAudit } from '@/lib/warehouseLoadingHook';
 import {
+  buildChinaVsDbExceptions,
   fetchTrueAvailableWarehouseInventory,
   freezeContainerManifest,
   generateLiveContainerLoadingPlan,
@@ -22,6 +24,12 @@ function parseCommonParams(body: any) {
     : [];
   const exclude_receipts: string[] = Array.isArray(body?.exclude_receipts)
     ? body.exclude_receipts.map((x: any) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const include_markas: string[] = Array.isArray(body?.include_markas)
+    ? body.include_markas.map((x: any) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const exclude_markas: string[] = Array.isArray(body?.exclude_markas)
+    ? body.exclude_markas.map((x: any) => String(x || '').trim()).filter(Boolean)
     : [];
   const warehouse_filter: string[] = Array.isArray(body?.warehouse_filter)
     ? body.warehouse_filter.map((x: any) => String(x || '').trim()).filter(Boolean)
@@ -57,9 +65,23 @@ function parseCommonParams(body: any) {
       ? Math.floor(Number(body.max_containers))
       : 0;
 
+  const pinned_assignments = Array.isArray(body?.pinned_assignments)
+    ? body.pinned_assignments
+        .filter((p: any) => p && String(p.receipt || '').trim() && Number(p.container_slot) >= 1)
+        .map((p: any) => ({
+          receipt: String(p.receipt).trim(),
+          warehouse: p.warehouse ? String(p.warehouse).trim() : undefined,
+          container_slot: Math.max(1, Math.floor(Number(p.container_slot))),
+          loaded_cartons: Number(p.loaded_cartons) > 0 ? Math.round(Number(p.loaded_cartons)) : undefined,
+        }))
+    : undefined;
+
   return {
     include_receipts,
     exclude_receipts,
+    include_markas,
+    exclude_markas,
+    pinned_assignments,
     warehouse_filter,
     mix_warehouses,
     split_mode: split_mode as 'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT',
@@ -114,14 +136,20 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const [stock, frozenPlans] = await Promise.all([
+    const [stock, frozenPlans, chinaAudit] = await Promise.all([
       fetchTrueAvailableWarehouseInventory({
         china_synced_only: plan?.china_synced_only !== false,
         include_rnf_receipts: Boolean(plan?.include_rnf_receipts),
         recent_days_only: Number(plan?.recent_days_only || 0),
       }),
       listFrozenPlans(),
+      buildChinaVsDbExceptions(),
     ]);
+
+    // Zero-click background maintenance: if China WH sync is stale, silently trigger full background sync + audit + plan refresh!
+    if (chinaAudit?.is_stale) {
+      ensureBackgroundChinaSyncAndAudit('auto_background_tab_open');
+    }
 
     return NextResponse.json({
       success: true,
@@ -131,6 +159,7 @@ export async function GET(req: NextRequest) {
       warehouse_totals: stock.warehouse_totals,
       stock_diagnostics: stock.diagnostics,
       frozen_plans: frozenPlans,
+      china_sync_audit: chinaAudit,
     });
   } catch (error: any) {
     console.error('[GET /api/loading-plan/generate] Error:', error);
@@ -162,6 +191,47 @@ export async function POST(req: NextRequest) {
 
     let frozenRecord: any = null;
 
+    if (action === 'save_manual_arrangement') {
+      const containers: IOptimizedContainerManifest[] = Array.isArray(body?.containers) ? body.containers : [];
+      const unassigned = Array.isArray(body?.unassigned_warehouse_goods) ? body.unassigned_warehouse_goods : [];
+      const totalAssignedCbm = Math.round(containers.reduce((s, c) => s + Number(c.total_cbm || 0), 0) * 1000) / 1000;
+      const totalAssignedWt = Math.round(containers.reduce((s, c) => s + Number(c.total_weight_kg || 0), 0) * 100) / 100;
+      const totalAssignedCtn = containers.reduce((s, c) => s + Number(c.total_cartons || 0), 0);
+      const totalUnassignedCbm = Math.round(unassigned.reduce((s: number, u: any) => s + Number(u.remaining_cbm || 0), 0) * 1000) / 1000;
+      const avgUtil =
+        containers.length > 0
+          ? Math.round((containers.reduce((s, c) => s + Number(c.cbm_utilization_pct || 0), 0) / containers.length) * 100) / 100
+          : 0;
+
+      const updated = await DraftLoadingPlan.findOneAndUpdate(
+        { plan_key: 'draft_loading_plan' },
+        {
+          $set: {
+            containers,
+            unassigned_warehouse_goods: unassigned,
+            trigger_source: 'manual_shift_swap_reorder',
+            computed_at: new Date(),
+            summary: {
+              total_containers: containers.length,
+              total_assigned_cbm: totalAssignedCbm,
+              total_assigned_weight_kg: totalAssignedWt,
+              total_assigned_cartons: totalAssignedCtn,
+              total_unassigned_receipts: unassigned.length,
+              total_unassigned_cbm: totalUnassignedCbm,
+              avg_cbm_utilization_pct: avgUtil,
+            },
+          },
+        },
+        { new: true }
+      ).lean();
+
+      return NextResponse.json({
+        success: true,
+        action,
+        plan: updated,
+      });
+    }
+
     if (action === 'freeze_plan') {
       const container: IOptimizedContainerManifest | undefined = body?.container;
       if (!container || !Array.isArray(container.loading_sequence) || container.loading_sequence.length === 0) {
@@ -172,6 +242,22 @@ export async function POST(req: NextRequest) {
         plan_name: String(body?.plan_name || container.container_no || '').trim(),
         notes: String(body?.notes || '').trim(),
       });
+    } else if (action === 'freeze_all_plans') {
+      const containers: IOptimizedContainerManifest[] = Array.isArray(body?.containers) ? body.containers : [];
+      if (containers.length === 0) {
+        return NextResponse.json({ error: 'At least one container is required to freeze all.' }, { status: 400 });
+      }
+      const created = [];
+      for (const c of containers) {
+        if (!c || !Array.isArray(c.loading_sequence) || c.loading_sequence.length === 0) continue;
+        const rec = await freezeContainerManifest({
+          container: c,
+          plan_name: c.container_no,
+          notes: String(body?.notes || '').trim(),
+        });
+        created.push(rec);
+      }
+      frozenRecord = created;
     } else if (action === 'unfreeze_plan') {
       const freezeId = String(body?.freeze_id || '').trim();
       if (!freezeId) {
@@ -193,13 +279,14 @@ export async function POST(req: NextRequest) {
       persist_draft: body?.persist_draft !== false,
     });
 
-    const [stock, frozenPlans] = await Promise.all([
+    const [stock, frozenPlans, chinaAudit] = await Promise.all([
       fetchTrueAvailableWarehouseInventory({
         china_synced_only: params.china_synced_only,
         include_rnf_receipts: params.include_rnf_receipts,
         recent_days_only: params.recent_days_only,
       }),
       listFrozenPlans(),
+      buildChinaVsDbExceptions(),
     ]);
 
     return NextResponse.json({
@@ -214,6 +301,7 @@ export async function POST(req: NextRequest) {
       warehouse_totals: stock.warehouse_totals,
       stock_diagnostics: stock.diagnostics,
       frozen_plans: frozenPlans,
+      china_sync_audit: chinaAudit,
     });
   } catch (error: any) {
     console.error('[POST /api/loading-plan/generate] Error:', error);

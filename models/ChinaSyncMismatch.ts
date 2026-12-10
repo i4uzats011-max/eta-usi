@@ -13,7 +13,7 @@ export type MismatchType =
 
 export interface IChinaSyncMismatch extends Document {
   receipt: string;
-  warehouse: 'GZ' | 'YW';
+  warehouse: string;
   mismatchType: MismatchType;
   diffSummary: string;
   dbData?: {
@@ -58,7 +58,7 @@ export interface IChinaSyncMismatch extends Document {
 const ChinaSyncMismatchSchema = new Schema<IChinaSyncMismatch>(
   {
     receipt: { type: String, required: true, index: true, trim: true },
-    warehouse: { type: String, required: true, enum: ['GZ', 'YW'], index: true },
+    warehouse: { type: String, required: true, index: true },
     mismatchType: {
       type: String,
       required: true,

@@ -4,6 +4,8 @@ import { connectToDatabase } from '@/lib/mongodb';
 import { isAdminAuthenticated } from '@/lib/auth';
 import { runChinaWarehouseSync } from '@/lib/chinaSyncEngine';
 import { checkChinaSyncSchedule } from '@/lib/schedulePolicy';
+import { buildChinaVsDbExceptions, generateLiveContainerLoadingPlan } from '@/lib/loadingOptimizer';
+import DraftLoadingPlan from '@/models/DraftLoadingPlan';
 import ApiUsageLog from '@/models/ApiUsageLog';
 
 export const dynamic = 'force-dynamic';
@@ -52,13 +54,46 @@ async function handleChinaSync(req: NextRequest) {
     }
 
     const daysBackParam = req.nextUrl?.searchParams?.get('days');
-    const daysBack = daysBackParam ? parseInt(daysBackParam, 10) : 3;
+    const daysBack = daysBackParam ? parseInt(daysBackParam, 10) : 21;
 
     const result = await runChinaWarehouseSync({
       mode: 'sync',
       warehouse: 'ALL',
       daysBack,
     });
+
+    // Always pre-compute fresh Loading Plan + China-vs-DB Exception Report in background so UI opens 100% ready!
+    let precomputedAudit: any = null;
+    try {
+      const existing: any = await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' }).lean().catch(() => null);
+      await generateLiveContainerLoadingPlan({
+        include_receipts: Array.isArray(existing?.include_receipts) ? existing.include_receipts : [],
+        exclude_receipts: Array.isArray(existing?.exclude_receipts) ? existing.exclude_receipts : [],
+        include_markas: Array.isArray(existing?.include_markas) ? existing.include_markas : [],
+        exclude_markas: Array.isArray(existing?.exclude_markas) ? existing.exclude_markas : [],
+        warehouse_filter: Array.isArray(existing?.warehouse_filter) ? existing.warehouse_filter : [],
+        mix_warehouses: Boolean(existing?.mix_warehouses),
+        split_mode: existing?.split_mode || 'EXCEPTION_ONLY',
+        target_cbm: Number(existing?.target_cbm) > 0 ? Number(existing.target_cbm) : undefined,
+        max_weight_kg: Number(existing?.max_weight_kg) > 0 ? Number(existing.max_weight_kg) : undefined,
+        strict_target_cbm: existing?.strict_target_cbm !== false,
+        goods_order_mode: existing?.goods_order_mode || 'LIFO_RECENT',
+        recent_days_only: Number(existing?.recent_days_only || 0),
+        china_synced_only: existing?.china_synced_only !== false,
+        include_rnf_receipts: Boolean(existing?.include_rnf_receipts),
+        trigger_source: 'cron_china_sync_auto_audit',
+        persist_draft: true,
+      });
+      precomputedAudit = await buildChinaVsDbExceptions().catch(() => null);
+      if (precomputedAudit) {
+        await DraftLoadingPlan.updateOne(
+          { plan_key: 'draft_loading_plan' },
+          { $set: { china_sync_audit: precomputedAudit, last_background_audit_at: new Date() } }
+        ).catch(() => null);
+      }
+    } catch {
+      // non-fatal
+    }
 
     // Lightweight customer query auto-reply pass (ML auto-tune stays strictly in 10 PM – 8 AM IST window)
     try {

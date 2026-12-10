@@ -19,6 +19,7 @@ import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
 import InventoryExceptionLog from '@/models/InventoryExceptionLog';
+import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
 import FrozenLoadingPlan, { IFrozenLoadingPlan, IFrozenPlanItem } from '@/models/FrozenLoadingPlan';
 import DraftLoadingPlan, {
   GoodsOrderMode,
@@ -68,6 +69,8 @@ export interface OptimizerReceiptInput {
   stock_status?: string;
   china_customs_remarks?: string;
   india_customs_remarks?: string;
+  china_verified?: boolean;
+  last_china_sync_at?: string;
   china_export_tax_flag?: boolean;
   china_export_tax_reason?: string;
   ai_clearance_summary?: string;
@@ -98,9 +101,19 @@ export interface HistoricalRiskProfile {
   party_priority_priors: Record<string, number>;
 }
 
+export interface PinnedContainerAssignment {
+  receipt: string;
+  warehouse?: string;
+  container_slot: number; // 1-based slot inside its warehouse (or global if mix_warehouses=true)
+  loaded_cartons?: number;
+}
+
 export interface LoadingOptimizerOptions {
   include_receipts?: string[];
   exclude_receipts?: string[];
+  include_markas?: string[];
+  exclude_markas?: string[];
+  pinned_assignments?: PinnedContainerAssignment[];
   warehouse_filter?: string[];
   mix_warehouses?: boolean; // Default false: strictly warehouse-wise containers
   split_mode?: SplitPreferenceMode; // Default 'EXCEPTION_ONLY': keep goods whole, split ONLY as exception
@@ -155,6 +168,8 @@ export interface LoadingPlanResult {
   include_rnf_receipts: boolean;
   include_receipts: string[];
   exclude_receipts: string[];
+  include_markas: string[];
+  exclude_markas: string[];
   warehouse_filter: string[];
   mix_warehouses: boolean;
   split_mode: SplitPreferenceMode;
@@ -454,6 +469,9 @@ export function solveContainerLoadingPlan(params: {
   inventory: OptimizerReceiptInput[];
   include_receipts?: string[];
   exclude_receipts?: string[];
+  include_markas?: string[];
+  exclude_markas?: string[];
+  pinned_assignments?: PinnedContainerAssignment[];
   mix_warehouses?: boolean;
   split_mode?: SplitPreferenceMode;
   container_prefix?: string;
@@ -486,9 +504,13 @@ export function solveContainerLoadingPlan(params: {
       const allUnassigned: IUnassignedWarehouseItem[] = [];
       const sortedWhs = Array.from(byWh.keys()).sort();
       for (const whKey of sortedWhs) {
+        const whPins = (params.pinned_assignments || []).filter(
+          (p) => !p.warehouse || String(p.warehouse).trim().toUpperCase() === whKey
+        );
         const sub = solveContainerLoadingPlan({
           ...params,
           inventory: byWh.get(whKey) || [],
+          pinned_assignments: whPins,
           mix_warehouses: true, // single warehouse slice
           container_prefix: whKey,
         });
@@ -515,15 +537,22 @@ export function solveContainerLoadingPlan(params: {
   const partyPriors = params.party_priority_priors || {};
   const includeSet = new Set((params.include_receipts || []).map(normalizeReceiptKey).filter(Boolean));
   const excludeSet = new Set((params.exclude_receipts || []).map(normalizeReceiptKey).filter(Boolean));
-  // Explicit include wins only if not excluded; spec says strictly exclude any receipt in exclude_receipts
+  const includeMarkaSet = new Set((params.include_markas || []).map(normalizeReceiptKey).filter(Boolean));
+  const excludeMarkaSet = new Set((params.exclude_markas || []).map(normalizeReceiptKey).filter(Boolean));
+  // Explicit exclude always wins over include
   excludeSet.forEach((ex) => includeSet.delete(ex));
+  excludeMarkaSet.forEach((ex) => includeMarkaSet.delete(ex));
 
   const unassigned: IUnassignedWarehouseItem[] = [];
   const activePool: OptimizerReceiptInput[] = [];
 
   for (const raw of params.inventory) {
     const rKey = normalizeReceiptKey(raw.receipt);
-    if (excludeSet.has(rKey)) {
+    const mKey = normalizeReceiptKey(raw.main_marka);
+    const pKey = normalizeReceiptKey(raw.party);
+    const isExcludedByReceipt = excludeSet.has(rKey);
+    const isExcludedByMarka = (mKey && excludeMarkaSet.has(mKey)) || (pKey && excludeMarkaSet.has(pKey));
+    if (isExcludedByReceipt || isExcludedByMarka) {
       unassigned.push({
         receipt_id: raw.receipt_id,
         receipt: raw.receipt,
@@ -548,12 +577,19 @@ export function solveContainerLoadingPlan(params: {
         risk_score: raw.risk_score,
         risk_tier: raw.risk_tier,
         excluded_by_user: true,
-        reason: 'Excluded by user override (exclude_receipts)',
+        reason: isExcludedByReceipt
+          ? 'Compulsory Excluded by Receipt'
+          : `Compulsory Excluded by Marka/Party (${raw.main_marka || raw.party})`,
       });
       continue;
     }
-    if (raw.cbm <= 0 && raw.weight_kg <= 0) continue;
-    activePool.push({ ...raw, mandatory: includeSet.has(rKey) || Boolean(raw.mandatory) });
+    if (raw.cartons <= 0 || (raw.cbm <= 0 && raw.weight_kg <= 0)) continue;
+    const isMandatory =
+      includeSet.has(rKey) ||
+      Boolean(mKey && includeMarkaSet.has(mKey)) ||
+      Boolean(pKey && includeMarkaSet.has(pKey)) ||
+      Boolean(raw.mandatory);
+    activePool.push({ ...raw, mandatory: isMandatory });
   }
 
   if (activePool.length === 0) {
@@ -639,6 +675,39 @@ export function solveContainerLoadingPlan(params: {
       remaining.delete(entry.item.receipt_id);
     }
   };
+
+  // Step 2B: Lock User's Manually Pinned / Shifted / Swapped Assignments into their EXACT target containers
+  // so ML re-optimizes (+/-) all remaining unpinned items around the user's changes to hit target CBM & weight balance!
+  const pinnedList = (params.pinned_assignments || []).filter((p) => p && p.receipt && p.container_slot >= 1);
+  if (pinnedList.length > 0) {
+    const maxSlot = Math.min(25, Math.max(...pinnedList.map((p) => Math.floor(p.container_slot))));
+    while (bins.length < maxSlot) createBin();
+    for (const pin of pinnedList) {
+      const targetKey = normalizeReceiptKey(pin.receipt);
+      const entry = Array.from(remaining.values()).find((e) => normalizeReceiptKey(e.item.receipt) === targetKey);
+      if (!entry) continue;
+      const binIdx = Math.max(0, Math.min(bins.length - 1, Math.floor(pin.container_slot) - 1));
+      const targetBin = bins[binIdx];
+      const reqCtn =
+        pin.loaded_cartons && pin.loaded_cartons > 0
+          ? Math.min(entry.cartons, Math.round(pin.loaded_cartons))
+          : entry.cartons;
+      const ratio = entry.cartons > 0 ? Math.min(1, reqCtn / entry.cartons) : 1;
+      const loadCbm = round3(entry.cbm * ratio);
+      const loadWt = round2(entry.weight_kg * ratio);
+      const isPartial = reqCtn < entry.cartons;
+      entry.item.mandatory = true;
+      assignToBin(
+        targetBin,
+        entry,
+        reqCtn,
+        loadCbm,
+        loadWt,
+        isPartial,
+        isPartial ? `User manual qty (${reqCtn}/${entry.item.cartons} ctn)` : ''
+      );
+    }
+  }
 
   // Step 3: Lock Mandatory Receipts (`include_receipts`) into Container 1 (spilling to Container 2+ if > 68 CBM / 28T)
   const mandatoryEntries = Array.from(remaining.values())
@@ -766,6 +835,8 @@ export function solveContainerLoadingPlan(params: {
           agePriorityBonus = (Math.min(90, ageDays) / 90) * 0.65 * fifoWeightScale;
         }
 
+        const chinaVerifiedBonus = entry.item.china_verified ? 0.65 : -0.35;
+
         const score =
           cbmUtilizationGain * 3.2 * cbmScaleFactor +
           gapBonus +
@@ -773,7 +844,8 @@ export function solveContainerLoadingPlan(params: {
           weightHeadroomPenalty +
           riskBonus +
           learnedPartyBonus +
-          agePriorityBonus;
+          agePriorityBonus +
+          chinaVerifiedBonus;
         if (!bestWhole || score > bestWhole.score) {
           bestWhole = { entry, score };
         }
@@ -793,8 +865,9 @@ export function solveContainerLoadingPlan(params: {
       if (splitMode === 'NO_SPLIT') {
         break;
       }
-      const minGapForExceptionSplit = strictTargetCbm ? 0.35 : 1.5;
-      if (splitMode === 'EXCEPTION_ONLY' && (bin.exception_splits >= 1 || cbmLeft < minGapForExceptionSplit)) {
+      const minGapForExceptionSplit = strictTargetCbm ? 0.15 : 1.5;
+      const maxExceptionSplits = strictTargetCbm ? 2 : 1;
+      if (splitMode === 'EXCEPTION_ONLY' && (bin.exception_splits >= maxExceptionSplits || cbmLeft < minGapForExceptionSplit)) {
         break;
       }
 
@@ -877,21 +950,26 @@ export function solveContainerLoadingPlan(params: {
     }
     if (remaining.size === 0) break;
 
-    // Open next 40ft container if enough cargo remains (>= 25 CBM) OR if we haven't packed mandatory items yet
-    if (remCbm >= 25.0 || !progressed) {
+    // Strict Mandatory 68 CBM Rule: NEVER open a half-empty container when strictTargetCbm is ON!
+    // Leftover cargo < (targetCbm - 0.5) stays cleanly in warehouse balance waiting for next arrival.
+    const remWt = Array.from(remaining.values()).reduce((s, e) => s + e.weight_kg, 0);
+    const minCbmToOpenNext = strictTargetCbm ? targetCbm - CBM_TOLERANCE : 25.0;
+    const canFillNextByCbmOrWt = remCbm >= minCbmToOpenNext || remWt >= maxWeightKg * 0.94;
+    if (canFillNextByCbmOrWt) {
       const nextBin = createBin();
       const before = nextBin.cbm;
       fillSingleBin(nextBin, true);
-      if (nextBin.cbm <= before + 0.001) {
+      if (nextBin.cbm < targetCbm - CBM_TOLERANCE) {
         fillSingleBin(nextBin, false);
       }
-      if (nextBin.items.length === 0) {
+      if (nextBin.items.length === 0 || nextBin.cbm <= before + 0.001) {
         bins.pop();
         break;
       }
-      // If the newly opened trailing container has < 20 CBM and wasn't forced by mandatory items, keep those goods as unassigned warehouse stock for the next shipment!
       const hasMandatory = nextBin.items.some((it) => it.mandatory_included);
-      if (bins.length > 1 && nextBin.cbm < 20.0 && !hasMandatory) {
+      const minKeepCbm = strictTargetCbm ? targetCbm - CBM_TOLERANCE : 20.0;
+      const hitWeightLimit = nextBin.weight_kg >= maxWeightKg * 0.94;
+      if (nextBin.cbm < minKeepCbm && !hitWeightLimit && !hasMandatory) {
         bins.pop();
         for (const it of nextBin.items) {
           unassigned.push({
@@ -918,13 +996,55 @@ export function solveContainerLoadingPlan(params: {
             risk_score: it.risk_score,
             risk_tier: it.risk_tier,
             excluded_by_user: false,
-            reason: `Held in warehouse for next 40ft container (remainder ${round2(nextBin.cbm)} CBM < 20 CBM minimum fill)`,
+            reason: `Held in warehouse — ${round2(nextBin.cbm)} m³ is below compulsory ${targetCbm} m³ full container fill (no half-empty containers)`,
           });
         }
         break;
       }
     } else {
       break;
+    }
+  }
+
+  // Final Strict 68 CBM Transport Safety Gate:
+  // Drop any non-mandatory container that failed to reach compulsory targetCbm - 0.5 (unless payload weight >= 94% of maxWeightKg)
+  // so NO half-empty container is ever planned for ocean/road transport!
+  if (strictTargetCbm) {
+    for (let bi = bins.length - 1; bi >= 0; bi--) {
+      const b = bins[bi];
+      const hasMandatory = b.items.some((it) => it.mandatory_included);
+      const hitWeightLimit = b.weight_kg >= maxWeightKg * 0.94;
+      if (b.items.length === 0 || (b.cbm < targetCbm - CBM_TOLERANCE && !hitWeightLimit && !hasMandatory)) {
+        bins.splice(bi, 1);
+        for (const it of b.items) {
+          unassigned.push({
+            receipt_id: it.receipt_id,
+            receipt: it.receipt,
+            warehouse: it.warehouse,
+            warehouse_entry: it.warehouse_entry || '',
+            party: it.party,
+            phone: it.phone || '',
+            main_marka: it.main_marka,
+            sub_marka: it.sub_marka || '',
+            packaging: it.packaging || 'Carton',
+            commodity: it.commodity,
+            chinese: it.chinese || '',
+            english: it.english,
+            hsn_code: it.hsn_code || '',
+            date: it.date,
+            warehouse_remarks: it.warehouse_remarks || it.warehouse_notes || '',
+            china_customs_remarks: it.china_customs_remarks || 'China GACC Standard Export Declaration',
+            india_customs_remarks: it.india_customs_remarks || 'India CBIC Standard Assessment',
+            remaining_cartons: it.loaded_cartons,
+            remaining_cbm: it.loaded_cbm,
+            remaining_weight_kg: it.loaded_weight_kg,
+            risk_score: it.risk_score,
+            risk_tier: it.risk_tier,
+            excluded_by_user: false,
+            reason: `Held in warehouse — ${round2(b.cbm)} m³ available is less than compulsory ${targetCbm} m³ full container`,
+          });
+        }
+      }
     }
   }
 
@@ -1250,7 +1370,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       : 0;
   const itemRiskPriors = params?.item_risk_priors || {};
 
-  const [rawReceipts, unresolvedLogs, activeFrozenPlans] = await Promise.all([
+  const [rawReceipts, unresolvedLogs, activeFrozenPlans, pendingChinaMismatches] = await Promise.all([
     WarehouseReceipt.find({
       quantity: { $gt: 0 },
       isDelivered: { $ne: true },
@@ -1264,17 +1384,27 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       ],
     })
       .select(
-        'receipt warehouse warehouseEntry date chinaRawDate uploadedAt createdAt updatedAt party phone partyPhone mainMarka subMarka packaging commodity english chinese quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume remarks notes salesRemarks rate isLabblerGoods clearanceRiskPct bisRequired aiClearanceSummary aiClearanceDetails costTagDetails status stockstatus isDelivered chinaStockState hasMismatch salesDiscrepancy'
+        'receipt warehouse warehouseEntry date chinaRawDate uploadedAt createdAt updatedAt lastChinaSyncAt party phone partyPhone mainMarka subMarka packaging commodity english chinese quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume remarks notes salesRemarks rate isLabblerGoods clearanceRiskPct bisRequired aiClearanceSummary aiClearanceDetails costTagDetails status stockstatus isDelivered chinaStockState hasMismatch salesDiscrepancy'
       )
       .sort({ _id: 1 })
       .allowDiskUse(true)
       .lean(),
     InventoryExceptionLog.find({ status: 'UNRESOLVED' }).select('receipt').lean().catch(() => []),
     FrozenLoadingPlan.find({ status: 'IN_PROCESS_CHINA' }).sort({ frozen_at: -1 }).lean().catch(() => []),
+    ChinaSyncMismatch.find({
+      status: 'PENDING',
+      mismatchType: { $in: ['STOCK_STATE_MISMATCH', 'QUANTITY_MISMATCH', 'VOLUME_MISMATCH', 'WEIGHT_MISMATCH'] },
+    })
+      .select('receipt mismatchType')
+      .lean()
+      .catch(() => []),
   ]);
 
   const unresolvedSet = new Set(
     (unresolvedLogs as any[]).map((x) => normalizeReceiptKey(x.receipt)).filter(Boolean)
+  );
+  const criticalChinaMismatchSet = new Set(
+    (pendingChinaMismatches as any[]).map((x) => normalizeReceiptKey(x.receipt)).filter(Boolean)
   );
 
   // Build active Stage-2 frozen lock ledger per receipt_id & receipt_no
@@ -1359,8 +1489,8 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     const rKey = normalizeReceiptKey(rNo);
     const idStr = String(doc._id || rNo);
 
-    // 1. Exclude unresolved exceptions & unapproved discrepancies
-    if (unresolvedSet.has(rKey)) {
+    // 1. Exclude unresolved inventory exceptions, critical China Portal mismatches & unapproved discrepancies
+    if (unresolvedSet.has(rKey) || criticalChinaMismatchSet.has(rKey)) {
       excludedShippedOrZero++;
       continue;
     }
@@ -1532,6 +1662,8 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       stock_status: String(doc.stockstatus || 'In Stock'),
       china_customs_remarks: scored.china_customs_remarks,
       india_customs_remarks: scored.india_customs_remarks,
+      china_verified: isChinaSynced && !doc.hasMismatch && !criticalChinaMismatchSet.has(rKey),
+      last_china_sync_at: doc.lastChinaSyncAt ? new Date(doc.lastChinaSyncAt).toISOString() : '',
       china_export_tax_flag: scored.china_export_tax_flag,
       china_export_tax_reason: scored.china_export_tax_reason,
       ai_clearance_summary: String(doc.aiClearanceSummary || ''),
@@ -1593,6 +1725,8 @@ export async function generateLiveContainerLoadingPlan(
   const includeRnfReceipts = Boolean(options.include_rnf_receipts);
   const includeReceipts = Array.from(new Set((options.include_receipts || []).map(normalizeReceiptKey).filter(Boolean)));
   const excludeReceipts = Array.from(new Set((options.exclude_receipts || []).map(normalizeReceiptKey).filter(Boolean)));
+  const includeMarkas = Array.from(new Set((options.include_markas || []).map(normalizeReceiptKey).filter(Boolean)));
+  const excludeMarkas = Array.from(new Set((options.exclude_markas || []).map(normalizeReceiptKey).filter(Boolean)));
   const warehouseFilter = Array.from(
     new Set((options.warehouse_filter || []).map((w) => canonicalizeMlWarehouseName(w)).filter(Boolean))
   );
@@ -1619,6 +1753,9 @@ export async function generateLiveContainerLoadingPlan(
     inventory: stockResult.inventory,
     include_receipts: includeReceipts,
     exclude_receipts: excludeReceipts,
+    include_markas: includeMarkas,
+    exclude_markas: excludeMarkas,
+    pinned_assignments: options.pinned_assignments,
     mix_warehouses: mixWarehouses,
     split_mode: splitMode,
     target_cbm: targetCbm,
@@ -1699,6 +1836,8 @@ export async function generateLiveContainerLoadingPlan(
     include_rnf_receipts: includeRnfReceipts,
     include_receipts: includeReceipts,
     exclude_receipts: excludeReceipts,
+    include_markas: includeMarkas,
+    exclude_markas: excludeMarkas,
     warehouse_filter: warehouseFilter,
     mix_warehouses: mixWarehouses,
     split_mode: splitMode,
@@ -1844,4 +1983,316 @@ export async function markFrozenPlanLoaded(freezeId: string): Promise<any> {
     { $set: { status: 'ACTUAL_LOADED', loaded_at: new Date() } },
     { new: true }
   ).lean();
+}
+
+// ---------------------------------------------------------------------------
+// Live China Warehouse vs DB Warehouse Reconciliation & Exception Highlighter
+// ---------------------------------------------------------------------------
+
+export interface ChinaVsDbExceptionItem {
+  id: string;
+  source: 'CHINA_PORTAL_MISMATCH' | 'CHINA_DISPATCHED_DB_OPEN' | 'DB_LOADED_CHINA_OPEN' | 'INVENTORY_BALANCE_VARIANCE';
+  severity: 'CRITICAL' | 'WARNING';
+  receipt: string;
+  warehouse: string;
+  main_marka: string;
+  commodity: string;
+  exception_type: string;
+  china_status: string;
+  china_balance: string;
+  db_status: string;
+  db_balance: string;
+  diff_summary: string;
+  blocked_from_loading: boolean;
+  mismatch_id?: string;
+  detected_at: string;
+}
+
+export interface ChinaSyncAuditReport {
+  last_sync_at: string | null;
+  minutes_since_sync: number | null;
+  is_stale: boolean;
+  total_exceptions: number;
+  critical_count: number;
+  warning_count: number;
+  exceptions: ChinaVsDbExceptionItem[];
+}
+
+/**
+ * Audits ALL differences between the Live China Warehouse Portal state (`ChinaSyncMismatch`,
+ * `chinaStockState = 0/1`, `lastChinaSyncAt`) and our DB Warehouse (`WarehouseReceipt`, `Shipment`,
+ * `InventoryExceptionLog`) so loading plans NEVER double-load goods already dispatched by China.
+ */
+export async function buildChinaVsDbExceptions(): Promise<ChinaSyncAuditReport> {
+  const [latestSyncedDoc, pendingMismatches, unresolvedInvLogs, chinaDispatchedButDbOpen, dbLoadedButChinaOpen] =
+    await Promise.all([
+      WarehouseReceipt.findOne({ lastChinaSyncAt: { $ne: null } })
+        .sort({ lastChinaSyncAt: -1 })
+        .select('lastChinaSyncAt')
+        .lean()
+        .catch(() => null),
+      ChinaSyncMismatch.find({ status: 'PENDING' })
+        .sort({ detectedAt: -1 })
+        .limit(100)
+        .lean()
+        .catch(() => []),
+      InventoryExceptionLog.find({ status: 'UNRESOLVED' })
+        .sort({ lastDetectedAt: -1 })
+        .limit(80)
+        .lean()
+        .catch(() => []),
+      // CRITICAL: China Portal already marked Out-of-Stock / Dispatched (chinaStockState=1),
+      // yet DB still shows remainingQuantity > 0 and open status!
+      WarehouseReceipt.find({
+        chinaStockState: 1,
+        isDelivered: { $ne: true },
+        status: { $nin: ['Delivered', 'Fully Loaded'] },
+        stockstatus: { $nin: ['Delivered', 'Dispatched', 'Out of Stock'] },
+        remainingQuantity: { $gt: 0 },
+      })
+        .select('receipt warehouse mainMarka commodity english quantity remainingQuantity volume remainingVolume weight remainingWeight status stockstatus chinaStockState lastChinaSyncAt updatedAt')
+        .limit(80)
+        .lean()
+        .catch(() => []),
+      // WARNING: DB shows Fully Loaded / Dispatched / 0 remaining, yet China Portal still shows In-Stock (chinaStockState=0)!
+      WarehouseReceipt.find({
+        chinaStockState: 0,
+        $or: [
+          { remainingQuantity: { $lte: 0 } },
+          { status: { $in: ['Fully Loaded', 'Delivered'] } },
+          { stockstatus: { $in: ['Dispatched', 'Delivered', 'Out of Stock'] } },
+        ],
+      })
+        .select('receipt warehouse mainMarka commodity english quantity loadedQuantity remainingQuantity volume remainingVolume weight remainingWeight status stockstatus chinaStockState lastChinaSyncAt updatedAt')
+        .sort({ updatedAt: -1 })
+        .limit(80)
+        .lean()
+        .catch(() => []),
+    ]);
+
+  const lastSyncDate = (latestSyncedDoc as any)?.lastChinaSyncAt ? new Date((latestSyncedDoc as any).lastChinaSyncAt) : null;
+  const minutesSinceSync = lastSyncDate ? Math.max(0, Math.round((Date.now() - lastSyncDate.getTime()) / 60000)) : null;
+
+  const exceptions: ChinaVsDbExceptionItem[] = [];
+  const seenKeys = new Set<string>();
+
+  // 1. Pending China Portal Mismatches (direct diff from China Warehouse sync)
+  for (const m of pendingMismatches as any[]) {
+    const wh = canonicalizeMlWarehouseName(m.warehouse || '') || String(m.warehouse || 'CHINA');
+    const rNo = String(m.receipt || '').trim();
+    const key = `PM|${rNo.toUpperCase()}|${m.mismatchType}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    const p = m.portalData || {};
+    const d = m.dbData || {};
+    const isCritical =
+      m.mismatchType === 'STOCK_STATE_MISMATCH' ||
+      m.mismatchType === 'QUANTITY_MISMATCH' ||
+      m.mismatchType === 'VOLUME_MISMATCH' ||
+      m.mismatchType === 'WEIGHT_MISMATCH';
+
+    exceptions.push({
+      id: String(m._id || key),
+      source: 'CHINA_PORTAL_MISMATCH',
+      severity: isCritical ? 'CRITICAL' : 'WARNING',
+      receipt: rNo,
+      warehouse: wh,
+      main_marka: String(d.mainMarka || p.mark || ''),
+      commodity: String(d.english || d.commodity || p.commodity || 'General Goods'),
+      exception_type: String(m.mismatchType || 'MISMATCH').replace(/_/g, ' '),
+      china_status: p.stockState === 1 ? 'Dispatched / Loaded in China' : p.stockState === 0 ? 'In Stock (China)' : 'Portal Record',
+      china_balance: `${p.actualQuantity ?? '-'} ctn · ${p.volume ?? '-'} m³ · ${p.weight ?? '-'} kg`,
+      db_status: String(d.status || d.stockstatus || 'In DB'),
+      db_balance: `${d.remainingQuantity ?? d.quantity ?? '-'} ctn · ${d.volume ?? '-'} m³ · ${d.weight ?? '-'} kg`,
+      diff_summary: String(m.diffSummary || 'Difference detected between China Warehouse Portal and DB'),
+      blocked_from_loading: isCritical,
+      mismatch_id: String(m._id || ''),
+      detected_at: m.detectedAt ? new Date(m.detectedAt).toISOString() : new Date().toISOString(),
+    });
+  }
+
+  // 2. China Dispatched (chinaStockState=1) while DB still shows Open Balance (CRITICAL!)
+  for (const doc of chinaDispatchedButDbOpen as any[]) {
+    const wh = canonicalizeMlWarehouseName(doc.warehouse || '') || String(doc.warehouse || 'CHINA');
+    const rNo = String(doc.receipt || '').trim();
+    const key = `CD|${rNo.toUpperCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    exceptions.push({
+      id: `china-disp-${doc._id}`,
+      source: 'CHINA_DISPATCHED_DB_OPEN',
+      severity: 'CRITICAL',
+      receipt: rNo,
+      warehouse: wh,
+      main_marka: String(doc.mainMarka || ''),
+      commodity: String(doc.english || doc.commodity || 'General Goods'),
+      exception_type: 'CHINA LOADED / DB STILL OPEN',
+      china_status: 'Dispatched / Delivered (China State = 1)',
+      china_balance: '0 ctn (Loaded in China)',
+      db_status: `${doc.status || 'Open'} / ${doc.stockstatus || 'In Stock'}`,
+      db_balance: `${doc.remainingQuantity ?? doc.quantity} ctn · ${parseMetricNumber(doc.remainingVolume || doc.volume).toFixed(2)} m³`,
+      diff_summary: `China warehouse already marked this receipt loaded/dispatched, while DB still shows ${doc.remainingQuantity} CTN open. Auto-blocked from loading plan!`,
+      blocked_from_loading: true,
+      detected_at: (doc.lastChinaSyncAt || doc.updatedAt || new Date()).toISOString(),
+    });
+  }
+
+  // 3. Unresolved Inventory Exception Logs (Received vs Loaded vs Available variance)
+  for (const log of unresolvedInvLogs as any[]) {
+    const wh = canonicalizeMlWarehouseName(log.warehouse || '') || String(log.warehouse || 'CHINA');
+    const rNo = String(log.receipt || '').trim();
+    const key = `INV|${rNo.toUpperCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    const rec = log.received || {};
+    const ld = log.loaded || {};
+    const av = log.availableToLoad || {};
+    exceptions.push({
+      id: `inv-exc-${log._id}`,
+      source: 'INVENTORY_BALANCE_VARIANCE',
+      severity: 'CRITICAL',
+      receipt: rNo,
+      warehouse: wh,
+      main_marka: String(log.party || ''),
+      commodity: String(log.itemName || 'General Goods'),
+      exception_type: String(log.exceptionType || 'BALANCE VARIANCE').replace(/_/g, ' '),
+      china_status: `Received: ${rec.ctn ?? 0} ctn · ${Number(rec.cbm || 0).toFixed(2)} m³`,
+      china_balance: `Avail: ${av.ctn ?? 0} ctn · ${Number(av.cbm || 0).toFixed(2)} m³`,
+      db_status: `Loaded: ${ld.ctn ?? 0} ctn · ${Number(ld.cbm || 0).toFixed(2)} m³`,
+      db_balance: `Variance: ${log.variance?.ctn ?? 0} ctn`,
+      diff_summary: 'Unresolved inventory balance mismatch between received warehouse stock and container shipments. Auto-blocked from loading plan!',
+      blocked_from_loading: true,
+      detected_at: (log.lastDetectedAt || new Date()).toISOString(),
+    });
+  }
+
+  // 4. DB Loaded/Dispatched while China Portal still shows In-Stock (chinaStockState=0)
+  for (const doc of dbLoadedButChinaOpen as any[]) {
+    const wh = canonicalizeMlWarehouseName(doc.warehouse || '') || String(doc.warehouse || 'CHINA');
+    const rNo = String(doc.receipt || '').trim();
+    const key = `DO|${rNo.toUpperCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    exceptions.push({
+      id: `db-loaded-${doc._id}`,
+      source: 'DB_LOADED_CHINA_OPEN',
+      severity: 'WARNING',
+      receipt: rNo,
+      warehouse: wh,
+      main_marka: String(doc.mainMarka || ''),
+      commodity: String(doc.english || doc.commodity || 'General Goods'),
+      exception_type: 'DB LOADED / CHINA STILL IN-STOCK',
+      china_status: 'In Stock in China (State = 0)',
+      china_balance: `${doc.quantity || 0} ctn in China Portal`,
+      db_status: `${doc.status || 'Fully Loaded'} / ${doc.stockstatus || 'Dispatched'}`,
+      db_balance: `${doc.remainingQuantity ?? 0} ctn remaining (${doc.loadedQuantity || 0} loaded)`,
+      diff_summary: 'DB marks this receipt loaded/dispatched, but China Warehouse portal still lists it In-Stock. Verify China delivery update!',
+      blocked_from_loading: false,
+      detected_at: (doc.lastChinaSyncAt || doc.updatedAt || new Date()).toISOString(),
+    });
+  }
+
+  // Sort CRITICAL first, then newest
+  exceptions.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === 'CRITICAL' ? -1 : 1;
+    return Date.parse(b.detected_at) - Date.parse(a.detected_at);
+  });
+
+  const criticalCount = exceptions.filter((e) => e.severity === 'CRITICAL').length;
+  const warningCount = exceptions.filter((e) => e.severity === 'WARNING').length;
+
+  return {
+    last_sync_at: lastSyncDate ? lastSyncDate.toISOString() : null,
+    minutes_since_sync: minutesSinceSync,
+    is_stale: minutesSinceSync === null || minutesSinceSync >= 10,
+    total_exceptions: exceptions.length,
+    critical_count: criticalCount,
+    warning_count: warningCount,
+    exceptions: exceptions.slice(0, 60),
+  };
+}
+
+/**
+ * 1-click Reconciliation: Accept China Warehouse live status/balance for a receipt
+ * so our DB warehouse matches China Warehouse exactly (resolves pending mismatch & clears block).
+ */
+export async function acceptChinaStatusForReceipt(params: {
+  receipt: string;
+  mismatch_id?: string;
+}): Promise<{ updated: boolean; message: string }> {
+  const rNo = String(params.receipt || '').trim();
+  if (!rNo) return { updated: false, message: 'Receipt number is required' };
+
+  const mismatch: any = params.mismatch_id
+    ? await ChinaSyncMismatch.findById(params.mismatch_id).lean().catch(() => null)
+    : await ChinaSyncMismatch.findOne({ receipt: rNo, status: 'PENDING' }).sort({ detectedAt: -1 }).lean().catch(() => null);
+
+  if (mismatch && mismatch.portalData) {
+    const p = mismatch.portalData;
+    const isChinaDispatched = p.stockState === 1 || Number(p.actualQuantity ?? -1) === 0;
+    const nextRemQty = isChinaDispatched ? 0 : Math.max(0, Number(p.actualQuantity ?? 0));
+    const nextRemCbm = isChinaDispatched ? 0 : parseMetricNumber(p.volume);
+    const nextRemWt = isChinaDispatched ? 0 : parseMetricNumber(p.weight);
+
+    await WarehouseReceipt.updateOne(
+      { receipt: rNo },
+      {
+        $set: {
+          remainingQuantity: nextRemQty,
+          remainingVolume: nextRemCbm,
+          remainingWeight: nextRemWt,
+          status: isChinaDispatched ? 'Fully Loaded' : 'Received in Warehouse',
+          stockstatus: isChinaDispatched ? 'Dispatched' : 'In Stock',
+          chinaStockState: isChinaDispatched ? 1 : 0,
+          hasMismatch: false,
+          lastChinaSyncAt: new Date(),
+        },
+      }
+    );
+
+    await ChinaSyncMismatch.updateMany(
+      { receipt: rNo, status: 'PENDING' },
+      {
+        $set: {
+          status: 'RESOLVED',
+          resolutionAction: 'ACCEPT_CHINA',
+          resolvedAt: new Date(),
+          resolutionNotes: 'Accepted China Warehouse balance from Loading Plan audit panel',
+        },
+      }
+    );
+
+    return {
+      updated: true,
+      message: `Synced ${rNo} to China Warehouse (${isChinaDispatched ? 'Dispatched / 0 bal' : `${nextRemQty} CTN in stock`}).`,
+    };
+  }
+
+  // Fallback for CHINA_DISPATCHED_DB_OPEN (where chinaStockState === 1 directly on WarehouseReceipt)
+  const doc: any = await WarehouseReceipt.findOne({ receipt: rNo }).lean();
+  if (!doc) return { updated: false, message: `Receipt ${rNo} not found in DB.` };
+
+  if (doc.chinaStockState === 1) {
+    await WarehouseReceipt.updateOne(
+      { _id: doc._id },
+      {
+        $set: {
+          remainingQuantity: 0,
+          remainingVolume: 0,
+          remainingWeight: 0,
+          status: 'Fully Loaded',
+          stockstatus: 'Dispatched',
+          hasMismatch: false,
+          lastChinaSyncAt: new Date(),
+        },
+      }
+    );
+    return { updated: true, message: `Marked ${rNo} Dispatched / 0 balance to match China Warehouse.` };
+  }
+
+  return { updated: false, message: `No pending China mismatch found for ${rNo}.` };
 }
