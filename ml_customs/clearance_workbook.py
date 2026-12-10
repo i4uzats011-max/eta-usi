@@ -353,6 +353,39 @@ def _english_names(extraction: WorkbookExtraction, allow_ai: bool) -> None:
             item.review_reason = (item.review_reason + "; " if item.review_reason else "") + "English item name needed (Chinese only)"
 
 
+OUTPUT_SHEET_TITLE = re.compile(r"^\s*(detailed\s+packing\s+list|packing\s+list|commercial\s+invoice|invoice)\s*$", re.IGNORECASE)
+
+
+def _output_sheet_meta(df: pd.DataFrame) -> Optional[Dict[str, str]]:
+    """If the sheet is an already-made PL/CI document (not source data), return its header details."""
+    top = df.head(16)
+    cells = [(r, c, _cell_text(top.iat[r, c])) for r in range(len(top)) for c in range(top.shape[1])]
+    if not any(OUTPUT_SHEET_TITLE.match(t) for _, _, t in cells if t):
+        return None
+    meta: Dict[str, str] = {}
+    labels = {"invoice no": "invoice_no", "container no": "container_no", "bl no": "bl_no", "vessel": "vessel",
+              "port of discharged": "port", "port of discharge": "port", "date": "date"}
+    for r, c, text in cells:
+        key = labels.get(re.sub(r"[.:\s]+$", "", text.lower()))
+        if key and key not in meta:
+            nxt = next((_cell_text(top.iat[r, k]) for k in range(c + 1, top.shape[1]) if _cell_text(top.iat[r, k])), "")
+            if nxt:
+                meta[key] = nxt
+        if text.upper().startswith("CONSIGNEE:"):
+            full = str(top.iat[r, c]).split(":", 1)[1].strip()  # raw cell keeps its line breaks
+            gst = re.search(r"GST(?:IN)?\s*[:\-]?\s*([0-9A-Z]{15})", full, re.IGNORECASE)
+            if gst:
+                meta["gstin"] = gst.group(1).upper()
+                full = full.replace(gst.group(0), "")
+            lines = [ln.strip() for ln in full.split("\n") if ln.strip()]
+            meta["consignee"] = lines[0] if lines else full
+            meta["consignee_address"] = ", ".join(lines[1:])
+        if "EXPORTER:" in text.upper() and "exporter" not in meta:
+            tail = re.split(r"EXPORTER:", text, flags=re.IGNORECASE)[1]
+            meta["exporter"] = tail.split("ADDRESS")[0].strip().replace("\n", " ")
+    return meta
+
+
 def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
     templates = _load_templates()
     items: List[PackingListItem] = []
@@ -363,8 +396,17 @@ def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
         raise RuntimeError(f"Unable to read workbook {path.name}: {exc}") from exc
 
     learned = False
+    skipped: List[str] = []
+    shipment_meta: Dict[str, str] = {}
     for sheet_name, frame in sheets.items():
         if frame.empty:
+            continue
+        # Already-generated PL/CI sheets would double count the real data; read only their header details.
+        meta = _output_sheet_meta(frame)
+        if meta is not None:
+            skipped.append(sheet_name)
+            for k, v in meta.items():
+                shipment_meta.setdefault(k, v)
             continue
         mapping, _headers = _get_mapping(sheet_name, frame, templates, allow_ai)
         previous_size = len(templates)
@@ -387,6 +429,8 @@ def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
         total_cbm=sum(x.cbm for x in items),
         total_amount_usd=sum(x.amount_usd for x in items),
         review_sheets=[x.sheet_name for x in summaries if x.needs_review],
+        skipped_sheets=skipped,
+        shipment_meta=shipment_meta,
     )
     _english_names(result, allow_ai)
     return result
@@ -410,7 +454,13 @@ def write_outputs(extraction: WorkbookExtraction, output_dir: Path, consignee: O
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(extraction.source_file).stem
     path = output_dir / f"{stem}_PL_CI.xlsx"
-    consignee = consignee or {}
+    consignee = dict(consignee or {})
+    meta = extraction.shipment_meta
+    # Details found inside the workbook fill whatever the user did not pass on the command line.
+    consignee.setdefault("name", "")
+    for key, meta_key in (("name", "consignee"), ("address", "consignee_address"), ("gstin", "gstin"), ("port", "port"), ("invoice_no", "invoice_no")):
+        if not consignee.get(key) and meta.get(meta_key):
+            consignee[key] = meta[meta_key]
     default_customer = consignee.get("name", "")
 
     def customer_of(item) -> str:
@@ -464,6 +514,8 @@ def write_outputs(extraction: WorkbookExtraction, output_dir: Path, consignee: O
                        ("Port of Discharge (India)", "port"), ("Invoice No", "invoice_no")):
         info.append([label, consignee.get(key, "")])
     info.append(["Country of Origin", "CHINA"])
+    for label, key in (("Exporter", "exporter"), ("Container No", "container_no"), ("BL No", "bl_no"), ("Vessel", "vessel")):
+        info.append([label, meta.get(key, "")])
     info.append(["Country of Destination", "INDIA"])
     info.append(["Currency", "USD"])
     _style_sheet(info, [32, 60])

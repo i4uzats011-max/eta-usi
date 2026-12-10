@@ -94,3 +94,5 @@ class WorkbookExtraction(BaseModel):
     total_cbm: float = Field(default=0, ge=0)
     total_amount_usd: float = Field(default=0, ge=0)
     review_sheets: List[str] = Field(default_factory=list)
+    skipped_sheets: List[str] = Field(default_factory=list)
+    shipment_meta: Dict[str, str] = Field(default_factory=dict)
