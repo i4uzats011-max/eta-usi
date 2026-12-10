@@ -149,6 +149,17 @@ export async function POST(req: NextRequest) {
         ? Number(body.max_weight_kg)
         : MAX_WEIGHT_KG;
 
+    const risk_cap_pct =
+      Number.isFinite(Number(body?.risk_cap_pct)) ? Number(body.risk_cap_pct) : undefined;
+    const fifo_priority_pct =
+      Number.isFinite(Number(body?.fifo_priority_pct)) ? Number(body.fifo_priority_pct) : undefined;
+    const fast_customer_pct =
+      Number.isFinite(Number(body?.fast_customer_pct)) ? Number(body.fast_customer_pct) : undefined;
+    const space_weight_ratio_pct =
+      Number.isFinite(Number(body?.space_weight_ratio_pct)) ? Number(body.space_weight_ratio_pct) : undefined;
+    const target_density_kg_per_cbm =
+      Number.isFinite(Number(body?.target_density_kg_per_cbm)) ? Number(body.target_density_kg_per_cbm) : undefined;
+
     const plan = await generateLiveContainerLoadingPlan({
       include_receipts,
       exclude_receipts,
@@ -157,6 +168,11 @@ export async function POST(req: NextRequest) {
       split_mode,
       target_cbm,
       max_weight_kg,
+      risk_cap_pct,
+      fifo_priority_pct,
+      fast_customer_pct,
+      space_weight_ratio_pct,
+      target_density_kg_per_cbm,
       trigger_source: 'make_loading_plan_user_action',
       persist_draft: body?.persist_draft !== false,
     });

@@ -96,9 +96,14 @@ export interface LoadingOptimizerOptions {
   exclude_receipts?: string[];
   warehouse_filter?: string[];
   mix_warehouses?: boolean; // Default false: strictly warehouse-wise containers
-  split_mode?: SplitPreferenceMode; // Default 'EXCEPTION_ONLY': keep goods whole, split ONLY as exception (68 CBM gap / risk cap / oversized)
+  split_mode?: SplitPreferenceMode; // Default 'EXCEPTION_ONLY': keep goods whole, split ONLY as exception
   target_cbm?: number;
   max_weight_kg?: number;
+  risk_cap_pct?: number;               // Optional user ruler override (8..50%)
+  fifo_priority_pct?: number;          // Optional user ruler override (20..100%)
+  fast_customer_pct?: number;          // Optional user ruler override (5..85%)
+  space_weight_ratio_pct?: number;     // Optional user ruler override (20..80% weight share)
+  target_density_kg_per_cbm?: number;  // Optional user ruler override (80..480 kg/m³)
   trigger_source?: string;
   persist_draft?: boolean;
 }
@@ -414,6 +419,11 @@ export function solveContainerLoadingPlan(params: {
   container_prefix?: string;
   target_cbm?: number;
   max_weight_kg?: number;
+  risk_cap_pct?: number;
+  fifo_priority_pct?: number;
+  fast_customer_pct?: number;
+  space_weight_ratio_pct?: number;
+  target_density_kg_per_cbm?: number;
   historical_profile?: Omit<HistoricalRiskProfile, 'item_risk_priors' | 'party_priority_priors'>;
   party_priority_priors?: Record<string, number>;
 }): {
@@ -515,12 +525,21 @@ export function solveContainerLoadingPlan(params: {
   // so heavy & light cargo are paired systematically across containers (no 18T vs 26T imbalance,
   // and no container ever hits 28,000 kg before reaching mandatory 68.0 CBM).
   const poolAvgDensity = totalPoolCbm > 0 ? totalPoolWeightKg / totalPoolCbm : IDEAL_DENSITY_KG_PER_CBM;
-  const targetWeightPerContainerKg = Math.min(maxWeightKg * 0.96, round2(poolAvgDensity * targetCbm));
+  const effectiveTargetDensity =
+    params.target_density_kg_per_cbm && params.target_density_kg_per_cbm >= 80 && params.target_density_kg_per_cbm <= 480
+      ? params.target_density_kg_per_cbm * 0.55 + poolAvgDensity * 0.45
+      : poolAvgDensity;
+  const targetWeightPerContainerKg = Math.min(maxWeightKg * 0.96, round2(effectiveTargetDensity * targetCbm));
 
-  // Systematic Risk Distribution Cap:
-  // Never dump all high-risk cargo in one container. Cap per container = max(proportional share, learned historical cap)
-  // while respecting historical cap whenever there are multiple containers.
-  const learnedCap = params.historical_profile?.risk_cap_per_container_cbm ?? round2(targetCbm * 0.25);
+  // Systematic Risk Distribution Cap (honors user Risk Cap ruler when provided):
+  const learnedCap =
+    params.risk_cap_pct !== undefined && params.risk_cap_pct >= 5 && params.risk_cap_pct <= 80
+      ? round2((targetCbm * params.risk_cap_pct) / 100)
+      : params.historical_profile?.risk_cap_per_container_cbm ?? round2(targetCbm * 0.25);
+  const weightScaleFactor = ((params.space_weight_ratio_pct ?? 40) / 40);
+  const cbmScaleFactor = ((100 - (params.space_weight_ratio_pct ?? 40)) / 60);
+  const customerWeightScale = ((params.fast_customer_pct ?? 35) / 35);
+  const fifoWeightScale = ((params.fifo_priority_pct ?? 70) / 70);
   const proportionalRiskShare = totalRiskyPoolCbm / estimatedContainers;
   const perContainerRiskCapCbm =
     estimatedContainers > 1
@@ -682,11 +701,21 @@ export function solveContainerLoadingPlan(params: {
             ? 0.35
             : 0.25;
 
-        // Learned historical party/marka preference bonus from existing finalized loading plans
+        // Learned historical party/marka preference bonus + FIFO age preference from rulers
         const markaPriorKey = String(entry.item.main_marka || entry.item.party || '').trim().toUpperCase();
-        const learnedPartyBonus = (partyPriors[markaPriorKey] || 0) * 0.45;
+        const learnedPartyBonus = (partyPriors[markaPriorKey] || 0) * 0.45 * customerWeightScale;
+        const parsedMs = entry.item.date ? Date.parse(entry.item.date) : NaN;
+        const ageDays = Number.isFinite(parsedMs) ? Math.max(0, Math.min(90, (Date.now() - parsedMs) / 86_400_000)) : 10;
+        const fifoBonus = (ageDays / 90) * 0.65 * fifoWeightScale;
 
-        const score = cbmUtilizationGain * 3.2 + gapBonus + weightBalanceScore + weightHeadroomPenalty + riskBonus + learnedPartyBonus;
+        const score =
+          cbmUtilizationGain * 3.2 * cbmScaleFactor +
+          gapBonus +
+          weightBalanceScore * weightScaleFactor +
+          weightHeadroomPenalty +
+          riskBonus +
+          learnedPartyBonus +
+          fifoBonus;
         if (!bestWhole || score > bestWhole.score) {
           bestWhole = { entry, score };
         }
@@ -1180,6 +1209,11 @@ export async function generateLiveContainerLoadingPlan(
     split_mode: splitMode,
     target_cbm: targetCbm,
     max_weight_kg: maxWeightKg,
+    risk_cap_pct: options.risk_cap_pct,
+    fifo_priority_pct: options.fifo_priority_pct,
+    fast_customer_pct: options.fast_customer_pct,
+    space_weight_ratio_pct: options.space_weight_ratio_pct,
+    target_density_kg_per_cbm: options.target_density_kg_per_cbm,
     historical_profile: publicProfile,
     party_priority_priors: partyPriors,
   });

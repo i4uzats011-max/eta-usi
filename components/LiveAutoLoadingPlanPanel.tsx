@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import ExcelJS from 'exceljs';
+import MlParameterRulerScales, { MlRulerParameters } from '@/components/MlParameterRulerScales';
 import {
   AlertTriangle,
   Boxes,
@@ -177,6 +178,16 @@ export default function LiveAutoLoadingPlanPanel({
   const [warehouseFilter, setWarehouseFilter] = useState<string[]>([]);
   const [mixWarehouses, setMixWarehouses] = useState<boolean>(false);
   const [splitMode, setSplitMode] = useState<'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT'>('EXCEPTION_ONLY');
+  const [showRulers, setShowRulers] = useState<boolean>(true);
+  const [rulerParams, setRulerParams] = useState<MlRulerParameters>({
+    spaceWeightRatioPct: 40,
+    fifoSpeedPriorityPct: 70,
+    riskCapPct: 20,
+    fastCustomerPct: 35,
+    spaceUtilizationPct: 100,
+    weightUtilizationPct: 100,
+    targetDensityKgPerCbm: 253,
+  });
   const [includeSearch, setIncludeSearch] = useState('');
   const [excludeSearch, setExcludeSearch] = useState('');
   const [tableSearch, setTableSearch] = useState('');
@@ -213,10 +224,13 @@ export default function LiveAutoLoadingPlanPanel({
     loadLiveDraft(false);
   }, []);
 
-  const handleMakeLoadingPlan = async () => {
+  const handleMakeLoadingPlan = async (overrideRulers?: MlRulerParameters) => {
+    const activeRulers = overrideRulers || rulerParams;
     setGenerating(true);
     setErrorMsg(null);
     try {
+      const effTargetCbm = Math.max(40, Math.min(72, Math.round((activeRulers.spaceUtilizationPct / 100) * 68.0 * 10) / 10));
+      const effMaxWeightKg = Math.max(10000, Math.min(28000, Math.round((activeRulers.weightUtilizationPct / 100) * 28000)));
       const res = await fetch('/api/loading-plan/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -226,8 +240,13 @@ export default function LiveAutoLoadingPlanPanel({
           warehouse_filter: warehouseFilter,
           mix_warehouses: mixWarehouses,
           split_mode: splitMode,
-          target_cbm: 68.0,
-          max_weight_kg: 28000,
+          target_cbm: effTargetCbm,
+          max_weight_kg: effMaxWeightKg,
+          risk_cap_pct: activeRulers.riskCapPct,
+          fifo_priority_pct: activeRulers.fifoSpeedPriorityPct,
+          fast_customer_pct: activeRulers.fastCustomerPct,
+          space_weight_ratio_pct: activeRulers.spaceWeightRatioPct,
+          target_density_kg_per_cbm: activeRulers.targetDensityKgPerCbm,
           persist_draft: true,
         }),
       });
@@ -592,6 +611,13 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowRulers((v) => !v)}
+              className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white text-xs font-bold transition"
+            >
+              {showRulers ? 'Hide ML Rulers' : 'Show ML Rulers'}
+            </button>
             {onOpenAnalyticsTab && (
               <button
                 type="button"
@@ -623,7 +649,7 @@ export default function LiveAutoLoadingPlanPanel({
             <button
               type="button"
               disabled={generating || loading}
-              onClick={handleMakeLoadingPlan}
+              onClick={() => handleMakeLoadingPlan()}
               className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 shadow-md transition"
             >
               <Sparkles className="w-3.5 h-3.5" />
@@ -885,6 +911,27 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
         </div>
       </div>
+
+      {/* 2B. ML Parameter Ruler Scales (Live Historical Proximity & Best Loading Plan) */}
+      {showRulers && (
+        <MlParameterRulerScales
+          value={rulerParams}
+          onChange={setRulerParams}
+          onApplyBestPlan={(best) => handleMakeLoadingPlan(best)}
+          generating={generating}
+          benchmarks={{
+            containersAnalyzed: plan?.historical_profile?.containers_analyzed ?? 0,
+            receiptsAnalyzed: availableReceipts.length,
+            avgCbm: plan?.historical_profile?.learned_avg_cbm,
+            avgWeightKg: plan?.historical_profile?.learned_avg_weight_kg,
+            avgDensityKgPerCbm:
+              plan?.historical_profile?.learned_avg_cbm && plan?.historical_profile?.learned_avg_weight_kg
+                ? Math.round(plan.historical_profile.learned_avg_weight_kg / plan.historical_profile.learned_avg_cbm)
+                : 253,
+            avgRiskPct: plan?.historical_profile?.learned_risky_cbm_pct,
+          }}
+        />
+      )}
 
       {errorMsg && (
         <div className="rounded-xl bg-rose-50 border border-rose-300 px-4 py-3 text-xs text-rose-800 font-semibold flex items-center gap-2">
