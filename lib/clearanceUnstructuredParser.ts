@@ -206,11 +206,206 @@ function numVal(v: any, fallback = 0): number {
 function normalizeTradeUnit(raw: any): string {
   const u = String(raw ?? '').replace(/\s+/g, ' ').trim().toUpperCase();
   if (!u || u.includes('UNIT') || u.includes('(PCS/') || u.includes('单位')) return 'PCS';
+  // Block cargo-type / status junk words that sometimes leak into unit columns
+  if (/^(NORMAL|CUSTOM|COPY|BATTERY|SENSITIVE|BRAND|GENERAL|STOCK|IN STOCK)$/.test(u)) return 'PCS';
   if (/打|DOZ/.test(u)) return 'DOZ';
   if (/KG|公斤|千克|G\.W|WEIGHT/.test(u)) return 'KGS';
-  // Standard Indian Customs UQC: PCS | KGS | DOZ (map Chinese 套/SET, 对/PAIR, 个/只/支/条 -> PCS unless DOZ/KGS)
-  if (/套|SET|对|双|PAIR|个|只|支|条|根|把|片|张|PCS|PC|PIECE/.test(u)) return 'PCS';
-  return u === 'KGS' || u === 'DOZ' ? u : 'PCS';
+  if (/米|MTR|METER/.test(u)) return 'MTR';
+  if (/套|SET/.test(u)) return 'SET';
+  if (/对|双|PAIR|PRS/.test(u)) return 'PRS';
+  if (/个|只|支|条|根|把|片|张|PCS|PC|PIECE|NOS/.test(u)) return 'PCS';
+  return u === 'KGS' || u === 'DOZ' || u === 'SET' || u === 'MTR' || u === 'PRS' || u === 'NOS' ? u : 'PCS';
+}
+
+const CN_TO_CUSTOMS_EN_DICT: Array<[RegExp, string]> = [
+  [/光学塑料架|眼镜架/, 'OPTICAL PLASTIC FRAME'],
+  [/CTCP版|印刷版/, 'CTCP PRINTING PLATE'],
+  [/气门嘴/, 'TYRE VALVE STEMS'],
+  [/吊带杯/, 'PORTABLE STRAP DRINKING CUPS'],
+  [/保温杯/, 'VACUUM INSULATED THERMOS FLASKS'],
+  [/杯子/, 'DRINKING CUPS'],
+  [/帽钉/, 'METAL CAP RIVETS'],
+  [/浪涌保护器/, 'ELECTRICAL SURGE PROTECTORS'],
+  [/皮革工具/, 'LEATHER WORKING HAND TOOLS'],
+  [/箱包配件/, 'LUGGAGE AND BAG HARDWARE ACCESSORIES'],
+  [/汽车膜|车膜/, 'AUTOMOTIVE WINDOW TINT FILM'],
+  [/不锈钢份数盆|份数盆/, 'STAINLESS STEEL FOOD PANS'],
+  [/电容器/, 'ELECTRICAL CAPACITORS'],
+  [/硬盘盒/, 'HARD DRIVE ENCLOSURE'],
+  [/LED模组/, 'LED LIGHT MODULE'],
+  [/LED发光二极管|发光二极管/, 'LED LIGHT EMITTING DIODE'],
+  [/LED灯/, 'LED LIGHTING LAMP'],
+  [/茶壶配件/, 'TEAPOT SPARE PARTS'],
+  [/防水电源/, 'WATERPROOF POWER SUPPLY UNIT'],
+  [/五金/, 'METAL HARDWARE FITTINGS'],
+  [/羊毛衫/, 'WOOLEN KNITTED SWEATER'],
+  [/滤清器/, 'AUTOMOTIVE ENGINE FILTER'],
+  [/眼镜/, 'OPTICAL EYEGLASSES'],
+  [/转向器/, 'AUTOMOTIVE STEERING GEAR'],
+  [/刀片/, 'SURGICAL CARBON STEEL BLADE'],
+  [/塑柄刀/, 'DISPOSABLE SCALPEL WITH PLASTIC HANDLE'],
+  [/电视柜/, 'TV STAND FURNITURE'],
+  [/玄关柜/, 'CONSOLE TABLE FURNITURE'],
+  [/单人沙发/, 'LOUNGE CHAIR FURNITURE'],
+  [/边几|床头柜/, 'SIDE TABLE FURNITURE'],
+  [/梳妆台/, 'DRESSING TABLE FURNITURE'],
+  [/梳妆凳/, 'DRESSING STOOL FURNITURE'],
+  [/床/, 'BED FRAME FURNITURE'],
+  [/汽车配件|汽配/, 'AUTOMOTIVE SPARE PARTS'],
+  [/手机壳/, 'MOBILE PHONE PROTECTIVE COVER'],
+  [/数据线|充电线/, 'USB CHARGING DATA CABLE'],
+  [/铰链|合页/, 'METAL FURNITURE HINGES'],
+  [/滑轨|导轨/, 'DRAWER SLIDE CHANNELS'],
+  [/铝型材|铝制品/, 'ALUMINIUM EXTRUDED PROFILES'],
+];
+
+function lookupFastCnToCustomsEnglish(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  for (const [re, en] of CN_TO_CUSTOMS_EN_DICT) {
+    if (re.test(s)) return en;
+  }
+  return '';
+}
+
+function isChinaMobilePhone(v: any): boolean {
+  const digits = String(v ?? '').replace(/[\s\-\+\(\)]/g, '');
+  return /^1[3-9]\d{9}$/.test(digits) || /^861[3-9]\d{9}$/.test(digits);
+}
+
+function isDimensionLike(v: any): boolean {
+  const s = String(v ?? '').trim();
+  return /\d+(?:\.\d+)?\s*[*×xX]\s*\d+(?:\.\d+)?/.test(s);
+}
+
+function isCargoStatusNoise(v: any): boolean {
+  const s = String(v ?? '').trim().toUpperCase();
+  return /^(NORMAL|CUSTOM|COPY|BATTERY|SENSITIVE|库存中|分装|已出库|出库|IN_WAREHOUSE)$/.test(s);
+}
+
+function splitBilingualDescription(rawDesc: string, existingCn = ''): { english: string; chinese: string } {
+  const s = String(rawDesc || '').replace(/\s+/g, ' ').trim();
+  if (!s) return { english: '', chinese: existingCn };
+  const hasCn = /[\u4e00-\u9fff]/.test(s);
+  const hasAr = /[\u0600-\u06ff]/.test(s);
+  const hasEn = /[A-Za-z]{2,}/.test(s);
+  if (hasEn && (hasCn || hasAr)) {
+    const enPart = s
+      .replace(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u0600-\u06ff]+/g, ' ')
+      .replace(/[\/\\|()（）]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const cnMatches = s.match(/[\u4e00-\u9fff0-9A-Za-z\-]+/g) || [];
+    const cnOnly = cnMatches.filter((t) => /[\u4e00-\u9fff]/.test(t)).join(' ').trim();
+    if (enPart.length >= 2) {
+      return { english: enPart, chinese: existingCn || cnOnly };
+    }
+  }
+  if (!hasEn && hasCn) {
+    const dictHit = lookupFastCnToCustomsEnglish(s);
+    if (dictHit) return { english: dictHit, chinese: existingCn || s };
+  }
+  return { english: s, chinese: existingCn };
+}
+
+/**
+ * LAYER 3 — Content-Based Column Validator:
+ * Inspects actual cell values below the header row so we NEVER trust noisy headers alone.
+ * Prevents China mobile phones becoming Mark/Receipt, dimensions becoming CBM/CTN,
+ * cargo status becoming Unit, or pure numbers becoming Item Description.
+ */
+function validateAndRepairColumnMapByContent(
+  rows: any[][],
+  hdrEndRowIdx: number,
+  colMap: Record<string, number>,
+  isMaster: boolean
+): void {
+  const sampleRows: any[][] = [];
+  for (let r = hdrEndRowIdx + 1; r < rows.length && sampleRows.length < 18; r++) {
+    const row = rows[r] || [];
+    const nonEmpty = row.filter((c) => String(c ?? '').trim() !== '');
+    if (nonEmpty.length < 2) continue;
+    if (row.some((c) => /^(?:GRAND\s+)?TOTALS?|SUBTOTAL|合计|总计|小计$/i.test(String(c ?? '').trim()))) continue;
+    sampleRows.push(row);
+  }
+  if (sampleRows.length === 0) return;
+
+  const colSamples = (colIdx: number) =>
+    sampleRows.map((r) => String(r[colIdx] ?? '').trim()).filter(Boolean);
+
+  // 1. Block 11-digit China mobile numbers from Mark, Receipt, CTN, Qty, HSN
+  for (const field of ['mark', 'receipt', 'ctn', 'qty', 'hsnCode'] as const) {
+    const idx = colMap[field];
+    if (idx === undefined) continue;
+    const vals = colSamples(idx);
+    if (vals.length > 0) {
+      const phoneHits = vals.filter((v) => isChinaMobilePhone(v)).length;
+      if (phoneHits / vals.length >= 0.5) {
+        delete colMap[field];
+      }
+    }
+  }
+
+  // 2. Block dimension strings (e.g. 1800*500*900) from numeric metric columns
+  for (const field of ['ctn', 'qty', 'qtyPerCtn', 'cbm', 'grossWtKg', 'netWtKg'] as const) {
+    const idx = colMap[field];
+    if (idx === undefined) continue;
+    const vals = colSamples(idx);
+    if (vals.length > 0) {
+      const dimHits = vals.filter((v) => isDimensionLike(v)).length;
+      if (dimHits / vals.length >= 0.4) {
+        delete colMap[field];
+      }
+    }
+  }
+
+  // 3. Block cargo-type status words (NORMAL/CUSTOM/COPY) from Unit (uqc) or Description
+  if (colMap.uqc !== undefined) {
+    const vals = colSamples(colMap.uqc);
+    if (vals.length > 0 && vals.filter((v) => isCargoStatusNoise(v)).length / vals.length >= 0.5) {
+      delete colMap.uqc;
+    }
+  }
+
+  // 4. Master Sheet: if receipt wasn't found by header (e.g. header overwritten), auto-detect 9-digit receipt column
+  if (isMaster && colMap.receipt === undefined) {
+    const maxCols = Math.min(18, Math.max(...sampleRows.map((r) => r.length)));
+    for (let c = 0; c < maxCols; c++) {
+      const vals = colSamples(c);
+      if (vals.length === 0) continue;
+      const recHits = vals.filter((v) => /^2\d{7,9}$/.test(v.replace(/\s+/g, ''))).length;
+      if (recHits / vals.length >= 0.6) {
+        colMap.receipt = c;
+        break;
+      }
+    }
+  }
+
+  // 5. Detail Sheet: if description is pure numbers / DISPIMG / phones, clear it so we can recover text column
+  if (!isMaster && colMap.description !== undefined) {
+    const vals = colSamples(colMap.description);
+    if (vals.length > 0) {
+      const badHits = vals.filter(
+        (v) => /^[\d.,\s]+$/.test(v) || isChinaMobilePhone(v) || /DISPIMG/i.test(v) || isCargoStatusNoise(v)
+      ).length;
+      if (badHits / vals.length >= 0.7) {
+        delete colMap.description;
+      }
+    }
+  }
+
+  // 6. Detail Sheet: if description is pure Chinese and chineseName is clean English, swap them!
+  if (!isMaster && colMap.description !== undefined && colMap.chineseName !== undefined) {
+    const dVals = colSamples(colMap.description);
+    const cVals = colSamples(colMap.chineseName);
+    const dEnRate = dVals.length ? dVals.filter((v) => /[A-Za-z]{3,}/.test(v) && !/[\u4e00-\u9fff]/.test(v)).length / dVals.length : 0;
+    const cEnRate = cVals.length ? cVals.filter((v) => /[A-Za-z]{3,}/.test(v) && !/[\u4e00-\u9fff]/.test(v)).length / cVals.length : 0;
+    if (dEnRate < 0.25 && cEnRate >= 0.6) {
+      const tmp = colMap.description;
+      colMap.description = colMap.chineseName;
+      colMap.chineseName = tmp;
+    }
+  }
 }
 
 const HEADER_JUNK_SET = new Set([
@@ -307,9 +502,10 @@ function parseRowsMatrixToRawItems(
     hdrRowIdx = inferredMapping.headerRowIndex;
     hdrEndRowIdx = inferredMapping.headerRowIndex;
     Object.assign(colMap, inferredMapping.columns);
-  } else for (let r = 0; r < Math.min(24, rows.length); r++) {
+  } else for (let r = 0; r < Math.min(28, rows.length); r++) {
     const cells = (rows[r] || []).map((v) => String(v ?? '').replace(/\s+/g, ' ').trim().toUpperCase());
     const joined = cells.join(' | ');
+    const compactJoined = joined.replace(/\s+/g, '');
 
     const looksMaster =
       /(STOCKSTATUS|WAREHOUSE|入仓单|仓库)/.test(joined) &&
@@ -339,9 +535,10 @@ function parseRowsMatrixToRawItems(
     }
 
     const hasDesc =
-      /(英文品名|DESCRIPTION|中文品名|品名|产品名称|产品型号|款号|ITEM|COMMODITY|GOODS|OE 型号)/.test(joined) ||
-      (/\bMODEL\b/.test(joined) && /(QTY|CTN|CTNS|QUANTITY|PCS\/CTN)/.test(joined));
-    const hasQty = /(CTN|CARTON|CBM|QTY|QUANTITY|件数|箱数|数量|发货数量|WEIGHT|KG|G\.W|WT\.|TW|BAG)/.test(joined);
+      /(英文品名|DESCRIPTION|中文品名|品名|产品名称|商品名称|产品描述|产名|名称|产品型号|款号|ITEM|COMMODITY|GOODS|OE 型号|PRODUCT NAME|PRODUCT\b|\bNAME\b|英文|中文|MODLE|MODELS|OEM)/.test(joined) ||
+      (/\bMODEL\b/.test(joined) && /(QTY|CTN|CTNS|CNT|QUANTITY|PCS\/CTN|BOX|CARTON|件数|箱数|数量)/.test(joined));
+    const hasQty = /(CTN|CNT|CARTON|CBM|QTY|QUANTITY|件数|箱数|数量|发货数量|下单数量|总数|WEIGHT|KG|G\.W|N\.W|N\.G|WT\.|TW|BAG|PKS|PACKING QUANTITY|TOTAL BOX|TOTAL CASES|体积|方数|立方)/.test(compactJoined) ||
+      /(CTN|CNT|CARTON|CBM|QTY|QUANTITY|WEIGHT|KG|BAG|PKS|PCS|NUMBER)/.test(joined);
     if (!hasDesc || !hasQty) continue;
 
     hdrRowIdx = r;
@@ -356,18 +553,24 @@ function parseRowsMatrixToRawItems(
     const colCount = Math.max(cells.length, prevCells.length, hasNextSubHdr ? nextCells.length : 0);
     for (let c = 0; c < colCount; c++) {
       const hv = [cells[c], hasNextSubHdr ? nextCells[c] : '', prevCells[c]].filter(Boolean).join(' ').trim();
+      const hvNoSpace = hv.replace(/\s+/g, '');
       if (!hv) continue;
-      if (/英文品名|DESCRIPTION|产品名称|品名规格|款号名称|GOODS/.test(hv)) {
-        if (colMap.description === undefined) colMap.description = c;
-        else if (/中文品名/.test(hv) && colMap.chineseName === undefined) colMap.chineseName = c;
-      } else if (/中文品名|品名/.test(hv)) {
+      if (/英文品名|^英文$|PRODUCT NAME|ITEM NAME|SPEC\/DESCRIPTION|DESCRIPTION|产品名称|商品名称|产品描述|品名规格|款号名称|GOODS|^NAME$|^PRODUCT$|اسم المنتج/.test(hv)) {
+        if (/中文品名/.test(hv) && !/英文/.test(hv)) {
+          colMap.chineseName = colMap.chineseName ?? c;
+        } else if (colMap.description === undefined || /英文品名|^英文$/.test(hv)) {
+          colMap.description = c;
+        } else if (colMap.chineseName === undefined) {
+          colMap.chineseName = c;
+        }
+      } else if (/中文品名|^中文$|品名|产名|^名称$/.test(hv)) {
         if (colMap.description === undefined) colMap.description = c;
         else if (colMap.chineseName === undefined) colMap.chineseName = c;
       } else if (/入仓号|入仓单|RECEIPT|S\/O NUMBER/.test(hv)) {
         colMap.receipt = colMap.receipt ?? c;
-      } else if (/MATERIAL|材料|材质|SPECIFICATION/.test(hv)) {
+      } else if (/MATERIAL|材料|材质|SPECIFICATION|FINISH/.test(hv)) {
         colMap.material = colMap.material ?? c;
-      } else if (/MODEL|产品型号|OE 型号|型号/.test(hv)) {
+      } else if (/MODEL|MODLE|产品型号|OE 型号|OEM|型号|款号|BT MODEL/.test(hv)) {
         colMap.modelNo = colMap.modelNo ?? c;
       } else if (/USE FOR|用途/.test(hv)) {
         colMap.useFor = colMap.useFor ?? c;
@@ -377,47 +580,54 @@ function parseRowsMatrixToRawItems(
         colMap.bluetooth = colMap.bluetooth ?? c;
       } else if (/BATTERY|带电/.test(hv)) {
         colMap.battery = colMap.battery ?? c;
-      } else if (/LOGO|商标/.test(hv)) {
+      } else if (/LOGO|商标|BRAND/.test(hv)) {
         colMap.logo = colMap.logo ?? c;
-      } else if (/MARK|唛头|箱号/.test(hv) && !/箱数/.test(hv)) {
+      } else if (/MARK|唛头|箱号|外箱正唛/.test(hv) && !/箱数/.test(hv)) {
         colMap.mark = colMap.mark ?? c;
-      } else if (/QTY\/CTN|装箱数|QTY\/BOX|PCS\/CTN|每箱数量/.test(hv) || (/每箱/.test(hv) && /数量|个/.test(hv))) {
+      } else if (
+        /QTY\/CTN|QTY\/BOX|QTY\/PKG|PCS\/CTN|SETS-CTN|装箱数|每箱数量|每箱数|单箱数|每箱|数量\s*\/\s*箱|QUANTITY PER UNIT|الكميه في الكرتون/.test(hv) &&
+        !/总/.test(hv)
+      ) {
         colMap.qtyPerCtn = colMap.qtyPerCtn ?? c;
       } else if (
-        /(^CTN$|^CTNS$|^PKS$|PACKAGES?|CARTON|TOTAL CTN|TOTAL BOX|PACKING CTN|件数|箱数|总包装件数|^BAG$)/.test(hv) &&
-        !/QTY\/CTN|PCS\/CTN|CBM\/CTN|K\.G\/CTN|KG\/CTN|CARTON\s*SIZE/.test(hv)
+        /(^CTN$|^CTNS$|^CNT$|^PKS$|PACKAGES?|CARTONS?|TOTAL CTN|TOTAL BOX|BOX QTY|TOTAL CASES|PACKING CTN|PACKING QUANTITY|QTY OF CARTON|件数|箱数|总箱数|总件数|总包装件数|^BAG$|عدد الكرتون)/.test(hv) &&
+        !/QTY\/CTN|PCS\/CTN|CBM\/CTN|K\.G\/CTN|KG\/CTN|CARTON\s*SIZE|CTN\s*SIZE|CTN\.?\s*NO|箱号|单箱|每箱/.test(hv)
       ) {
-        if (/TOTAL\s*CTN|TOTAL\s*BOX|总箱数|总包装件数/.test(hv)) {
+        if (/TOTAL\s*CTN|TOTAL\s*BOX|TOTAL\s*CASES|总箱数|总件数|总包装件数/.test(hv)) {
           colMap.ctn = c;
         } else {
           colMap.ctn = colMap.ctn ?? c;
         }
       } else if (
-        /总数量|总支数|发货数量|ORDER QTY|TOTAL QTY|TOTAL PCS|QUANTITY|^QTY[.\s]*(?:(?:\(|（)\s*(?:PCS|PC)\s*(?:\)|）))?|^PCS$/.test(hv)
+        /总数量|总支数|总数|合计|发货数量|下单数量|ORDER QTY|TOTAL QTY|T\.?\s*QTY|T\/QTY|TTL PR|TOTAL PCS|PCS\/TOTAL|PRODUCTS QTY|QUANTITY|QTY'S|QTY\/PCS|^QTY[.\s]*(?:(?:\(|（)\s*(?:PCS|PC|SET)\s*(?:\)|）))?|^PCS$|^NUMBER$|مجموع العدد/.test(hv) &&
+        !/每箱|单箱|QTY\/CTN|QTY\/BOX|QTY OF CARTON|PACKING QUANTITY/.test(hv)
       ) {
-        if (colMap.qtyPerCtn !== c && colMap.ctn !== c) colMap.qty = colMap.qty ?? c;
-      } else if (/UNIT|单位|UQC/.test(hv)) {
+        if (colMap.qtyPerCtn !== c && colMap.ctn !== c) {
+          if (/TOTAL|T\.?\s*QTY|T\/QTY|总/.test(hv)) colMap.qty = c;
+          else colMap.qty = colMap.qty ?? c;
+        }
+      } else if (/UNIT|单位|UQC/.test(hv) && !/PER UNIT|WEIGHT\/UNIT/.test(hv)) {
         colMap.uqc = colMap.uqc ?? c;
       } else if (/PRICE|单价|RATE/.test(hv)) {
         colMap.unitPriceUsd = colMap.unitPriceUsd ?? c;
         if (/单价|RMB|元/.test(hv) && !/USD|\$/.test(hv)) priceColInRmb = true;
       } else if (/AMOUNT|金额|LINE\s*TOTAL|^TOTAL$/.test(hv)) {
         colMap.amount = colMap.amount ?? c;
-      } else if (/T\.CBM|总体积|TOTAL CBM/.test(hv)) {
+      } else if (/T\.CBM|总体积|总立方|总方数|TOTAL\s*CBM|TOTAL\s*VOLUME|CBM\/\s*TOTAL/.test(hvNoSpace) || /TOTAL\s*CBM|TOTAL\s*VOLUME/.test(hv)) {
         colMap.cbm = c;
-      } else if (/CBM\/CTN|体积\/件/.test(hv)) {
+      } else if (/CBM\/CTN|CBM-CTN|体积\/件|立方\/件|单箱体积|SINGLE CARTON VOLUME/.test(hv)) {
         perCtnCbmCol = c;
         colMap.cbm = colMap.cbm ?? c;
-      } else if (/CBM|体积|VOLUME|立方/.test(hv)) {
+      } else if (/CBM|体积|VOLUME|立方|方数/.test(hvNoSpace)) {
         colMap.cbm = colMap.cbm ?? c;
-      } else if (/总净重|NET\s*WT|N\.?\s*W|净重/.test(hv)) {
-        colMap.netWtKg = c;
-      } else if (/总毛重|TOTAL GW|GROSS\s*WT|T\.GW|^TW$|^GW$|^G\.W$|毛重/.test(hv)) {
-        colMap.grossWtKg = c;
-      } else if (/每箱毛重|K\.G\/CTN|KG\/CTN|重量\/件/.test(hv)) {
+      } else if (/总净重|货物净重|TOTAL\s*N\.?\s*[WG]|T\.N\.W|TOTAL净重|NET\s*WT|NET\s*WEIGHT|N\.?\s*W|净重/.test(hv)) {
+        if (/TOTAL|总|货物/.test(hv) || colMap.netWtKg === undefined) colMap.netWtKg = c;
+      } else if (/总毛重|总重量|货物毛重|TOTAL\s*G\.?\s*W|TOTAL\s*GROSS|TOTAL\(KG\)|T\.G\.?W|^T\.?W$|^GW$|^G\.W$|毛重/.test(hv) && !/单箱|每箱|\/CTN|\/件|SINGLE CARTON/.test(hv)) {
+        if (/TOTAL|总|货物|T\.G\.?W|^T\.?W$/.test(hv) || colMap.grossWtKg === undefined) colMap.grossWtKg = c;
+      } else if (/每箱毛重|每箱重量|单箱毛重|单箱重量|K\.G\/CTN|KG\/CTN|GW\/CTN|G\.W\/CTN|G\.WEIGHT\s*\(CTN|重量\/件|SINGLE CARTON GROSS/.test(hv)) {
         perCtnWeightCol = c;
         colMap.grossWtKg = colMap.grossWtKg ?? c;
-      } else if (/K\.G|G\.W|KG|WEIGHT|重量|WT\.|毛重/.test(hv) && !/净重|N\.W|NET\s*WT/.test(hv)) {
+      } else if (/K\.G|G\.W|KG|WEIGHT|重量|WT\.|THE WEIGHT|BAG WEIGHT|毛重/.test(hv) && !/净重|N\.W|NET\s*WT|米重/.test(hv)) {
         colMap.grossWtKg = colMap.grossWtKg ?? c;
       } else if (/HSN|HS CODE/.test(hv)) {
         colMap.hsnCode = colMap.hsnCode ?? c;
@@ -429,6 +639,14 @@ function parseRowsMatrixToRawItems(
   }
 
   if (hdrRowIdx < 0) return emptyRes;
+
+  // LAYER 3: Content-Based Column Validation (never trust noisy headers blindly!)
+  validateAndRepairColumnMapByContent(rows, hdrEndRowIdx, colMap, isMaster);
+  // Promote modelNo -> description on model-only factory sheets (e.g. AYUSH MATT, JJ)
+  if (!isMaster && colMap.description === undefined && colMap.modelNo !== undefined) {
+    colMap.description = colMap.modelNo;
+  }
+
   emptyRes.headerRowIdx = hdrRowIdx;
   emptyRes.columnMap = { ...colMap };
 
@@ -438,7 +656,8 @@ function parseRowsMatrixToRawItems(
       const row = rows[r] || [];
       const rec = colMap.receipt !== undefined ? String(row[colMap.receipt] ?? '').trim() : '';
       const cmd = colMap.chineseName !== undefined ? String(row[colMap.chineseName] ?? '').trim() : '';
-      const mark = colMap.mark !== undefined ? String(row[colMap.mark] ?? '').trim() : '';
+      const rawMark = colMap.mark !== undefined ? String(row[colMap.mark] ?? '').trim() : '';
+      const mark = isChinaMobilePhone(rawMark) ? '' : rawMark;
       const ctn = numVal(colMap.ctn !== undefined ? row[colMap.ctn] : 0, 0);
       const gw = numVal(colMap.grossWtKg !== undefined ? row[colMap.grossWtKg] : 0, 0);
       const cbm = numVal(colMap.cbm !== undefined ? row[colMap.cbm] : 0, 0);
@@ -448,16 +667,20 @@ function parseRowsMatrixToRawItems(
       let eng = colMap.english !== undefined ? String(row[colMap.english] ?? '').trim() : '';
       if (!eng && colMap.phoneAlt !== undefined) {
         const pv = String(row[colMap.phoneAlt] ?? '').trim();
-        if (/[A-Za-z]{3,}/.test(pv)) eng = pv;
+        if (/[A-Za-z]{3,}/.test(pv) && !isChinaMobilePhone(pv)) eng = pv;
       }
       if (!eng) {
         for (let cc = 14; cc < Math.min(24, row.length); cc++) {
           const cv = String(row[cc] ?? '').trim();
-          if (/[A-Za-z]{3,}/.test(cv) && !/^(normal|copy|battery|custom|HS\d+)$/i.test(cv)) {
+          if (/[A-Za-z]{3,}/.test(cv) && !isCargoStatusNoise(cv) && !/^HS\d+$/i.test(cv)) {
             eng = cv;
             break;
           }
         }
+      }
+      if (!eng && cmd) {
+        const split = splitBilingualDescription(cmd);
+        eng = split.english;
       }
       if (!ctn && !gw && !cbm) continue;
       emptyRes.masterRows.push({
@@ -478,10 +701,22 @@ function parseRowsMatrixToRawItems(
   }
 
   let lastDescription = '';
+  let runningCtnSum = 0;
   for (let r = hdrEndRowIdx + 1; r < rows.length; r++) {
     const row = rows[r] || [];
     if (row.some((cell) => /^(?:GRAND\s+)?TOTALS?|SUBTOTAL|合计|总计|小计$/i.test(String(cell ?? '').trim()))) {
       continue;
+    }
+    // Skip unlabeled Excel =SUM(...) footer total rows so we NEVER double-count a sheet's CTN/CBM/Weight!
+    if (sheetFormulaRowFn) {
+      let hasSumFormula = false;
+      for (const metricCol of [colMap.ctn, colMap.qty, colMap.grossWtKg, colMap.cbm]) {
+        if (metricCol !== undefined && /^\s*=?SUM\s*\(/i.test(sheetFormulaRowFn(r, metricCol))) {
+          hasSumFormula = true;
+          break;
+        }
+      }
+      if (hasSumFormula) continue;
     }
     let desc = colMap.description !== undefined ? String(row[colMap.description] ?? '').trim() : '';
     let cn = colMap.chineseName !== undefined ? String(row[colMap.chineseName] ?? '').trim() : '';
@@ -489,6 +724,7 @@ function parseRowsMatrixToRawItems(
     if (isHeaderJunkVal(desc)) desc = '';
     if (isHeaderJunkVal(cn)) cn = '';
     if (isHeaderJunkVal(mod)) mod = '';
+    const hasOwnDesc = Boolean(desc || cn || mod);
     if (!desc && mod) desc = mod;
     if (!desc && !cn && colMap.description === undefined) {
       for (let fb = 1; fb <= 5; fb++) {
@@ -498,6 +734,10 @@ function parseRowsMatrixToRawItems(
           break;
         }
       }
+    }
+    const rowCtnPreview = Math.max(0, Math.round(numVal(colMap.ctn !== undefined ? row[colMap.ctn] : 0, 0)));
+    if (!hasOwnDesc && runningCtnSum > 0 && rowCtnPreview === runningCtnSum) {
+      continue;
     }
     if (!desc && !cn) desc = lastDescription;
     const rawDesc = desc || cn;
@@ -551,13 +791,28 @@ function parseRowsMatrixToRawItems(
 
     const mat = colMap.material !== undefined ? String(row[colMap.material] ?? '').trim() : '';
     const useFor = colMap.useFor !== undefined ? String(row[colMap.useFor] ?? '').trim() : '';
+    const splitDesc = splitBilingualDescription(desc || cn, cn);
+    const rawDetailMark = colMap.mark !== undefined ? String(row[colMap.mark] ?? '').trim() : '';
+    const cleanDetailMark = (rawDetailMark && !isChinaMobilePhone(rawDetailMark) ? rawDetailMark : '') || emptyRes.markaKey;
+    const rawDetailRec = colMap.receipt !== undefined ? String(row[colMap.receipt] ?? '').trim() : '';
+    const cleanDetailRec = isChinaMobilePhone(rawDetailRec) ? '' : rawDetailRec;
+    // Indian Customs Net/Gross Weight sanity guard: Net Wt must NEVER exceed Gross Wt
+    let safeGw = Math.round(gw * 100) / 100;
+    let safeNw = nw;
+    if (safeNw > 0 && safeGw > 0 && safeNw > safeGw) {
+      const tmp = safeGw;
+      safeGw = safeNw;
+      safeNw = tmp;
+    } else if (safeNw <= 0 && safeGw > 0) {
+      safeNw = Math.round(safeGw * 0.92 * 100) / 100;
+    }
 
     emptyRes.detailRows.push({
-      receipt: colMap.receipt !== undefined ? String(row[colMap.receipt] ?? '').trim() : '',
-      mark: (colMap.mark !== undefined ? String(row[colMap.mark] ?? '').trim() : '') || emptyRes.markaKey,
+      receipt: cleanDetailRec,
+      mark: cleanDetailMark,
       originalDescription: rawDesc,
-      description: desc || cn,
-      chineseName: cn,
+      description: splitDesc.english || desc || cn,
+      chineseName: splitDesc.chinese || cn,
       material: isHeaderJunkVal(mat) ? '' : mat,
       modelNo: mod,
       useFor: isHeaderJunkVal(useFor) ? '' : useFor,
@@ -570,14 +825,15 @@ function parseRowsMatrixToRawItems(
       ctn,
       qtyPerCtn,
       qty,
-      netWtKg: nw,
-      grossWtKg: Math.round(gw * 100) / 100,
+      netWtKg: safeNw,
+      grossWtKg: safeGw,
       cbm: Math.round(cbm * 1000) / 1000,
       unitPriceUsd,
       bisRNumber: colMap.bisRNumber !== undefined ? String(row[colMap.bisRNumber] ?? '').trim() : '',
       imageDataUrl: rowImg,
       sourceTag: sourceLabel,
     });
+    runningCtnSum += ctn;
     lastDescription = rawDesc;
   }
   return emptyRes;
@@ -913,6 +1169,10 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       const matchedMasterIdxs = new Set<number>();
       for (const ext of wbExtractions) {
         if (ext.detailRows.length === 0) continue;
+        // Skip duplicate mini-summary tabs (e.g. "拼柜箱单", "Sheet2 (2)") when a Master Sheet already exists
+        if (wbMasters.length > 0 && /^(拼柜箱单|总箱单|SHEET\d+\s*\(\d+\))$/i.test(ext.sheetName.trim())) {
+          continue;
+        }
         // Find matching Master Summary row by receipt or fuzzy Marka sheet name
         let mIdx = wbMasters.findIndex(
           (m) => m.receipt && ext.detailRows.some((d) => d.receipt && d.receipt === m.receipt)
@@ -929,12 +1189,28 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
         const mRef = mIdx >= 0 ? wbMasters[mIdx] : null;
         if (mIdx >= 0) matchedMasterIdxs.add(mIdx);
 
+        // Layer 4: If detail sheet is missing Gross Wt or CBM, proportionally backfill from Master Sheet by CTN share
+        const detailTotalCtn = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.ctn || 0)), 0);
+        const detailTotalGw = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.grossWtKg || 0)), 0);
+        const detailTotalCbm = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.cbm || 0)), 0);
+
         for (const d of ext.detailRows) {
           if (mRef) {
             d.receipt = d.receipt || mRef.receipt;
             d.mark = mRef.mark || d.mark;
             d.cargoType = d.cargoType || mRef.cargoType;
             d.material = d.material || mRef.material;
+            const share =
+              detailTotalCtn > 0
+                ? Math.max(0, Number(d.ctn || 0)) / detailTotalCtn
+                : 1 / Math.max(1, ext.detailRows.length);
+            if (detailTotalGw <= 0 && mRef.grossWtKg > 0) {
+              d.grossWtKg = Math.round(mRef.grossWtKg * share * 100) / 100;
+              d.netWtKg = Math.round(d.grossWtKg * 0.92 * 100) / 100;
+            }
+            if (detailTotalCbm <= 0 && mRef.cbm > 0) {
+              d.cbm = Math.round(mRef.cbm * share * 1000) / 1000;
+            }
             const masterEngClean = mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english) ? mRef.english : '';
             if (masterEngClean && (!d.description || (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))) {
               d.description = d.modelNo ? `${masterEngClean} (${d.modelNo})` : masterEngClean;
