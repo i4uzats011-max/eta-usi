@@ -2,6 +2,7 @@
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Search, X, Check, Boxes, ChevronDown, Plus } from 'lucide-react';
+import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 
 export interface SearchableContainerSelectProps {
   containers: Array<{
@@ -39,13 +40,17 @@ export default function SearchableContainerSelect({
 
   const selectedSet = useMemo(() => new Set(selectedContainers), [selectedContainers]);
 
-  // Filtered containers by search term
+  // Filtered containers by search term (supports internal alias, carrier no., and 6-letter SUNDAYKITE public code)
   const filtered = useMemo(() => {
     if (!searchTerm.trim()) return containers;
     const q = searchTerm.toLowerCase().trim();
+    const skDecoded = decodeSundayKiteContainer(searchTerm);
     return containers.filter((c) => {
+      const pubCode = encodeSundayKiteContainer(c.container || '').toLowerCase();
       return (
         (c.container || '').toLowerCase().includes(q) ||
+        pubCode.includes(q) ||
+        Boolean(skDecoded.valid && skDecoded.matchRegex?.test(c.container || '')) ||
         (c.containerNumber || '').toLowerCase().includes(q) ||
         (c.warehouse || '').toLowerCase().includes(q) ||
         (c.loadingDate || '').toLowerCase().includes(q) ||
@@ -190,6 +195,11 @@ export default function SearchableContainerSelect({
                         <span className="font-mono font-bold text-slate-900">
                           {c.container}
                         </span>
+                        {encodeSundayKiteContainer(c.container) !== c.container && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold">
+                            {encodeSundayKiteContainer(c.container)}
+                          </span>
+                        )}
                         {c.containerNumber && (
                           <span className="text-[11px] font-mono text-slate-500">
                             ({c.containerNumber})
