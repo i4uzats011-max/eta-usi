@@ -2,7 +2,23 @@ import os
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARTIFACTS_DIR = os.path.join(BASE_DIR, "artifacts")
-os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+_WRITABLE_ROOT = ARTIFACTS_DIR
+try:
+    os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+    _probe = os.path.join(ARTIFACTS_DIR, ".write_probe")
+    with open(_probe, "w") as _f:
+        _f.write("1")
+    os.remove(_probe)
+except Exception:
+    _WRITABLE_ROOT = os.path.join("/tmp", "anti_artifacts")
+    os.makedirs(_WRITABLE_ROOT, exist_ok=True)
+
+EXTRACTED_IMAGES_DIR = os.path.join(_WRITABLE_ROOT, "extracted_images")
+VECTOR_STORE_DIR = os.path.join(_WRITABLE_ROOT, "vector_store")
+STANDARDIZED_OUTPUT_DIR = os.path.join(_WRITABLE_ROOT, "standardized_packing_lists")
+os.makedirs(EXTRACTED_IMAGES_DIR, exist_ok=True)
+os.makedirs(VECTOR_STORE_DIR, exist_ok=True)
+os.makedirs(STANDARDIZED_OUTPUT_DIR, exist_ok=True)
 
 # Default dataset paths (verified local directories)
 STOF_ROOT = r"C:\Users\USER\Desktop\desktops temp -last\stof\stof"
