@@ -61,6 +61,9 @@ interface LoadingSequenceItem {
   stock_status?: string;
   china_customs_remarks?: string;
   india_customs_remarks?: string;
+  customer_description?: string;
+  document_remarks?: string;
+  why_risky?: string;
   china_export_tax_flag?: boolean;
   china_export_tax_reason?: string;
   ai_clearance_summary?: string;
@@ -71,7 +74,9 @@ interface LoadingSequenceItem {
   received_cartons?: number;
   loaded_cartons: number;
   available_cartons: number;
+  available_cbm?: number;
   loaded_cbm: number;
+  available_weight_kg?: number;
   loaded_weight_kg: number;
   density_kg_per_cbm: number;
   is_partial_split: boolean;
@@ -81,6 +86,9 @@ interface LoadingSequenceItem {
 interface OptimizedContainer {
   container_index: number;
   container_no: string;
+  warehouse?: string;
+  warehouses_included?: string[];
+  is_mixed_warehouse?: boolean;
   target_cbm: number;
   max_weight_kg: number;
   total_cbm: number;
@@ -126,6 +134,7 @@ interface LiveDraftPlan {
   include_receipts: string[];
   exclude_receipts: string[];
   warehouse_filter: string[];
+  mix_warehouses?: boolean;
   historical_profile: {
     containers_analyzed: number;
     learned_safe_cbm_pct: number;
@@ -153,6 +162,7 @@ export default function LiveAutoLoadingPlanPanel() {
   const [includeReceipts, setIncludeReceipts] = useState<string[]>([]);
   const [excludeReceipts, setExcludeReceipts] = useState<string[]>([]);
   const [warehouseFilter, setWarehouseFilter] = useState<string[]>([]);
+  const [mixWarehouses, setMixWarehouses] = useState<boolean>(false);
   const [includeSearch, setIncludeSearch] = useState('');
   const [excludeSearch, setExcludeSearch] = useState('');
   const [selectedContainerIdx, setSelectedContainerIdx] = useState(0);
@@ -174,6 +184,7 @@ export default function LiveAutoLoadingPlanPanel() {
       if (Array.isArray(data.plan?.include_receipts)) setIncludeReceipts(data.plan.include_receipts);
       if (Array.isArray(data.plan?.exclude_receipts)) setExcludeReceipts(data.plan.exclude_receipts);
       if (Array.isArray(data.plan?.warehouse_filter)) setWarehouseFilter(data.plan.warehouse_filter);
+      if (typeof data.plan?.mix_warehouses === 'boolean') setMixWarehouses(data.plan.mix_warehouses);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to load live auto-updated container plan');
     } finally {
@@ -196,6 +207,7 @@ export default function LiveAutoLoadingPlanPanel() {
           include_receipts: includeReceipts,
           exclude_receipts: excludeReceipts,
           warehouse_filter: warehouseFilter,
+          mix_warehouses: mixWarehouses,
           target_cbm: 68.0,
           max_weight_kg: 28000,
           persist_draft: true,
@@ -270,35 +282,41 @@ export default function LiveAutoLoadingPlanPanel() {
     if (!plan || !plan.containers.length) return;
     const wb = XLSX.utils.book_new();
     for (const c of plan.containers) {
-      const rows = c.loading_sequence.map((r) => ({
-        'Seq #': r.sequence_no,
-        'Loading Zone': r.zone,
-        'Warehouse': r.warehouse,
-        'WH Entry': r.warehouse_entry || '',
-        'Receipt Date': r.date || r.china_raw_date || '',
-        'Receipt #': r.receipt,
-        'Party': r.party || '',
-        'Phone': r.phone || '',
-        'Main Marka': r.main_marka || '',
-        'Sub Marka': r.sub_marka || '',
-        'English Item Name': r.english || r.commodity,
-        'Chinese Item Name (中文品名)': r.chinese || '',
-        'Packaging': r.packaging || 'Carton',
-        'HSN Code': r.hsn_code || '',
-        'GST %': r.gst_rate ?? 18,
-        'BIS Required': r.bis_required ? 'YES' : 'NO',
-        'Loaded CTN': r.loaded_cartons,
-        'Available CTN': r.available_cartons,
-        'Loaded CBM': r.loaded_cbm,
-        'Loaded Weight (KG)': r.loaded_weight_kg,
-        'Density (KG/CBM)': r.density_kg_per_cbm,
-        'Risk Tier': r.risk_tier,
-        'Risk %': Math.round(r.risk_score * 100),
-        'WH Remarks / Notes': [r.warehouse_remarks, r.warehouse_notes, r.sales_remarks].filter(Boolean).join(' | '),
-        'China Customs Remarks (GACC)': r.china_customs_remarks || '',
-        'India Customs Remarks (CBIC)': r.india_customs_remarks || '',
-        'AI Clearance Summary': r.ai_clearance_summary || '',
-      }));
+      const rows = c.loading_sequence.map((r) => {
+        const remarkCell = [
+          r.zone === 'FRONT_SAFE' ? 'Z1 FRONT SAFE' : r.zone === 'MID_MODERATE' ? 'Z2 MIDDLE' : 'Z3 DOOR RISKY',
+          r.warehouse_remarks,
+          r.warehouse_notes,
+          r.sales_remarks,
+        ]
+          .filter(Boolean)
+          .join(' | ');
+        const docRemark =
+          r.document_remarks ||
+          `CN: ${r.china_customs_remarks || 'GACC Standard'} | IN: ${r.india_customs_remarks || 'CBIC Standard'}`;
+        const whyRisky =
+          r.why_risky ||
+          (r.risk_tier === 'SAFE'
+            ? 'Safe — Standard General Cargo'
+            : (r.risk_reasons || []).join(' • ') || `${r.risk_tier} (${Math.round(r.risk_score * 100)}%)`);
+        return {
+          'Remark': remarkCell,
+          'Receipt No.': r.receipt,
+          'Receipt Date': r.date || r.china_raw_date || '',
+          'Main Marka': r.main_marka || '',
+          'Sub Marka': r.sub_marka || '',
+          'Item Name': [r.english || r.commodity, r.chinese ? `(${r.chinese})` : ''].filter(Boolean).join(' '),
+          'Description As Per Customer': r.customer_description || r.english || r.commodity,
+          'Total CTN': r.available_cartons,
+          'Loading CTN': r.loaded_cartons,
+          'Total CBM': r.available_cbm ?? r.loaded_cbm,
+          'Loading CBM': r.loaded_cbm,
+          'Total Weight (KG)': r.available_weight_kg ?? r.loaded_weight_kg,
+          'Loading Weight (KG)': r.loaded_weight_kg,
+          'Remarks for Document': docRemark,
+          'Why Risky This Product': whyRisky,
+        };
+      });
       const ws = XLSX.utils.json_to_sheet(rows);
       XLSX.utils.book_append_sheet(wb, ws, c.container_no.slice(0, 31));
     }
@@ -533,15 +551,17 @@ export default function LiveAutoLoadingPlanPanel() {
           </div>
         </div>
 
-        {/* Warehouse Filter & Quick Summary */}
+        {/* Warehouse Filter & Mix Mode Override */}
         <div className="space-y-2">
-          <label className="text-[11px] font-black text-slate-700 uppercase tracking-wider flex items-center gap-1">
-            <Warehouse className="w-3.5 h-3.5 text-indigo-600" />
-            Warehouse Filter (Optional)
+          <label className="text-[11px] font-black text-slate-700 uppercase tracking-wider flex items-center justify-between gap-1">
+            <span className="flex items-center gap-1">
+              <Warehouse className="w-3.5 h-3.5 text-indigo-600" />
+              Warehouse Mode (Default: Warehouse-Wise)
+            </span>
           </label>
           <div className="flex flex-wrap gap-1.5">
             {availableWarehouses.length === 0 ? (
-              <span className="text-xs text-slate-400">All active China warehouses</span>
+              <span className="text-xs text-slate-400">All active China warehouses (separate per WH)</span>
             ) : (
               availableWarehouses.map((wh) => {
                 const active = warehouseFilter.includes(wh);
@@ -562,6 +582,20 @@ export default function LiveAutoLoadingPlanPanel() {
               })
             )}
           </div>
+          <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={mixWarehouses}
+              onChange={(e) => setMixWarehouses(e.target.checked)}
+              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <span className="text-[11px] font-bold text-slate-700">
+              Mix Warehouses Manually{' '}
+              <span className="font-normal text-slate-500">
+                ({mixWarehouses ? 'ON — combining selected warehouses' : 'OFF — ML keeps each warehouse separate to save trucking cost'})
+              </span>
+            </span>
+          </label>
           {plan?.summary && (
             <div className="grid grid-cols-3 gap-1.5 pt-1 text-center">
               <div className="rounded-lg bg-indigo-50 border border-indigo-200 p-1.5">
@@ -693,156 +727,124 @@ export default function LiveAutoLoadingPlanPanel() {
                   </span>
                 </div>
               </div>
-              <div className="overflow-x-auto max-h-[420px]">
+              <div className="overflow-x-auto max-h-[460px]">
                 <table className="w-full text-xs text-left">
-                  <thead className="bg-slate-100 text-slate-700 sticky top-0 text-[10px] uppercase z-10">
+                  <thead className="bg-slate-900 text-white sticky top-0 text-[10px] uppercase z-10">
                     <tr>
-                      <th className="px-2.5 py-2">#</th>
-                      <th className="px-2.5 py-2">Zone</th>
-                      <th className="px-2.5 py-2">Warehouse / Entry / Date</th>
-                      <th className="px-2.5 py-2">Receipt / Party</th>
-                      <th className="px-2.5 py-2">Main Marka</th>
-                      <th className="px-2.5 py-2">Sub Marka</th>
-                      <th className="px-2.5 py-2">Item (English &amp; 中文) / Pkg / HSN</th>
-                      <th className="px-2.5 py-2 text-right">CTN</th>
-                      <th className="px-2.5 py-2 text-right">CBM</th>
-                      <th className="px-2.5 py-2 text-right">Weight (kg)</th>
-                      <th className="px-2.5 py-2">WH Remarks</th>
-                      <th className="px-2.5 py-2 min-w-[210px]">China Customs Remarks (GACC)</th>
-                      <th className="px-2.5 py-2 min-w-[220px]">India Customs Remarks (CBIC)</th>
-                      <th className="px-2.5 py-2 text-right">Risk</th>
+                      <th className="px-2.5 py-2.5 whitespace-nowrap">Remark</th>
+                      <th className="px-2.5 py-2.5 whitespace-nowrap">Receipt No.</th>
+                      <th className="px-2.5 py-2.5 whitespace-nowrap">Receipt Date</th>
+                      <th className="px-2.5 py-2.5 whitespace-nowrap">Main Marka</th>
+                      <th className="px-2.5 py-2.5 whitespace-nowrap">Sub Marka</th>
+                      <th className="px-2.5 py-2.5 min-w-[160px]">Item Name</th>
+                      <th className="px-2.5 py-2.5 min-w-[180px]">Description As Per Customer</th>
+                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Total CTN</th>
+                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Loading CTN</th>
+                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Total CBM</th>
+                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Loading CBM</th>
+                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Total Weight</th>
+                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Loading Weight</th>
+                      <th className="px-2.5 py-2.5 min-w-[240px]">Remarks for Document</th>
+                      <th className="px-2.5 py-2.5 min-w-[200px]">Why Risky This Product</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {activeContainer.loading_sequence.map((row) => (
-                      <tr key={`${row.receipt}-${row.sequence_no}`} className="hover:bg-slate-50 align-top">
-                        <td className="px-2.5 py-2 font-mono font-bold text-slate-500">{row.sequence_no}</td>
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                              row.zone === 'FRONT_SAFE'
-                                ? 'bg-emerald-100 text-emerald-800'
+                    {activeContainer.loading_sequence.map((row) => {
+                      const whRemark = [row.warehouse_remarks, row.warehouse_notes, row.sales_remarks]
+                        .filter(Boolean)
+                        .join(' • ');
+                      const docRemarks =
+                        row.document_remarks ||
+                        `CN: ${row.china_customs_remarks || 'China GACC Standard'} | IN: ${row.india_customs_remarks || 'India CBIC Standard'}`;
+                      const whyRisky =
+                        row.why_risky ||
+                        (row.risk_tier === 'SAFE'
+                          ? 'Safe — Standard General Cargo'
+                          : (row.risk_reasons || []).join(' • ') || `${row.risk_tier} (${Math.round(row.risk_score * 100)}%)`);
+                      return (
+                        <tr key={`${row.receipt}-${row.sequence_no}`} className="hover:bg-slate-50 align-top">
+                          <td className="px-2.5 py-2 whitespace-nowrap">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-black ${
+                                row.zone === 'FRONT_SAFE'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : row.zone === 'MID_MODERATE'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-rose-100 text-rose-800'
+                              }`}
+                            >
+                              {row.zone === 'FRONT_SAFE'
+                                ? 'Z1 FRONT SAFE'
                                 : row.zone === 'MID_MODERATE'
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {row.zone === 'FRONT_SAFE'
-                              ? 'Z1: FRONT SAFE'
-                              : row.zone === 'MID_MODERATE'
-                                ? 'Z2: MIDDLE'
-                                : 'Z3: DOOR RISKY'}
-                          </span>
-                        </td>
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <div className="font-mono font-bold text-slate-900">{row.warehouse}</div>
-                          {row.warehouse_entry && (
-                            <div className="text-[10px] font-mono text-slate-500">Entry: {row.warehouse_entry}</div>
-                          )}
-                          <div className="text-[10px] text-slate-500">{row.date || row.china_raw_date || '-'}</div>
-                        </td>
-                        <td className="px-2.5 py-2">
-                          <div className="font-mono font-bold text-slate-900 flex items-center gap-1 flex-wrap">
-                            <span>{row.receipt}</span>
+                                  ? 'Z2 MIDDLE'
+                                  : 'Z3 DOOR RISKY'}
+                            </span>
+                            {whRemark && <div className="text-[10px] text-slate-600 mt-0.5 max-w-[150px] whitespace-normal">{whRemark}</div>}
+                          </td>
+                          <td className="px-2.5 py-2 font-mono font-bold text-slate-900 whitespace-nowrap">
+                            {row.receipt}
                             {row.mandatory_included && (
-                              <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[9px] font-black">
-                                INCLUDED
+                              <span className="ml-1 px-1 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[9px] font-black">
+                                INC
                               </span>
                             )}
                             {row.is_partial_split && (
-                              <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[9px] font-black">
+                              <span className="ml-1 px-1 py-0.5 rounded bg-sky-100 text-sky-800 text-[9px] font-black">
                                 SPLIT
                               </span>
                             )}
-                          </div>
-                          <div className="text-[10px] font-semibold text-slate-700 truncate max-w-[160px]">
-                            {row.party || '-'}
-                            {row.phone ? ` (${row.phone})` : ''}
-                          </div>
-                        </td>
-                        <td className="px-2.5 py-2 font-mono font-bold text-indigo-800 whitespace-nowrap">
-                          {row.main_marka || '—'}
-                        </td>
-                        <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">
-                          {row.sub_marka || '—'}
-                        </td>
-                        <td className="px-2.5 py-2">
-                          <div className="font-semibold text-slate-900 max-w-[220px]">
-                            {row.english || row.commodity}
-                          </div>
-                          {row.chinese && (
-                            <div className="text-[10px] text-slate-600 max-w-[220px]">{row.chinese}</div>
-                          )}
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            {row.packaging || 'Carton'}
-                            {row.hsn_code ? ` • HSN ${row.hsn_code}` : ''}
-                            {row.gst_rate ? ` • GST ${row.gst_rate}%` : ''}
-                            {row.bis_required ? ' • BIS' : ''}
-                          </div>
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono font-bold whitespace-nowrap">
-                          {row.loaded_cartons}
-                          {row.is_partial_split && (
-                            <div className="text-[9px] text-slate-500 font-normal">of {row.available_cartons}</div>
-                          )}
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono font-bold text-indigo-700 whitespace-nowrap">
-                          {row.loaded_cbm}
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono whitespace-nowrap">
-                          <div className="font-bold text-slate-900">
+                          </td>
+                          <td className="px-2.5 py-2 font-mono text-slate-600 whitespace-nowrap">
+                            {row.date || row.china_raw_date || '—'}
+                          </td>
+                          <td className="px-2.5 py-2 font-mono font-bold text-indigo-800 whitespace-nowrap">
+                            {row.main_marka || '—'}
+                          </td>
+                          <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">
+                            {row.sub_marka || '—'}
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <div className="font-semibold text-slate-900">{row.english || row.commodity}</div>
+                            {row.chinese && <div className="text-[10px] text-slate-500">{row.chinese}</div>}
+                          </td>
+                          <td className="px-2.5 py-2 text-slate-800">
+                            {row.customer_description || row.english || row.commodity}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
+                            {row.available_cartons}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                            {row.loaded_cartons}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
+                            {row.available_cbm ?? row.loaded_cbm}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono font-bold text-indigo-700 whitespace-nowrap">
+                            {row.loaded_cbm}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono text-slate-600 whitespace-nowrap">
+                            {Math.round(row.available_weight_kg ?? row.loaded_weight_kg).toLocaleString()}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                             {Math.round(row.loaded_weight_kg).toLocaleString()}
-                          </div>
-                          <div className="text-[9px] text-slate-500">{row.density_kg_per_cbm} kg/m³</div>
-                        </td>
-                        <td className="px-2.5 py-2 text-[10px] text-slate-600 max-w-[150px]">
-                          {[row.warehouse_remarks, row.warehouse_notes, row.sales_remarks].filter(Boolean).join(' • ') ||
-                            '-'}
-                          {row.is_labbler_goods && (
-                            <div className="mt-0.5 inline-block px-1 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">
-                              LABBLER
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-2.5 py-2 text-[10px] leading-snug">
-                          <div
-                            className={`rounded-lg px-2 py-1 border ${
-                              row.china_export_tax_flag
-                                ? 'bg-amber-50 border-amber-300 text-amber-950 font-semibold'
-                                : 'bg-red-50/50 border-red-200/80 text-slate-800'
-                            }`}
-                          >
-                            <span className="font-black text-red-700 mr-1">CN:</span>
-                            {row.china_customs_remarks || 'China GACC Standard Export Declaration'}
-                          </div>
-                        </td>
-                        <td className="px-2.5 py-2 text-[10px] leading-snug">
-                          <div
-                            className={`rounded-lg px-2 py-1 border ${
-                              row.bis_required || row.risk_tier === 'HIGH_RISK'
-                                ? 'bg-rose-50 border-rose-300 text-rose-950 font-semibold'
-                                : 'bg-sky-50/60 border-sky-200 text-slate-800'
-                            }`}
-                          >
-                            <span className="font-black text-sky-800 mr-1">IN:</span>
-                            {row.india_customs_remarks || 'India CBIC Standard Assessment'}
-                          </div>
-                        </td>
-                        <td className="px-2.5 py-2 text-right font-mono font-bold whitespace-nowrap">
-                          <span
-                            className={
-                              row.risk_tier === 'HIGH_RISK'
-                                ? 'text-rose-700'
-                                : row.risk_tier === 'MODERATE'
-                                  ? 'text-amber-700'
-                                  : 'text-emerald-700'
-                            }
-                          >
-                            {Math.round(row.risk_score * 100)}%
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="px-2.5 py-2 text-[10px] leading-snug text-slate-800">{docRemarks}</td>
+                          <td className="px-2.5 py-2 text-[10px] leading-snug">
+                            <span
+                              className={`inline-block rounded-lg px-2 py-1 border font-semibold ${
+                                row.risk_tier === 'HIGH_RISK'
+                                  ? 'bg-rose-50 border-rose-300 text-rose-900'
+                                  : row.risk_tier === 'MODERATE'
+                                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                                    : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              }`}
+                            >
+                              {whyRisky} ({Math.round(row.risk_score * 100)}%)
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

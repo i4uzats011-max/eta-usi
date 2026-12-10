@@ -39,10 +39,27 @@ def run_tests() -> None:
         WarehouseReceiptItem("id12", "REC-MAND-77", "RS-21", "Urgent Client Car Parts", 40, 7.0, 2100.0, risk_score=0.35),
     ]
 
+    # 2A. Verify DEFAULT mode (mix_warehouses=False) NEVER mixes different warehouses into one container!
+    wh_isolated = optimize_loading_plan(
+        inventory=inventory,
+        include_receipts=["REC-MAND-77"],
+        exclude_receipts=["REC-EXCL-99"],
+        mix_warehouses=False,
+        target_cbm=TARGET_CBM,
+        max_weight_kg=MAX_WEIGHT_KG,
+        learned_risk_cap_cbm=hist["risk_cap_per_container_cbm"],
+    )
+    for c in wh_isolated["containers"]:
+        whs = {r["warehouse"] for r in c["loading_sequence"]}
+        assert len(whs) == 1, f"Default warehouse-wise mode mixed warehouses {whs} in {c['container_no']}!"
+    print(f"[PASS] Default warehouse-wise mode: {len(wh_isolated['containers'])} containers strictly isolated by warehouse ({[c['container_no'] for c in wh_isolated['containers']]})")
+
+    # 2B. Verify explicit mix_warehouses=True combines warehouses when requested by user
     result = optimize_loading_plan(
         inventory=inventory,
         include_receipts=["REC-MAND-77"],
         exclude_receipts=["REC-EXCL-99"],
+        mix_warehouses=True,
         target_cbm=TARGET_CBM,
         max_weight_kg=MAX_WEIGHT_KG,
         learned_risk_cap_cbm=hist["risk_cap_per_container_cbm"],

@@ -89,6 +89,7 @@ export interface LoadingOptimizerOptions {
   include_receipts?: string[];
   exclude_receipts?: string[];
   warehouse_filter?: string[];
+  mix_warehouses?: boolean; // Default false: strictly warehouse-wise containers (no expensive cross-warehouse mixing unless explicitly requested)
   target_cbm?: number;
   max_weight_kg?: number;
   trigger_source?: string;
@@ -104,6 +105,7 @@ export interface LoadingPlanResult {
   include_receipts: string[];
   exclude_receipts: string[];
   warehouse_filter: string[];
+  mix_warehouses: boolean;
   historical_profile: Omit<HistoricalRiskProfile, 'item_risk_priors'>;
   summary: {
     total_containers: number;
@@ -361,6 +363,8 @@ export function solveContainerLoadingPlan(params: {
   inventory: OptimizerReceiptInput[];
   include_receipts?: string[];
   exclude_receipts?: string[];
+  mix_warehouses?: boolean;
+  container_prefix?: string;
   target_cbm?: number;
   max_weight_kg?: number;
   historical_profile?: Omit<HistoricalRiskProfile, 'item_risk_priors'>;
@@ -368,6 +372,41 @@ export function solveContainerLoadingPlan(params: {
   containers: IOptimizedContainerManifest[];
   unassigned_warehouse_goods: IUnassignedWarehouseItem[];
 } {
+  // Default (mix_warehouses = false): strictly solve EACH warehouse independently so distant warehouses are NEVER mixed!
+  if (!params.mix_warehouses) {
+    const byWh = new Map<string, OptimizerReceiptInput[]>();
+    for (const item of params.inventory) {
+      const whKey = String(item.warehouse || 'CHINA').trim().toUpperCase();
+      const arr = byWh.get(whKey) || [];
+      arr.push(item);
+      byWh.set(whKey, arr);
+    }
+    if (byWh.size > 1) {
+      const allContainers: IOptimizedContainerManifest[] = [];
+      const allUnassigned: IUnassignedWarehouseItem[] = [];
+      const sortedWhs = Array.from(byWh.keys()).sort();
+      for (const whKey of sortedWhs) {
+        const sub = solveContainerLoadingPlan({
+          ...params,
+          inventory: byWh.get(whKey) || [],
+          mix_warehouses: true, // single warehouse slice
+          container_prefix: whKey,
+        });
+        for (const c of sub.containers) {
+          allContainers.push({
+            ...c,
+            container_index: allContainers.length + 1,
+            warehouse: whKey,
+            warehouses_included: [whKey],
+            is_mixed_warehouse: false,
+          });
+        }
+        allUnassigned.push(...sub.unassigned_warehouse_goods);
+      }
+      return { containers: allContainers, unassigned_warehouse_goods: allUnassigned };
+    }
+  }
+
   const targetCbm = params.target_cbm ?? TARGET_CBM;
   const maxWeightKg = params.max_weight_kg ?? MAX_WEIGHT_KG;
   const includeSet = new Set((params.include_receipts || []).map(normalizeReceiptKey).filter(Boolean));
@@ -835,6 +874,23 @@ export function solveContainerLoadingPlan(params: {
 
     const sequence: ILoadingSequenceItem[] = sorted.map((it, sIdx) => {
       const z = zoneForRiskTier(it.risk_tier);
+      const cnRemark = it.china_customs_remarks || 'China GACC Standard Export Declaration';
+      const inRemark = it.india_customs_remarks || 'India CBIC Standard Green-Channel Assessment';
+      const docRemarksParts = [
+        it.bis_required ? 'BIS QCO Cert Required' : '',
+        it.hsn_code ? `HSN ${it.hsn_code}` : '',
+        `CN: ${cnRemark}`,
+        `IN: ${inRemark}`,
+      ].filter(Boolean);
+      const whyRiskyText =
+        it.risk_tier === 'SAFE'
+          ? 'Safe — Standard General Cargo'
+          : (it.risk_reasons && it.risk_reasons.length > 0 ? it.risk_reasons.join(' • ') : `${it.risk_tier} (${Math.round(it.risk_score * 100)}%)`);
+      const customerDesc = [it.english || it.commodity, it.item_use && it.item_use !== 'Commercial Use' ? `(${it.item_use})` : '']
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
       return {
         sequence_no: sIdx + 1,
         zone: z.zone,
@@ -865,8 +921,11 @@ export function solveContainerLoadingPlan(params: {
         is_labbler_goods: Boolean(it.is_labbler_goods),
         warehouse_status: it.warehouse_status || 'IN_WAREHOUSE',
         stock_status: it.stock_status || 'In Stock',
-        china_customs_remarks: it.china_customs_remarks || 'China GACC Standard Export Declaration',
-        india_customs_remarks: it.india_customs_remarks || 'India CBIC Standard Green-Channel Assessment',
+        china_customs_remarks: cnRemark,
+        india_customs_remarks: inRemark,
+        customer_description: customerDesc,
+        document_remarks: docRemarksParts.join(' | '),
+        why_risky: whyRiskyText,
         china_export_tax_flag: Boolean(it.china_export_tax_flag),
         china_export_tax_reason: it.china_export_tax_reason || '',
         ai_clearance_summary: it.ai_clearance_summary || '',
@@ -877,13 +936,19 @@ export function solveContainerLoadingPlan(params: {
         received_cartons: it.received_cartons ?? it.cartons,
         loaded_cartons: it.loaded_cartons,
         available_cartons: it.cartons,
+        available_cbm: round3(it.cbm),
         loaded_cbm: it.loaded_cbm,
+        available_weight_kg: round2(it.weight_kg),
         loaded_weight_kg: it.loaded_weight_kg,
         density_kg_per_cbm: it.loaded_cbm > 0 ? round2(it.loaded_weight_kg / it.loaded_cbm) : 0,
         is_partial_split: it.is_partial_split,
         mandatory_included: it.mandatory_included,
       };
     });
+
+    const warehousesIncluded = Array.from(new Set(sequence.map((x) => x.warehouse).filter(Boolean)));
+    const primaryWh = params.container_prefix || (warehousesIncluded.length === 1 ? warehousesIncluded[0] : 'MIXED');
+    const isMixed = warehousesIncluded.length > 1;
 
     const totalCbm = round3(sequence.reduce((s, x) => s + x.loaded_cbm, 0));
     const totalWt = round2(sequence.reduce((s, x) => s + x.loaded_weight_kg, 0));
@@ -901,7 +966,10 @@ export function solveContainerLoadingPlan(params: {
 
     return {
       container_index: idx + 1,
-      container_no: `AUTO-40FT-C${idx + 1}`,
+      container_no: `${primaryWh}-40FT-C${idx + 1}`,
+      warehouse: primaryWh,
+      warehouses_included: warehousesIncluded,
+      is_mixed_warehouse: isMixed,
       target_cbm: targetCbm,
       max_weight_kg: maxWeightKg,
       total_cbm: totalCbm,
@@ -939,6 +1007,7 @@ export async function generateLiveContainerLoadingPlan(
   const warehouseFilter = Array.from(
     new Set((options.warehouse_filter || []).map((w) => canonicalizeMlWarehouseName(w)).filter(Boolean))
   );
+  const mixWarehouses = Boolean(options.mix_warehouses);
 
   // Step 1: Fetch all active receipts currently in Chinese warehouses (IN_WAREHOUSE / Received / Partially Loaded)
   const rawReceipts = await WarehouseReceipt.find({
@@ -1030,6 +1099,7 @@ export async function generateLiveContainerLoadingPlan(
     inventory,
     include_receipts: includeReceipts,
     exclude_receipts: excludeReceipts,
+    mix_warehouses: mixWarehouses,
     target_cbm: targetCbm,
     max_weight_kg: maxWeightKg,
     historical_profile: publicProfile,
@@ -1054,6 +1124,7 @@ export async function generateLiveContainerLoadingPlan(
     include_receipts: includeReceipts,
     exclude_receipts: excludeReceipts,
     warehouse_filter: warehouseFilter,
+    mix_warehouses: mixWarehouses,
     historical_profile: publicProfile,
     summary: {
       total_containers: solved.containers.length,

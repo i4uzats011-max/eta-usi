@@ -133,6 +133,8 @@ export async function POST(req: NextRequest) {
     const warehouse_filter: string[] = Array.isArray(body?.warehouse_filter)
       ? body.warehouse_filter.map((x: any) => String(x || '').trim()).filter(Boolean)
       : [];
+    // Default false: ML always builds warehouse-wise plans unless user explicitly enables mix_warehouses
+    const mix_warehouses = Boolean(body?.mix_warehouses);
 
     const target_cbm =
       Number.isFinite(Number(body?.target_cbm)) && Number(body.target_cbm) >= 20 && Number(body.target_cbm) <= 76
@@ -147,6 +149,7 @@ export async function POST(req: NextRequest) {
       include_receipts,
       exclude_receipts,
       warehouse_filter,
+      mix_warehouses,
       target_cbm,
       max_weight_kg,
       trigger_source: 'make_loading_plan_user_action',

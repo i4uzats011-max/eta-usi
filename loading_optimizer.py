@@ -79,11 +79,47 @@ def optimize_loading_plan(
     include_receipts: Optional[Sequence[str]] = None,
     exclude_receipts: Optional[Sequence[str]] = None,
     warehouse_filter: Optional[Sequence[str]] = None,
+    mix_warehouses: bool = False,
+    container_prefix: Optional[str] = None,
     target_cbm: float = TARGET_CBM,
     max_weight_kg: float = MAX_WEIGHT_KG,
     learned_risk_cap_cbm: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Solve 68 CBM / 28T multi-container loading plan with risk distribution and Safe->Risky ordering."""
+    """Solve 68 CBM / 28T multi-container loading plan.
+
+    Default (`mix_warehouses=False`): strictly builds warehouse-wise containers so distant
+    warehouses are NEVER combined unless the user explicitly enables mixing.
+    """
+    if not mix_warehouses:
+        wh_filter_set = {str(x).strip().upper() for x in (warehouse_filter or []) if str(x).strip()}
+        grouped: Dict[str, List[WarehouseReceiptItem]] = {}
+        for item in inventory:
+            wh_key = item.warehouse.strip().upper() or "CHINA"
+            if wh_filter_set and wh_key not in wh_filter_set:
+                continue
+            grouped.setdefault(wh_key, []).append(item)
+        if len(grouped) > 1:
+            all_containers: List[Dict[str, Any]] = []
+            all_unassigned: List[Dict[str, Any]] = []
+            for wh_key in sorted(grouped):
+                sub = optimize_loading_plan(
+                    inventory=grouped[wh_key],
+                    include_receipts=include_receipts,
+                    exclude_receipts=exclude_receipts,
+                    mix_warehouses=True,
+                    container_prefix=wh_key,
+                    target_cbm=target_cbm,
+                    max_weight_kg=max_weight_kg,
+                    learned_risk_cap_cbm=learned_risk_cap_cbm,
+                )
+                for c in sub["containers"]:
+                    c["container_index"] = len(all_containers) + 1
+                    c["warehouse"] = wh_key
+                    c["is_mixed_warehouse"] = False
+                    all_containers.append(c)
+                all_unassigned.extend(sub["unassigned_warehouse_goods"])
+            return {"containers": all_containers, "unassigned_warehouse_goods": all_unassigned}
+
     inc_set = {str(x).strip().upper() for x in (include_receipts or []) if str(x).strip()}
     exc_set = {str(x).strip().upper() for x in (exclude_receipts or []) if str(x).strip()}
     wh_set = {str(x).strip().upper() for x in (warehouse_filter or []) if str(x).strip()}
@@ -378,9 +414,14 @@ def optimize_loading_plan(
         tot_cbm = round(sum(x["loaded_cbm"] for x in seq), 3)
         tot_wt = round(sum(x["loaded_weight_kg"] for x in seq), 2)
         hr_cbm = round(sum(x["loaded_cbm"] for x in seq if x["risk_tier"] == "HIGH_RISK"), 3)
+        whs_in_container = sorted({x["warehouse"] for x in seq if x["warehouse"]})
+        prefix = container_prefix or (whs_in_container[0] if len(whs_in_container) == 1 else "MIXED")
         containers.append({
             "container_index": idx,
-            "container_no": f"AUTO-40FT-C{idx}",
+            "container_no": f"{prefix}-40FT-C{idx}",
+            "warehouse": prefix,
+            "warehouses_included": whs_in_container,
+            "is_mixed_warehouse": len(whs_in_container) > 1,
             "total_cbm": tot_cbm,
             "total_weight_kg": tot_wt,
             "risk_ratio_pct": round((hr_cbm / max(0.001, tot_cbm)) * 100.0, 2),

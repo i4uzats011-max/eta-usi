@@ -35,6 +35,9 @@ export interface ILoadingSequenceItem {
   stock_status: string;
   china_customs_remarks: string;
   india_customs_remarks: string;
+  customer_description: string;
+  document_remarks: string;
+  why_risky: string;
   china_export_tax_flag: boolean;
   china_export_tax_reason: string;
   ai_clearance_summary: string;
@@ -45,7 +48,9 @@ export interface ILoadingSequenceItem {
   received_cartons: number;
   loaded_cartons: number;
   available_cartons: number;
+  available_cbm: number;
   loaded_cbm: number;
+  available_weight_kg: number;
   loaded_weight_kg: number;
   density_kg_per_cbm: number;
   is_partial_split: boolean;
@@ -55,6 +60,9 @@ export interface ILoadingSequenceItem {
 export interface IOptimizedContainerManifest {
   container_index: number;
   container_no: string;
+  warehouse: string;
+  warehouses_included: string[];
+  is_mixed_warehouse: boolean;
   target_cbm: number;
   max_weight_kg: number;
   total_cbm: number;
@@ -107,6 +115,7 @@ export interface IDraftLoadingPlan extends Document {
   include_receipts: string[];
   exclude_receipts: string[];
   warehouse_filter: string[];
+  mix_warehouses: boolean;
   target_cbm: number;
   max_weight_kg: number;
   historical_profile: {
@@ -139,6 +148,7 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
     include_receipts: { type: [String], default: [] },
     exclude_receipts: { type: [String], default: [] },
     warehouse_filter: { type: [String], default: [] },
+    mix_warehouses: { type: Boolean, default: false },
     target_cbm: { type: Number, default: 68.0 },
     max_weight_kg: { type: Number, default: 28000 },
     historical_profile: { type: Schema.Types.Mixed, default: {} },
