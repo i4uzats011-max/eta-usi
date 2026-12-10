@@ -40,6 +40,18 @@ export interface IClearanceLineItem {
   unitPriceUsd: number;
   bisRNumber?: string;
   imageDataUrl?: string;
+  imageDataUrls?: string[];
+  mergedFrom?: Array<{
+    receipt?: string;
+    mark?: string;
+    description: string;
+    modelNo?: string;
+    ctn: number;
+    qty: number;
+    netWtKg: number;
+    grossWtKg: number;
+    cbm: number;
+  }>;
   systemRemarks?: string;
   humanRemarks?: string;
   changeImpactReason?: string;
@@ -455,6 +467,52 @@ export function clubPackingListItems(items: IClearanceLineItem[], preserveExplic
       if (!prev.imageDataUrl && it.imageDataUrl) {
         prev.imageDataUrl = it.imageDataUrl;
       }
+      // Collect ALL distinct images across merged rows (multi-image support!)
+      const prevImgs = Array.isArray(prev.imageDataUrls)
+        ? [...prev.imageDataUrls]
+        : prev.imageDataUrl
+          ? [prev.imageDataUrl]
+          : [];
+      const addImgs = Array.isArray(it.imageDataUrls)
+        ? it.imageDataUrls
+        : it.imageDataUrl
+          ? [it.imageDataUrl]
+          : [];
+      for (const im of addImgs) {
+        if (im && !prevImgs.includes(im) && prevImgs.length < 12) prevImgs.push(im);
+      }
+      if (prevImgs.length > 0) {
+        prev.imageDataUrls = prevImgs;
+        prev.imageDataUrl = prevImgs[0];
+      }
+      // Track merged source branches (audit trail of what was merged together!)
+      const prevBranches = Array.isArray(prev.mergedFrom)
+        ? [...prev.mergedFrom]
+        : [
+            {
+              receipt: prev.receipt,
+              mark: prev.mark,
+              description: prev.description,
+              modelNo: prev.modelNo,
+              ctn: Number(prev.ctn || 0),
+              qty: Number(prev.qty || 0),
+              netWtKg: Number(prev.netWtKg || 0),
+              grossWtKg: Number(prev.grossWtKg || 0),
+              cbm: Number(prev.cbm || 0),
+            },
+          ];
+      prevBranches.push({
+        receipt: it.receipt,
+        mark: it.mark,
+        description: it.description,
+        modelNo: it.modelNo,
+        ctn: Number(it.ctn || 0),
+        qty: Number(it.qty || 0),
+        netWtKg: Number(it.netWtKg || 0),
+        grossWtKg: Number(it.grossWtKg || 0),
+        cbm: Number(it.cbm || 0),
+      });
+      prev.mergedFrom = prevBranches;
       if (!prev.chineseName && it.chineseName) {
         prev.chineseName = it.chineseName;
       }
@@ -493,18 +551,160 @@ export function clubPackingListItems(items: IClearanceLineItem[], preserveExplic
         ? `[SYSTEM] Clubbed ${_mergedCount} repeating rows (${rest.mark || '-'} | ${rest.description}) -> ${rest.ctn} CTN, ${rest.qty} ${rest.uqc}`
         : '';
     const existingSys = String(rest.systemRemarks || '').trim();
-    return {
-      ...rest,
-      sno: idx + 1,
-      receipt: _receipts.join(', '),
-      systemRemarks:
-        mergedRemark && !existingSys.includes('Clubbed')
-          ? existingSys
-            ? `${existingSys} | ${mergedRemark}`
-            : mergedRemark
-          : existingSys,
-    };
+      return {
+        ...rest,
+        sno: idx + 1,
+        receipt: _receipts.join(', '),
+        systemRemarks:
+          mergedRemark && !existingSys.includes('Clubbed')
+            ? existingSys
+              ? `${existingSys} | ${mergedRemark}`
+              : mergedRemark
+            : existingSys,
+      };
+    });
+}
+
+function collectUniqueItemImages(items: IClearanceLineItem[]): string[] {
+  const out: string[] = [];
+  for (const it of items) {
+    const imgs = Array.isArray(it.imageDataUrls) && it.imageDataUrls.length > 0
+      ? it.imageDataUrls
+      : it.imageDataUrl
+        ? [it.imageDataUrl]
+        : [];
+    for (const im of imgs) {
+      if (im && !out.includes(im) && out.length < 12) out.push(im);
+    }
+  }
+  return out;
+}
+
+function buildMergedItemFromGroup(group: IClearanceLineItem[], overrideDescription?: string): IClearanceLineItem {
+  const first = group[0];
+  const allImgs = collectUniqueItemImages(group);
+  const receipts = Array.from(
+    new Set(
+      group
+        .flatMap((g) => String(g.receipt || '').split(','))
+        .map((r) => r.trim())
+        .filter(Boolean)
+    )
+  );
+  const marks = Array.from(new Set(group.map((g) => String(g.mark || '').trim()).filter(Boolean)));
+  const totalCtn = Number(group.reduce((s, g) => s + Number(g.ctn || 0), 0).toFixed(2));
+  const totalQty = Number(group.reduce((s, g) => s + Number(g.qty || 0), 0).toFixed(2));
+  const totalNet = Number(group.reduce((s, g) => s + Number(g.netWtKg || 0), 0).toFixed(2));
+  const totalGross = Number(group.reduce((s, g) => s + Number(g.grossWtKg || 0), 0).toFixed(2));
+  const totalCbm = Number(group.reduce((s, g) => s + Number(g.cbm || 0), 0).toFixed(3));
+  const totalVal = group.reduce((s, g) => s + Number(g.qty || 0) * Number(g.unitPriceUsd || 0), 0);
+  const weightedRate = totalQty > 0 && totalVal > 0 ? Number((totalVal / totalQty).toFixed(4)) : Number(first.unitPriceUsd || 0);
+
+  // Full merge lineage — remembers every branch merged into this row!
+  const branches = group.flatMap((g) =>
+    Array.isArray(g.mergedFrom) && g.mergedFrom.length > 0
+      ? g.mergedFrom
+      : [
+          {
+            receipt: g.receipt,
+            mark: g.mark,
+            description: g.description,
+            modelNo: g.modelNo,
+            ctn: Number(g.ctn || 0),
+            qty: Number(g.qty || 0),
+            netWtKg: Number(g.netWtKg || 0),
+            grossWtKg: Number(g.grossWtKg || 0),
+            cbm: Number(g.cbm || 0),
+          },
+        ]
+  );
+
+  const branchSummary = branches
+    .slice(0, 6)
+    .map((b) => `${b.description}${b.ctn ? ` (${b.ctn} CTN)` : ''}`)
+    .join(' + ');
+  const desc = overrideDescription || first.description;
+
+  return {
+    ...first,
+    mark: marks.join(' / ') || first.mark,
+    receipt: receipts.join(', '),
+    description: desc,
+    ctn: totalCtn,
+    qty: totalQty,
+    qtyPerCtn: totalCtn > 0 ? Number((totalQty / totalCtn).toFixed(1)) : first.qtyPerCtn,
+    netWtKg: totalNet,
+    grossWtKg: totalGross,
+    cbm: totalCbm,
+    unitPriceUsd: weightedRate,
+    imageDataUrl: allImgs[0] || first.imageDataUrl || '',
+    imageDataUrls: allImgs,
+    mergedFrom: branches,
+    systemRemarks: `[MERGED ${branches.length} items]: ${branchSummary}${branches.length > 6 ? ` + ${branches.length - 6} more` : ''}`,
+  };
+}
+
+/**
+ * Smartly merges SIMILAR items (same Mark + Base Product Name, ignoring parenthesized model/variant suffixes
+ * like "(L+R+Screw)", "(Middle+Screw)", "(6306 ZZ)", "(PVR70AL)") while preserving ALL images & full merge lineage!
+ */
+export function mergeSimilarPackingListItems(items: IClearanceLineItem[]): IClearanceLineItem[] {
+  const baseProductName = (desc: string) =>
+    String(desc || 'GENERAL MERCHANDISE')
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\b(?:LEFT|RIGHT|MIDDLE|FRONT|REAR|L\+R|SET|PCS|SCREW)\b/gi, (m) => m)
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toUpperCase();
+
+  const buckets = new Map<string, { displayName: string; rows: IClearanceLineItem[] }>();
+  const order: string[] = [];
+
+  for (const it of items) {
+    const markKey = String(it.mark || '').trim().toUpperCase();
+    const baseName = baseProductName(it.description || '');
+    const key = `${markKey}||${baseName}`;
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.rows.push(it);
+    } else {
+      buckets.set(key, { displayName: baseName || it.description, rows: [it] });
+      order.push(key);
+    }
+  }
+
+  return order.map((k, idx) => {
+    const b = buckets.get(k)!;
+    if (b.rows.length === 1) return { ...b.rows[0], sno: idx + 1 };
+    return { ...buildMergedItemFromGroup(b.rows, b.displayName), sno: idx + 1 };
   });
+}
+
+/**
+ * Merges ANY 2+ user-selected rows into a single concise row at the first selected row's position,
+ * preserving ALL images (`imageDataUrls[]`) and full merge branch lineage (`mergedFrom[]`)!
+ */
+export function mergeSelectedPackingListRows(
+  items: IClearanceLineItem[],
+  selectedIndices: number[]
+): IClearanceLineItem[] {
+  const uniqueSorted = Array.from(new Set(selectedIndices.filter((i) => i >= 0 && i < items.length))).sort((a, b) => a - b);
+  if (uniqueSorted.length < 2) return items;
+
+  const selSet = new Set(uniqueSorted);
+  const firstIdx = uniqueSorted[0];
+  const group = uniqueSorted.map((i) => items[i]);
+  const merged = buildMergedItemFromGroup(group);
+
+  const out: IClearanceLineItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (i === firstIdx) {
+      out.push(merged);
+    } else if (!selSet.has(i)) {
+      out.push(items[i]);
+    }
+  }
+  return out.map((it, idx) => ({ ...it, sno: idx + 1 }));
 }
 
 export function adjustItemsToTargetUsd(

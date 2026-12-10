@@ -24,8 +24,13 @@ import {
   Image as ImageIcon,
   Eye,
 } from 'lucide-react';
-import { adjustItemsToTargetUsd, clubPackingListItems } from '@/lib/clearanceDocGenerator';
-import ItemImageModal, { downloadItemImageDataUrl } from '@/components/ItemImageModal';
+import {
+  adjustItemsToTargetUsd,
+  clubPackingListItems,
+  mergeSelectedPackingListRows,
+  mergeSimilarPackingListItems,
+} from '@/lib/clearanceDocGenerator';
+import ItemImageModal, { downloadItemImageDataUrl, getItemImagesList } from '@/components/ItemImageModal';
 
 export interface SpreadsheetCustomCol {
   key: string;
@@ -131,6 +136,11 @@ export default function ClearanceExcelSpreadsheet({
   const [statusNotice, setStatusNotice] = useState('');
   const [previewImageIdx, setPreviewImageIdx] = useState<number | null>(null);
   const [showImageGallery, setShowImageGallery] = useState(false);
+  const [mismatchInspect, setMismatchInspect] = useState<{
+    rowIdx: number;
+    field: 'ctn' | 'cbm' | 'grossWtKg';
+    item: any;
+  } | null>(null);
   const [localTargetUsd, setLocalTargetUsd] = useState(targetTotalUsd);
 
   useEffect(() => {
@@ -414,6 +424,57 @@ export default function ClearanceExcelSpreadsheet({
     setStatusNotice(`Clubbed ${items.length} rows into ${clubbed.length} unique Packing List rows (Ctrl+Z to undo)`);
     setTimeout(() => gridRef.current?.focus(), 0);
   }, [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems, activeCell.col]);
+
+  const handleMergeSimilarItems = useCallback(() => {
+    if (isDelivered || items.length < 2) return;
+    const merged = mergeSimilarPackingListItems(items);
+    if (merged.length === items.length) {
+      setStatusNotice('No similar items found to merge (all base product names are already unique per Marka)');
+      return;
+    }
+    pushUndoSnapshot(items, customColumns);
+    onChangeItems(merged);
+    setActiveCell({ row: 0, col: activeCell.col });
+    setSelAnchor({ row: 0, col: activeCell.col });
+    setStatusNotice(
+      `Merged similar items: ${items.length} rows -> ${merged.length} concise rows (all images & branch lineage preserved · Ctrl+Z to undo)`
+    );
+    setTimeout(() => gridRef.current?.focus(), 0);
+  }, [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems, activeCell.col]);
+
+  const handleMergeSelectedRows = useCallback(() => {
+    if (isDelivered || items.length < 2) return;
+    const lo = Math.min(activeCell.row, selAnchor.row);
+    const hi = Math.max(activeCell.row, selAnchor.row);
+    if (hi - lo < 1) {
+      setStatusNotice('Hold Shift and click/arrow-select 2 or more rows, then click Merge Selected.');
+      return;
+    }
+    const indices: number[] = [];
+    for (let r = lo; r <= hi; r++) indices.push(r);
+    pushUndoSnapshot(items, customColumns);
+    const merged = mergeSelectedPackingListRows(items, indices);
+    onChangeItems(merged);
+    setActiveCell({ row: lo, col: activeCell.col });
+    setSelAnchor({ row: lo, col: activeCell.col });
+    setStatusNotice(
+      `Merged ${indices.length} selected rows (#${lo + 1}–#${hi + 1}) into Row #${lo + 1} (all images & branches tracked · Ctrl+Z to undo)`
+    );
+    setTimeout(() => gridRef.current?.focus(), 0);
+  }, [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems, activeCell.row, activeCell.col, selAnchor.row]);
+
+  const handleUpdateRowImages = useCallback(
+    (rowIdx: number, nextUrls: string[]) => {
+      if (isDelivered || rowIdx < 0 || rowIdx >= items.length) return;
+      pushUndoSnapshot(items, customColumns);
+      const next = items.map((it, i) =>
+        i === rowIdx ? { ...it, imageDataUrl: nextUrls[0] || '', imageDataUrls: nextUrls } : it
+      );
+      onChangeItems(next);
+      setStatusNotice(`Updated Row #${rowIdx + 1} images (${nextUrls.length} photo${nextUrls.length === 1 ? '' : 's'})`);
+    },
+    [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems]
+  );
 
   const downloadItemImage = useCallback((it: any, idx: number) => {
     if (downloadItemImageDataUrl(it, idx)) {
@@ -1038,7 +1099,33 @@ export default function ClearanceExcelSpreadsheet({
             }`}
           >
             <Combine className="w-3 h-3" />
-            <span>{duplicateRowCount > 0 ? `Club Same Items (${duplicateRowCount} dupes)` : 'Club Same Items'}</span>
+            <span>{duplicateRowCount > 0 ? `Club Same (${duplicateRowCount})` : 'Club Same'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isDelivered || items.length < 2}
+            onClick={handleMergeSimilarItems}
+            title="Smartly merge similar variants (e.g., BEARINGS 6306 + 6308, CAR FRONT LIP L+R + Middle) while keeping ALL images & branch history"
+            className="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white border border-indigo-500 inline-flex items-center gap-1 font-semibold"
+          >
+            <Combine className="w-3 h-3" />
+            <span>Merge Similar</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isDelivered || Math.abs(activeCell.row - selAnchor.row) < 1}
+            onClick={handleMergeSelectedRows}
+            title="Shift+Click or Shift+Arrow to select 2+ rows, then click to merge them into 1 row (keeps all images & branch history)"
+            className="px-2.5 py-0.5 rounded bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white border border-violet-500 inline-flex items-center gap-1 font-semibold"
+          >
+            <Combine className="w-3 h-3" />
+            <span>
+              {Math.abs(activeCell.row - selAnchor.row) >= 1
+                ? `Merge Selected (${Math.abs(activeCell.row - selAnchor.row) + 1})`
+                : 'Merge Selected'}
+            </span>
           </button>
 
           {itemsWithImagesCount > 0 && (
@@ -1396,20 +1483,25 @@ export default function ClearanceExcelSpreadsheet({
                               gridRef.current?.focus();
                             }}
                           >
-                            {it.imageDataUrl ? (
+                            {getItemImagesList(it).length > 0 ? (
                               <>
                                 <button
                                   type="button"
                                   onClick={() => setPreviewImageIdx(rIdx)}
-                                  title="View item image"
-                                  className="relative group rounded overflow-hidden border border-slate-600 hover:border-cyan-400 shrink-0"
+                                  title={`View ${getItemImagesList(it).length} product image(s) & add/manage photos`}
+                                  className="relative group rounded overflow-hidden border border-slate-300 hover:border-indigo-500 shrink-0"
                                 >
                                   {/* eslint-disable-next-line @next/next/no-img-element */}
                                   <img
-                                    src={it.imageDataUrl}
+                                    src={getItemImagesList(it)[0]}
                                     alt={it.description || 'Item'}
                                     className="w-7 h-7 object-cover"
                                   />
+                                  {getItemImagesList(it).length > 1 && (
+                                    <span className="absolute -right-0.5 -top-0.5 rounded-bl bg-indigo-600 px-1 text-[8px] font-extrabold text-white leading-tight">
+                                      +{getItemImagesList(it).length - 1}
+                                    </span>
+                                  )}
                                   <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                                     <Eye className="w-3 h-3 text-white" />
                                   </span>
@@ -1417,8 +1509,8 @@ export default function ClearanceExcelSpreadsheet({
                                 <button
                                   type="button"
                                   onClick={() => downloadItemImage(it, rIdx)}
-                                  title="Download this item's image"
-                                  className="p-1 rounded bg-slate-800 hover:bg-cyan-700 text-cyan-300 hover:text-white border border-slate-700"
+                                  title="Download all image(s) for this item"
+                                  className="p-1 rounded bg-slate-100 hover:bg-indigo-600 text-slate-700 hover:text-white border border-slate-300"
                                 >
                                   <Download className="w-3 h-3" />
                                 </button>
@@ -1530,12 +1622,31 @@ export default function ClearanceExcelSpreadsheet({
                             />
                           )
                         ) : (
-                          <div
-                            className={`truncate whitespace-nowrap text-xs ${
-                              col.type === 'number' || col.key === 'totalUsd' ? 'text-right font-mono' : 'text-left'
-                            } ${col.key === 'totalUsd' && !st?.color ? 'text-emerald-300 font-bold' : ''}`}
-                          >
-                            {col.key === 'totalUsd' ? `$${rawVal}` : rawVal || <span className="opacity-25">-</span>}
+                          <div className="flex items-center justify-between gap-1">
+                            <div
+                              className={`flex-1 truncate whitespace-nowrap text-xs ${
+                                col.type === 'number' || col.key === 'totalUsd' ? 'text-right font-mono' : 'text-left'
+                              } ${col.key === 'totalUsd' && !st?.color ? 'text-emerald-700 font-bold' : ''}`}
+                            >
+                              {col.key === 'totalUsd' ? `$${rawVal}` : rawVal || <span className="opacity-30">-</span>}
+                            </div>
+                            {(isCtnMismatchCell || isCbmMismatchCell || isWtMismatchCell) && (
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  setMismatchInspect({
+                                    rowIdx: rIdx,
+                                    field: isCtnMismatchCell ? 'ctn' : isCbmMismatchCell ? 'cbm' : 'grossWtKg',
+                                    item: it,
+                                  });
+                                }}
+                                title="Click ? to view exact mismatch reason & calculation"
+                                className="shrink-0 inline-flex h-4 w-4 items-center justify-center rounded-full bg-rose-600 text-[10px] font-black text-white shadow-xs hover:bg-rose-700"
+                              >
+                                ?
+                              </button>
+                            )}
                           </div>
                         )}
                       </td>
@@ -1666,7 +1777,7 @@ export default function ClearanceExcelSpreadsheet({
         </div>
       )}
 
-      {/* Item-wise Image Viewer & Download Modal */}
+      {/* Item-wise Multi-Image Viewer & Manager Modal */}
       {previewImageIdx !== null && items[previewImageIdx] && (
         <ItemImageModal
           item={items[previewImageIdx]}
@@ -1677,7 +1788,140 @@ export default function ClearanceExcelSpreadsheet({
             const col = baseColumns.find((c) => c.key === 'imageDataUrl');
             if (col) applyCellUpdate(previewImageIdx, col, dataUrl, true);
           }}
+          onUpdateImages={(urls) => handleUpdateRowImages(previewImageIdx, urls)}
         />
+      )}
+
+      {/* Clickable ? Mismatch Reason & Calculation Modal */}
+      {mismatchInspect && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
+          onClick={() => setMismatchInspect(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-rose-300 bg-white p-5 text-slate-900 shadow-2xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2.5">
+              <div>
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-rose-100 px-2.5 py-0.5 text-[10px] font-extrabold uppercase text-rose-800">
+                  ⚠ Highlighted Discrepancy · Row #{mismatchInspect.rowIdx + 1}
+                </div>
+                <h4 className="mt-1 text-sm font-black text-slate-900">
+                  {mismatchInspect.item.mark || 'ITEM'} — {mismatchInspect.item.description}
+                </h4>
+                <div className="text-[11px] text-slate-500">
+                  Receipt: <strong className="text-slate-700">{mismatchInspect.item.receipt || 'N/A'}</strong> · Flagged Column:{' '}
+                  <strong className="text-rose-700 uppercase">
+                    {mismatchInspect.field === 'ctn' ? 'TOTAL CTN' : mismatchInspect.field === 'cbm' ? 'CBM' : 'GROSS WEIGHT (KG)'}
+                  </strong>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMismatchInspect(null)}
+                className="rounded-lg bg-slate-100 p-1.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-3 text-xs text-rose-950">
+              <div className="font-bold text-rose-800">Why is this cell highlighted?</div>
+              <p className="mt-1 leading-relaxed text-[11px]">
+                The supplier Packing List total for this Receipt/Marka does not match the{' '}
+                <strong>Loading List / Available Warehouse Balance</strong> (Total Received minus cartons already loaded in earlier containers).
+              </p>
+            </div>
+
+            <div className="overflow-hidden rounded-xl border border-slate-200">
+              <table className="w-full text-xs tabular-nums">
+                <thead className="bg-slate-100 text-[10px] font-bold uppercase text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 text-left">Metric</th>
+                    <th className="px-3 py-2 text-right">Loading / WH Avail.</th>
+                    <th className="px-3 py-2 text-right">Packing List Sum</th>
+                    <th className="px-3 py-2 text-right">Diff (PL − Load)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  <tr className={mismatchInspect.field === 'ctn' ? 'bg-rose-50 font-bold' : ''}>
+                    <td className="px-3 py-2">Cartons (CTN)</td>
+                    <td className="px-3 py-2 text-right">{mismatchInspect.item.loadingListCtn ?? '—'}</td>
+                    <td className="px-3 py-2 text-right">
+                      {mismatchInspect.item.loadingListCtn !== undefined
+                        ? Math.round(Number(mismatchInspect.item.loadingListCtn) + Number(mismatchInspect.item.plVsLoadingCtnDiff || 0))
+                        : mismatchInspect.item.ctn}
+                    </td>
+                    <td
+                      className={`px-3 py-2 text-right font-bold ${
+                        Math.abs(Number(mismatchInspect.item.plVsLoadingCtnDiff || 0)) > 0 ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {Number(mismatchInspect.item.plVsLoadingCtnDiff || 0) > 0
+                        ? `+${mismatchInspect.item.plVsLoadingCtnDiff}`
+                        : mismatchInspect.item.plVsLoadingCtnDiff ?? 0}{' '}
+                      CTN
+                    </td>
+                  </tr>
+                  <tr className={mismatchInspect.field === 'cbm' ? 'bg-rose-50 font-bold' : ''}>
+                    <td className="px-3 py-2">Volume (CBM)</td>
+                    <td className="px-3 py-2 text-right">
+                      {mismatchInspect.item.loadingListCbm !== undefined ? Number(mismatchInspect.item.loadingListCbm).toFixed(2) : '—'}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {mismatchInspect.item.loadingListCbm !== undefined
+                        ? (Number(mismatchInspect.item.loadingListCbm) + Number(mismatchInspect.item.plVsLoadingCbmDiff || 0)).toFixed(2)
+                        : Number(mismatchInspect.item.cbm || 0).toFixed(2)}
+                    </td>
+                    <td
+                      className={`px-3 py-2 text-right font-bold ${
+                        Math.abs(Number(mismatchInspect.item.plVsLoadingCbmDiff || 0)) > 0.1 ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {Number(mismatchInspect.item.plVsLoadingCbmDiff || 0) > 0
+                        ? `+${Number(mismatchInspect.item.plVsLoadingCbmDiff).toFixed(2)}`
+                        : Number(mismatchInspect.item.plVsLoadingCbmDiff || 0).toFixed(2)}{' '}
+                      m³
+                    </td>
+                  </tr>
+                  <tr className={mismatchInspect.field === 'grossWtKg' ? 'bg-rose-50 font-bold' : ''}>
+                    <td className="px-3 py-2">Gross Weight (KG)</td>
+                    <td className="px-3 py-2 text-right">
+                      {mismatchInspect.item.loadingListWtKg !== undefined ? Math.round(Number(mismatchInspect.item.loadingListWtKg)) : '—'}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {mismatchInspect.item.loadingListWtKg !== undefined
+                        ? Math.round(Number(mismatchInspect.item.loadingListWtKg) + Number(mismatchInspect.item.plVsLoadingWtDiff || 0))
+                        : Math.round(Number(mismatchInspect.item.grossWtKg || 0))}
+                    </td>
+                    <td
+                      className={`px-3 py-2 text-right font-bold ${
+                        Math.abs(Number(mismatchInspect.item.plVsLoadingWtDiff || 0)) > 5 ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {Number(mismatchInspect.item.plVsLoadingWtDiff || 0) > 0
+                        ? `+${Math.round(Number(mismatchInspect.item.plVsLoadingWtDiff))}`
+                        : Math.round(Number(mismatchInspect.item.plVsLoadingWtDiff || 0))}{' '}
+                      kg
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+              <span>This row alone: {mismatchInspect.item.ctn} CTN · {Number(mismatchInspect.item.cbm || 0).toFixed(2)} m³ · {Math.round(Number(mismatchInspect.item.grossWtKg || 0))} kg</span>
+              <button
+                type="button"
+                onClick={() => setMismatchInspect(null)}
+                className="rounded-lg bg-slate-900 px-3 py-1 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

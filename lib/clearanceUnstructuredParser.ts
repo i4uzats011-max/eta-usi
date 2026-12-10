@@ -302,6 +302,77 @@ function lookupFastCnToCustomsEnglish(raw: string): string {
   return '';
 }
 
+const CN_MATERIAL_AND_META_DICT: Array<[RegExp, string]> = [
+  [/不锈钢/g, 'Stainless Steel'],
+  [/铝合金/g, 'Aluminium Alloy'],
+  [/锌合金/g, 'Zinc Alloy'],
+  [/碳钢/g, 'Carbon Steel'],
+  [/铝薄版|铝板/g, 'Aluminium Sheet'],
+  [/棕刚玉/g, 'Brown Fused Alumina'],
+  [/玻璃/g, 'Glass'],
+  [/塑料|塑胶/g, 'Plastic'],
+  [/硅胶/g, 'Silicone'],
+  [/橡胶/g, 'Rubber'],
+  [/尼龙/g, 'Nylon'],
+  [/铜/g, 'Copper/Brass'],
+  [/铁/g, 'Iron'],
+  [/铝/g, 'Aluminium'],
+  [/钢/g, 'Steel'],
+  [/木头|实木|木/g, 'Wood'],
+  [/纸/g, 'Paper'],
+  [/布/g, 'Fabric'],
+  [/皮革/g, 'Leather'],
+  [/陶瓷/g, 'Ceramic'],
+  [/电瓶车配件|电动车配件/g, 'Electric Vehicle Spare Parts'],
+  [/汽车美观|改装汽车/g, 'Automotive Styling & Modification'],
+  [/鞋子配件/g, 'Footwear Accessories'],
+  [/吸烟器具/g, 'Smoking Accessories'],
+  [/切割产品/g, 'Cutting Application'],
+  [/家具门/g, 'Furniture Door Hardware'],
+  [/印刷用/g, 'Commercial Printing Use'],
+  [/过滤管道中的杂质/g, 'Pipeline Filtration'],
+  [/工业用/g, 'Industrial Use'],
+  [/装饰/g, 'Decorative Use'],
+  [/无型号|无/g, ''],
+  [/不带|否/g, 'NO'],
+];
+
+function translateChineseMetaToEnglish(raw: any, kind: 'material' | 'model' | 'useFor' | 'flag'): string {
+  let s = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!s) return kind === 'flag' ? 'NO' : '';
+  if (kind === 'flag') {
+    if (/^(?:无|不带|否|NO|N|NONE|-)$/i.test(s)) return 'NO';
+    if (/^(?:有|带|是|YES|Y)$/i.test(s)) return 'YES';
+    return s.replace(/[\u4e00-\u9fff]+/g, '').trim() || 'NO';
+  }
+  if (!/[\u4e00-\u9fff]/.test(s)) return s;
+  if (kind === 'model') {
+    // Strip trailing Chinese duplicate from bilingual model strings like "2011-2018 Polo Light Brow 2011-2018大众波罗灯眉"
+    const enOnly = s
+      .replace(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/g, ' ')
+      .replace(/\(\s*\)/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    // Deduplicate repeated leading year/model token if Chinese part repeated the year
+    const parts = enOnly.split(/\s+/);
+    if (parts.length >= 2 && parts[parts.length - 1] === parts[0]) parts.pop();
+    const cleaned = parts.join(' ').trim();
+    return cleaned && /[A-Za-z0-9]/.test(cleaned) ? cleaned : '';
+  }
+  for (const [re, en] of CN_MATERIAL_AND_META_DICT) {
+    s = s.replace(re, en ? ` ${en} ` : '');
+  }
+  s = s
+    .replace(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/g, ' ')
+    .replace(/[，、；;]+/g, ', ')
+    .replace(/\s*\+\s*/g, ' + ')
+    .replace(/\s*\/\s*/g, ' / ')
+    .replace(/^[,\s+/:]+|[,\s+/:]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s;
+}
+
 function isChinaMobilePhone(v: any): boolean {
   const digits = String(v ?? '').replace(/[\s\-\+\(\)]/g, '');
   return /^1[3-9]\d{9}$/.test(digits) || /^861[3-9]\d{9}$/.test(digits);
@@ -1797,14 +1868,14 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       originalDescription: rawOrig,
       description: cleanDesc,
       chineseName: it.chineseName || (/[\u4e00-\u9fff]/.test(rawOrig) ? rawOrig : ''),
-      material: it.material || ruleMat,
-      modelNo: it.modelNo || ruleMod,
-      useFor: it.useFor || ruleUse || 'General Commercial Use',
+      material: translateChineseMetaToEnglish(it.material || ruleMat, 'material'),
+      modelNo: translateChineseMetaToEnglish(it.modelNo || ruleMod, 'model'),
+      useFor: translateChineseMetaToEnglish(it.useFor || ruleUse, 'useFor') || 'General Commercial Use',
       cargoType: it.cargoType || 'normal',
-      magnetic: it.magnetic || 'NO',
-      bluetooth: it.bluetooth || 'NO',
-      battery: it.battery || 'NO',
-      logo: it.logo || 'NO BRAND',
+      magnetic: translateChineseMetaToEnglish(it.magnetic, 'flag'),
+      bluetooth: translateChineseMetaToEnglish(it.bluetooth, 'flag'),
+      battery: translateChineseMetaToEnglish(it.battery, 'flag'),
+      logo: /^(?:无|否|不带|-|\s*)$/i.test(String(it.logo || '')) ? 'NO BRAND' : translateChineseMetaToEnglish(it.logo, 'model') || 'NO BRAND',
       // STRICT HSN GUARD: NEVER assign an HSN to a pure number/serial-number item name!
       hsnCode: isValidNamedProduct
         ? it.hsnCode || costTag.costTagDetails?.hsnCode || mlSug?.hsnCode || ''
