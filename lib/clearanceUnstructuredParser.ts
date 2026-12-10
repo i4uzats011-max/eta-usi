@@ -259,6 +259,8 @@ const CN_TO_CUSTOMS_EN_DICT: Array<[RegExp, string]> = [
   [/皮革工具/, 'LEATHER WORKING HAND TOOLS'],
   [/箱包配件/, 'LUGGAGE AND BAG HARDWARE ACCESSORIES'],
   [/配件/, 'HARDWARE ACCESSORIES'],
+  [/拨叉/, 'AUTOMOTIVE SHIFT FORK'],
+  [/手机保护膜|保护膜|钢化膜/, 'MOBILE SCREEN PROTECTOR FILM'],
   [/汽车膜|车膜/, 'AUTOMOTIVE WINDOW TINT FILM'],
   [/不锈钢份数盆|份数盆/, 'STAINLESS STEEL FOOD PANS'],
   [/电容器/, 'ELECTRICAL CAPACITORS'],
@@ -613,31 +615,31 @@ function parseRowsMatrixToRawItems(
         else if (/^(PLATE|MATERIAL|车牌号)$/.test(hv)) colMap.material = colMap.material ?? c;
         else if (/^(MARK|唛头)$/.test(hv)) colMap.mark = colMap.mark ?? c;
         else if (/^(TYPE|类型)$/.test(hv)) colMap.cargoType = colMap.cargoType ?? c;
-        else if (/^(出仓数量|ENGLISH|ITEM NAME)$/.test(hv)) colMap.english = colMap.english ?? c;
+        else if (/^(ENGLISH|ITEM NAME|英文品名)$/.test(hv)) colMap.english = colMap.english ?? c;
         else if (/^(PHONE)$/.test(hv)) colMap.phoneAlt = colMap.phoneAlt ?? c;
       }
       break;
     }
 
     const hasDesc =
-      /(英文品名|DESCRIPTION|中文品名|品名|产品名称|商品名称|产品描述|产名|名称|产品型号|款号|ITEM|COMMODITY|GOODS|OE 型号|PRODUCT NAME|PRODUCT\b|\bNAME\b|英文|中文|MODLE|MODELS|OEM)/.test(joined) ||
+      /(英文品名|DESCRIPTION|中文品名|品名|产品名称|商品名称|产品描述|产名|名称|产品型号|型号|款号|客户编码|SR编号|ITEM|COMMODITY|GOODS|OE 型号|PRODUCT NAME|PRODUCT\b|\bNAME\b|英文|中文|MODLE|MODELS|OEM)/.test(joined) ||
       (/\bMODEL\b/.test(joined) && /(QTY|CTN|CTNS|CNT|QUANTITY|PCS\/CTN|BOX|CARTON|件数|箱数|数量)/.test(joined));
     const hasQty = /(CTN|CNT|CARTON|CBM|QTY|QUANTITY|件数|箱数|数量|发货数量|下单数量|总数|WEIGHT|KG|G\.W|N\.W|N\.G|WT\.|TW|BAG|PKS|PACKING QUANTITY|TOTAL BOX|TOTAL CASES|体积|方数|立方)/.test(compactJoined) ||
       /(CTN|CNT|CARTON|CBM|QTY|QUANTITY|WEIGHT|KG|BAG|PKS|PCS|NUMBER)/.test(joined);
     if (!hasDesc || !hasQty) continue;
 
     hdrRowIdx = r;
-    const prevCells = r > 0 ? (rows[r - 1] || []).map((v) => String(v ?? '').replace(/\s+/g, ' ').trim().toUpperCase()) : [];
     const nextCells = r + 1 < rows.length ? (rows[r + 1] || []).map((v) => String(v ?? '').replace(/\s+/g, ' ').trim().toUpperCase()) : [];
     const nextJoined = nextCells.join(' | ');
     const hasNextSubHdr =
-      /(DESCRIPTION|MODEL NO|QTY\/CTN|S,NO\.|UNIT|CTN|T\.CBM|K\.G\/CTN|PCS\/CTN|序号|品名|描述|数量|净重|毛重|体积)/.test(nextJoined) &&
-      !/^\d+[\.\)]*$/.test(nextCells[0] || '');
+      /(DESCRIPTION|MODEL NO|QTY\/CTN|S,NO\.|SL NO|REFERENCE|UNITQTY|UNIT|CTN|T\.CBM|K\.G\/CTN|PCS\/CTN|序号|品名|描述|数量|箱数|净重|毛重|体积|PACKAGE|MEAS)/.test(nextJoined) &&
+      !/^\d+[\.\)]*$/.test(nextCells[0] || '') &&
+      !/^S\/N\d+/i.test(nextCells[0] || '');
     hdrEndRowIdx = hasNextSubHdr ? r + 1 : r;
 
-    const colCount = Math.max(cells.length, prevCells.length, hasNextSubHdr ? nextCells.length : 0);
+    const colCount = Math.max(cells.length, hasNextSubHdr ? nextCells.length : 0);
     for (let c = 0; c < colCount; c++) {
-      const hv = [cells[c], hasNextSubHdr ? nextCells[c] : '', prevCells[c]].filter(Boolean).join(' ').trim();
+      const hv = [cells[c], hasNextSubHdr ? nextCells[c] : ''].filter(Boolean).join(' ').trim();
       const hvNoSpace = hv.replace(/\s+/g, '');
       if (!hv) continue;
       if (/英文品名|^英文$|PRODUCT NAME|ITEM NAME|SPEC\/DESCRIPTION|DESCRIPTION|产品名称|商品名称|产品描述|品名规格|款号名称|GOODS|^NAME$|^PRODUCT$|اسم المنتج/.test(hv)) {
@@ -655,7 +657,7 @@ function parseRowsMatrixToRawItems(
         colMap.receipt = colMap.receipt ?? c;
       } else if (/MATERIAL|材料|材质|SPECIFICATION|FINISH/.test(hv)) {
         colMap.material = colMap.material ?? c;
-      } else if (/MODEL|MODLE|产品型号|OE 型号|OEM|型号|款号|BT MODEL/.test(hv)) {
+      } else if (/MODEL|MODLE|产品型号|OE 型号|OEM|型号|款号|客户编码|SR编号|BT MODEL/.test(hv)) {
         colMap.modelNo = colMap.modelNo ?? c;
       } else if (/USE FOR|用途/.test(hv)) {
         colMap.useFor = colMap.useFor ?? c;
@@ -829,9 +831,19 @@ function parseRowsMatrixToRawItems(
       // Unlabeled total row reached -> stop reading footer rows below!
       break;
     }
-    if (!desc && !cn) desc = lastDescription;
+    // Preserve valid cargo rows that only have a short numeric/code reference (e.g. "001", "SR10619")
+    // so Layer 4 Master Reconciliation can attach the verified English commodity name!
+    const rawCodeRef =
+      !desc && !cn && rowCtnPreview > 0
+        ? String(
+            (colMap.description !== undefined ? row[colMap.description] : '') ||
+              (colMap.modelNo !== undefined ? row[colMap.modelNo] : '') ||
+              ''
+          ).trim()
+        : '';
+    if (!desc && !cn) desc = lastDescription || (rawCodeRef && !isHeaderJunkVal(rawCodeRef) ? `ITEM REF ${rawCodeRef}` : '');
     const rawDesc = desc || cn;
-    if (!rawDesc || isGarbageOrNumericItemName(rawDesc) || /TOTAL|GRAND TOTAL|小计|合计|总计/i.test(rawDesc) || /TOTAL/i.test(String(row[0] ?? ''))) continue;
+    if (!rawDesc || (isGarbageOrNumericItemName(rawDesc) && !/^ITEM REF\s+/i.test(rawDesc)) || /TOTAL|GRAND TOTAL|小计|合计|总计/i.test(rawDesc) || /TOTAL/i.test(String(row[0] ?? ''))) continue;
 
     // Resolve embedded Excel image on this exact row (1-based r + 1)
     let rowImg = rowImgLookup?.[r + 1] || '';
@@ -1257,6 +1269,9 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       const hasPlMismatch = Boolean(
         mRef && (Math.abs(diffCtn) > 0 || (detailTotalCbm > 0 && Math.abs(diffCbm) > 0.1) || (detailTotalGw > 0 && Math.abs(diffWt) > 5))
       );
+      // Guard against merged-cell repeated CTN / CBM inflation (e.g., sheet repeats 75 CTN on all 15 rows!)
+      const ctnScaleFactor = mRef && mRef.ctn > 0 && detailTotalCtn > mRef.ctn * 1.25 ? mRef.ctn / detailTotalCtn : 1;
+      const cbmScaleFactor = mRef && mRef.cbm > 0 && detailTotalCbm > mRef.cbm * 1.25 ? mRef.cbm / detailTotalCbm : 1;
 
       for (const d of ext.detailRows) {
         if (mRef) {
@@ -1271,6 +1286,12 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
           d.plVsLoadingCbmDiff = diffCbm;
           d.plVsLoadingWtDiff = diffWt;
           d.hasPlVsLoadingMismatch = hasPlMismatch;
+          if (ctnScaleFactor < 1 && Number(d.ctn || 0) > 0) {
+            d.ctn = Math.max(1, Math.round(Number(d.ctn || 0) * ctnScaleFactor));
+          }
+          if (cbmScaleFactor < 1 && Number(d.cbm || 0) > 0) {
+            d.cbm = Math.round(Number(d.cbm || 0) * cbmScaleFactor * 1000) / 1000;
+          }
           const share = detailTotalCtn > 0 ? Math.max(0, Number(d.ctn || 0)) / detailTotalCtn : 1 / Math.max(1, ext.detailRows.length);
           if (detailTotalGw <= 0 && mRef.grossWtKg > 0) {
             d.grossWtKg = Math.round(mRef.grossWtKg * share * 100) / 100;
@@ -1460,6 +1481,8 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
               (detailTotalCbm > 0 && Math.abs(diffCbm) > 0.1) ||
               (detailTotalGw > 0 && Math.abs(diffWt) > 5))
         );
+        const ctnScaleFactor = mRef && mRef.ctn > 0 && detailTotalCtn > mRef.ctn * 1.25 ? mRef.ctn / detailTotalCtn : 1;
+        const cbmScaleFactor = mRef && mRef.cbm > 0 && detailTotalCbm > mRef.cbm * 1.25 ? mRef.cbm / detailTotalCbm : 1;
 
         for (const d of ext.detailRows) {
           if (mRef) {
@@ -1474,6 +1497,12 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
             d.plVsLoadingCbmDiff = diffCbm;
             d.plVsLoadingWtDiff = diffWt;
             d.hasPlVsLoadingMismatch = hasPlMismatch;
+            if (ctnScaleFactor < 1 && Number(d.ctn || 0) > 0) {
+              d.ctn = Math.max(1, Math.round(Number(d.ctn || 0) * ctnScaleFactor));
+            }
+            if (cbmScaleFactor < 1 && Number(d.cbm || 0) > 0) {
+              d.cbm = Math.round(Number(d.cbm || 0) * cbmScaleFactor * 1000) / 1000;
+            }
             const share =
               detailTotalCtn > 0
                 ? Math.max(0, Number(d.ctn || 0)) / detailTotalCtn
