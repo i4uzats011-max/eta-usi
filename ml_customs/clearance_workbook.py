@@ -113,7 +113,11 @@ def _candidate_header(df: pd.DataFrame) -> Tuple[int, List[str], Dict[str, Optio
         if row_index + 1 < len(df):
             below = [_cell_text(x) for x in df.iloc[row_index + 1].tolist()]
             combined = [" ".join(filter(None, (a, b))).strip() for a, b in zip(cells, below)]
+        # Prefer the single row when it is already a clean header (the row below is usually data).
+        single_cols, single_conf = map_headers(cells)
         columns, confidence = map_headers(combined)
+        if sum(i is not None for i in single_cols.values()) >= sum(i is not None for i in columns.values()):
+            columns, confidence, combined = single_cols, single_conf, cells[:]
         populated = sum(index is not None for index in columns.values())
         nonempty = [x for x in cells if x]
         numeric_count = sum(bool(re.fullmatch(r"[+\-()\d.,/% ]+", x)) for x in nonempty)
@@ -186,6 +190,36 @@ def _get_mapping(sheet_name: str, df: pd.DataFrame, templates: Dict[str, Dict[st
     return mapping, headers
 
 
+NOISE_ROW = re.compile(r"\b(total|sub\s*total|grand\s*total|summary|remark|remarks|note|notes|signature|bank|tel|fax|email)\b|合计|总计|小计|备注|汇总", re.IGNORECASE)
+
+
+def _clean_description(text: str) -> str:
+    """Strip numbering, stray symbols and repeated spaces from an item name."""
+    text = re.sub(r"^\s*\d{1,3}\s*[.)、:：-]\s+", "", text)
+    text = re.sub(r"[\u3000\t_*#~^|]+", " ", text)
+    text = re.sub(r"\s{2,}", " ", text).strip(" -,;:/")
+    return text
+
+
+def _is_noise_row(row: Sequence[Any], description: str, header_texts: set, numbers: Sequence[float]) -> bool:
+    cells = [_cell_text(x) for x in row]
+    nonempty = [c for c in cells if c]
+    if not nonempty:
+        return True
+    # Total / remark / footer rows (checked on every cell, not just the description).
+    if any(NOISE_ROW.search(c) for c in nonempty if len(c) < 40):
+        return True
+    # Header row repeated in the middle of the sheet.
+    if description and description.lower() in header_texts:
+        return True
+    # Description is just a number/date/symbol, or the row has no quantity data at all.
+    if description and not re.search(r"[A-Za-z\u4e00-\u9fff]{2,}", description):
+        return True
+    if not any(n > 0 for n in numbers):
+        return True
+    return False
+
+
 def _read_items(sheet_name: str, df: pd.DataFrame, mapping: HeaderMapping) -> Tuple[List[PackingListItem], str]:
     cols = mapping.columns
     desc_idx = cols.get("description")
@@ -197,14 +231,16 @@ def _read_items(sheet_name: str, df: pd.DataFrame, mapping: HeaderMapping) -> Tu
         idx = cols.get(field)
         return row[idx] if idx is not None and idx < len(row) else None
 
+    header_texts = {_cell_text(x).lower() for x in df.iloc[mapping.header_row].tolist() if _cell_text(x)}
     out: List[PackingListItem] = []
     for idx in range(mapping.header_row + 1, len(df)):
         row = df.iloc[idx].tolist()
-        description = _cell_text(value(row, "description"))
+        description = _clean_description(_cell_text(value(row, "description")))
         chinese_name = _cell_text(value(row, "chinese_name"))
         if not description and not chinese_name:
             continue
-        if re.search(r"\b(total|subtotal|合计|总计)\b", description, re.IGNORECASE):
+        numbers = [_number(value(row, f)) for f in ("ctn", "qty", "net_wt_kg", "gross_wt_kg", "cbm")]
+        if _is_noise_row(row, description or chinese_name, header_texts, numbers):
             continue
 
         ctn = max(0.0, _number(value(row, "ctn")))
@@ -232,6 +268,11 @@ def _read_items(sheet_name: str, df: pd.DataFrame, mapping: HeaderMapping) -> Tu
             reasons.append("carton column not mapped")
         if not price and not amount:
             reasons.append("USD unit price/amount missing; invoice value needs confirmation")
+        net_wt = max(0.0, _number(value(row, "net_wt_kg")))
+        gross_wt = max(0.0, _number(value(row, "gross_wt_kg")))
+        if net_wt and gross_wt and net_wt > gross_wt:
+            net_wt, gross_wt = gross_wt, net_wt  # columns were swapped/mislabelled
+            reasons.append("net weight was above gross weight; values swapped")
         try:
             item = PackingListItem(
                 source_sheet=sheet_name,
@@ -246,8 +287,8 @@ def _read_items(sheet_name: str, df: pd.DataFrame, mapping: HeaderMapping) -> Tu
                 qty_per_ctn=qpc,
                 qty=qty,
                 uqc=unit,
-                net_wt_kg=max(0.0, _number(value(row, "net_wt_kg"))),
-                gross_wt_kg=max(0.0, _number(value(row, "gross_wt_kg"))),
+                net_wt_kg=net_wt,
+                gross_wt_kg=gross_wt,
                 cbm=max(0.0, _number(value(row, "cbm"))),
                 unit_price_usd=price,
                 amount_usd=amount,
@@ -282,6 +323,36 @@ def _sheet_summary(name: str, items: List[PackingListItem], confidence: float, w
     )
 
 
+CJK = re.compile(r"[\u4e00-\u9fff]")
+TRANSLATION_PATH = DEFAULT_MODEL_DATA / "item_name_translations.json"
+
+
+def _english_names(extraction: WorkbookExtraction, allow_ai: bool) -> None:
+    """Make every item description English; translations are cached so the model learns them."""
+    try:
+        cache: Dict[str, str] = json.loads(TRANSLATION_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        cache = {}
+    missing = sorted({x.description for x in extraction.packing_list_items if CJK.search(x.description) and x.description not in cache})
+    if missing and allow_ai:
+        from .llm_understanding import translate_item_names
+
+        for start in range(0, len(missing), 40):
+            cache.update(translate_item_names(missing[start:start + 40]))
+        TRANSLATION_PATH.parent.mkdir(parents=True, exist_ok=True)
+        TRANSLATION_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    for item in extraction.packing_list_items:
+        if not CJK.search(item.description):
+            continue
+        english = cache.get(item.description)
+        if english and not CJK.search(english):
+            item.chinese_name = item.chinese_name or item.description
+            item.description = english
+        else:
+            item.needs_review = True
+            item.review_reason = (item.review_reason + "; " if item.review_reason else "") + "English item name needed (Chinese only)"
+
+
 def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
     templates = _load_templates()
     items: List[PackingListItem] = []
@@ -305,7 +376,7 @@ def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
 
     if learned:
         _save_templates(templates)
-    return WorkbookExtraction(
+    result = WorkbookExtraction(
         source_file=path.name,
         packing_list_items=items,
         sheet_summaries=summaries,
@@ -317,6 +388,8 @@ def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
         total_amount_usd=sum(x.amount_usd for x in items),
         review_sheets=[x.sheet_name for x in summaries if x.needs_review],
     )
+    _english_names(result, allow_ai)
+    return result
 
 
 def _style_sheet(ws, widths: Sequence[int]) -> None:
@@ -333,32 +406,39 @@ def _style_sheet(ws, widths: Sequence[int]) -> None:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
 
 
-def write_outputs(extraction: WorkbookExtraction, output_dir: Path) -> List[Path]:
+def write_outputs(extraction: WorkbookExtraction, output_dir: Path, consignee: Optional[Dict[str, str]] = None) -> List[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(extraction.source_file).stem
     path = output_dir / f"{stem}_PL_CI.xlsx"
+    consignee = consignee or {}
+    default_customer = consignee.get("name", "")
+
+    def customer_of(item) -> str:
+        # One Indian customer for the whole shipment, else the Marka identifies the customer.
+        return default_customer or item.mark
+
     wb = Workbook()
     pl = wb.active
     pl.title = "DETAILED PACKING LIST"
-    pl.append(["SR.NO", "MARK", "DISCRIPTION", "UNIT", "NET", "TOTAL CTN", "BILLING QTY", "TOTAL QTY IN PCS"])
+    pl.append(["SR.NO", "MARK", "CUSTOMER (INDIA)", "DISCRIPTION", "UNIT", "NET", "TOTAL CTN", "BILLING QTY", "TOTAL QTY IN PCS"])
     for serial, item in enumerate(extraction.packing_list_items, 1):
         unit = item.uqc
         total_pcs = item.qty
         billing_qty = item.net_wt_kg if unit == "KGS" else item.qty
-        pl.append([serial, item.mark, item.description, unit, item.net_wt_kg, item.ctn, billing_qty, total_pcs])
-    pl.append(["", "", "TOTAL", "", extraction.total_net_wt_kg, extraction.total_ctn,
+        pl.append([serial, item.mark, customer_of(item), item.description, unit, item.net_wt_kg, item.ctn, billing_qty, total_pcs])
+    pl.append(["", "", "", "TOTAL", "", extraction.total_net_wt_kg, extraction.total_ctn,
                sum((x.net_wt_kg if x.uqc == "KGS" else x.qty) for x in extraction.packing_list_items),
                extraction.total_qty])
-    _style_sheet(pl, [9, 22, 48, 10, 14, 12, 15, 18])
+    _style_sheet(pl, [9, 22, 26, 48, 10, 14, 12, 15, 18])
 
     ci = wb.create_sheet("COMMERCIAL INVOICE")
-    ci.append(["S.NO.", "PRODUCT NAME", "NET WT", "UNIT", "QUANTITY", "PER UNIT", "AMOUNT"])
+    ci.append(["S.NO.", "CUSTOMER (INDIA)", "PRODUCT NAME", "NET WT", "UNIT", "QUANTITY", "PER UNIT", "AMOUNT"])
     for serial, item in enumerate(extraction.packing_list_items, 1):
         quantity = item.net_wt_kg if item.uqc == "KGS" else item.qty
         amount = item.amount_usd or (quantity * item.unit_price_usd)
-        ci.append([serial, item.description, item.net_wt_kg, item.uqc, quantity, item.unit_price_usd, amount])
-    ci.append(["", "TOTAL", extraction.total_net_wt_kg, "", "", "", extraction.total_amount_usd])
-    _style_sheet(ci, [9, 48, 14, 10, 15, 14, 16])
+        ci.append([serial, customer_of(item), item.description, item.net_wt_kg, item.uqc, quantity, item.unit_price_usd, amount])
+    ci.append(["", "", "TOTAL", extraction.total_net_wt_kg, "", "", "", extraction.total_amount_usd])
+    _style_sheet(ci, [9, 26, 48, 14, 10, 15, 14, 16])
 
     summary = wb.create_sheet("SHEET SUMMARY")
     summary.append(["SOURCE SHEET", "MARKA(S)", "ITEMS", "TOTAL CTN", "TOTAL QTY", "NET WT KG", "GROSS WT KG", "CBM", "AMOUNT USD", "CONFIDENCE", "REVIEW"])
@@ -367,6 +447,26 @@ def write_outputs(extraction: WorkbookExtraction, output_dir: Path) -> List[Path
                         entry.total_qty, entry.total_net_wt_kg, entry.total_gross_wt_kg, entry.total_cbm,
                         entry.total_amount_usd, entry.confidence, entry.review_reason])
     _style_sheet(summary, [30, 35, 10, 12, 14, 14, 15, 12, 15, 13, 50])
+
+    cust = wb.create_sheet("CUSTOMER WISE")
+    cust.append(["CUSTOMER / MARKA", "ITEMS", "TOTAL CTN", "TOTAL QTY", "NET WT KG", "GROSS WT KG", "CBM", "AMOUNT USD"])
+    groups: Dict[str, List[Any]] = {}
+    for item in extraction.packing_list_items:
+        groups.setdefault(item.mark or "UNMARKED", []).append(item)
+    for mark, rows in groups.items():
+        cust.append([mark, len(rows), sum(x.ctn for x in rows), sum(x.qty for x in rows), sum(x.net_wt_kg for x in rows),
+                     sum(x.gross_wt_kg for x in rows), sum(x.cbm for x in rows), sum(x.amount_usd for x in rows)])
+    _style_sheet(cust, [30, 10, 12, 14, 14, 15, 12, 15])
+
+    info = wb.create_sheet("SHIPMENT INFO")
+    info.append(["FIELD", "VALUE"])
+    for label, key in (("Consignee / Importer (India)", "name"), ("Address", "address"), ("IEC", "iec"), ("GSTIN", "gstin"),
+                       ("Port of Discharge (India)", "port"), ("Invoice No", "invoice_no")):
+        info.append([label, consignee.get(key, "")])
+    info.append(["Country of Origin", "CHINA"])
+    info.append(["Country of Destination", "INDIA"])
+    info.append(["Currency", "USD"])
+    _style_sheet(info, [32, 60])
 
     review = wb.create_sheet("REVIEW ITEMS")
     review.append(["SOURCE SHEET", "SOURCE ROW", "MARK", "DESCRIPTION", "CTN", "QTY", "REASON"])
@@ -407,6 +507,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Normalize multi-sheet supplier workbooks into PL/CI summaries.")
     parser.add_argument("input", help="Excel workbook or folder, e.g. C:\\Users\\USER\\Desktop\\rama")
     parser.add_argument("--output-dir", help="Output folder; defaults to <input folder>/Generated_PL_CI_PYTHON")
+    parser.add_argument("--customer", default="", help="Indian customer / consignee name (default: use Marka per row)")
+    parser.add_argument("--customer-address", default="")
+    parser.add_argument("--iec", default="")
+    parser.add_argument("--gstin", default="")
+    parser.add_argument("--port", default="", help="Indian port of discharge, e.g. Nhava Sheva")
+    parser.add_argument("--invoice-no", default="")
     parser.add_argument("--no-ai", action="store_true", help="Use semantic matching only; do not call Instructor providers")
     args = parser.parse_args()
 
@@ -422,7 +528,7 @@ def main() -> int:
         for workbook in files:
             try:
                 extracted = extract_workbook(workbook, allow_ai=not args.no_ai)
-                written = write_outputs(extracted, output)
+                written = write_outputs(extracted, output, {"name": args.customer, "address": args.customer_address, "iec": args.iec, "gstin": args.gstin, "port": args.port, "invoice_no": args.invoice_no})
                 succeeded += 1
                 print(json.dumps({
                     "source": str(workbook),
@@ -449,3 +555,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

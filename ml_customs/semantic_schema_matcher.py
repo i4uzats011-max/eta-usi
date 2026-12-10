@@ -32,6 +32,41 @@ FIELD_LABELS: Dict[str, Sequence[str]] = {
     "hsn_code": ("HS code", "HSN code", "customs tariff code", "海关编码", "税号"),
 }
 
+# Deterministic aliases seen in real supplier/warehouse sheets (English, Chinese, abbreviations).
+# Matched on the whole normalized header or on its tokens, so "ITEM", "Item Name", "品名",
+# "CTNS", "G.W.", "Vol(m3)" are recognised without depending on fuzzy/embedding scores.
+RULE_ALIASES: Dict[str, Sequence[str]] = {
+    "description": ("item", "items", "item name", "itemname", "name", "product", "product name", "goods", "goods name",
+                    "description", "desc", "commodity", "particulars", "english name", "品名", "货物名称", "商品名称", "英文品名", "货名", "产品名称"),
+    "chinese_name": ("chinese name", "chinese", "中文品名", "中文名称", "中文名"),
+    "mark": ("mark", "marks", "marka", "shipping mark", "ship mark", "customer mark", "唛头", "麦头", "客户", "客户标记"),
+    "receipt": ("receipt", "receipt no", "receipt number", "入仓单号", "收货单号", "入库单号"),
+    "material": ("material", "材质", "材料"),
+    "model_no": ("model", "model no", "model number", "style", "article", "型号", "款号", "货号"),
+    "ctn": ("ctn", "ctns", "carton", "cartons", "no of ctn", "no of ctns", "no of cartons", "total ctn", "packages", "pkgs", "box", "boxes", "件数", "箱数", "总箱数", "包装箱数"),
+    "qty_per_ctn": ("pcs ctn", "qty ctn", "pcs per ctn", "qty per ctn", "per ctn", "每箱", "每箱数量", "装箱数"),
+    "qty": ("qty", "quantity", "pcs", "pieces", "total pcs", "total qty", "nos", "数量", "总数量", "个数"),
+    "uqc": ("uqc", "unit", "units", "uom", "单位"),
+    "net_wt_kg": ("nw", "n w", "net", "net wt", "net weight", "net weight kg", "nett weight", "净重", "净重kg"),
+    "gross_wt_kg": ("gw", "g w", "gross", "gross wt", "gross weight", "gross weight kg", "weight", "wt", "毛重", "毛重kg", "重量"),
+    "cbm": ("cbm", "m3", "vol", "volume", "volume cbm", "vol m3", "volume m3", "measurement", "体积", "总体积", "立方"),
+    "unit_price_usd": ("unit price", "price", "rate", "per unit", "usd unit", "单价", "美元单价"),
+    "amount_usd": ("amount", "total amount", "total price", "value", "usd", "amount usd", "金额", "总金额", "总价"),
+    "hsn_code": ("hsn", "hsn code", "hs code", "hscode", "海关编码", "税号"),
+}
+
+
+def _rule_field(header: str) -> Optional[str]:
+    """Return the canonical field for a cleaned header via exact alias match, else None."""
+    h = _clean(header)
+    if not h:
+        return None
+    for field, aliases in RULE_ALIASES.items():
+        if h in {_clean(a) for a in aliases}:
+            return field
+    return None
+
+
 DEFAULT_MODEL = os.getenv("CLEARANCE_EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 
 
@@ -96,6 +131,8 @@ def map_headers(headers: Sequence[object]) -> Tuple[Dict[str, Optional[int]], fl
             score = float(scores[col_index, left:right].max())
             exact = any(header == _clean(x) for x in FIELD_LABELS[field])
             contains = any(len(_clean(x)) > 3 and _clean(x) in header for x in FIELD_LABELS[field])
+            if _rule_field(header) == field:
+                score = max(score, 1.0)
             if exact:
                 score = max(score, 0.99)
             elif contains:

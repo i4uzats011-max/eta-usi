@@ -25,6 +25,8 @@ def _providers() -> List[tuple[str, str, str]]:
     configured = []
     if os.getenv("OLLAMA_ENABLED", "true").lower() not in {"0", "false", "no"}:
         configured.append(("ollama", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"), os.getenv("OLLAMA_MODEL", "qwen2.5:7b")))
+    if os.getenv("OPENAI_API_KEY"):
+        configured.append(("openai", "https://api.openai.com/v1", os.getenv("OPENAI_MODEL", "gpt-4o-mini")))
     if os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY"):
         configured.append(("xai", "https://api.x.ai/v1", os.getenv("XAI_MODEL", "grok-3-mini")))
     if os.getenv("NVIDIA_API_KEY"):
@@ -46,16 +48,24 @@ def infer_mapping_with_llm(sheet_name: str, rows: List[List[str]]) -> Optional[H
         "Choose the actual header row, which may be below title rows. Carton dimensions and per-carton CBM "
         "must not be mapped to total cartons or total CBM."
     )
-    for provider, base_url, model in _providers():
+    from .llm_balancer import pick_and_reserve, report_failure
+
+    tried: set = set()
+    while True:
+        # Balanced pick: most headroom first, never above 99% of a provider's limit.
+        choice = pick_and_reserve(_providers(), skip=tried)
+        if choice is None:
+            break
+        provider, base_url, model = choice
+        tried.add(provider)
         api_key = {
+            "openai": os.getenv("OPENAI_API_KEY"),
             "xai": os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY"),
             "nvidia": os.getenv("NVIDIA_API_KEY"),
             "gemini": os.getenv("GEMINI_API_KEY"),
             "groq": os.getenv("GROQ_API_KEY"),
             "ollama": os.getenv("OLLAMA_API_KEY", "ollama"),
         }[provider]
-        if provider in _UNAVAILABLE_PROVIDERS:
-            continue
         try:
             if provider == "ollama":
                 from ollama import Client as OllamaClient
@@ -76,5 +86,48 @@ def infer_mapping_with_llm(sheet_name: str, rows: List[List[str]]) -> Optional[H
             return HeaderMapping(header_row=result.header_row, columns=columns, confidence=result.confidence)
         except Exception as exc:
             print(f"[clearance] {provider} structured extraction unavailable: {exc}")
-            _UNAVAILABLE_PROVIDERS.add(provider)
+            report_failure(provider)  # short cooldown, then it rejoins the pool
     return None
+
+
+
+class _Translations(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: Dict[str, str] = Field(description="Original item name -> short English customs-style goods description")
+
+
+def translate_item_names(names: List[str]) -> Dict[str, str]:
+    """Translate Chinese/mixed item names to plain English goods descriptions via the balanced providers."""
+    from .llm_balancer import pick_and_reserve, report_failure
+
+    if not names:
+        return {}
+    prompt = (
+        "Translate each product name into a short, plain English goods description suitable for an Indian customs "
+        "packing list and commercial invoice (e.g. 'LED LIGHT', 'PLASTIC STORAGE BOX'). Use UPPERCASE, no Chinese "
+        "characters, no brand invention. Return every input name as a key.\n" + repr(names)
+    )
+    tried: set = set()
+    while True:
+        choice = pick_and_reserve(_providers(), skip=tried)
+        if choice is None:
+            return {}
+        provider, base_url, model = choice
+        tried.add(provider)
+        key = {
+            "openai": os.getenv("OPENAI_API_KEY"), "xai": os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY"),
+            "nvidia": os.getenv("NVIDIA_API_KEY"), "gemini": os.getenv("GEMINI_API_KEY"),
+            "groq": os.getenv("GROQ_API_KEY"), "ollama": os.getenv("OLLAMA_API_KEY", "ollama"),
+        }[provider]
+        try:
+            client = instructor.from_openai(OpenAI(base_url=base_url, api_key=key, timeout=60.0), mode=instructor.Mode.JSON)
+            result = client.chat.completions.create(
+                model=model, response_model=_Translations, temperature=0,
+                messages=[{"role": "system", "content": "You translate Chinese product names for customs documents."},
+                          {"role": "user", "content": prompt}],
+            )
+            return {k: v.strip().upper() for k, v in result.items.items() if v and v.strip()}
+        except Exception as exc:
+            print(f"[clearance] {provider} translation unavailable: {exc}")
+            report_failure(provider)

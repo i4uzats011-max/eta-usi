@@ -80,6 +80,9 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
   },
 ];
 
+// Hard safety ceiling: never use more than 99% of any provider's RPM / output-token limit.
+const USAGE_CEILING = 0.99;
+
 // Global per-instance telemetry & dedupe cache
 const runtimeState = new Map<string, RouteRuntimeMetrics>();
 const semanticPromptCache = new Map<string, { text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini'; cachedAt: number }>();
@@ -122,11 +125,11 @@ function getHeadroomScore(route: AiProviderRoute, estimatedOutTokens: number): {
   const rpmUsed = m.requestTimestamps.length;
   const otpmUsed = m.outputTokensWindow.reduce((s, e) => s + e.tokens, 0);
 
-  // Enforce strict 85% ceiling so we route BEFORE crossing external provider limits
-  if (rpmUsed >= Math.max(1, Math.floor(route.rpmLimit * 0.85))) {
+  // Enforce a strict 99% ceiling (never 100%) so we route BEFORE crossing external provider limits
+  if (rpmUsed + 1 > Math.max(1, Math.floor(route.rpmLimit * USAGE_CEILING))) {
     return { allowed: false, score: 0, reason: 'rpm_headroom_low' };
   }
-  if (otpmUsed + estimatedOutTokens > Math.floor(route.otpmLimit * 0.88)) {
+  if (otpmUsed + estimatedOutTokens > Math.floor(route.otpmLimit * USAGE_CEILING)) {
     return { allowed: false, score: 0, reason: 'otpm_headroom_low' };
   }
 
@@ -242,7 +245,7 @@ export async function executeBalancedAiCompletion(params: {
   for (const { route } of rankedRoutes) {
     const metrics = getRouteMetrics(route.routeId);
     const minNeededForReasoning = route.model.includes('gpt-oss') ? Math.max(450, boundedMaxTokens) : boundedMaxTokens;
-    const effTokens = Math.min(minNeededForReasoning, Math.max(64, Math.floor(route.otpmLimit * 0.8)));
+    const effTokens = Math.min(minNeededForReasoning, Math.max(64, Math.floor(route.otpmLimit * USAGE_CEILING)));
     metrics.requestTimestamps.push(Date.now());
     metrics.outputTokensWindow.push({ ts: Date.now(), tokens: effTokens });
 
