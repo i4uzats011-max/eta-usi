@@ -119,6 +119,12 @@ function extractEmbeddedExcelImages(zipEntries: Map<string, Buffer>) {
   const rowImagesBySheetTarget: Record<string, Record<number, string>> = {};
   const fallbackPool: string[] = [];
 
+  // Track total base64 budget (<= 3.5 MB) so large 60MB supplier workbooks NEVER overflow
+  // MongoDB's 16MB BSON limit or Next.js HTTP response limits!
+  const MAX_SINGLE_IMG_BYTES = 220_000; // ~220 KB raw (~290 KB base64)
+  const MAX_TOTAL_IMG_BYTES = 3_200_000; // ~3.2 MB raw (~4.2 MB base64)
+  let usedImgBytes = 0;
+
   // 1. WPS cellimages.xml (DISPIMG("ID_..."))
   const ciXml = zipEntries.get('xl/cellimages.xml')?.toString('utf8');
   const ciRels = zipEntries.get('xl/_rels/cellimages.xml.rels')?.toString('utf8');
@@ -138,9 +144,10 @@ function extractEmbeddedExcelImages(zipEntries: Map<string, Buffer>) {
       const embM = blk.match(/r:embed="([^"]+)"/);
       if (idM && embM && ridToMedia[embM[1]]) {
         const mBuf = zipEntries.get(ridToMedia[embM[1]]);
-        if (mBuf && mBuf.length > 256) {
+        if (mBuf && mBuf.length > 256 && mBuf.length <= MAX_SINGLE_IMG_BYTES && usedImgBytes + mBuf.length <= MAX_TOTAL_IMG_BYTES) {
           const url = toImageDataUrl(ridToMedia[embM[1]], mBuf);
           dispimgById[idM[1]] = url;
+          usedImgBytes += mBuf.length;
           if (fallbackPool.length < 150) fallbackPool.push(url);
         }
       }
@@ -172,10 +179,13 @@ function extractEmbeddedExcelImages(zipEntries: Map<string, Buffer>) {
       if (rowM && embM && ridToMedia[embM[1]]) {
         const mediaPath = ridToMedia[embM[1]];
         const mBuf = zipEntries.get(mediaPath);
-        if (mBuf && mBuf.length > 256) {
+        if (mBuf && mBuf.length > 256 && mBuf.length <= MAX_SINGLE_IMG_BYTES && usedImgBytes + mBuf.length <= MAX_TOTAL_IMG_BYTES) {
           const url = toImageDataUrl(mediaPath, mBuf);
           const row1Based = parseInt(rowM[1], 10) + 1;
-          if (!ancMap[row1Based]) ancMap[row1Based] = url;
+          if (!ancMap[row1Based]) {
+            ancMap[row1Based] = url;
+            usedImgBytes += mBuf.length;
+          }
           if (fallbackPool.length < 150) fallbackPool.push(url);
         }
       }
@@ -228,13 +238,27 @@ const CN_TO_CUSTOMS_EN_DICT: Array<[RegExp, string]> = [
   [/光学塑料架|眼镜架/, 'OPTICAL PLASTIC FRAME'],
   [/CTCP版|印刷版/, 'CTCP PRINTING PLATE'],
   [/气门嘴/, 'TYRE VALVE STEMS'],
+  [/轮毂轴承/, 'WHEEL HUB BEARING'],
+  [/轴承/, 'BALL BEARINGS'],
+  [/汽车尾翼|尾翼/, 'CAR REAR SPOILER'],
+  [/汽车前唇|前唇/, 'CAR FRONT LIP'],
+  [/灯眉/, 'HEADLIGHT EYEBROW TRIM'],
+  [/水烟壶/, 'HOOKAH SHISHA PIPE'],
+  [/切割片/, 'ABRASIVE CUTTING WHEEL'],
+  [/纹身器材/, 'TATTOO EQUIPMENT ACCESSORIES'],
+  [/猫砂盆/, 'CAT LITTER BOX'],
+  [/门锁/, 'DOOR LOCK SET'],
+  [/电动车配件|电瓶车配件/, 'ELECTRIC VEHICLE SPARE PARTS'],
+  [/包装袋/, 'PACKAGING BAGS'],
+  [/过滤器/, 'WATER FILTER'],
   [/吊带杯/, 'PORTABLE STRAP DRINKING CUPS'],
   [/保温杯/, 'VACUUM INSULATED THERMOS FLASKS'],
   [/杯子/, 'DRINKING CUPS'],
-  [/帽钉/, 'METAL CAP RIVETS'],
+  [/帽钉|柳钉/, 'METAL CAP RIVETS'],
   [/浪涌保护器/, 'ELECTRICAL SURGE PROTECTORS'],
   [/皮革工具/, 'LEATHER WORKING HAND TOOLS'],
   [/箱包配件/, 'LUGGAGE AND BAG HARDWARE ACCESSORIES'],
+  [/配件/, 'HARDWARE ACCESSORIES'],
   [/汽车膜|车膜/, 'AUTOMOTIVE WINDOW TINT FILM'],
   [/不锈钢份数盆|份数盆/, 'STAINLESS STEEL FOOD PANS'],
   [/电容器/, 'ELECTRICAL CAPACITORS'],
@@ -297,12 +321,48 @@ function isCargoStatusNoise(v: any): boolean {
 function isGarbageOrNumericItemName(v: any): boolean {
   const s = String(v ?? '').replace(/\s+/g, ' ').trim();
   if (!s) return true;
-  // Pure digits, decimals, punctuation, or serial markers like "7", "8.", "10)", "#15"
-  if (/^[#\-\s]*\d+(?:[.,\-/\s)]+\d*)*$/.test(s)) return true;
+  // Pure digits, decimals, colons, currency symbols, or serial markers like "6", "7", "2485", ": :", "¥"
+  if (/^[#\-\s:：¥￥$.,/()（）]*\d*(?:[.,\-/\s:：)（）]+\d*)*$/.test(s)) return true;
+  // Metric-only strings like "2.85CBM", "45KG", "100CTN", or footer/pallet noise like "TOTAL", "托盘"
+  if (/^\d+(?:\.\d+)?\s*(?:CBM|M3|KG|KGS|CTN|CTNS|PCS|MM|CM)$/i.test(s)) return true;
+  if (/^(?:TOTAL|GRAND TOTAL|SUBTOTAL|托盘|木托|木架|PALLET|合计|总计|小计)$/i.test(s)) return true;
   // Must contain at least 2 alphabetic letters OR 2 Chinese characters
   const letterCount = (s.match(/[A-Za-z]/g) || []).length;
   const cnCount = (s.match(/[\u4e00-\u9fff]/g) || []).length;
   if (letterCount < 2 && cnCount < 2) return true;
+  return false;
+}
+
+function isModelCodeOnly(v: string): boolean {
+  const s = String(v || '').trim();
+  if (!s || s.length > 20) return false;
+  // Model/part codes like "6306 ZZ", "6308 2RS", "TR414C-B", "TPMS413-9", "PVR70AL", "PVR70BR", "CORE BR"
+  return /\d/.test(s) && /^[A-Za-z0-9\-\/\s.+]{2,20}$/.test(s) && !/[a-z]{4,}/.test(s);
+}
+
+function sanitizeReceiptField(v: any): string {
+  const s = String(v ?? '').replace(/\s+/g, ' ').trim();
+  if (!s || s.length > 22 || /,/.test(s) || /LOGISTICS|LIMITED|CO\.|ADD:|FLOOR|ROAD|CHINA/i.test(s) || isChinaMobilePhone(s)) {
+    return '';
+  }
+  return s;
+}
+
+/**
+ * Hard guard: Detects supplier invoice footer / payment / bank / delivery / address rows
+ * (e.g. "DEPOSIT订金：￥", "Balance payment（尾款）：￥", "TOTAL AMOUNT (合计):￥", "收货地址", "联系电话")
+ * so they NEVER leak into the Packing List or Commercial Invoice as fake cargo rows!
+ */
+function isPaymentOrFooterNoiseRow(row: any[]): boolean {
+  const joined = row.map((c) => String(c ?? '').trim()).filter(Boolean).join(' ');
+  if (!joined) return true;
+  if (
+    /(?:DEPOSIT|BALANCE\s*PAYMENT|TOTAL\s*AMOUNT|PAYMENT\s*TERMS|BANK\s*ACCOUNT|BENEFICIARY|SWIFT\s*CODE|REMARK\s*[:：]|DELIVERY\s*DATE|订金|定金|尾款|余款|付款方式|收款账号|开户行|收货地址|联系电话|交货期|验货照|四面贴)/i.test(
+      joined
+    )
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -320,15 +380,17 @@ function splitBilingualDescription(rawDesc: string, existingCn = ''): { english:
       .trim();
     const cnMatches = s.match(/[\u4e00-\u9fff0-9A-Za-z\-]+/g) || [];
     const cnOnly = cnMatches.filter((t) => /[\u4e00-\u9fff]/.test(t)).join(' ').trim();
-    if (enPart.length >= 2) {
+    if (enPart.length >= 2 && !isGarbageOrNumericItemName(enPart)) {
       return { english: enPart, chinese: existingCn || cnOnly };
     }
   }
   if (!hasEn && hasCn) {
     const dictHit = lookupFastCnToCustomsEnglish(s);
     if (dictHit) return { english: dictHit, chinese: existingCn || s };
+    // Never strip Chinese to leave a bare factory number like "2485" or "2164" as English description!
+    return { english: '', chinese: existingCn || s };
   }
-  return { english: s, chinese: existingCn };
+  return { english: isGarbageOrNumericItemName(s) ? '' : s, chinese: existingCn };
 }
 
 /**
@@ -677,7 +739,7 @@ function parseRowsMatrixToRawItems(
     emptyRes.isMasterSheet = true;
     for (let r = hdrEndRowIdx + 1; r < rows.length; r++) {
       const row = rows[r] || [];
-      const rec = colMap.receipt !== undefined ? String(row[colMap.receipt] ?? '').trim() : '';
+      const rec = sanitizeReceiptField(colMap.receipt !== undefined ? row[colMap.receipt] : '');
       const cmd = colMap.chineseName !== undefined ? String(row[colMap.chineseName] ?? '').trim() : '';
       const rawMark = colMap.mark !== undefined ? String(row[colMap.mark] ?? '').trim() : '';
       const mark = isChinaMobilePhone(rawMark) ? '' : rawMark;
@@ -730,6 +792,10 @@ function parseRowsMatrixToRawItems(
     if (row.some((cell) => /^(?:GRAND\s+)?TOTALS?|SUBTOTAL|合计|总计|小计$/i.test(String(cell ?? '').trim()))) {
       continue;
     }
+    // Skip invoice payment / deposit / balance / bank / address footer rows!
+    if (isPaymentOrFooterNoiseRow(row)) {
+      continue;
+    }
     // Skip unlabeled Excel =SUM(...) footer total rows so we NEVER double-count a sheet's CTN/CBM/Weight!
     if (sheetFormulaRowFn) {
       let hasSumFormula = false;
@@ -760,11 +826,12 @@ function parseRowsMatrixToRawItems(
     }
     const rowCtnPreview = Math.max(0, Math.round(numVal(colMap.ctn !== undefined ? row[colMap.ctn] : 0, 0)));
     if (!hasOwnDesc && runningCtnSum > 0 && rowCtnPreview === runningCtnSum) {
-      continue;
+      // Unlabeled total row reached -> stop reading footer rows below!
+      break;
     }
     if (!desc && !cn) desc = lastDescription;
     const rawDesc = desc || cn;
-    if (!rawDesc || /TOTAL|GRAND TOTAL|小计|合计|总计/i.test(rawDesc) || /TOTAL/i.test(String(row[0] ?? ''))) continue;
+    if (!rawDesc || isGarbageOrNumericItemName(rawDesc) || /TOTAL|GRAND TOTAL|小计|合计|总计/i.test(rawDesc) || /TOTAL/i.test(String(row[0] ?? ''))) continue;
 
     // Resolve embedded Excel image on this exact row (1-based r + 1)
     let rowImg = rowImgLookup?.[r + 1] || '';
@@ -818,7 +885,7 @@ function parseRowsMatrixToRawItems(
     const rawDetailMark = colMap.mark !== undefined ? String(row[colMap.mark] ?? '').trim() : '';
     const cleanDetailMark = (rawDetailMark && !isChinaMobilePhone(rawDetailMark) ? rawDetailMark : '') || emptyRes.markaKey;
     const rawDetailRec = colMap.receipt !== undefined ? String(row[colMap.receipt] ?? '').trim() : '';
-    const cleanDetailRec = isChinaMobilePhone(rawDetailRec) ? '' : rawDetailRec;
+    const cleanDetailRec = sanitizeReceiptField(rawDetailRec);
     // Indian Customs Net/Gross Weight sanity guard: Net Wt must NEVER exceed Gross Wt
     let safeGw = Math.round(gw * 100) / 100;
     let safeNw = nw;
@@ -1157,13 +1224,7 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
         if (ext.isMasterSheet) {
           wbMasters.push(...ext.masterRows);
         } else {
-          if (imgData && imgData.fallbackPool.length > 0) {
-            ext.detailRows.forEach((it, idx) => {
-              if (!it.imageDataUrl) {
-                it.imageDataUrl = imgData.fallbackPool[idx % imgData.fallbackPool.length];
-              }
-            });
-          }
+          // NEVER attach random fallbackPool images to unrelated rows — only keep exact row-anchored / DISPIMG images!
           wbExtractions.push(ext);
         }
 
@@ -1252,11 +1313,18 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
             if (detailTotalCbm <= 0 && mRef.cbm > 0) {
               d.cbm = Math.round(mRef.cbm * share * 1000) / 1000;
             }
-            const masterEngClean = mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english) ? mRef.english : '';
+            const masterEngClean =
+              (mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english)
+                ? mRef.english
+                : lookupFastCnToCustomsEnglish(mRef.commodity || '')) || '';
+            const detailNoCn = String(d.description || '').replace(/[\u4e00-\u9fff\u0600-\u06ff]+/g, ' ').replace(/\s+/g, ' ').trim();
             if (masterEngClean && (!d.description || isGarbageOrNumericItemName(d.description) || (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))) {
               d.description = d.modelNo && !isGarbageOrNumericItemName(d.modelNo) ? `${masterEngClean} (${d.modelNo})` : masterEngClean;
-            } else if (masterEngClean && d.description && d.description.length < 10 && !d.description.toUpperCase().includes(masterEngClean.toUpperCase())) {
-              d.description = `${masterEngClean} (${d.description})`;
+            } else if (masterEngClean && detailNoCn && (isModelCodeOnly(detailNoCn) || detailNoCn.length < 10) && !isGarbageOrNumericItemName(detailNoCn) && !detailNoCn.toUpperCase().includes(masterEngClean.toUpperCase())) {
+              // Prefix verified commodity name onto bare part/model codes (e.g. "6306 ZZ" -> "BALL BEARINGS (6306 ZZ)", "TR414C-B" -> "TYRE VALVE STEMS (TR414C-B)")
+              d.description = `${masterEngClean} (${detailNoCn})`;
+            } else if (masterEngClean && /[\u4e00-\u9fff]/.test(String(d.description || ''))) {
+              d.description = masterEngClean;
             }
           }
           rawItems.push(d);
@@ -1481,7 +1549,23 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       receipt: it.receipt,
       commodity: curDesc,
     });
-    const cleanDesc = mlSug?.suggestedCustomsName && /[\u4e00-\u9fff]/.test(curDesc) ? mlSug.suggestedCustomsName : curDesc;
+    let cleanDesc = mlSug?.suggestedCustomsName && /[\u4e00-\u9fff]/.test(curDesc) ? mlSug.suggestedCustomsName : curDesc;
+    // HARD ENGLISH-ONLY CUSTOMS GUARD: Never allow Chinese/Arabic characters to remain in PRODUCT NAME (CUSTOMS)!
+    if (/[\u4e00-\u9fff\u0600-\u06ff]/.test(cleanDesc)) {
+      const dictHit = lookupFastCnToCustomsEnglish(cleanDesc) || lookupFastCnToCustomsEnglish(rawOrig);
+      const stripped = cleanDesc
+        .replace(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u0600-\u06ff]+/g, ' ')
+        .replace(/\(\s*\)/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (stripped && !isGarbageOrNumericItemName(stripped)) {
+        cleanDesc = stripped;
+      } else if (dictHit) {
+        cleanDesc = dictHit;
+      } else if (mlSug?.suggestedCustomsName) {
+        cleanDesc = mlSug.suggestedCustomsName;
+      }
+    }
     const isValidNamedProduct = !isGarbageOrNumericItemName(cleanDesc);
     const learnedPrice = Number(expImg.rule?.medianUnitPriceUsd || 0);
     const costTagPrice = Number((costTag.costTagDetails as any)?.estimatedPriceUsd || 0);

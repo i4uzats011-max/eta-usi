@@ -836,20 +836,20 @@ export default function ClearanceExcelSpreadsheet({
     <div
       className={
         isFullscreen
-          ? 'fixed inset-0 z-50 bg-slate-950 flex flex-col p-3 overflow-hidden'
-          : 'rounded-xl border border-slate-700 bg-slate-950 flex flex-col overflow-hidden shadow-2xl'
+          ? 'fixed inset-0 z-50 bg-white flex flex-col p-3 overflow-hidden text-slate-900'
+          : 'rounded-xl border border-slate-300 bg-white flex flex-col overflow-hidden shadow-lg text-slate-900'
       }
     >
       {/* Top Excel Toolbar Ribbon */}
-      <div className="bg-slate-900 border-b border-slate-700 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+      <div className="bg-slate-100 border-b border-slate-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {/* Separate Sheet Switcher */}
-          <div className="inline-flex rounded-lg bg-slate-950 p-0.5 border border-slate-700 mr-1">
+          <div className="inline-flex rounded-lg bg-white p-0.5 border border-slate-300 mr-1">
             <button
               type="button"
               onClick={() => onChangeSheetTab('ci')}
               className={`px-2.5 py-1 rounded text-[11px] font-bold transition-all ${
-                sheetTab === 'ci' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
+                sheetTab === 'ci' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Commercial Invoice Sheet
@@ -858,7 +858,7 @@ export default function ClearanceExcelSpreadsheet({
               type="button"
               onClick={() => onChangeSheetTab('pl')}
               className={`px-2.5 py-1 rounded text-[11px] font-bold transition-all ${
-                sheetTab === 'pl' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                sheetTab === 'pl' ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Packing List Sheet
@@ -869,7 +869,7 @@ export default function ClearanceExcelSpreadsheet({
             type="button"
             onClick={handleCopySelection}
             title="Copy selected cells (Ctrl+C)"
-            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 inline-flex items-center gap-1 border border-slate-700"
+            className="px-2 py-1 rounded bg-white hover:bg-slate-50 text-[11px] text-slate-700 inline-flex items-center gap-1 border border-slate-300"
           >
             <Copy className="w-3.5 h-3.5" /> Copy
           </button>
@@ -981,7 +981,7 @@ export default function ClearanceExcelSpreadsheet({
       </div>
 
       {/* Second Row: Row/Column Management + Split */}
-      <div className="bg-slate-900/70 border-b border-slate-800 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+      <div className="bg-slate-50 border-b border-slate-200 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -1196,11 +1196,11 @@ export default function ClearanceExcelSpreadsheet({
       </div>
 
       {/* Formula Bar */}
-      <div className="bg-slate-950 border-b border-slate-800 px-3 py-1 flex items-center gap-2 text-xs">
-        <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-cyan-300 font-bold min-w-[46px] text-center">
+      <div className="bg-white border-b border-slate-200 px-3 py-1 flex items-center gap-2 text-xs">
+        <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono text-indigo-700 font-bold min-w-[46px] text-center">
           {activeCoord}
         </span>
-        <span className="text-slate-500 font-serif italic font-bold px-1">fx</span>
+        <span className="text-slate-400 font-serif italic font-bold px-1">fx</span>
         <input
           type="text"
           disabled={isDelivered || !activeColDef || activeColDef.type === 'readonly'}
@@ -1210,11 +1210,11 @@ export default function ClearanceExcelSpreadsheet({
             applyCellUpdate(activeCell.row, activeColDef, e.target.value, false);
           }}
           placeholder="Click any cell & type, or press F2 / Arrow keys / Ctrl+C / Ctrl+V"
-          className="flex-1 bg-slate-900 border border-slate-800 rounded px-2 py-0.5 text-slate-100 font-mono text-xs outline-none focus:border-blue-500 disabled:opacity-60"
+          className="flex-1 bg-slate-50 border border-slate-300 rounded px-2 py-0.5 text-slate-900 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white disabled:opacity-60"
         />
-        <span className="text-[10px] text-slate-400 hidden lg:inline">
+        <span className="text-[10px] text-slate-500 hidden lg:inline">
           {isDelivered ? (
-            <span className="text-rose-400 font-semibold inline-flex items-center gap-1">
+            <span className="text-rose-600 font-semibold inline-flex items-center gap-1">
               <Lock className="w-3 h-3" /> Delivered Read-Only
             </span>
           ) : (
@@ -1225,14 +1225,14 @@ export default function ClearanceExcelSpreadsheet({
 
       {/* PL vs Loading List Mismatch Alert Banner (CTN / CBM / Weight) */}
       {plVsLoadingMismatches.length > 0 && (
-        <div className="bg-rose-950/70 border-b border-rose-800/80 px-3 py-1.5 flex flex-wrap items-center gap-2 text-[11px] text-rose-200">
-          <span className="font-bold text-rose-300 uppercase tracking-wide">
+        <div className="bg-rose-50 border-b border-rose-200 px-3 py-1.5 flex flex-wrap items-center gap-2 text-[11px] text-rose-800">
+          <span className="font-bold text-rose-700 uppercase tracking-wide">
             ⚠ PL vs Loading List Mismatch ({plVsLoadingMismatches.length}):
           </span>
           {plVsLoadingMismatches.slice(0, 6).map((m) => (
             <span
               key={m.key}
-              className="rounded bg-rose-900/70 border border-rose-700/80 px-2 py-0.5 text-[10px] font-semibold"
+              className="rounded bg-rose-100 border border-rose-300 px-2 py-0.5 text-[10px] font-semibold text-rose-900"
             >
               {m.mark} {m.receipt !== '-' ? `(#${m.receipt})` : ''}:{' '}
               {m.ctnDiff !== 0 ? `CTN ${m.ctnDiff > 0 ? `+${m.ctnDiff}` : m.ctnDiff} ` : ''}
@@ -1241,7 +1241,7 @@ export default function ClearanceExcelSpreadsheet({
             </span>
           ))}
           {plVsLoadingMismatches.length > 6 && (
-            <span className="text-[10px] text-rose-300">+{plVsLoadingMismatches.length - 6} more</span>
+            <span className="text-[10px] text-rose-700">+{plVsLoadingMismatches.length - 6} more</span>
           )}
         </div>
       )}
@@ -1259,21 +1259,21 @@ export default function ClearanceExcelSpreadsheet({
             applyTsvPaste(txt);
           }
         }}
-        className={`overflow-auto outline-none flex-1 select-none bg-slate-950 ${
+        className={`overflow-auto outline-none flex-1 select-none bg-white ${
           isFullscreen ? 'max-h-[calc(100vh-195px)]' : 'max-h-[540px]'
         }`}
       >
-        <table className="border-collapse text-xs w-max min-w-full">
-          <thead className="sticky top-0 z-20 bg-slate-900 text-slate-300 border-b border-slate-700">
+        <table className="border-collapse text-xs w-max min-w-full text-slate-900">
+          <thead className="sticky top-0 z-20 bg-slate-100 text-slate-700 border-b border-slate-300">
             {/* Spreadsheet Column Letters (A, B, C...) */}
-            <tr className="bg-slate-950 text-[10px] text-slate-500 border-b border-slate-800">
-              <th className="sticky left-0 z-30 bg-slate-950 border-r border-slate-800 w-10 text-center py-0.5">#</th>
+            <tr className="bg-slate-200/80 text-[10px] text-slate-600 border-b border-slate-300">
+              <th className="sticky left-0 z-30 bg-slate-200 border-r border-slate-300 w-10 text-center py-0.5">#</th>
               {baseColumns.map((col, cIdx) => (
                 <th
                   key={`letter_${col.key}`}
                   style={{ minWidth: col.widthPx, width: col.widthPx }}
-                  className={`border-r border-slate-800 text-center font-mono py-0.5 ${
-                    activeCell.col === cIdx ? 'bg-blue-950/60 text-blue-300 font-bold' : ''
+                  className={`border-r border-slate-300 text-center font-mono py-0.5 ${
+                    activeCell.col === cIdx ? 'bg-blue-100 text-blue-800 font-bold' : ''
                   }`}
                 >
                   {colIndexToLetter(cIdx)}
@@ -1282,16 +1282,16 @@ export default function ClearanceExcelSpreadsheet({
             </tr>
             {/* Field Header Titles */}
             <tr>
-              <th className="sticky left-0 z-30 bg-slate-900 border-r border-slate-700 px-2 py-1.5 text-center w-10">
+              <th className="sticky left-0 z-30 bg-slate-100 border-r border-slate-300 px-2 py-1.5 text-center w-10">
                 Row
               </th>
               {baseColumns.map((col, cIdx) => (
                 <th
                   key={col.key}
                   style={{ minWidth: col.widthPx, width: col.widthPx }}
-                  className={`border-r border-slate-700 px-2 py-1.5 text-left font-bold whitespace-nowrap ${
-                    col.isCustom ? 'bg-cyan-950/50 text-cyan-300' : ''
-                  } ${activeCell.col === cIdx ? 'text-white' : ''}`}
+                  className={`border-r border-slate-300 px-2 py-1.5 text-left font-bold whitespace-nowrap ${
+                    col.isCustom ? 'bg-cyan-50 text-cyan-800' : ''
+                  } ${activeCell.col === cIdx ? 'bg-blue-50 text-blue-900' : ''}`}
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span>{col.label}</span>
@@ -1299,7 +1299,7 @@ export default function ClearanceExcelSpreadsheet({
                       <button
                         type="button"
                         onClick={() => handleRemoveCustomColumn(col.key, col.label)}
-                        className="text-rose-400 hover:text-rose-200 text-[10px]"
+                        className="text-rose-600 hover:text-rose-800 text-[10px]"
                         title="Remove custom column"
                       >
                         ✕
@@ -1320,7 +1320,7 @@ export default function ClearanceExcelSpreadsheet({
               </tr>
             ) : (
               items.map((it, rIdx) => (
-                <tr key={rIdx} className="border-b border-slate-800/80 hover:bg-slate-900/40">
+                <tr key={rIdx} className="border-b border-slate-200 hover:bg-blue-50/40 odd:bg-white even:bg-slate-50/40">
                   <td
                     onClick={() => {
                       setActiveCell({ row: rIdx, col: 0 });
@@ -1328,8 +1328,8 @@ export default function ClearanceExcelSpreadsheet({
                       gridRef.current?.focus();
                     }}
                     title="Click to select full row"
-                    className={`sticky left-0 z-10 border-r border-slate-700 px-2 py-1 text-center font-mono text-[11px] cursor-pointer ${
-                      activeCell.row === rIdx ? 'bg-blue-900/50 text-white font-bold' : 'bg-slate-900 text-slate-400'
+                    className={`sticky left-0 z-10 border-r border-slate-300 px-2 py-1 text-center font-mono text-[11px] cursor-pointer ${
+                      activeCell.row === rIdx ? 'bg-blue-100 text-blue-900 font-bold' : 'bg-slate-100 text-slate-600'
                     }`}
                   >
                     {rIdx + 1}
@@ -1376,15 +1376,15 @@ export default function ClearanceExcelSpreadsheet({
                           color: st?.color || (st?.bg ? '#0F172A' : undefined),
                           fontWeight: st?.bold ? 700 : undefined,
                         }}
-                        className={`border-r border-slate-800 px-1.5 py-1 relative cursor-cell align-middle ${
+                        className={`border-r border-slate-200 px-1.5 py-1 relative cursor-cell align-middle text-slate-900 ${
                           isActive
-                            ? 'ring-2 ring-inset ring-blue-500 z-10'
+                            ? 'ring-2 ring-inset ring-blue-600 bg-blue-50/70 z-10'
                             : inSelection
-                              ? 'ring-1 ring-inset ring-blue-400/50 bg-blue-950/30'
+                              ? 'ring-1 ring-inset ring-blue-400/70 bg-blue-50/50'
                               : isCtnMismatchCell || isCbmMismatchCell || isWtMismatchCell
-                                ? 'bg-rose-950/75 text-rose-200 font-bold ring-1 ring-inset ring-rose-500/70'
+                                ? 'bg-rose-100 text-rose-900 font-bold ring-1 ring-inset ring-rose-400'
                                 : ''
-                        } ${col.type === 'readonly' && !st?.bg ? 'bg-slate-900/40 text-slate-400' : ''}`}
+                        } ${col.type === 'readonly' && !st?.bg ? 'bg-slate-50 text-slate-500' : ''}`}
                       >
                         {col.type === 'image' ? (
                           <div
