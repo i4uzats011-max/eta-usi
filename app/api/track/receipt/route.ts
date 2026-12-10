@@ -304,12 +304,13 @@ export async function GET(req: NextRequest) {
       );
       const finalContainer = hasRealContainer ? shipment.container : '';
       const publicContainerCode = finalContainer ? maskContainerForPublic(finalContainer) : '';
+      const isInternalReceiptCall = searchParams.get('internal') === '1' && isStaff;
 
       return {
         id: shipment._id,
         receipt: shipment.receipt,
         party: shipment.party || whItem?.party || 'General Party',
-        container: isStaff ? finalContainer : publicContainerCode,
+        container: isInternalReceiptCall ? finalContainer : publicContainerCode,
         publicContainerCode,
         status: isItemDelivered ? 'Delivered' : (shipment.status && shipment.status !== 'Planning' ? shipment.status : 'In Transit'),
         portDate: isStaff ? (formattedPortDate || null) : undefined,

@@ -5,7 +5,10 @@ import {
   AlertTriangle,
   Bell,
   Brain,
+  Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Lock,
   PauseCircle,
   Plus,
@@ -13,8 +16,8 @@ import {
   Search,
   ShieldAlert,
   Tag,
-  Trash2,
   Unlock,
+  X,
 } from 'lucide-react';
 
 interface AlertRule {
@@ -95,6 +98,12 @@ interface OpenReceiptOption {
   copy_probability_pct: number;
 }
 
+function normalizeYmd(raw?: string): string {
+  const s = String(raw || '').trim();
+  const m = s.match(/(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : '';
+}
+
 export default function SalesHeadAlertsAndHoldPanel() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -121,24 +130,24 @@ export default function SalesHeadAlertsAndHoldPanel() {
     active_restricted: number;
   } | null>(null);
 
-  // Filters
-  const [alertFilter, setAlertFilter] = useState<'ALL' | 'RESTRICTED' | 'COPY' | 'MARKA'>('ALL');
+  // Calendar state (Red = has alerts, Green = no alerts)
+  const now = new Date();
+  const [calYear, setCalYear] = useState<number>(now.getFullYear());
+  const [calMonth, setCalMonth] = useState<number>(now.getMonth()); // 0..11
+  const [selectedDate, setSelectedDate] = useState<string>('ALL'); // 'ALL' or 'YYYY-MM-DD'
   const [search, setSearch] = useState('');
 
   // Quick Hold form
   const [holdReceiptInput, setHoldReceiptInput] = useState('');
   const [holdReasonInput, setHoldReasonInput] = useState('');
 
-  // Add Rule form
-  const [newRuleType, setNewRuleType] = useState<'ITEM_CATEGORY' | 'MARKA_RISK'>('ITEM_CATEGORY');
-  const [newRuleName, setNewRuleName] = useState('');
-  const [newRuleKeywords, setNewRuleKeywords] = useState('');
-  const [newRuleSeverity, setNewRuleSeverity] = useState<'RESTRICTED' | 'HIGH_RISK' | 'WATCH'>('HIGH_RISK');
-  const [newRuleBlock, setNewRuleBlock] = useState(false);
+  // Super-simple 1-field inputs for Item Alert & Marka Alert
+  const [quickItemName, setQuickItemName] = useState('');
+  const [quickMarkaName, setQuickMarkaName] = useState('');
 
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 5000);
+    setTimeout(() => setToast(null), 4500);
   };
 
   const fetchData = useCallback(async () => {
@@ -187,71 +196,103 @@ export default function SalesHeadAlertsAndHoldPanel() {
     }
   };
 
+  // Count alerts per YYYY-MM-DD date for the calendar
+  const alertsByDate = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const a of alerts) {
+      const d = normalizeYmd(a.date);
+      if (d) map[d] = (map[d] || 0) + 1;
+    }
+    return map;
+  }, [alerts]);
+
+  const calendarDays = useMemo(() => {
+    const firstDay = new Date(calYear, calMonth, 1);
+    const startWeekday = firstDay.getDay(); // 0=Sun
+    const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+    const cells: Array<{ ymd: string | null; day: number | null; count: number }> = [];
+    for (let i = 0; i < startWeekday; i++) cells.push({ ymd: null, day: null, count: 0 });
+    for (let d = 1; d <= daysInMonth; d++) {
+      const ymd = `${calYear}-${String(calMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      cells.push({ ymd, day: d, count: alertsByDate[ymd] || 0 });
+    }
+    return cells;
+  }, [calYear, calMonth, alertsByDate]);
+
+  const monthLabel = new Date(calYear, calMonth, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
+
   const filteredAlerts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return alerts.filter((a) => {
-      if (alertFilter === 'RESTRICTED' && !a.is_restricted_block && a.severity !== 'RESTRICTED') return false;
-      if (alertFilter === 'COPY' && a.copy_probability_pct < 35) return false;
-      if (alertFilter === 'MARKA' && !a.has_cp_marka && !a.matched_rules.some((r) => r.rule_type === 'MARKA_RISK')) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        a.receipt.toLowerCase().includes(q) ||
-        a.main_marka.toLowerCase().includes(q) ||
-        a.party.toLowerCase().includes(q) ||
-        a.commodity.toLowerCase().includes(q) ||
-        a.matched_groups.join(' ').toLowerCase().includes(q)
-      );
-    });
-  }, [alerts, alertFilter, search]);
+    return alerts
+      .filter((a) => {
+        if (selectedDate !== 'ALL' && normalizeYmd(a.date) !== selectedDate) return false;
+        if (!q) return true;
+        return (
+          a.receipt.toLowerCase().includes(q) ||
+          a.main_marka.toLowerCase().includes(q) ||
+          a.party.toLowerCase().includes(q) ||
+          a.commodity.toLowerCase().includes(q) ||
+          a.matched_groups.join(' ').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const da = normalizeYmd(a.date) || '0000-00-00';
+        const db = normalizeYmd(b.date) || '0000-00-00';
+        if (db !== da) return db.localeCompare(da); // Today on top, yesterday below
+        return b.copy_probability_pct - a.copy_probability_pct;
+      });
+  }, [alerts, selectedDate, search]);
+
+  const itemRules = useMemo(() => rules.filter((r) => r.ruleType === 'ITEM_CATEGORY'), [rules]);
+  const markaRules = useMemo(() => rules.filter((r) => r.ruleType === 'MARKA_RISK'), [rules]);
 
   if (loading && alerts.length === 0 && rules.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white py-14">
         <RefreshCw className="h-6 w-6 animate-spin text-indigo-600" />
-        <p className="mt-2 text-xs font-semibold text-slate-600">Scanning Copy-Item ML, Alerts &amp; Holding List…</p>
+        <p className="mt-2 text-xs font-semibold text-slate-600">Loading Alerts, Copy ML &amp; Holding List…</p>
       </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      {/* Top Banner */}
+      {/* Top Header & Sub-Tabs */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-rose-600 text-white">
-                <Bell className="h-4 w-4" />
-              </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-rose-600 text-white">
+              <Bell className="h-4 w-4" />
+            </span>
+            <div>
               <h2 className="text-base font-bold text-slate-900">
-                Sales Head Alerts, Copy-Item ML (/CP) &amp; Loading Holding List
+                Sales Head Alerts, Copy ML (/CP) &amp; Loading Hold
               </h2>
-              {copyStats && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700 ring-1 ring-indigo-200">
-                  <Brain className="h-3 w-3" />
-                  Copy ML ({copyStats.total_scanned} scanned · {copyStats.known_cp_markas} /CP markas learned)
-                </span>
-              )}
+              <p className="text-[11px] text-slate-500">
+                Red dates = Alerts received · Green dates = Clean (No Alerts). Click any date to see line-by-line alerts.
+              </p>
             </div>
-            <p className="mt-1 text-xs text-slate-500">
-              Restricted items (Lighter Parts, Sex Toys) auto-block unless approved. Sales Head holds can ONLY be released by Sales Head; Loader holds ONLY by the same user.
-            </p>
           </div>
 
-          <button
-            type="button"
-            onClick={fetchData}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {copyStats && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 ring-1 ring-indigo-200">
+                <Brain className="h-3 w-3" />
+                Copy ML: {copyStats.active_confirmed_copy} Copy · {copyStats.active_possible_copy} Possible
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={fetchData}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
         </div>
 
-        {/* KPI Strip + Sub-Tabs */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
           <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-semibold">
             <button
@@ -261,16 +302,7 @@ export default function SalesHeadAlertsAndHoldPanel() {
                 subTab === 'ALERTS' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Live Alerts &amp; Copy ML ({alerts.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('HOLDING')}
-              className={`rounded-lg px-3 py-1.5 transition ${
-                subTab === 'HOLDING' ? 'bg-rose-600 text-white' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Holding List for Loading ({holdingList.length})
+              Date-Wise Alerts ({alerts.length})
             </button>
             <button
               type="button"
@@ -279,255 +311,447 @@ export default function SalesHeadAlertsAndHoldPanel() {
                 subTab === 'RULES' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Item &amp; Marka Alert Rules ({rules.length})
+              Add Item / Marka Alert ({rules.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('HOLDING')}
+              className={`rounded-lg px-3 py-1.5 transition ${
+                subTab === 'HOLDING' ? 'bg-rose-600 text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Holding List ({holdingList.length})
             </button>
           </div>
-
-          {copyStats && (
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
-              <span className="rounded-lg bg-rose-50 px-2.5 py-1 text-rose-700 ring-1 ring-rose-200">
-                Restricted: {copyStats.active_restricted}
-              </span>
-              <span className="rounded-lg bg-amber-50 px-2.5 py-1 text-amber-800 ring-1 ring-amber-200">
-                Confirmed Copy (/CP): {copyStats.active_confirmed_copy}
-              </span>
-              <span className="rounded-lg bg-sky-50 px-2.5 py-1 text-sky-800 ring-1 ring-sky-200">
-                Possible Copy ML: {copyStats.active_possible_copy}
-              </span>
-            </div>
-          )}
         </div>
       </div>
 
       {toast && (
-        <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800">
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800">
           <CheckCircle2 className="h-4 w-4 text-emerald-600" />
           {toast}
         </div>
       )}
       {error && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800">
+        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-800">
           <AlertTriangle className="h-4 w-4 text-rose-600" />
           {error}
         </div>
       )}
 
-      {/* TAB 1: LIVE ALERTS & COPY ML */}
+      {/* TAB 1: DATE-WISE CALENDAR (RED = ALERTS, GREEN = NO ALERTS) + SIMPLE LINE-BY-LINE ALERTS */}
       {subTab === 'ALERTS' && (
-        <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: 'ALL', label: `All Alerts (${alerts.length})` },
-                  { id: 'RESTRICTED', label: 'Restricted (Lighter / Sex Toys)' },
-                  { id: 'COPY', label: 'Copy ML / /CP Marka' },
-                  { id: 'MARKA', label: 'Marka Risk Alerts' },
-                ] as const
-              ).map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setAlertFilter(f.id)}
-                  className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                    alertFilter === f.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  {f.label}
-                </button>
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* Left: Clean Monthly Calendar */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:col-span-4">
+            <div className="mb-3 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => {
+                  if (calMonth === 0) {
+                    setCalMonth(11);
+                    setCalYear((y) => y - 1);
+                  } else {
+                    setCalMonth((m) => m - 1);
+                  }
+                }}
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                <Calendar className="h-3.5 w-3.5 text-indigo-600" />
+                {monthLabel}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (calMonth === 11) {
+                    setCalMonth(0);
+                    setCalYear((y) => y + 1);
+                  } else {
+                    setCalMonth((m) => m + 1);
+                  }
+                }}
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-bold text-slate-400">
+              {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => (
+                <div key={d} className="py-1">
+                  {d}
+                </div>
               ))}
             </div>
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search receipt, marka, item..."
-                className="h-8 w-56 rounded-lg border border-slate-200 pl-8 pr-3 text-xs focus:border-indigo-500 focus:outline-none"
-              />
+
+            <div className="mt-1 grid grid-cols-7 gap-1">
+              {calendarDays.map((cell, idx) =>
+                !cell.ymd ? (
+                  <div key={`empty-${idx}`} />
+                ) : (
+                  <button
+                    key={cell.ymd}
+                    type="button"
+                    onClick={() => setSelectedDate(selectedDate === cell.ymd ? 'ALL' : cell.ymd!)}
+                    className={`relative flex h-9 flex-col items-center justify-center rounded-lg border text-xs font-bold transition ${
+                      selectedDate === cell.ymd
+                        ? 'ring-2 ring-slate-900 ring-offset-1'
+                        : ''
+                    } ${
+                      cell.count > 0
+                        ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-700'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                    }`}
+                    title={cell.count > 0 ? `${cell.ymd}: ${cell.count} Alert(s)` : `${cell.ymd}: No Alerts (Clean)`}
+                  >
+                    <span>{cell.day}</span>
+                    {cell.count > 0 && (
+                      <span className="text-[8px] font-black leading-none text-rose-100">{cell.count}</span>
+                    )}
+                  </button>
+                )
+              )}
+            </div>
+
+            <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[10px] font-semibold">
+              <div className="flex items-center gap-3">
+                <span className="inline-flex items-center gap-1 text-rose-700">
+                  <span className="h-2.5 w-2.5 rounded bg-rose-600" /> Alert Day
+                </span>
+                <span className="inline-flex items-center gap-1 text-emerald-700">
+                  <span className="h-2.5 w-2.5 rounded border border-emerald-300 bg-emerald-100" /> No Alert
+                </span>
+              </div>
+              {selectedDate !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate('ALL')}
+                  className="font-bold text-indigo-600 hover:underline"
+                >
+                  Show All Dates
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="max-h-[540px] overflow-auto rounded-xl border border-slate-200">
-            <table className="w-full min-w-[1000px] border-collapse text-left text-xs">
-              <thead className="sticky top-0 bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                <tr className="border-b border-slate-200">
-                  <th className="px-3 py-2">Receipt &amp; WH</th>
-                  <th className="px-3 py-2">Marka / Party</th>
-                  <th className="px-3 py-2">Item &amp; Balance</th>
-                  <th className="px-3 py-2">Copy ML (/CP)</th>
-                  <th className="px-3 py-2">Alert Triggers &amp; Loading Rule</th>
-                  <th className="px-3 py-2 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredAlerts.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                      No active warehouse receipts match this alert filter.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredAlerts.slice(0, 150).map((a) => (
-                    <tr key={a.receipt_id} className={a.is_restricted_block ? 'bg-rose-50/40' : 'hover:bg-slate-50'}>
-                      <td className="px-3 py-2.5 align-top">
-                        <div className="font-bold text-slate-900">{a.receipt}</div>
-                        <div className="text-[10px] text-slate-500">
-                          {a.warehouse} {a.date ? `• ${a.date}` : ''}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 align-top">
-                        <div className="font-semibold text-indigo-800">{a.main_marka || a.party || '-'}</div>
-                        {a.has_cp_marka && (
-                          <span className="mt-0.5 inline-block rounded bg-rose-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
-                            /CP COPY MARKA
+          {/* Right: Clean Line-by-Line Alert Feed */}
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:col-span-8">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate('ALL')}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${
+                    selectedDate === 'ALL'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  All Alerts — Latest First ({alerts.length})
+                </button>
+                {selectedDate !== 'ALL' && (
+                  <span className="rounded-lg bg-rose-50 px-2.5 py-1 text-xs font-bold text-rose-700">
+                    {selectedDate} ({filteredAlerts.length})
+                  </span>
+                )}
+              </div>
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search receipt, marka, item..."
+                  className="h-8 w-52 rounded-lg border border-slate-200 pl-8 pr-3 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {filteredAlerts.length === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50/50 py-10 text-center">
+                <CheckCircle2 className="h-7 w-7 text-emerald-600" />
+                <p className="mt-2 text-xs font-bold text-emerald-900">
+                  {selectedDate === 'ALL' ? 'No active alerts!' : `No alerts on ${selectedDate} — Clean day!`}
+                </p>
+              </div>
+            ) : (
+              <div className="max-h-[480px] divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
+                {filteredAlerts.slice(0, 150).map((a) => (
+                  <div
+                    key={a.receipt_id}
+                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs ${
+                      a.is_restricted_block ? 'bg-rose-50/50' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-black text-slate-900">#{a.receipt}</span>
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                          {a.warehouse}
+                        </span>
+                        {a.date && <span className="text-[10px] text-slate-400">{a.date}</span>}
+                        <span className="font-bold text-indigo-800">{a.main_marka || a.party || '-'}</span>
+                        <span className="text-slate-300">•</span>
+                        <span className="font-semibold text-slate-900">{a.commodity}</span>
+                        <span className="text-[10px] text-slate-500">
+                          ({a.cartons} ctn · {a.cbm.toFixed(2)} m³)
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {a.copy_probability_pct >= 35 && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[9.5px] font-bold ${
+                              a.copy_verdict === 'CONFIRMED_COPY'
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-amber-500 text-white'
+                            }`}
+                          >
+                            {a.copy_verdict === 'CONFIRMED_COPY'
+                              ? `COPY ${a.copy_probability_pct}%`
+                              : `POSSIBLE COPY ${a.copy_probability_pct}%`}
                           </span>
                         )}
-                      </td>
-                      <td className="max-w-[220px] whitespace-normal break-words px-3 py-2.5 align-top">
-                        <div className="font-medium text-slate-900">{a.commodity}</div>
-                        <div className="mt-0.5 text-[10px] text-slate-500">
-                          {a.cartons} ctn · {a.cbm.toFixed(2)} m³ · {a.weight_kg} kg
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 align-top">
-                        {a.copy_probability_pct >= 35 ? (
-                          <div>
-                            <span
-                              className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                a.copy_verdict === 'CONFIRMED_COPY'
-                                  ? 'bg-rose-100 text-rose-800'
-                                  : 'bg-amber-100 text-amber-900'
-                              }`}
-                            >
-                              {a.copy_probability_pct}% {a.copy_verdict === 'CONFIRMED_COPY' ? 'COPY' : 'POSSIBLE'}
-                            </span>
-                            {a.copy_reasons[0] && (
-                              <div className="mt-0.5 max-w-[180px] text-[10px] text-slate-500">{a.copy_reasons[0]}</div>
-                            )}
-                          </div>
+                        {a.matched_groups.map((g) => (
+                          <span
+                            key={g}
+                            className={`rounded px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                              /RESTRICTED/i.test(g)
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {g}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {a.is_held ? (
+                        a.can_release ? (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => runAction({ action: 'release_receipt', receipt: a.receipt }, `rel_${a.receipt}`)}
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
+                          >
+                            <Unlock className="h-3 w-3" /> Unhold
+                          </button>
                         ) : (
-                          <span className="text-[11px] text-slate-400">Clean ({a.copy_probability_pct}%)</span>
-                        )}
-                      </td>
-                      <td className="max-w-[260px] whitespace-normal px-3 py-2.5 align-top">
-                        <div className="flex flex-wrap gap-1">
-                          {a.matched_groups.map((g) => (
-                            <span
-                              key={g}
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                                /RESTRICTED/i.test(g)
-                                  ? 'bg-rose-600 text-white'
-                                  : 'bg-amber-100 text-amber-900'
-                              }`}
-                            >
-                              {g}
-                            </span>
-                          ))}
-                        </div>
-                        <div className="mt-1 text-[10px] text-slate-500">
-                          {a.is_held
-                            ? `HELD by ${a.held_by} (${a.held_by_role}) — Blocked from loading`
-                            : a.is_restricted_block && !a.restricted_approved
-                              ? 'Blocked from auto-loading until Sales Head approves'
-                              : 'Auto-placed LAST (Door Side) in Loading Plan'}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 text-right align-top">
-                        <div className="inline-flex flex-col items-end gap-1">
-                          {a.is_held ? (
-                            a.can_release ? (
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() => runAction({ action: 'release_receipt', receipt: a.receipt }, `rel_${a.receipt}`)}
-                                className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
-                              >
-                                <Unlock className="h-3 w-3" /> Release Hold
-                              </button>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-500">
-                                <Lock className="h-3 w-3" /> Held by {a.held_by}
-                              </span>
-                            )
-                          ) : (
-                            currentUser?.can_place_hold && (
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() =>
-                                  runAction(
-                                    {
-                                      action: 'hold_receipt',
-                                      receipt: a.receipt,
-                                      reason: `Alert hold: ${a.matched_groups.join(', ') || 'Sales Head review'}`,
-                                    },
-                                    `hold_${a.receipt}`
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-rose-700"
-                              >
-                                <PauseCircle className="h-3 w-3" /> Hold for Loading
-                              </button>
-                            )
-                          )}
+                          <span className="inline-flex items-center gap-1 rounded-md bg-rose-100 px-2 py-1 text-[10px] font-bold text-rose-700">
+                            <Lock className="h-3 w-3" /> Held
+                          </span>
+                        )
+                      ) : (
+                        currentUser?.can_place_hold && (
                           <button
                             type="button"
                             disabled={busy !== null}
                             onClick={() =>
                               runAction(
-                                { action: 'acknowledge_alert', receipt: a.receipt, acknowledged: !a.is_acknowledged },
-                                `ack_${a.receipt}`
+                                {
+                                  action: 'hold_receipt',
+                                  receipt: a.receipt,
+                                  reason: `Alert hold: ${a.matched_groups.join(', ') || 'Sales Head review'}`,
+                                },
+                                `hold_${a.receipt}`
                               )
                             }
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300"
-                            title="Mark alert understood / action taken and remove from active list"
+                            className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-rose-700"
                           >
-                            <CheckCircle2 className="h-3 w-3" /> {a.is_acknowledged ? 'Restore' : 'OK / Remove'}
+                            <PauseCircle className="h-3 w-3" /> Hold
                           </button>
-                          {a.is_restricted_block && currentUser?.can_manage_rules && (
-                            <button
-                              type="button"
-                              disabled={busy !== null}
-                              onClick={() =>
-                                runAction(
-                                  {
-                                    action: 'approve_restricted',
-                                    receipt: a.receipt,
-                                    approve: !a.restricted_approved,
-                                  },
-                                  `appr_${a.receipt}`
-                                )
-                              }
-                              className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
-                                a.restricted_approved
-                                  ? 'border-rose-300 bg-rose-50 text-rose-700'
-                                  : 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                              }`}
-                            >
-                              {a.restricted_approved ? 'Revoke Approval' : 'Approve Restricted'}
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                        )
+                      )}
+                      {currentUser?.can_manage_rules && (
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            runAction(
+                              { action: 'acknowledge_alert', receipt: a.receipt, acknowledged: true },
+                              `ack_${a.receipt}`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold text-slate-700 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                          title="Mark alert understood and remove from list"
+                        >
+                          <CheckCircle2 className="h-3 w-3" /> OK
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* TAB 2: HOLDING LIST FOR LOADING */}
+      {/* TAB 2: DEAD-SIMPLE 2-BOX ITEM & MARKA ALERT ADDER */}
+      {subTab === 'RULES' && (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {/* Box 1: Item Name Alert */}
+          <div className="space-y-3 rounded-2xl border border-indigo-200 bg-white p-4 shadow-sm">
+            <div>
+              <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                <Tag className="h-4 w-4 text-indigo-600" />
+                Item Name Alerts ({itemRules.length})
+              </h3>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Type any item name below — ML automatically catches exact &amp; similar item names.
+              </p>
+            </div>
+
+            {currentUser?.can_manage_rules && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const val = quickItemName.trim();
+                  if (!val) return;
+                  const ok = await runAction(
+                    {
+                      action: 'add_rule',
+                      ruleType: 'ITEM_CATEGORY',
+                      name: val,
+                      keywords: [val],
+                      severity: 'HIGH_RISK',
+                      blockAutoLoading: false,
+                    },
+                    'add_item_simple'
+                  );
+                  if (ok) setQuickItemName('');
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={quickItemName}
+                  onChange={(e) => setQuickItemName(e.target.value)}
+                  placeholder="Enter item name (e.g. Smart Watch, Drone, Perfume)..."
+                  className="h-9 flex-1 rounded-xl border border-slate-200 px-3 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={busy !== null || !quickItemName.trim()}
+                  className="inline-flex h-9 items-center gap-1 rounded-xl bg-indigo-600 px-4 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Item
+                </button>
+              </form>
+            )}
+
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {itemRules.map((r) => (
+                <span
+                  key={r._id}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
+                    r.severity === 'RESTRICTED'
+                      ? 'border-rose-200 bg-rose-50 text-rose-800'
+                      : 'border-indigo-200 bg-indigo-50/70 text-indigo-900'
+                  }`}
+                >
+                  <span>{r.name}</span>
+                  {currentUser?.can_manage_rules && (
+                    <button
+                      type="button"
+                      onClick={() => runAction({ action: 'delete_rule', ruleId: r._id }, `del_${r._id}`)}
+                      className="rounded-full p-0.5 text-slate-400 hover:bg-rose-100 hover:text-rose-700"
+                      title="Remove item alert"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {/* Box 2: Marka Alert */}
+          <div className="space-y-3 rounded-2xl border border-purple-200 bg-white p-4 shadow-sm">
+            <div>
+              <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                <Tag className="h-4 w-4 text-purple-600" />
+                Marka Alerts ({markaRules.length})
+              </h3>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Type any Marka below — whenever cargo arrives for that Marka (exact or similar), you get an alert.
+              </p>
+            </div>
+
+            {currentUser?.can_manage_rules && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const val = quickMarkaName.trim();
+                  if (!val) return;
+                  const ok = await runAction(
+                    {
+                      action: 'add_rule',
+                      ruleType: 'MARKA_RISK',
+                      name: val,
+                      keywords: [val],
+                      severity: 'HIGH_RISK',
+                      blockAutoLoading: false,
+                    },
+                    'add_marka_simple'
+                  );
+                  if (ok) setQuickMarkaName('');
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={quickMarkaName}
+                  onChange={(e) => setQuickMarkaName(e.target.value)}
+                  placeholder="Enter Marka (e.g. ABC/CP, SR/MK, XYZ)..."
+                  className="h-9 flex-1 rounded-xl border border-slate-200 px-3 text-xs focus:border-purple-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={busy !== null || !quickMarkaName.trim()}
+                  className="inline-flex h-9 items-center gap-1 rounded-xl bg-purple-600 px-4 text-xs font-bold text-white hover:bg-purple-700 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Marka
+                </button>
+              </form>
+            )}
+
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {markaRules.map((r) => (
+                <span
+                  key={r._id}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-purple-200 bg-purple-50/70 px-2.5 py-1 text-xs font-semibold text-purple-900"
+                >
+                  <span>{r.name}</span>
+                  {currentUser?.can_manage_rules && (
+                    <button
+                      type="button"
+                      onClick={() => runAction({ action: 'delete_rule', ruleId: r._id }, `del_${r._id}`)}
+                      className="rounded-full p-0.5 text-slate-400 hover:bg-rose-100 hover:text-rose-700"
+                      title="Remove marka alert"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: HOLDING LIST FOR LOADING */}
       {subTab === 'HOLDING' && (
         <div className="space-y-3 rounded-2xl border border-rose-200 bg-white p-4 shadow-sm">
           {currentUser?.can_place_hold && (
             <div className="flex flex-wrap items-end gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
               <div className="min-w-[200px] flex-1">
                 <label className="block text-[10px] font-bold uppercase text-slate-500">
-                  Put Any Receipt on Hold for Loading
+                  Put Receipt on Hold for Loading
                 </label>
                 <input
                   list="open-receipts-hold-list"
@@ -545,12 +769,12 @@ export default function SalesHeadAlertsAndHoldPanel() {
                 </datalist>
               </div>
               <div className="min-w-[220px] flex-[2]">
-                <label className="block text-[10px] font-bold uppercase text-slate-500">Hold Reason</label>
+                <label className="block text-[10px] font-bold uppercase text-slate-500">Reason</label>
                 <input
                   type="text"
                   value={holdReasonInput}
                   onChange={(e) => setHoldReasonInput(e.target.value)}
-                  placeholder="e.g. Payment pending / Copy check / Sales Head permission required"
+                  placeholder="Optional hold reason..."
                   className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-rose-500 focus:outline-none"
                 />
               </div>
@@ -573,237 +797,55 @@ export default function SalesHeadAlertsAndHoldPanel() {
                 }}
                 className="inline-flex h-8 items-center gap-1 rounded-lg bg-rose-600 px-3 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
               >
-                <PauseCircle className="h-3.5 w-3.5" /> Put on Hold
+                <PauseCircle className="h-3.5 w-3.5" /> Hold
               </button>
             </div>
           )}
 
-          <div className="max-h-[480px] overflow-auto rounded-xl border border-slate-200">
-            <table className="w-full min-w-[900px] border-collapse text-left text-xs">
-              <thead className="sticky top-0 bg-rose-50 text-[10px] font-bold uppercase tracking-wider text-rose-800">
-                <tr className="border-b border-rose-200">
-                  <th className="px-3 py-2">Receipt &amp; WH</th>
-                  <th className="px-3 py-2">Marka / Party</th>
-                  <th className="px-3 py-2">Item &amp; Balance</th>
-                  <th className="px-3 py-2">Held By (Owner Lock)</th>
-                  <th className="px-3 py-2">Reason</th>
-                  <th className="px-3 py-2 text-right">Release</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {holdingList.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                      No receipts are currently on Loading Hold.
-                    </td>
-                  </tr>
-                ) : (
-                  holdingList.map((h) => (
-                    <tr key={h.receipt_id} className="hover:bg-rose-50/30">
-                      <td className="px-3 py-2.5">
-                        <div className="font-bold text-slate-900">{h.receipt}</div>
-                        <div className="text-[10px] text-slate-500">{h.warehouse} {h.date ? `• ${h.date}` : ''}</div>
-                      </td>
-                      <td className="px-3 py-2.5 font-semibold text-indigo-800">{h.main_marka || h.party || '-'}</td>
-                      <td className="px-3 py-2.5">
-                        <div className="font-medium text-slate-800">{h.commodity}</div>
-                        <div className="text-[10px] text-slate-500">
-                          {h.cartons} ctn · {h.cbm.toFixed(2)} m³ · {h.weight_kg} kg
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <span className="inline-flex items-center gap-1 rounded bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
-                          <Lock className="h-3 w-3" /> {h.held_by} ({h.held_by_role})
-                        </span>
-                      </td>
-                      <td className="max-w-[240px] whitespace-normal px-3 py-2.5 text-[11px] text-slate-700">
-                        {h.hold_reason}
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        {h.can_release ? (
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => runAction({ action: 'release_receipt', receipt: h.receipt }, `rel_${h.receipt}`)}
-                            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
-                          >
-                            <Unlock className="h-3 w-3" /> Release with Permission
-                          </button>
-                        ) : (
-                          <span
-                            title={h.release_blocked_reason}
-                            className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-500"
-                          >
-                            <ShieldAlert className="h-3 w-3" /> Owner Only
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: CONFIGURABLE ITEM & MARKA ALERT RULES */}
-      {subTab === 'RULES' && (
-        <div className="space-y-3 rounded-2xl border border-indigo-200 bg-white p-4 shadow-sm">
-          {currentUser?.can_manage_rules && (
-            <div className="grid grid-cols-1 gap-2 rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 sm:grid-cols-12">
-              <div className="sm:col-span-2">
-                <label className="block text-[10px] font-bold uppercase text-slate-500">Alert Type</label>
-                <select
-                  value={newRuleType}
-                  onChange={(e) => setNewRuleType(e.target.value as 'ITEM_CATEGORY' | 'MARKA_RISK')}
-                  className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold"
-                >
-                  <option value="ITEM_CATEGORY">Item Category Alert</option>
-                  <option value="MARKA_RISK">Marka Risk Alert</option>
-                </select>
+          <div className="max-h-[460px] divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
+            {holdingList.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-slate-500">
+                No receipts are currently on Loading Hold (all goods are Unheld by default).
               </div>
-              <div className="sm:col-span-3">
-                <label className="block text-[10px] font-bold uppercase text-slate-500">Rule Name</label>
-                <input
-                  type="text"
-                  value={newRuleName}
-                  onChange={(e) => setNewRuleName(e.target.value)}
-                  placeholder={newRuleType === 'MARKA_RISK' ? 'e.g. Risky Marka XYZ' : 'e.g. Drones / Walkie Talkie'}
-                  className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
-                />
-              </div>
-              <div className="sm:col-span-4">
-                <label className="block text-[10px] font-bold uppercase text-slate-500">
-                  {newRuleType === 'MARKA_RISK' ? 'Marka Keywords (comma separated)' : 'Item Keywords (comma separated)'}
-                </label>
-                <input
-                  type="text"
-                  value={newRuleKeywords}
-                  onChange={(e) => setNewRuleKeywords(e.target.value)}
-                  placeholder={newRuleType === 'MARKA_RISK' ? 'e.g. ABC/CP, RISKY01, MK-9' : 'e.g. drone, walkie talkie, gps'}
-                  className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-[10px] font-bold uppercase text-slate-500">Severity</label>
-                <select
-                  value={newRuleSeverity}
-                  onChange={(e) => {
-                    const v = e.target.value as 'RESTRICTED' | 'HIGH_RISK' | 'WATCH';
-                    setNewRuleSeverity(v);
-                    if (v === 'RESTRICTED') setNewRuleBlock(true);
-                  }}
-                  className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold"
-                >
-                  <option value="HIGH_RISK">High Risk (Last Priority)</option>
-                  <option value="RESTRICTED">Restricted (Block Auto-Load)</option>
-                  <option value="WATCH">Watch Alert Only</option>
-                </select>
-              </div>
-              <div className="flex items-end sm:col-span-1">
-                <button
-                  type="button"
-                  disabled={busy !== null || !newRuleName.trim() || !newRuleKeywords.trim()}
-                  onClick={async () => {
-                    const ok = await runAction(
-                      {
-                        action: 'add_rule',
-                        ruleType: newRuleType,
-                        name: newRuleName.trim(),
-                        keywords: newRuleKeywords.trim(),
-                        severity: newRuleSeverity,
-                        blockAutoLoading: newRuleBlock || newRuleSeverity === 'RESTRICTED',
-                      },
-                      'add_rule'
-                    );
-                    if (ok) {
-                      setNewRuleName('');
-                      setNewRuleKeywords('');
-                      setNewRuleBlock(false);
-                    }
-                  }}
-                  className="inline-flex h-8 w-full items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  <Plus className="h-3.5 w-3.5" /> Add
-                </button>
-              </div>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {rules.map((r) => (
-              <div
-                key={r._id}
-                className={`rounded-xl border p-3 text-xs ${
-                  !r.active
-                    ? 'border-slate-200 bg-slate-50 opacity-60'
-                    : r.severity === 'RESTRICTED'
-                      ? 'border-rose-200 bg-rose-50/40'
-                      : 'border-slate-200 bg-white'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span
-                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-bold ${
-                          r.ruleType === 'MARKA_RISK'
-                            ? 'bg-purple-100 text-purple-800'
-                            : 'bg-indigo-100 text-indigo-800'
-                        }`}
-                      >
-                        <Tag className="h-2.5 w-2.5" />
-                        {r.ruleType === 'MARKA_RISK' ? 'MARKA' : 'ITEM'}
-                      </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${
-                          r.severity === 'RESTRICTED'
-                            ? 'bg-rose-600 text-white'
-                            : r.severity === 'HIGH_RISK'
-                              ? 'bg-amber-100 text-amber-900'
-                              : 'bg-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {r.severity}
-                      </span>
+            ) : (
+              holdingList.map((h) => (
+                <div key={h.receipt_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs hover:bg-rose-50/30">
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-black text-slate-900">#{h.receipt}</span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">{h.warehouse}</span>
+                      <span className="font-bold text-indigo-800">{h.main_marka || h.party || '-'}</span>
+                      <span className="text-slate-300">•</span>
+                      <span className="font-semibold text-slate-800">{h.commodity}</span>
+                      <span className="text-[10px] text-slate-500">({h.cartons} ctn · {h.cbm.toFixed(2)} m³)</span>
                     </div>
-                    <div className="mt-1 font-bold text-slate-900">{r.name}</div>
+                    <div className="flex items-center gap-2 text-[10px] text-slate-500">
+                      <span className="inline-flex items-center gap-1 rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-800">
+                        <Lock className="h-2.5 w-2.5" /> Held by {h.held_by} ({h.held_by_role})
+                      </span>
+                      <span>{h.hold_reason}</span>
+                    </div>
                   </div>
-
-                  {currentUser?.can_manage_rules && (
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => runAction({ action: 'toggle_rule', ruleId: r._id }, `tog_${r._id}`)}
-                        className={`rounded px-2 py-0.5 text-[10px] font-bold ${
-                          r.active ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
-                        }`}
-                      >
-                        {r.active ? 'ON' : 'OFF'}
-                      </button>
-                      {!r.ruleKey && (
-                        <button
-                          type="button"
-                          onClick={() => runAction({ action: 'delete_rule', ruleId: r._id }, `del_${r._id}`)}
-                          className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
+                  {h.can_release ? (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => runAction({ action: 'release_receipt', receipt: h.receipt }, `rel_${h.receipt}`)}
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
+                    >
+                      <Unlock className="h-3 w-3" /> Unhold
+                    </button>
+                  ) : (
+                    <span
+                      title={h.release_blocked_reason}
+                      className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-500"
+                    >
+                      <ShieldAlert className="h-3 w-3" /> Owner Only
+                    </span>
                   )}
                 </div>
-
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {r.keywords.slice(0, 10).map((kw) => (
-                    <span key={kw} className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
-                      {kw}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       )}

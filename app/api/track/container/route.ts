@@ -36,12 +36,14 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Container parameter is required' }, { status: 400 });
   }
 
-  const isStaff = isAnyAuthenticated(req);
+  // Public tracking page ALWAYS enforces 6-letter SUNDAYKITE code (even if staff cookie is present in same browser)
+  // unless internal=1 is explicitly passed by an authenticated internal dashboard call.
+  const isInternalCall = searchParams.get('internal') === '1' && isAnyAuthenticated(req);
   const skDecoded = decodeSundayKiteContainer(containerQuery);
 
   // STRICT PUBLIC RULE: External / public users can ONLY search by 6-letter SUNDAYKITE salted code.
   // Raw internal container numbers (USSI-301, USSI-102, 301, etc.) are blocked on public search.
-  if (!isStaff && !skDecoded.valid) {
+  if (!isInternalCall && !skDecoded.valid) {
     return NextResponse.json(
       {
         error:
@@ -51,7 +53,7 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const cacheKey = `${isStaff ? 'staff' : 'public'}:track:container:sk:v3:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+  const cacheKey = `${isInternalCall ? 'staff' : 'public'}:track:container:sk:v4:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
 
   try {
     const cachedData = await getCache<any>(cacheKey);
@@ -171,12 +173,12 @@ export async function GET(req: NextRequest) {
 
     const payload = {
       success: true,
-      container: isStaff ? target.container : publicCode,
+      container: isInternalCall ? target.container : publicCode,
       publicContainerCode: publicCode,
-      containerNumber: isStaff ? (target.containerNumber || '') : undefined,
-      blNumber: isStaff ? (target.blNumber || '') : undefined,
-      shippingLine: isStaff ? (target.shippingLine || '') : undefined,
-      portDate: isStaff ? (portDate || null) : undefined,
+      containerNumber: isInternalCall ? (target.containerNumber || '') : undefined,
+      blNumber: isInternalCall ? (target.blNumber || '') : undefined,
+      shippingLine: isInternalCall ? (target.shippingLine || '') : undefined,
+      portDate: isInternalCall ? (portDate || null) : undefined,
       eta: publicEta,
       deliveryDate: formattedDeliveryDate,
       dateOfDelivery: isDelivered ? formattedDeliveryDate : publicEta,
@@ -184,7 +186,7 @@ export async function GET(req: NextRequest) {
       status: computedStatus,
       daysToDeliver: target.daysToDeliver ?? null,
       etaUpdatedAt: null,
-      remarks: isStaff ? (target.remarks || target.containerRemarks || []) : undefined,
+      remarks: isInternalCall ? (target.remarks || target.containerRemarks || []) : undefined,
     };
 
     // Container ETA Caching Rule:

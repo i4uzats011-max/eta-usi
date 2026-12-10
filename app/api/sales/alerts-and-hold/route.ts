@@ -352,6 +352,39 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, message: `${rule.active ? 'Enabled' : 'Disabled'} rule "${rule.name}".` });
     }
 
+    if (action === 'update_rule') {
+      if (!canManageAlertRules(user)) {
+        return NextResponse.json({ error: 'Only Sales Head or Admin can edit alert rules.' }, { status: 403 });
+      }
+      const ruleId = String(body?.ruleId || '').trim();
+      const name = String(body?.name || '').trim();
+      const rawKws = Array.isArray(body?.keywords)
+        ? body.keywords
+        : String(body?.keywords || '')
+            .split(/[,;\n]+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+      if (!ruleId || !name || rawKws.length === 0) {
+        return NextResponse.json({ error: 'ruleId, name, and keywords are required.' }, { status: 400 });
+      }
+      const severity = ['RESTRICTED', 'HIGH_RISK', 'WATCH'].includes(String(body?.severity || '').toUpperCase())
+        ? String(body.severity).toUpperCase()
+        : 'HIGH_RISK';
+      await SalesHeadAlertRule.updateOne(
+        { _id: ruleId },
+        {
+          $set: {
+            name,
+            keywords: rawKws,
+            severity,
+            blockAutoLoading: severity === 'RESTRICTED' || Boolean(body?.blockAutoLoading),
+          },
+        }
+      );
+      triggerLiveLoadingPlanRecalculation('sales_head_alert_rule_updated');
+      return NextResponse.json({ success: true, message: `Updated alert rule "${name}".` });
+    }
+
     if (action === 'delete_rule') {
       if (!canManageAlertRules(user)) {
         return NextResponse.json({ error: 'Only Sales Head or Admin can delete alert rules.' }, { status: 403 });

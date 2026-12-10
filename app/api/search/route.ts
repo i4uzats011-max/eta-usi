@@ -31,7 +31,7 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const isStaff = isAnyAuthenticated(req);
+    const isStaff = searchParams.get('internal') === '1' && isAnyAuthenticated(req);
     const typesenseActive = await isTypesenseAvailable();
     const skDecoded = decodeSundayKiteContainer(q);
 
