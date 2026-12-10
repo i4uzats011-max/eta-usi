@@ -1615,7 +1615,10 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       cbm: Math.round(Number(it.cbm || 0) * 1000) / 1000,
       unitPriceUsd: finalUnitPrice,
       bisRNumber: it.bisRNumber || mlSug?.bisRNumber || '',
-      imageDataUrl: it.imageDataUrl || expImg.imageDataUrl || '',
+      imageDataUrl:
+        it.imageDataUrl ||
+        (expImg.imageDataUrl && expImg.imageDataUrl.length <= 120_000 ? expImg.imageDataUrl : '') ||
+        '',
       suggestedCustomsName: mlSug?.suggestedCustomsName || '',
       suggestedSplitParts: mlSug?.splitParts || [],
       suggestedSubItems: (expImg.rule?.subItems || []).filter((s: any) => !isHeaderJunkVal(s?.englishName)),
