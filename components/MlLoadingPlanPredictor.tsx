@@ -2893,7 +2893,9 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
                         <th className="p-2">FIFO</th>
                         <th className="p-2">Date</th>
                         <th className="p-2">WH</th>
-                        <th className="p-2">Receipt / Marka</th>
+                        <th className="p-2">Receipt</th>
+                        <th className="p-2">Main Marka</th>
+                        <th className="p-2">Sub Marka</th>
                         <th className="p-2">Item &amp; Use (HSN)</th>
                         <th className="p-2">Risk</th>
                         <th className="p-2 text-right">Bal CTN / CBM / KG</th>
@@ -2908,10 +2910,9 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
                             {it.dateAnomaly && <span className="ml-1 text-rose-600" title="Anomaly date">⚠</span>}
                           </td>
                           <td className="p-2 font-bold">{it.warehouse}</td>
-                          <td className="p-2">
-                            <div className="font-mono font-bold text-slate-900">{it.receipt}</div>
-                            <div className="text-[10px] text-slate-400">{it.mainMarka || '—'}</div>
-                          </td>
+                          <td className="p-2 font-mono font-bold text-slate-900">{it.receipt}</td>
+                          <td className="p-2 font-mono font-bold text-indigo-700 whitespace-nowrap">{it.mainMarka || '—'}</td>
+                          <td className="p-2 font-mono text-slate-600 whitespace-nowrap">{it.subMarka || '—'}</td>
                           <td className="p-2">
                             <div className="font-semibold text-slate-800">{it.commodity}</div>
                             <div className="text-[10px] text-slate-400">
@@ -4974,7 +4975,9 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
                       <th className="p-3">FIFO / Date</th>
                       <th className="p-3">Receipt / WH</th>
                       <th className="p-3">Item Name &amp; Use (HSN)</th>
-                      <th className="p-3">Marks / Party / Notes</th>
+                      <th className="p-3">Main Marka</th>
+                      <th className="p-3">Sub Marka</th>
+                      <th className="p-3">Party / Notes</th>
                       <th className="p-3">Type &amp; Customs Rule</th>
                       <th className="p-3 text-right">Planned CTN</th>
                       <th className="p-3 text-right">CBM / Weight</th>
@@ -5045,13 +5048,17 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
                               {it.itemUse} (HSN {it.hsnCode})
                             </div>
                           </td>
-                          <td className="p-3 min-w-[150px]">
-                            <div className="font-semibold text-slate-800">
-                              {it.mainMarka || '—'} {it.subMarka ? `/ ${it.subMarka}` : ''}
+                          <td className="p-3 font-mono font-bold text-indigo-800 whitespace-nowrap">
+                            {it.mainMarka || '—'}
+                          </td>
+                          <td className="p-3 font-mono text-slate-700 whitespace-nowrap">
+                            {it.subMarka || '—'}
+                          </td>
+                          <td className="p-3 min-w-[130px]">
+                            <div className="text-[11px] font-semibold text-slate-700">
+                              {it.party || 'General Party'}
                             </div>
-                            <div className="text-[10px] text-slate-500">
-                              {it.party || 'General Party'} • {it.packaging || 'Carton'}
-                            </div>
+                            <div className="text-[10px] text-slate-500">{it.packaging || 'Carton'}</div>
                             {(it.remarks || it.notes) && (
                               <div className="text-[10px] text-amber-700 mt-0.5">
                                 Note: {it.remarks || it.notes}
@@ -5526,7 +5533,9 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
                       <tr>
                         <th className="p-2">#</th>
                         <th className="p-2">Receipt / Date</th>
-                        <th className="p-2">WH / Marka</th>
+                        <th className="p-2">WH</th>
+                        <th className="p-2">Main Marka</th>
+                        <th className="p-2">Sub Marka</th>
                         <th className="p-2">Item Name &amp; HSN</th>
                         <th className="p-2">Customs Risk</th>
                         <th className="p-2 text-right">Loaded / Orig CTN</th>
@@ -5541,10 +5550,9 @@ export default function MlLoadingPlanPredictor({ readOnly = false, canApplyToDb 
                             <div className="font-bold text-indigo-700">#{it.receipt}</div>
                             <div className="text-[10px] text-slate-400">{it.date || '—'}</div>
                           </td>
-                          <td className="p-2">
-                            <div className="font-bold text-slate-800">{it.warehouse}</div>
-                            <div className="text-[10px] text-slate-500">{it.mainMarka || '—'}</div>
-                          </td>
+                          <td className="p-2 font-bold text-slate-800">{it.warehouse}</td>
+                          <td className="p-2 font-mono font-bold text-indigo-700 whitespace-nowrap">{it.mainMarka || '—'}</td>
+                          <td className="p-2 font-mono text-slate-600 whitespace-nowrap">{it.subMarka || '—'}</td>
                           <td className="p-2">
                             <div className="font-semibold text-slate-900">{it.commodity}</div>
                             <div className="text-[10px] text-slate-500">

@@ -309,6 +309,7 @@ export default function LiveAutoLoadingPlanPanel() {
         'Date': u.date || '',
         'Party': u.party || '',
         'Main Marka': u.main_marka || '',
+        'Sub Marka': u.sub_marka || '',
         'English': u.english || u.commodity,
         'Chinese': u.chinese || '',
         'CTN': u.remaining_cartons,
@@ -699,7 +700,9 @@ export default function LiveAutoLoadingPlanPanel() {
                       <th className="px-2.5 py-2">#</th>
                       <th className="px-2.5 py-2">Zone</th>
                       <th className="px-2.5 py-2">Warehouse / Entry / Date</th>
-                      <th className="px-2.5 py-2">Receipt / Party / Marka</th>
+                      <th className="px-2.5 py-2">Receipt / Party</th>
+                      <th className="px-2.5 py-2">Main Marka</th>
+                      <th className="px-2.5 py-2">Sub Marka</th>
                       <th className="px-2.5 py-2">Item (English &amp; 中文) / Pkg / HSN</th>
                       <th className="px-2.5 py-2 text-right">CTN</th>
                       <th className="px-2.5 py-2 text-right">CBM</th>
@@ -756,10 +759,12 @@ export default function LiveAutoLoadingPlanPanel() {
                             {row.party || '-'}
                             {row.phone ? ` (${row.phone})` : ''}
                           </div>
-                          <div className="text-[10px] font-mono text-indigo-700">
-                            {row.main_marka || '-'}
-                            {row.sub_marka ? ` / ${row.sub_marka}` : ''}
-                          </div>
+                        </td>
+                        <td className="px-2.5 py-2 font-mono font-bold text-indigo-800 whitespace-nowrap">
+                          {row.main_marka || '—'}
+                        </td>
+                        <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">
+                          {row.sub_marka || '—'}
                         </td>
                         <td className="px-2.5 py-2">
                           <div className="font-semibold text-slate-900 max-w-[220px]">
