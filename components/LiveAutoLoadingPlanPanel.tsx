@@ -4,10 +4,20 @@ import React, { useEffect, useMemo, useState } from 'react';
 import ExcelJS from 'exceljs';
 import {
   AlertTriangle,
+  Boxes,
+  CheckCircle2,
   Download,
+  Filter,
+  PackageCheck,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Scale,
+  Search,
+  ShieldCheck,
   Sparkles,
+  Truck,
+  Warehouse,
   X,
 } from 'lucide-react';
 
@@ -71,6 +81,7 @@ interface OptimizedContainer {
   total_cbm: number;
   cbm_utilization_pct: number;
   total_weight_kg: number;
+  weight_utilization_pct?: number;
   total_cartons: number;
   item_count: number;
   risk_ratio_pct: number;
@@ -103,6 +114,7 @@ interface UnassignedItem {
 
 interface LiveDraftPlan {
   computed_at: string;
+  trigger_source?: string;
   include_receipts: string[];
   exclude_receipts: string[];
   warehouse_filter: string[];
@@ -112,6 +124,8 @@ interface LiveDraftPlan {
     containers_analyzed: number;
     learned_risky_cbm_pct: number;
     learned_split_rate_pct?: number;
+    learned_avg_cbm?: number;
+    learned_avg_weight_kg?: number;
   };
   summary: {
     total_containers: number;
@@ -132,6 +146,25 @@ export interface LiveAutoLoadingPlanPanelProps {
   onSendPlanToClearance?: (plan: any) => void;
 }
 
+const CORE_HEADERS = [
+  'Remark',
+  'Receipt No.',
+  'Receipt Date',
+  'Main Marka',
+  'Sub Marka',
+  'Item Name',
+  'Description As Per Customer',
+  'Total CTN',
+  'Loading CTN',
+  'Total CBM',
+  'Loading CBM',
+  'Total Weight (KG)',
+  'Loading Weight (KG)',
+  'Remarks for Document',
+  'Why Risky This Product',
+];
+const CORE_WIDTHS = [20, 15, 13, 16, 14, 28, 30, 11, 12, 11, 12, 15, 15, 42, 30];
+
 export default function LiveAutoLoadingPlanPanel({
   onOpenAnalyticsTab,
   onSendPlanToClearance,
@@ -146,6 +179,8 @@ export default function LiveAutoLoadingPlanPanel({
   const [splitMode, setSplitMode] = useState<'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT'>('EXCEPTION_ONLY');
   const [includeSearch, setIncludeSearch] = useState('');
   const [excludeSearch, setExcludeSearch] = useState('');
+  const [tableSearch, setTableSearch] = useState('');
+  const [zoneFilter, setZoneFilter] = useState<'ALL' | 'SAFE' | 'MODERATE' | 'HIGH_RISK'>('ALL');
   const [selectedIdx, setSelectedIdx] = useState<number>(-1); // -1 = Sheet 1 All Plans
   const [showUnassigned, setShowUnassigned] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -202,11 +237,24 @@ export default function LiveAutoLoadingPlanPanel({
       setAvailableReceipts(Array.isArray(data.available_receipts) ? data.available_receipts : availableReceipts);
       setAvailableWarehouses(Array.isArray(data.available_warehouses) ? data.available_warehouses : availableWarehouses);
       setSelectedIdx(-1);
+      setZoneFilter('ALL');
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to generate loading plan');
     } finally {
       setGenerating(false);
     }
+  };
+
+  const resetFilters = () => {
+    setWarehouseFilter([]);
+    setMixWarehouses(false);
+    setSplitMode('EXCEPTION_ONLY');
+    setIncludeReceipts([]);
+    setExcludeReceipts([]);
+    setIncludeSearch('');
+    setExcludeSearch('');
+    setTableSearch('');
+    setZoneFilter('ALL');
   };
 
   const addInclude = (receipt: string) => {
@@ -228,6 +276,17 @@ export default function LiveAutoLoadingPlanPanel({
   const toggleWarehouse = (wh: string) => {
     setWarehouseFilter((prev) => (prev.includes(wh) ? prev.filter((w) => w !== wh) : [...prev, wh]));
   };
+
+  const whCounts = useMemo(() => {
+    const m = new Map<string, { count: number; cbm: number }>();
+    for (const r of availableReceipts) {
+      const prev = m.get(r.warehouse) || { count: 0, cbm: 0 };
+      prev.count += 1;
+      prev.cbm += r.cbm || 0;
+      m.set(r.warehouse, prev);
+    }
+    return m;
+  }, [availableReceipts]);
 
   const filteredIncludeOptions = useMemo(() => {
     const q = includeSearch.trim().toUpperCase();
@@ -258,7 +317,8 @@ export default function LiveAutoLoadingPlanPanel({
   }, [availableReceipts, excludeReceipts, excludeSearch]);
 
   const activeContainer = selectedIdx >= 0 ? plan?.containers?.[selectedIdx] || null : null;
-  const visibleRows = useMemo(() => {
+
+  const baseRows = useMemo(() => {
     if (!plan) return [];
     if (activeContainer) {
       return activeContainer.loading_sequence.map((r) => ({ ...r, container_no: activeContainer.container_no }));
@@ -268,8 +328,52 @@ export default function LiveAutoLoadingPlanPanel({
     );
   }, [plan, activeContainer]);
 
-  const handleDownloadExcel = async () => {
+  const zoneCounts = useMemo(
+    () => ({
+      ALL: baseRows.length,
+      SAFE: baseRows.filter((r) => r.risk_tier === 'SAFE').length,
+      MODERATE: baseRows.filter((r) => r.risk_tier === 'MODERATE').length,
+      HIGH_RISK: baseRows.filter((r) => r.risk_tier === 'HIGH_RISK').length,
+    }),
+    [baseRows]
+  );
+
+  const visibleRows = useMemo(() => {
+    const q = tableSearch.trim().toUpperCase();
+    return baseRows.filter((r) => {
+      if (zoneFilter !== 'ALL' && r.risk_tier !== zoneFilter) return false;
+      if (!q) return true;
+      return (
+        r.receipt.toUpperCase().includes(q) ||
+        (r.main_marka || '').toUpperCase().includes(q) ||
+        (r.sub_marka || '').toUpperCase().includes(q) ||
+        (r.english || r.commodity || '').toUpperCase().includes(q) ||
+        (r.chinese || '').toUpperCase().includes(q) ||
+        (r.container_no || '').toUpperCase().includes(q)
+      );
+    });
+  }, [baseRows, zoneFilter, tableSearch]);
+
+  const visibleTotals = useMemo(
+    () =>
+      visibleRows.reduce(
+        (acc, r) => {
+          acc.totCtn += r.available_cartons || 0;
+          acc.loadCtn += r.loaded_cartons || 0;
+          acc.totCbm += r.available_cbm ?? r.loaded_cbm;
+          acc.loadCbm += r.loaded_cbm || 0;
+          acc.totWt += r.available_weight_kg ?? r.loaded_weight_kg;
+          acc.loadWt += r.loaded_weight_kg || 0;
+          return acc;
+        },
+        { totCtn: 0, loadCtn: 0, totCbm: 0, loadCbm: 0, totWt: 0, loadWt: 0 }
+      ),
+    [visibleRows]
+  );
+
+  const exportExcel = async (onlyContainer?: OptimizedContainer) => {
     if (!plan || !plan.containers.length) return;
+    const targetContainers = onlyContainer ? [onlyContainer] : plan.containers;
     const wb = new ExcelJS.Workbook();
     wb.creator = 'Auto 40ft Loading Plan Engine';
     wb.created = new Date();
@@ -317,7 +421,10 @@ export default function LiveAutoLoadingPlanPanel({
       row.eachCell((cell) => {
         cell.fill = TOTAL_FILL;
         cell.font = { bold: true, size: 10, color: { argb: 'FF0F172A' } };
-        cell.border = { top: { style: 'medium', color: { argb: 'FF475569' } }, bottom: { style: 'medium', color: { argb: 'FF0F172A' } } };
+        cell.border = {
+          top: { style: 'medium', color: { argb: 'FF475569' } },
+          bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
+        };
       });
     };
 
@@ -357,63 +464,47 @@ export default function LiveAutoLoadingPlanPanel({
       ];
     };
 
-    const CORE_HEADERS = [
-      'Remark',
-      'Receipt No.',
-      'Receipt Date',
-      'Main Marka',
-      'Sub Marka',
-      'Item Name',
-      'Description As Per Customer',
-      'Total CTN',
-      'Loading CTN',
-      'Total CBM',
-      'Loading CBM',
-      'Total Weight (KG)',
-      'Loading Weight (KG)',
-      'Remarks for Document',
-      'Why Risky This Product',
-    ];
-    const CORE_WIDTHS = [20, 15, 13, 16, 14, 28, 30, 11, 12, 11, 12, 15, 15, 42, 30];
-
-    // Sheet 1: ALL PLANS COMBINED
-    const allWs = wb.addWorksheet('ALL_LOADING_PLANS');
-    allWs.addRow(['Container Plan', 'Warehouse', ...CORE_HEADERS]);
-    let gCtn = 0;
-    let gCbm = 0;
-    let gWt = 0;
-    for (const c of plan.containers) {
-      for (const r of c.loading_sequence) {
-        styleRiskRow(allWs.addRow([c.container_no, c.warehouse || r.warehouse, ...formatRowCells(r)]), r.risk_tier);
+    // Sheet 1: ALL_LOADING_PLANS (only when exporting all containers)
+    const usedNames = new Set<string>();
+    if (!onlyContainer) {
+      usedNames.add('ALL_LOADING_PLANS');
+      const allWs = wb.addWorksheet('ALL_LOADING_PLANS');
+      allWs.addRow(['Container Plan', 'Warehouse', ...CORE_HEADERS]);
+      let gCtn = 0;
+      let gCbm = 0;
+      let gWt = 0;
+      for (const c of targetContainers) {
+        for (const r of c.loading_sequence) {
+          styleRiskRow(allWs.addRow([c.container_no, c.warehouse || r.warehouse, ...formatRowCells(r)]), r.risk_tier);
+        }
+        styleTotalRow(
+          allWs.addRow([
+            `${c.container_no} TOTAL`,
+            c.warehouse || '',
+            `Safe ${c.safe_cbm_pct}% | Mid ${c.moderate_cbm_pct}% | Risky ${c.high_risk_cbm_pct}%`,
+            '', '', '', '', `${c.item_count} lots`, '', '', c.total_cartons, '', c.total_cbm, '', c.total_weight_kg,
+            `Target 68 CBM (${c.cbm_utilization_pct}%) | Max 28,000 kg`,
+            `Risk ${c.risk_ratio_pct}%`,
+          ])
+        );
+        gCtn += c.total_cartons;
+        gCbm += c.total_cbm;
+        gWt += c.total_weight_kg;
       }
       styleTotalRow(
         allWs.addRow([
-          `${c.container_no} TOTAL`,
-          c.warehouse || '',
-          `Safe ${c.safe_cbm_pct}% | Mid ${c.moderate_cbm_pct}% | Risky ${c.high_risk_cbm_pct}%`,
-          '', '', '', '', `${c.item_count} lots`, '', '', c.total_cartons, '', c.total_cbm, '', c.total_weight_kg,
-          `Target 68 CBM (${c.cbm_utilization_pct}%) | Max 28,000 kg`,
-          `Risk ${c.risk_ratio_pct}%`,
+          'GRAND TOTAL',
+          `${targetContainers.length} Containers`,
+          '', '', '', '', '', '', '', '', gCtn, '', Math.round(gCbm * 1000) / 1000, '', Math.round(gWt * 100) / 100,
+          plan.mix_warehouses ? 'Mixed Warehouses' : 'Warehouse-Wise Only',
+          '',
         ])
       );
-      gCtn += c.total_cartons;
-      gCbm += c.total_cbm;
-      gWt += c.total_weight_kg;
+      styleHeader(allWs, [18, 12, ...CORE_WIDTHS]);
     }
-    styleTotalRow(
-      allWs.addRow([
-        'GRAND TOTAL',
-        `${plan.containers.length} Containers`,
-        '', '', '', '', '', '', '', '', gCtn, '', Math.round(gCbm * 1000) / 1000, '', Math.round(gWt * 100) / 100,
-        plan.mix_warehouses ? 'Mixed Warehouses' : 'Warehouse-Wise Only',
-        '',
-      ])
-    );
-    styleHeader(allWs, [18, 12, ...CORE_WIDTHS]);
 
-    // Sheet 2..N: Sheet-Wise Container Plans
-    const usedNames = new Set<string>(['ALL_LOADING_PLANS']);
-    for (const c of plan.containers) {
+    // Sheet-Wise Container Plans
+    for (const c of targetContainers) {
       let tab = c.container_no.replace(/[\\/?*[\]:]/g, '_').slice(0, 31) || `Plan_${c.container_index}`;
       while (usedNames.has(tab)) tab = `${tab.slice(0, 28)}_${c.container_index}`;
       usedNames.add(tab);
@@ -434,8 +525,8 @@ export default function LiveAutoLoadingPlanPanel({
       styleHeader(ws, CORE_WIDTHS);
     }
 
-    // Final Sheet: Unassigned / Excluded Stock
-    if (plan.unassigned_warehouse_goods.length > 0) {
+    // Unassigned / Excluded Sheet (full workbook export)
+    if (!onlyContainer && plan.unassigned_warehouse_goods.length > 0) {
       const uWs = wb.addWorksheet('Unassigned_WH_Stock');
       uWs.addRow([
         'Status', 'Warehouse', 'Receipt No.', 'Receipt Date', 'Main Marka', 'Sub Marka',
@@ -463,108 +554,161 @@ export default function LiveAutoLoadingPlanPanel({
     );
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Loading_Plan_68CBM_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    a.download = onlyContainer
+      ? `${onlyContainer.container_no}_Loading_Plan_${new Date().toISOString().slice(0, 10)}.xlsx`
+      : `All_Loading_Plans_68CBM_${new Date().toISOString().slice(0, 10)}.xlsx`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   };
 
+  const hasCustomFilters =
+    warehouseFilter.length > 0 ||
+    mixWarehouses ||
+    splitMode !== 'EXCEPTION_ONLY' ||
+    includeReceipts.length > 0 ||
+    excludeReceipts.length > 0;
+
   return (
     <div className="space-y-4">
-      {/* 1. Simple Top Bar */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-2xs">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-base sm:text-lg font-black text-slate-900">40ft Auto Loading Plan</h2>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              Live • 68 CBM / 28T
-            </span>
-            {plan?.historical_profile && (
-              <span className="text-[11px] text-slate-500 font-medium">
-                Learned from <strong>{plan.historical_profile.containers_analyzed}</strong> past plans
+      {/* 1. Executive Header + Live KPI Strip */}
+      <div className="rounded-2xl bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white p-5 shadow-md space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-black tracking-wide">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                LIVE AUTO-SYNCED
               </span>
-            )}
+              <span className="text-[11px] text-indigo-200 font-medium">
+                {plan?.mix_warehouses ? 'Mixed Warehouses' : 'Warehouse-Wise Only'} • 68 CBM Mandatory • ≤ 28T Balanced
+              </span>
+            </div>
+            <h2 className="text-xl font-black tracking-tight mt-1 flex items-center gap-2">
+              <Truck className="w-5 h-5 text-indigo-400" />
+              40ft Container Loading Plan
+            </h2>
           </div>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Warehouse-wise by default • Safe (Nose) → Risky (Door) • Auto-updated when China warehouse changes
-          </p>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {onOpenAnalyticsTab && (
+              <button
+                type="button"
+                onClick={onOpenAnalyticsTab}
+                className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white text-xs font-bold transition"
+              >
+                Analytics
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={loading || generating}
+              onClick={() => loadLiveDraft(true)}
+              className="p-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white transition"
+              title="Sync live China warehouse stock"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+            {plan && plan.containers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => exportExcel()}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black flex items-center gap-1.5 shadow-sm transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download All (.xlsx)</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={generating || loading}
+              onClick={handleMakeLoadingPlan}
+              className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 shadow-md transition"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{generating ? 'Optimizing...' : 'Make Loading Plan'}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
-          {onOpenAnalyticsTab && (
-            <button
-              type="button"
-              onClick={onOpenAnalyticsTab}
-              className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold"
-            >
-              Analytics
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={loading || generating}
-            onClick={() => loadLiveDraft(true)}
-            className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700"
-            title="Refresh from live China warehouse stock"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-          {plan && plan.containers.length > 0 && (
-            <button
-              type="button"
-              onClick={handleDownloadExcel}
-              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download Excel</span>
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={generating || loading}
-            onClick={handleMakeLoadingPlan}
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 shadow-sm"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>{generating ? 'Calculating...' : 'Make Loading Plan'}</span>
-          </button>
+        {/* 4 Clean KPI Tiles */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5">
+            <div className="text-[10px] font-bold text-indigo-200 uppercase">Planned Containers</div>
+            <div className="text-lg font-black font-mono mt-0.5">
+              {plan?.summary.total_containers ?? 0}{' '}
+              <span className="text-xs font-normal text-slate-300">× 40ft</span>
+            </div>
+          </div>
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5">
+            <div className="text-[10px] font-bold text-indigo-200 uppercase">Volume Utilization</div>
+            <div className="text-lg font-black font-mono mt-0.5 text-emerald-300">
+              {plan?.summary.total_assigned_cbm ?? 0} m³{' '}
+              <span className="text-xs font-normal text-slate-300">
+                ({plan?.summary.avg_cbm_utilization_pct ?? 0}%)
+              </span>
+            </div>
+          </div>
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5">
+            <div className="text-[10px] font-bold text-indigo-200 uppercase">Total Payload Weight</div>
+            <div className="text-lg font-black font-mono mt-0.5">
+              {Math.round(plan?.summary.total_assigned_weight_kg ?? 0).toLocaleString()}{' '}
+              <span className="text-xs font-normal text-slate-300">kg</span>
+            </div>
+          </div>
+          <div className="rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5">
+            <div className="text-[10px] font-bold text-indigo-200 uppercase">ML Learned From</div>
+            <div className="text-lg font-black font-mono mt-0.5 text-sky-300">
+              {plan?.historical_profile.containers_analyzed ?? 0}{' '}
+              <span className="text-xs font-normal text-slate-300">
+                plans • {plan?.historical_profile.learned_risky_cbm_pct ?? 24}% cap
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 
-      {/* 2. Simple Controls: Warehouse, Split Preference, Include & Exclude Receipts */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-2xs">
+      {/* 2. Clean 1-Card Preferences & Receipt Override Bar */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3.5 shadow-2xs">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
-          {/* Warehouse selector + Mix toggle */}
-          <div className="flex items-center flex-wrap gap-2">
-            <span className="text-[11px] font-bold text-slate-500 uppercase">Warehouse:</span>
+          {/* Warehouse Selection */}
+          <div className="flex items-center flex-wrap gap-1.5">
+            <span className="text-[11px] font-black text-slate-500 uppercase mr-1 flex items-center gap-1">
+              <Warehouse className="w-3.5 h-3.5 text-indigo-600" />
+              Warehouse:
+            </span>
             <button
               type="button"
               onClick={() => setWarehouseFilter([])}
-              className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${
+              className={`px-3 py-1 rounded-lg text-xs font-bold border transition ${
                 warehouseFilter.length === 0
                   ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
               }`}
             >
-              All
+              All ({availableReceipts.length})
             </button>
-            {availableWarehouses.map((wh) => (
-              <button
-                key={wh}
-                type="button"
-                onClick={() => toggleWarehouse(wh)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${
-                  warehouseFilter.includes(wh)
-                    ? 'bg-indigo-600 text-white border-indigo-600'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                {wh}
-              </button>
-            ))}
-            <label className="ml-2 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+            {availableWarehouses.map((wh) => {
+              const info = whCounts.get(wh);
+              const active = warehouseFilter.includes(wh);
+              return (
+                <button
+                  key={wh}
+                  type="button"
+                  onClick={() => toggleWarehouse(wh)}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold border transition ${
+                    active
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {wh}
+                  {info ? ` (${Math.round(info.cbm)}m³)` : ''}
+                </button>
+              );
+            })}
+            <label className="ml-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
                 checked={mixWarehouses}
@@ -575,50 +719,62 @@ export default function LiveAutoLoadingPlanPanel({
             </label>
           </div>
 
-          {/* Split preference */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] font-bold text-slate-500 uppercase">Split:</span>
-            {(
-              [
-                ['EXCEPTION_ONLY', 'Exception Only'],
-                ['NO_SPLIT', 'No Split'],
-                ['ALLOW_SPLIT', 'Allow Split'],
-              ] as const
-            ).map(([mode, label]) => (
+          {/* Split Mode + Reset */}
+          <div className="flex items-center flex-wrap gap-2">
+            <div className="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200">
+              {(
+                [
+                  ['EXCEPTION_ONLY', 'Exception Split'],
+                  ['NO_SPLIT', 'No Split'],
+                  ['ALLOW_SPLIT', 'Allow Split'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setSplitMode(mode)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                    splitMode === mode ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {hasCustomFilters && (
               <button
-                key={mode}
                 type="button"
-                onClick={() => setSplitMode(mode)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${
-                  splitMode === mode
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                }`}
+                onClick={resetFilters}
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-slate-600 hover:bg-slate-100 flex items-center gap-1"
               >
-                {label}
+                <RotateCcw className="w-3 h-3" />
+                Reset
               </button>
-            ))}
+            )}
           </div>
         </div>
 
-        {/* Include / Exclude Receipts Inputs */}
+        {/* Include / Exclude Receipts */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {/* Include */}
           <div className="space-y-1.5">
             <div className="flex gap-1.5">
-              <input
-                type="text"
-                value={includeSearch}
-                onChange={(e) => setIncludeSearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && includeSearch.trim()) {
-                    e.preventDefault();
-                    addInclude(includeSearch);
-                  }
-                }}
-                placeholder="+ Include Receipt # (must load)"
-                className="flex-1 px-3 py-1.5 text-xs rounded-xl border border-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-400"
-              />
+              <div className="relative flex-1">
+                <PackageCheck className="w-3.5 h-3.5 text-emerald-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={includeSearch}
+                  onChange={(e) => setIncludeSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && includeSearch.trim()) {
+                      e.preventDefault();
+                      addInclude(includeSearch);
+                    }
+                  }}
+                  placeholder="Include Receipt # (must load)"
+                  className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-emerald-200 bg-emerald-50/30 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => addInclude(includeSearch)}
@@ -629,24 +785,31 @@ export default function LiveAutoLoadingPlanPanel({
               </button>
             </div>
             {filteredIncludeOptions.length > 0 && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 divide-y divide-emerald-100 max-h-28 overflow-y-auto">
+              <div className="rounded-xl border border-emerald-200 bg-white shadow-sm divide-y divide-slate-100 max-h-32 overflow-y-auto">
                 {filteredIncludeOptions.map((opt) => (
                   <button
                     key={opt.receipt}
                     type="button"
                     onClick={() => addInclude(opt.receipt)}
-                    className="w-full px-2.5 py-1 text-left text-[11px] hover:bg-emerald-100 flex justify-between gap-2"
+                    className="w-full px-3 py-1.5 text-left text-[11px] hover:bg-emerald-50 flex justify-between gap-2"
                   >
-                    <span className="font-mono font-bold">#{opt.receipt} ({opt.warehouse})</span>
-                    <span className="text-slate-600 truncate">{opt.cbm}m³ • {opt.commodity}</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      #{opt.receipt} <span className="text-slate-500">({opt.warehouse})</span>
+                    </span>
+                    <span className="text-slate-600 truncate">
+                      {opt.cbm}m³ • {opt.commodity}
+                    </span>
                   </button>
                 ))}
               </div>
             )}
             {includeReceipts.length > 0 && (
-              <div className="flex flex-wrap gap-1">
+              <div className="flex flex-wrap gap-1.5">
                 {includeReceipts.map((r) => (
-                  <span key={r} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-900 text-[11px] font-mono font-bold">
+                  <span
+                    key={r}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 text-[11px] font-mono font-bold"
+                  >
                     +{r}
                     <button type="button" onClick={() => setIncludeReceipts((p) => p.filter((x) => x !== r))}>
                       <X className="w-3 h-3" />
@@ -660,19 +823,22 @@ export default function LiveAutoLoadingPlanPanel({
           {/* Exclude */}
           <div className="space-y-1.5">
             <div className="flex gap-1.5">
-              <input
-                type="text"
-                value={excludeSearch}
-                onChange={(e) => setExcludeSearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && excludeSearch.trim()) {
-                    e.preventDefault();
-                    addExclude(excludeSearch);
-                  }
-                }}
-                placeholder="− Exclude Receipt # (keep in warehouse)"
-                className="flex-1 px-3 py-1.5 text-xs rounded-xl border border-rose-300 focus:outline-none focus:ring-2 focus:ring-rose-400"
-              />
+              <div className="relative flex-1">
+                <X className="w-3.5 h-3.5 text-rose-600 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={excludeSearch}
+                  onChange={(e) => setExcludeSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && excludeSearch.trim()) {
+                      e.preventDefault();
+                      addExclude(excludeSearch);
+                    }
+                  }}
+                  placeholder="Exclude Receipt # (keep in warehouse)"
+                  className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-rose-200 bg-rose-50/30 focus:bg-white focus:outline-none focus:ring-2 focus:ring-rose-400"
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => addExclude(excludeSearch)}
@@ -683,24 +849,31 @@ export default function LiveAutoLoadingPlanPanel({
               </button>
             </div>
             {filteredExcludeOptions.length > 0 && (
-              <div className="rounded-xl border border-rose-200 bg-rose-50/50 divide-y divide-rose-100 max-h-28 overflow-y-auto">
+              <div className="rounded-xl border border-rose-200 bg-white shadow-sm divide-y divide-slate-100 max-h-32 overflow-y-auto">
                 {filteredExcludeOptions.map((opt) => (
                   <button
                     key={opt.receipt}
                     type="button"
                     onClick={() => addExclude(opt.receipt)}
-                    className="w-full px-2.5 py-1 text-left text-[11px] hover:bg-rose-100 flex justify-between gap-2"
+                    className="w-full px-3 py-1.5 text-left text-[11px] hover:bg-rose-50 flex justify-between gap-2"
                   >
-                    <span className="font-mono font-bold">#{opt.receipt} ({opt.warehouse})</span>
-                    <span className="text-slate-600 truncate">{opt.cbm}m³ • {opt.commodity}</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      #{opt.receipt} <span className="text-slate-500">({opt.warehouse})</span>
+                    </span>
+                    <span className="text-slate-600 truncate">
+                      {opt.cbm}m³ • {opt.commodity}
+                    </span>
                   </button>
                 ))}
               </div>
             )}
             {excludeReceipts.length > 0 && (
-              <div className="flex flex-wrap gap-1">
+              <div className="flex flex-wrap gap-1.5">
                 {excludeReceipts.map((r) => (
-                  <span key={r} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 text-[11px] font-mono font-bold">
+                  <span
+                    key={r}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-100 border border-rose-300 text-rose-900 text-[11px] font-mono font-bold"
+                  >
                     −{r}
                     <button type="button" onClick={() => setExcludeReceipts((p) => p.filter((x) => x !== r))}>
                       <X className="w-3 h-3" />
@@ -714,33 +887,69 @@ export default function LiveAutoLoadingPlanPanel({
       </div>
 
       {errorMsg && (
-        <div className="rounded-xl bg-rose-50 border border-rose-300 px-3 py-2 text-xs text-rose-800 font-semibold flex items-center gap-2">
+        <div className="rounded-xl bg-rose-50 border border-rose-300 px-4 py-3 text-xs text-rose-800 font-semibold flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
       )}
 
-      {/* 3. Single Unified Container Selector Strip (Sheet 1 All Plans + Sheet-Wise Container Cards) */}
+      {/* Loading Skeleton */}
+      {loading && !plan && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-2">
+          <RefreshCw className="w-6 h-6 animate-spin text-indigo-600 mx-auto" />
+          <div className="text-xs font-bold text-slate-600">Calculating optimal 68 CBM warehouse-wise loading plans...</div>
+        </div>
+      )}
+
+      {/* Empty State */}
+      {!loading && plan && plan.containers.length === 0 && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-2">
+          <Boxes className="w-8 h-8 text-slate-300 mx-auto" />
+          <div className="text-sm font-black text-slate-700">No Active China Warehouse Stock Found</div>
+          <p className="text-xs text-slate-500">
+            Adjust your warehouse filter or exclude list, or sync fresh receipts from China warehouse stock.
+          </p>
+        </div>
+      )}
+
+      {/* 3. Container Cards Deck (Sheet 1 All Plans + Sheet-Wise Container Cards) */}
       {plan && plan.containers.length > 0 && (
-        <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {/* Master Sheet 1 Card */}
           <button
             type="button"
             onClick={() => setSelectedIdx(-1)}
-            className={`shrink-0 w-44 text-left rounded-xl border-2 p-3 transition flex flex-col justify-between ${
+            className={`text-left rounded-2xl border-2 p-3.5 transition flex flex-col justify-between ${
               selectedIdx === -1
-                ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
+                ? 'bg-slate-900 text-white border-slate-900 shadow-md'
                 : 'bg-white text-slate-800 border-slate-200 hover:border-slate-400'
             }`}
           >
-            <div className="text-xs font-black">All Plans ({plan.containers.length})</div>
-            <div className="font-mono text-[11px] mt-1 opacity-90">
-              {plan.summary.total_assigned_cbm} m³ • {Math.round(plan.summary.total_assigned_weight_kg).toLocaleString()} kg
+            <div>
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-black uppercase tracking-wider opacity-75">Sheet 1 • Combined</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    selectedIdx === -1 ? 'bg-indigo-500 text-white' : 'bg-slate-100 text-slate-700'
+                  }`}
+                >
+                  {plan.containers.length} Plans
+                </span>
+              </div>
+              <div className="text-base font-black mt-1">All Loading Plans</div>
             </div>
-            <div className="text-[10px] opacity-75 mt-1">Sheet 1 Combined View</div>
+            <div className="mt-3 pt-2.5 border-t border-current/10 flex items-center justify-between text-[11px] font-mono">
+              <span>{plan.summary.total_assigned_cbm} m³</span>
+              <span>{Math.round(plan.summary.total_assigned_weight_kg).toLocaleString()} kg</span>
+              <span>{plan.summary.total_assigned_cartons} CTN</span>
+            </div>
           </button>
 
+          {/* Sheet-Wise Container Cards */}
           {plan.containers.map((c, idx) => {
             const active = idx === selectedIdx;
+            const cbmPct = Math.min(100, c.cbm_utilization_pct || (c.total_cbm / 68) * 100);
+            const wtPct = Math.min(100, (c.total_weight_kg / (c.max_weight_kg || 28000)) * 100);
             return (
               <div
                 key={c.container_no}
@@ -753,26 +962,68 @@ export default function LiveAutoLoadingPlanPanel({
                     setSelectedIdx(idx);
                   }
                 }}
-                className={`shrink-0 w-56 text-left rounded-xl border-2 p-3 cursor-pointer transition space-y-1.5 ${
+                className={`rounded-2xl border-2 p-3.5 cursor-pointer transition space-y-2.5 ${
                   active
-                    ? 'bg-indigo-50 border-indigo-600 shadow-sm'
+                    ? 'bg-indigo-50/70 border-indigo-600 shadow-md'
                     : 'bg-white border-slate-200 hover:border-indigo-300'
                 }`}
               >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="font-mono font-black text-xs text-slate-900">{c.container_no}</span>
-                  <span className="font-mono text-[11px] font-black text-indigo-700">{c.total_cbm} m³</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-mono font-black text-xs text-slate-900 truncate">{c.container_no}</div>
+                    <div className="text-[10px] text-slate-500 font-semibold">
+                      {c.item_count} lots • {c.total_cartons} CTN
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      exportExcel(c);
+                    }}
+                    className="p-1.5 rounded-lg bg-slate-100 hover:bg-emerald-600 hover:text-white text-slate-600 transition"
+                    title={`Download ${c.container_no}.xlsx`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-                <div className="flex items-center justify-between text-[11px] font-mono text-slate-600">
-                  <span>{Math.round(c.total_weight_kg).toLocaleString()} kg</span>
-                  <span>{c.total_cartons} CTN</span>
-                  <span className="text-rose-700 font-bold">{c.risk_ratio_pct}% Risk</span>
+
+                {/* CBM & Weight Progress */}
+                <div className="space-y-1.5 text-[10px] font-mono">
+                  <div>
+                    <div className="flex justify-between text-slate-700 font-bold">
+                      <span>CBM</span>
+                      <span className="text-indigo-700">{c.total_cbm} / 68 m³</span>
+                    </div>
+                    <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden mt-0.5">
+                      <div className="bg-indigo-600 h-full rounded-full" style={{ width: `${cbmPct}%` }} />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-slate-700 font-bold">
+                      <span>Weight</span>
+                      <span>{Math.round(c.total_weight_kg).toLocaleString()} / 28,000 kg</span>
+                    </div>
+                    <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden mt-0.5">
+                      <div className="bg-sky-500 h-full rounded-full" style={{ width: `${wtPct}%` }} />
+                    </div>
+                  </div>
                 </div>
-                <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden flex">
-                  <div className="bg-emerald-500 h-full" style={{ width: `${Math.min(100, c.safe_cbm_pct)}%` }} />
-                  <div className="bg-amber-400 h-full" style={{ width: `${Math.min(100, c.moderate_cbm_pct)}%` }} />
-                  <div className="bg-rose-500 h-full" style={{ width: `${Math.min(100, c.high_risk_cbm_pct)}%` }} />
+
+                {/* Safe -> Mid -> Risky Bar */}
+                <div>
+                  <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden flex">
+                    <div className="bg-emerald-500 h-full" style={{ width: `${Math.min(100, c.safe_cbm_pct)}%` }} />
+                    <div className="bg-amber-400 h-full" style={{ width: `${Math.min(100, c.moderate_cbm_pct)}%` }} />
+                    <div className="bg-rose-500 h-full" style={{ width: `${Math.min(100, c.high_risk_cbm_pct)}%` }} />
+                  </div>
+                  <div className="flex justify-between text-[9px] font-bold mt-0.5">
+                    <span className="text-emerald-700">Safe {c.safe_cbm_pct}%</span>
+                    <span className="text-amber-700">Mid {c.moderate_cbm_pct}%</span>
+                    <span className="text-rose-700">Risky {c.high_risk_cbm_pct}%</span>
+                  </div>
                 </div>
+
                 {onSendPlanToClearance && (
                   <button
                     type="button"
@@ -796,7 +1047,7 @@ export default function LiveAutoLoadingPlanPanel({
                         })),
                       });
                     }}
-                    className="w-full mt-1 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black"
+                    className="w-full py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black transition"
                   >
                     Send to PL/CI →
                   </button>
@@ -807,9 +1058,53 @@ export default function LiveAutoLoadingPlanPanel({
         </div>
       )}
 
-      {/* 4. Color-Coded Safe -> Risky Loading Table (Exact 15 Columns) */}
-      {visibleRows.length > 0 && (
-        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+      {/* 4. Color-Coded Safe -> Risky Table with Instant Search & Zone Pills */}
+      {plan && baseRows.length > 0 && (
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
+          {/* Table Toolbar */}
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-black text-slate-900 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                {activeContainer ? `${activeContainer.container_no} Manifest` : 'All Loading Plans Manifest'}
+              </span>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    ['ALL', `All (${zoneCounts.ALL})`, 'bg-slate-900 text-white'],
+                    ['SAFE', `Safe (${zoneCounts.SAFE})`, 'bg-emerald-600 text-white'],
+                    ['MODERATE', `Mid (${zoneCounts.MODERATE})`, 'bg-amber-500 text-white'],
+                    ['HIGH_RISK', `Risky (${zoneCounts.HIGH_RISK})`, 'bg-rose-600 text-white'],
+                  ] as const
+                ).map(([z, label, activeCls]) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => setZoneFilter(z)}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition ${
+                      zoneFilter === z
+                        ? `${activeCls} border-transparent`
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="relative w-full md:w-64">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={tableSearch}
+                onChange={(e) => setTableSearch(e.target.value)}
+                placeholder="Search receipt, marka, item..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              />
+            </div>
+          </div>
+
           <div className="overflow-x-auto max-h-[540px]">
             <table className="w-full text-xs text-left">
               <thead className="bg-slate-900 text-white sticky top-0 text-[10px] uppercase z-10">
@@ -828,13 +1123,15 @@ export default function LiveAutoLoadingPlanPanel({
                   <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Loading CBM</th>
                   <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Total Weight</th>
                   <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Loading Weight</th>
-                  <th className="px-2.5 py-2.5 min-w-[230px]">Remarks for Document</th>
+                  <th className="px-2.5 py-2.5 min-w-[240px]">Remarks for Document</th>
                   <th className="px-2.5 py-2.5 min-w-[190px]">Why Risky This Product</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-200/70">
                 {visibleRows.map((row, idx) => {
-                  const whRemark = [row.warehouse_remarks, row.warehouse_notes, row.sales_remarks].filter(Boolean).join(' • ');
+                  const whRemark = [row.warehouse_remarks, row.warehouse_notes, row.sales_remarks]
+                    .filter(Boolean)
+                    .join(' • ');
                   const docRemarks =
                     row.document_remarks ||
                     `CN: ${row.china_customs_remarks || 'GACC Standard'} | IN: ${row.india_customs_remarks || 'CBIC Standard'}`;
@@ -846,7 +1143,7 @@ export default function LiveAutoLoadingPlanPanel({
                   return (
                     <tr
                       key={`${row.container_no}-${row.receipt}-${idx}`}
-                      className={`align-top border-l-4 ${
+                      className={`align-top border-l-4 transition ${
                         row.risk_tier === 'HIGH_RISK'
                           ? 'bg-rose-50/75 hover:bg-rose-100/70 border-l-rose-500'
                           : row.risk_tier === 'MODERATE'
@@ -871,15 +1168,24 @@ export default function LiveAutoLoadingPlanPanel({
                         >
                           {row.zone === 'FRONT_SAFE' ? 'SAFE (FRONT)' : row.zone === 'MID_MODERATE' ? 'MID' : 'RISKY (DOOR)'}
                         </span>
-                        {whRemark && <div className="text-[10px] text-slate-600 mt-0.5 max-w-[150px] whitespace-normal">{whRemark}</div>}
+                        {whRemark && (
+                          <div className="text-[10px] text-slate-600 mt-0.5 max-w-[150px] whitespace-normal">
+                            {whRemark}
+                          </div>
+                        )}
                       </td>
                       <td className="px-2.5 py-2 font-mono font-bold text-slate-900 whitespace-nowrap">
                         {row.receipt}
                         {row.mandatory_included && (
-                          <span className="ml-1 px-1 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[9px] font-black">INC</span>
+                          <span className="ml-1 px-1 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[9px] font-black">
+                            INC
+                          </span>
                         )}
                         {row.is_partial_split && (
-                          <span className="ml-1 px-1 py-0.5 rounded bg-sky-100 text-sky-800 text-[9px] font-black" title={row.split_reason || 'Exception Split'}>
+                          <span
+                            className="ml-1 px-1 py-0.5 rounded bg-sky-100 text-sky-800 text-[9px] font-black"
+                            title={row.split_reason || 'Exception Split'}
+                          >
                             SPLIT
                           </span>
                         )}
@@ -887,16 +1193,24 @@ export default function LiveAutoLoadingPlanPanel({
                       <td className="px-2.5 py-2 font-mono text-slate-600 whitespace-nowrap">
                         {row.date || row.china_raw_date || '—'}
                       </td>
-                      <td className="px-2.5 py-2 font-mono font-bold text-indigo-800 whitespace-nowrap">{row.main_marka || '—'}</td>
-                      <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">{row.sub_marka || '—'}</td>
+                      <td className="px-2.5 py-2 font-mono font-bold text-indigo-800 whitespace-nowrap">
+                        {row.main_marka || '—'}
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-slate-700 whitespace-nowrap">
+                        {row.sub_marka || '—'}
+                      </td>
                       <td className="px-2.5 py-2">
                         <div className="font-semibold text-slate-900">{row.english || row.commodity}</div>
                         {row.chinese && <div className="text-[10px] text-slate-500">{row.chinese}</div>}
                       </td>
-                      <td className="px-2.5 py-2 text-slate-800">{row.customer_description || row.english || row.commodity}</td>
+                      <td className="px-2.5 py-2 text-slate-800">
+                        {row.customer_description || row.english || row.commodity}
+                      </td>
                       <td className="px-2.5 py-2 text-right font-mono text-slate-600">{row.available_cartons}</td>
                       <td className="px-2.5 py-2 text-right font-mono font-bold text-slate-900">{row.loaded_cartons}</td>
-                      <td className="px-2.5 py-2 text-right font-mono text-slate-600">{row.available_cbm ?? row.loaded_cbm}</td>
+                      <td className="px-2.5 py-2 text-right font-mono text-slate-600">
+                        {row.available_cbm ?? row.loaded_cbm}
+                      </td>
                       <td className="px-2.5 py-2 text-right font-mono font-bold text-indigo-700">{row.loaded_cbm}</td>
                       <td className="px-2.5 py-2 text-right font-mono text-slate-600">
                         {Math.round(row.available_weight_kg ?? row.loaded_weight_kg).toLocaleString()}
@@ -912,33 +1226,64 @@ export default function LiveAutoLoadingPlanPanel({
                   );
                 })}
               </tbody>
+              {/* Sticky Totals Footer */}
+              <tfoot className="bg-slate-100 font-black text-slate-900 sticky bottom-0 border-t-2 border-slate-300">
+                <tr>
+                  <td colSpan={activeContainer ? 7 : 8} className="px-2.5 py-2 text-xs">
+                    TOTAL ({visibleRows.length} rows)
+                  </td>
+                  <td className="px-2.5 py-2 text-right font-mono text-slate-600">{visibleTotals.totCtn}</td>
+                  <td className="px-2.5 py-2 text-right font-mono">{visibleTotals.loadCtn}</td>
+                  <td className="px-2.5 py-2 text-right font-mono text-slate-600">
+                    {Math.round(visibleTotals.totCbm * 100) / 100}
+                  </td>
+                  <td className="px-2.5 py-2 text-right font-mono text-indigo-700">
+                    {Math.round(visibleTotals.loadCbm * 100) / 100}
+                  </td>
+                  <td className="px-2.5 py-2 text-right font-mono text-slate-600">
+                    {Math.round(visibleTotals.totWt).toLocaleString()}
+                  </td>
+                  <td className="px-2.5 py-2 text-right font-mono">
+                    {Math.round(visibleTotals.loadWt).toLocaleString()}
+                  </td>
+                  <td colSpan={2} className="px-2.5 py-2 text-[10px] text-slate-600 font-semibold">
+                    <CheckCircle2 className="w-3.5 h-3.5 inline text-emerald-600 mr-1" />
+                    <Scale className="w-3.5 h-3.5 inline text-sky-600 mr-1" />
+                    Safe (Nose) → Mid → Risky (Door)
+                  </td>
+                </tr>
+              </tfoot>
             </table>
           </div>
         </div>
       )}
 
-      {/* 5. Compact Unassigned / Excluded Stock Drawer */}
+      {/* 5. Compact Remaining / Excluded Warehouse Stock Drawer */}
       {plan && plan.unassigned_warehouse_goods.length > 0 && (
-        <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3">
+        <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 shadow-2xs">
           <button
             type="button"
             onClick={() => setShowUnassigned((s) => !s)}
             className="w-full flex items-center justify-between text-xs font-bold text-slate-700"
           >
-            <span>
-              Remaining / Excluded Warehouse Stock ({plan.unassigned_warehouse_goods.length} receipts • {plan.summary.total_unassigned_cbm} m³)
+            <span className="flex items-center gap-1.5">
+              <Filter className="w-3.5 h-3.5 text-slate-500" />
+              Remaining / Excluded Warehouse Stock ({plan.unassigned_warehouse_goods.length} receipts •{' '}
+              {plan.summary.total_unassigned_cbm} m³)
             </span>
             <span className="text-indigo-600">{showUnassigned ? 'Hide ▲' : 'Show ▼'}</span>
           </button>
           {showUnassigned && (
-            <div className="mt-2 max-h-48 overflow-y-auto divide-y divide-slate-100 text-xs">
+            <div className="mt-2.5 max-h-52 overflow-y-auto divide-y divide-slate-100 text-xs">
               {plan.unassigned_warehouse_goods.map((u, idx) => (
                 <div key={`${u.receipt}-${idx}`} className="py-1.5 flex items-center justify-between gap-2">
                   <div>
                     <span className="font-mono font-bold text-slate-900">#{u.receipt}</span>{' '}
                     <span className="text-slate-500">({u.warehouse})</span> — {u.english || u.commodity}
                     {u.excluded_by_user && (
-                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-black">EXCLUDED</span>
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-black">
+                        EXCLUDED
+                      </span>
                     )}
                     <div className="text-[10px] text-slate-500">{u.reason}</div>
                   </div>

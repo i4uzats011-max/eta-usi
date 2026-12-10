@@ -4047,7 +4047,7 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
             }`}
           >
             <Cpu className="w-4 h-4" />
-            <span>5. AI/ML Loading Predictor & Agent</span>
+            <span>5. Auto Loading Plan (68 CBM)</span>
           </button>
 
           <button
