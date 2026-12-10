@@ -24,6 +24,7 @@ import type {
   StockExceptionCategory,
   ZeroBalanceErrorType,
 } from '@/lib/stockBalanceMlEngine';
+import ReceiptHistoryModal from '@/components/ReceiptHistoryModal';
 
 const ERROR_TYPE_LABELS: Record<ZeroBalanceErrorType, { label: string; tone: string }> = {
   NO_CONTAINER_RECORD: { label: 'No Container Record', tone: 'bg-rose-100 text-rose-800' },
@@ -154,6 +155,7 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
   const [partyFilter, setPartyFilter] = useState<string>('ALL');
   const [search, setSearch] = useState<string>('');
   const [expandedReceipt, setExpandedReceipt] = useState<string | null>(null);
+  const [historyModalReceipt, setHistoryModalReceipt] = useState<string | null>(null);
   const [showErrorReport, setShowErrorReport] = useState(false);
   const [errorTypeFilter, setErrorTypeFilter] = useState<'ALL' | ZeroBalanceErrorType>('ALL');
   const [editingRow, setEditingRow] = useState<{
@@ -763,7 +765,14 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
                       .map((e) => (
                         <tr key={e.receipt_id} className="hover:bg-rose-50/30">
                           <td className="px-2.5 py-2">
-                            <div className="font-bold text-slate-900">{e.receipt}</div>
+                            <button
+                              type="button"
+                              onClick={() => setHistoryModalReceipt(e.receipt)}
+                              title="Click to view full receipt loading & container history"
+                              className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
+                            >
+                              {e.receipt}
+                            </button>
                             <div className="text-[10px] text-slate-500">{e.warehouse} {e.date ? `• ${e.date}` : ''}</div>
                           </td>
                           <td className="px-2.5 py-2 font-semibold text-indigo-700">{e.main_marka || e.party || '-'}</td>
@@ -846,7 +855,17 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
                           {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                         </td>
                         <td className="px-2.5 py-2.5 align-top">
-                          <div className="font-bold text-slate-900">{it.receipt}</div>
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setHistoryModalReceipt(it.receipt);
+                            }}
+                            title="Click to view full receipt loading & container history"
+                            className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
+                          >
+                            {it.receipt}
+                          </button>
                           <div className="text-[10px] text-slate-500">
                             {it.warehouse} {it.date ? `• ${it.date}` : ''}
                           </div>
@@ -1181,6 +1200,12 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
           </table>
         </div>
       </div>
+
+      {/* Full Receipt History Modal (Received / Loaded in Containers / DB vs China Balance) */}
+      <ReceiptHistoryModal
+        receipt={historyModalReceipt}
+        onClose={() => setHistoryModalReceipt(null)}
+      />
     </div>
   );
 }

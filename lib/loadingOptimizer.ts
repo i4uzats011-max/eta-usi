@@ -1751,6 +1751,19 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     // Detect any reason why this receipt is UNVERIFIED (system ALWAYS excludes it unless user explicitly includes it!)
     const disc = doc.salesDiscrepancy || {};
     const isChinaSynced = doc.chinaStockState === 0 && Boolean(doc.lastChinaSyncAt);
+    const dbBalCtn = Math.round(bal.balanceQty);
+    const dbBalRatioCheck = origQty > 0 ? Math.min(1, bal.balanceQty / origQty) : 1;
+    const dbBalCbmCheck = round2(Math.max(0, bal.balanceCbm > 0 ? bal.balanceCbm : origCbm * dbBalRatioCheck));
+    const dbBalWtCheck = round2(Math.max(0, bal.balanceWeight > 0 ? bal.balanceWeight : origWt * dbBalRatioCheck));
+    const chinaRemCbmNum =
+      doc.remainingVolume !== undefined && doc.remainingVolume !== null
+        ? round2(Math.max(0, parseMetricNumber(doc.remainingVolume)))
+        : null;
+    const chinaRemWtNum =
+      doc.remainingWeight !== undefined && doc.remainingWeight !== null
+        ? round2(Math.max(0, parseMetricNumber(doc.remainingWeight)))
+        : null;
+
     let unverifiedReason = '';
     if (doc.chinaStockState === 1) {
       unverifiedReason = 'China WH Dispatched / DB Still Open';
@@ -1764,8 +1777,20 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       unverifiedReason = 'RNF Placeholder Receipt';
     } else if (chinaSyncedOnly && !isChinaSynced) {
       unverifiedReason = 'Not Verified in Live China WH Sync';
-    } else if (chinaSyncedOnly && hasDbRemField && dbRemQtyNum !== Math.round(bal.balanceQty)) {
-      unverifiedReason = `China WH Balance (${dbRemQtyNum} ctn) ≠ DB Balance (${Math.round(bal.balanceQty)} ctn)`;
+    } else if (chinaSyncedOnly && hasDbRemField && dbRemQtyNum !== dbBalCtn) {
+      unverifiedReason = `China WH Balance (${dbRemQtyNum} ctn) ≠ DB Balance (${dbBalCtn} ctn)`;
+    } else if (
+      chinaSyncedOnly &&
+      chinaRemCbmNum !== null &&
+      Math.abs(chinaRemCbmNum - dbBalCbmCheck) > 0.05
+    ) {
+      unverifiedReason = `China WH CBM (${chinaRemCbmNum.toFixed(2)} m³) ≠ DB Balance CBM (${dbBalCbmCheck.toFixed(2)} m³)`;
+    } else if (
+      chinaSyncedOnly &&
+      chinaRemWtNum !== null &&
+      Math.abs(chinaRemWtNum - dbBalWtCheck) > 1.0
+    ) {
+      unverifiedReason = `China WH Weight (${Math.round(chinaRemWtNum)} kg) ≠ DB Balance Weight (${Math.round(dbBalWtCheck)} kg)`;
     } else if (chinaSyncedOnly && (origCbm <= 0.001 || origWt <= 0.1)) {
       unverifiedReason = 'Missing CBM or Weight Metric';
     }

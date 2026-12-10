@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import MlParameterRulerScales, { MlRulerParameters } from '@/components/MlParameterRulerScales';
+import ReceiptHistoryModal from '@/components/ReceiptHistoryModal';
 
 interface LoadingSequenceItem {
   sequence_no: number;
@@ -390,6 +391,7 @@ export default function LiveAutoLoadingPlanPanel({
     weight_kg: number;
   } | null>(null);
   const [resolvingReceipt, setResolvingReceipt] = useState<string | null>(null);
+  const [historyModalReceipt, setHistoryModalReceipt] = useState<string | null>(null);
   const autoChinaSyncTriggeredRef = useRef(false);
 
   // Core directly-adjustable optimizer parameters
@@ -2795,7 +2797,14 @@ export default function LiveAutoLoadingPlanPanel({
                       return (
                         <tr key={u.receipt_id} className="hover:bg-amber-50/40">
                           <td className="px-2.5 py-2">
-                            <div className="font-bold text-slate-900">{u.receipt}</div>
+                            <button
+                              type="button"
+                              onClick={() => setHistoryModalReceipt(u.receipt)}
+                              title="Click to view full receipt loading & container history"
+                              className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
+                            >
+                              {u.receipt}
+                            </button>
                             <div className="text-[10px] text-slate-400">
                               {u.warehouse} {u.date ? `• ${u.date}` : ''}
                             </div>
@@ -3775,7 +3784,14 @@ export default function LiveAutoLoadingPlanPanel({
                           {/* Receipt, Date & Zone (compact 2-line cell) */}
                           <td className="px-2.5 py-2 align-middle">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-bold text-slate-900">{row.receipt}</span>
+                              <button
+                                type="button"
+                                onClick={() => setHistoryModalReceipt(row.receipt)}
+                                title="Click to view full receipt loading & container history"
+                                className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
+                              >
+                                {row.receipt}
+                              </button>
                               <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${zonePill}`}>
                                 #{row.sequence_no} {row.zone === 'FRONT_SAFE' ? 'Safe' : row.zone === 'MID_MODERATE' ? 'Mid' : 'Door'}
                               </span>
@@ -4445,6 +4461,12 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
         </div>
       )}
+
+      {/* Full Receipt History Modal (Received / Loaded in Containers / DB vs China Balance) */}
+      <ReceiptHistoryModal
+        receipt={historyModalReceipt}
+        onClose={() => setHistoryModalReceipt(null)}
+      />
     </div>
   );
 }
