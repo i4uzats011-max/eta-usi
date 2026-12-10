@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
+import { triggerLiveLoadingPlanRecalculation } from '@/lib/warehouseLoadingHook';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Warehouse from '@/models/Warehouse';
 import Shipment from '@/models/Shipment';
@@ -894,6 +895,8 @@ export async function POST(req: NextRequest) {
       details: { receipt: cleanReceipt, warehouse: cleanWarehouse, quantity: newReceipt.quantity, commodity: newReceipt.commodity },
     });
 
+    triggerLiveLoadingPlanRecalculation('warehouse_receipt_created');
+
     return NextResponse.json({
       success: true,
       message: isPlanAllocation
@@ -1013,6 +1016,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     await WarehouseReceipt.findByIdAndDelete(existing._id);
+    triggerLiveLoadingPlanRecalculation('warehouse_receipt_deleted');
 
     // Async delete from Typesense
     deleteSingleWarehouseReceipt(String(existing._id)).catch(() => {});

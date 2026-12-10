@@ -714,34 +714,17 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4a. Freeze selected P1/P2/P3 plan(s) or full C1/C2/C3 slot before user uploads actual sheet
-    if (action === 'freeze-plans') {
-      const { predictionIds, batchId, containerSlot } = body || {};
-      const filter: any = { status: { $in: ['Predicted', 'Frozen'] } };
-      if (Array.isArray(predictionIds) && predictionIds.length > 0) {
-        filter._id = { $in: predictionIds };
-      } else if (batchId) {
-        filter.predictionBatchId = batchId;
-        if (containerSlot !== undefined) filter.containerSlot = Number(containerSlot);
-      } else {
-        return NextResponse.json({ error: 'predictionIds or batchId required to freeze plans.' }, { status: 400 });
-      }
-
-      const now = new Date();
-      const upd = await LoadingPlanPrediction.updateMany(filter, {
-        $set: { status: 'Frozen', frozenAt: now },
-      });
-      const updatedPlans = await LoadingPlanPrediction.find({ status: { $ne: 'Archived' } })
-        .sort({ createdAt: -1 })
-        .limit(36)
-        .lean();
-
-      return NextResponse.json({
-        success: true,
-        frozenCount: upd.modifiedCount || 0,
-        predictions: updatedPlans,
-        message: `Frozen ${upd.modifiedCount || 0} loading plan option(s) cleanly. Download & upload your actual loading sheet, then click Calibrate & Tune.`,
-      });
+    // 4a. DEPRECATED: Manual sheet freezing has been removed in favor of the live auto-recalculated draft_loading_plan
+    if (action === 'freeze-plans' || action === 'lock_sheet') {
+      return NextResponse.json(
+        {
+          error:
+            'Manual sheet freezing has been deprecated. The system now maintains a live auto-recalculated 68 CBM / 28T draft loading plan via /api/loading-plan/generate.',
+          deprecated: true,
+          replacementEndpoint: '/api/loading-plan/generate',
+        },
+        { status: 410 }
+      );
     }
 
     // 4b. Calibrate Frozen P1/P2/P3 Plans vs Uploaded Actual Sheet, Tune Model, and Clear Old Frozen Plans

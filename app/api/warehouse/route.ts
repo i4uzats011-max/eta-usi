@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import Warehouse from '@/models/Warehouse';
+import { triggerLiveLoadingPlanRecalculation } from '@/lib/warehouseLoadingHook';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
@@ -213,6 +214,7 @@ export async function PUT(req: NextRequest) {
 
     // If merging or renaming: update all receipts, container plans, and shipments
     await WarehouseReceipt.updateMany({ warehouse: oldRegex }, { $set: { warehouse: cleanNew } });
+    triggerLiveLoadingPlanRecalculation('warehouse_transfer_or_merge');
     await Shipment.updateMany({ warehouse: oldRegex }, { $set: { warehouse: cleanNew } });
     await Container.updateMany({ warehouse: oldRegex }, { $set: { warehouse: cleanNew } });
 

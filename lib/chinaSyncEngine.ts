@@ -5,6 +5,7 @@
  */
 
 import { connectToDatabase } from '@/lib/mongodb';
+import { triggerLiveLoadingPlanRecalculation } from '@/lib/warehouseLoadingHook';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import ChinaSyncMismatch, { MismatchType } from '@/models/ChinaSyncMismatch';
 import ApiUsageLog from '@/models/ApiUsageLog';
@@ -575,6 +576,7 @@ export async function runChinaWarehouseSync(
 
       if (whUpdateOps.length > 0) {
         await WarehouseReceipt.bulkWrite(whUpdateOps, { ordered: false }).catch(() => null);
+        triggerLiveLoadingPlanRecalculation(`china_warehouse_sync:${wh}`);
       }
       if (matchedCleanCodes.length > 0) {
         await ChinaSyncMismatch.updateMany(

@@ -1,0 +1,122 @@
+import mongoose, { Schema, Document } from 'mongoose';
+
+export type LoadingRiskTier = 'SAFE' | 'MODERATE' | 'HIGH_RISK';
+export type LoadingZone = 'FRONT_SAFE' | 'MID_MODERATE' | 'DOOR_RISKY';
+
+export interface ILoadingSequenceItem {
+  sequence_no: number;
+  zone: LoadingZone;
+  zone_label: string;
+  receipt_id: string;
+  receipt: string;
+  warehouse: string;
+  party: string;
+  main_marka: string;
+  commodity: string;
+  english: string;
+  hsn_code: string;
+  date: string;
+  risk_score: number; // 0.0 .. 1.0
+  risk_tier: LoadingRiskTier;
+  risk_reasons: string[];
+  bis_required: boolean;
+  loaded_cartons: number;
+  available_cartons: number;
+  loaded_cbm: number;
+  loaded_weight_kg: number;
+  density_kg_per_cbm: number;
+  is_partial_split: boolean;
+  mandatory_included: boolean;
+}
+
+export interface IOptimizedContainerManifest {
+  container_index: number;
+  container_no: string;
+  target_cbm: number;
+  max_weight_kg: number;
+  total_cbm: number;
+  cbm_utilization_pct: number;
+  total_weight_kg: number;
+  weight_utilization_pct: number;
+  total_cartons: number;
+  item_count: number;
+  risk_ratio_pct: number;
+  safe_cbm: number;
+  safe_cbm_pct: number;
+  moderate_cbm: number;
+  moderate_cbm_pct: number;
+  high_risk_cbm: number;
+  high_risk_cbm_pct: number;
+  symmetry_status: 'OPTIMAL_68_CBM' | 'PARTIAL_REMAINDER' | 'WEIGHT_BALANCED';
+  loading_sequence: ILoadingSequenceItem[];
+}
+
+export interface IUnassignedWarehouseItem {
+  receipt_id: string;
+  receipt: string;
+  warehouse: string;
+  party: string;
+  main_marka: string;
+  commodity: string;
+  english: string;
+  date: string;
+  remaining_cartons: number;
+  remaining_cbm: number;
+  remaining_weight_kg: number;
+  risk_score: number;
+  risk_tier: LoadingRiskTier;
+  excluded_by_user: boolean;
+  reason: string;
+}
+
+export interface IDraftLoadingPlan extends Document {
+  plan_key: string;
+  trigger_source: string;
+  include_receipts: string[];
+  exclude_receipts: string[];
+  warehouse_filter: string[];
+  target_cbm: number;
+  max_weight_kg: number;
+  historical_profile: {
+    containers_analyzed: number;
+    learned_safe_cbm_pct: number;
+    learned_risky_cbm_pct: number;
+    learned_safe_to_risk_ratio: number;
+    risk_cap_per_container_cbm: number;
+  };
+  summary: {
+    total_containers: number;
+    total_assigned_cbm: number;
+    total_assigned_weight_kg: number;
+    total_assigned_cartons: number;
+    total_unassigned_receipts: number;
+    total_unassigned_cbm: number;
+    avg_cbm_utilization_pct: number;
+  };
+  containers: IOptimizedContainerManifest[];
+  unassigned_warehouse_goods: IUnassignedWarehouseItem[];
+  computed_at: Date;
+  updatedAt: Date;
+  createdAt: Date;
+}
+
+const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
+  {
+    plan_key: { type: String, required: true, unique: true, default: 'draft_loading_plan' },
+    trigger_source: { type: String, default: 'auto_warehouse_sync' },
+    include_receipts: { type: [String], default: [] },
+    exclude_receipts: { type: [String], default: [] },
+    warehouse_filter: { type: [String], default: [] },
+    target_cbm: { type: Number, default: 68.0 },
+    max_weight_kg: { type: Number, default: 28000 },
+    historical_profile: { type: Schema.Types.Mixed, default: {} },
+    summary: { type: Schema.Types.Mixed, default: {} },
+    containers: { type: Schema.Types.Mixed, default: [] },
+    unassigned_warehouse_goods: { type: Schema.Types.Mixed, default: [] },
+    computed_at: { type: Date, default: Date.now },
+  },
+  { timestamps: true, strict: false }
+);
+
+export default mongoose.models.DraftLoadingPlan ||
+  mongoose.model<IDraftLoadingPlan>('DraftLoadingPlan', DraftLoadingPlanSchema);

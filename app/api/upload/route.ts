@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
+import { triggerLiveLoadingPlanRecalculation } from '@/lib/warehouseLoadingHook';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Warehouse from '@/models/Warehouse';
 import UploadHistory from '@/models/UploadHistory';
@@ -1279,6 +1280,7 @@ export async function POST(req: NextRequest) {
     }
     if (whBulkOps.length > 0) {
       await WarehouseReceipt.bulkWrite(whBulkOps, { ordered: false });
+      triggerLiveLoadingPlanRecalculation('excel_warehouse_upload');
     }
 
     // Also ensure distinct uploaded containers exist in Container collection (parallelized across containers)
