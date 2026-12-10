@@ -67,6 +67,8 @@ export interface OptimizerReceiptInput {
   china_export_tax_reason?: string;
   ai_clearance_summary?: string;
   received_cartons?: number;
+  received_cbm?: number;
+  received_weight_kg?: number;
   cartons: number;
   cbm: number;
   weight_kg: number;
@@ -97,6 +99,7 @@ export interface LoadingOptimizerOptions {
   warehouse_filter?: string[];
   mix_warehouses?: boolean; // Default false: strictly warehouse-wise containers
   split_mode?: SplitPreferenceMode; // Default 'EXCEPTION_ONLY': keep goods whole, split ONLY as exception
+  max_containers?: number; // 0 or omitted = ML auto-estimate optimal number of 68 CBM containers
   target_cbm?: number;
   max_weight_kg?: number;
   risk_cap_pct?: number;               // Optional user ruler override (8..50%)
@@ -978,7 +981,7 @@ export function solveContainerLoadingPlan(params: {
       const cnRemark = it.china_customs_remarks || 'China GACC Standard Export Declaration';
       const inRemark = it.india_customs_remarks || 'India CBIC Standard Green-Channel Assessment';
       const docRemarksParts = [
-        it.bis_required ? 'BIS QCO Cert Required' : '',
+        it.bis_required ? 'BIS Mandatory (QCO / R-Number Required)' : 'No BIS Required',
         it.hsn_code ? `HSN ${it.hsn_code}` : '',
         `CN: ${cnRemark}`,
         `IN: ${inRemark}`,
@@ -987,6 +990,18 @@ export function solveContainerLoadingPlan(params: {
         it.risk_tier === 'SAFE'
           ? 'Safe — Standard General Cargo'
           : (it.risk_reasons && it.risk_reasons.length > 0 ? it.risk_reasons.join(' • ') : `${it.risk_tier} (${Math.round(it.risk_score * 100)}%)`);
+      const whyLoadingParts = [
+        z.zone === 'FRONT_SAFE' ? 'Zone 1 Front (Safe)' : z.zone === 'MID_MODERATE' ? 'Zone 2 Middle' : 'Zone 3 Door (Risky)',
+        it.mandatory_included ? 'Included by User' : 'Balance WH Stock — 68 CBM & Weight Balanced',
+        it.is_partial_split ? (it.split_reason || 'Exception Split') : 'Whole Balance Lot',
+      ];
+      const otherRemarksParts = [
+        it.warehouse_remarks,
+        it.warehouse_notes,
+        it.sales_remarks,
+        it.is_labbler_goods ? 'Labbler Goods' : '',
+        whyRiskyText,
+      ].filter(Boolean);
       const customerDesc = [it.english || it.commodity, it.item_use && it.item_use !== 'Commercial Use' ? `(${it.item_use})` : '']
         .filter(Boolean)
         .join(' ')
@@ -1025,7 +1040,9 @@ export function solveContainerLoadingPlan(params: {
         china_customs_remarks: cnRemark,
         india_customs_remarks: inRemark,
         customer_description: customerDesc,
+        why_loading: whyLoadingParts.join(' • '),
         document_remarks: docRemarksParts.join(' | '),
+        other_remarks: otherRemarksParts.join(' • '),
         why_risky: whyRiskyText,
         china_export_tax_flag: Boolean(it.china_export_tax_flag),
         china_export_tax_reason: it.china_export_tax_reason || '',
@@ -1035,6 +1052,8 @@ export function solveContainerLoadingPlan(params: {
         risk_reasons: it.risk_reasons,
         bis_required: it.bis_required,
         received_cartons: it.received_cartons ?? it.cartons,
+        received_cbm: round3(it.received_cbm ?? it.cbm),
+        received_weight_kg: round2(it.received_weight_kg ?? it.weight_kg),
         loaded_cartons: it.loaded_cartons,
         available_cartons: it.cartons,
         available_cbm: round3(it.cbm),
@@ -1138,21 +1157,24 @@ export async function generateLiveContainerLoadingPlan(
     if (warehouseFilter.length > 0 && !warehouseFilter.includes(wh)) continue;
 
     const totalQty = Math.max(1, Number(doc.quantity || 1));
+    const loadedQty = Math.max(0, Number(doc.loadedQuantity || 0));
     const remQty =
       doc.remainingQuantity !== undefined && doc.remainingQuantity !== null
         ? Number(doc.remainingQuantity)
-        : totalQty;
-    if (remQty <= 0) continue;
+        : Math.max(0, totalQty - loadedQty);
+    if (remQty <= 0) continue; // Only balance goods available to load!
 
+    const totCbmReceived = Math.max(0, parseMetricNumber(doc.volume));
+    const totWtReceived = Math.max(0, parseMetricNumber(doc.weight));
     const ratio = Math.min(1, remQty / totalQty);
     const remCbm =
       doc.remainingVolume !== undefined && parseMetricNumber(doc.remainingVolume) > 0
         ? parseMetricNumber(doc.remainingVolume)
-        : parseMetricNumber(doc.volume) * ratio;
+        : totCbmReceived * ratio;
     const remWt =
       doc.remainingWeight !== undefined && parseMetricNumber(doc.remainingWeight) > 0
         ? parseMetricNumber(doc.remainingWeight)
-        : parseMetricNumber(doc.weight) * ratio;
+        : totWtReceived * ratio;
 
     if (remCbm <= 0.001 && remWt <= 0.1) continue;
 
@@ -1190,6 +1212,8 @@ export async function generateLiveContainerLoadingPlan(
       china_export_tax_reason: scored.china_export_tax_reason,
       ai_clearance_summary: String(doc.aiClearanceSummary || ''),
       received_cartons: Math.max(1, Math.round(totalQty)),
+      received_cbm: round3(Math.max(remCbm, totCbmReceived)),
+      received_weight_kg: round2(Math.max(remWt, totWtReceived)),
       cartons: Math.max(1, Math.round(remQty)),
       cbm: round3(Math.max(0.01, remCbm)),
       weight_kg: round2(Math.max(1, remWt)),
@@ -1217,6 +1241,48 @@ export async function generateLiveContainerLoadingPlan(
     historical_profile: publicProfile,
     party_priority_priors: partyPriors,
   });
+
+  // If user requested an exact container count (> 0), keep the top N containers and move the rest to unassigned_warehouse_goods;
+  // if max_containers === 0 (or omitted), return the full ML Auto-Estimated optimal loading plan.
+  const maxContainers =
+    options.max_containers && Number.isInteger(options.max_containers) && options.max_containers > 0
+      ? options.max_containers
+      : 0;
+  if (maxContainers > 0 && solved.containers.length > maxContainers) {
+    const kept = solved.containers.slice(0, maxContainers);
+    const overflow = solved.containers.slice(maxContainers);
+    for (const c of overflow) {
+      for (const row of c.loading_sequence) {
+        solved.unassigned_warehouse_goods.push({
+          receipt_id: row.receipt_id,
+          receipt: row.receipt,
+          warehouse: row.warehouse,
+          warehouse_entry: row.warehouse_entry,
+          party: row.party,
+          phone: row.phone,
+          main_marka: row.main_marka,
+          sub_marka: row.sub_marka,
+          packaging: row.packaging,
+          commodity: row.commodity,
+          chinese: row.chinese,
+          english: row.english,
+          hsn_code: row.hsn_code,
+          date: row.date,
+          warehouse_remarks: row.warehouse_remarks,
+          china_customs_remarks: row.china_customs_remarks,
+          india_customs_remarks: row.india_customs_remarks,
+          remaining_cartons: row.loaded_cartons,
+          remaining_cbm: row.loaded_cbm,
+          remaining_weight_kg: row.loaded_weight_kg,
+          risk_score: row.risk_score,
+          risk_tier: row.risk_tier,
+          excluded_by_user: false,
+          reason: `Deferred beyond requested ${maxContainers} container(s) — ready for next shipment`,
+        });
+      }
+    }
+    solved.containers = kept;
+  }
 
   const totalAssignedCbm = round3(solved.containers.reduce((s, c) => s + c.total_cbm, 0));
   const totalAssignedWt = round2(solved.containers.reduce((s, c) => s + c.total_weight_kg, 0));

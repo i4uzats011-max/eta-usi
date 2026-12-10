@@ -159,6 +159,10 @@ export async function POST(req: NextRequest) {
       Number.isFinite(Number(body?.space_weight_ratio_pct)) ? Number(body.space_weight_ratio_pct) : undefined;
     const target_density_kg_per_cbm =
       Number.isFinite(Number(body?.target_density_kg_per_cbm)) ? Number(body.target_density_kg_per_cbm) : undefined;
+    const max_containers =
+      Number.isFinite(Number(body?.max_containers)) && Number(body.max_containers) >= 0
+        ? Math.floor(Number(body.max_containers))
+        : 0;
 
     const plan = await generateLiveContainerLoadingPlan({
       include_receipts,
@@ -166,6 +170,7 @@ export async function POST(req: NextRequest) {
       warehouse_filter,
       mix_warehouses,
       split_mode,
+      max_containers,
       target_cbm,
       max_weight_kg,
       risk_cap_pct,

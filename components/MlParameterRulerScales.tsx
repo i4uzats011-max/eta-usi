@@ -164,9 +164,43 @@ function RulerScaleCard({
             >
               −
             </button>
-            <span className="text-[11px] font-mono font-black px-1 whitespace-nowrap">
-              {displayValue || `${value}${unit}`}
-            </span>
+            {displayValue ? (
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  min={scaleMin}
+                  max={scaleMax}
+                  step={step}
+                  value={value}
+                  onChange={(e) => {
+                    const n = parseFloat(e.target.value);
+                    if (Number.isFinite(n)) onChange(Math.max(scaleMin, Math.min(scaleMax, n)));
+                  }}
+                  className="w-11 px-1 py-0.5 rounded bg-slate-900 border border-slate-700 text-center text-[11px] font-mono font-black text-white focus:outline-none focus:border-emerald-400"
+                  title={`Type exact value (${scaleMin}–${scaleMax})`}
+                />
+                <span className="text-[10px] font-mono font-bold text-emerald-300 whitespace-nowrap">
+                  {displayValue}
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center">
+                <input
+                  type="number"
+                  min={scaleMin}
+                  max={scaleMax}
+                  step={step}
+                  value={value}
+                  onChange={(e) => {
+                    const n = parseFloat(e.target.value);
+                    if (Number.isFinite(n)) onChange(Math.max(scaleMin, Math.min(scaleMax, n)));
+                  }}
+                  className="w-12 px-1 py-0.5 rounded bg-slate-900 border border-slate-700 text-center text-[11px] font-mono font-black text-white focus:outline-none focus:border-emerald-400"
+                  title={`Type exact value (${scaleMin}–${scaleMax})`}
+                />
+                <span className="text-[10px] font-mono font-bold text-slate-300 ml-0.5 whitespace-nowrap">{unit}</span>
+              </div>
+            )}
             <button
               type="button"
               onClick={() => onChange(Math.min(scaleMax, Math.round((value + step) * 100) / 100))}
@@ -188,20 +222,44 @@ function RulerScaleCard({
           className="w-full h-1.5 rounded-lg appearance-none bg-slate-800 accent-white cursor-pointer"
         />
 
-        {/* Historical Proximity Ruler Track (μ ± σ band + markers) */}
-        <div className="relative h-5 rounded bg-slate-900 border border-slate-800 overflow-hidden">
+        {/* Historical Proximity Ruler Track (μ ± σ band + D/★/M markers) */}
+        <div className="relative h-6 rounded bg-slate-900 border border-slate-800 overflow-hidden select-none">
           <div
             className="absolute top-0 bottom-0 bg-emerald-500/20 border-x border-emerald-500/40"
             style={{ left: `${bandLeft}%`, width: `${Math.max(2, bandRight - bandLeft)}%` }}
             title="Historical Mean ± 1σ Safe Band"
           />
-          <div className="absolute top-0.5 w-1 h-1 rounded-full bg-amber-400" style={{ left: `${minPos}%` }} title={`Min ${stats.min}`} />
-          <div className="absolute top-0.5 w-1 h-1 rounded-full bg-rose-400" style={{ left: `${maxPos}%` }} title={`Max ${stats.max}`} />
-          <div className="absolute top-0 bottom-0 w-0.5 bg-cyan-400/80" style={{ left: `${modePos}%` }} title={`Mode ${stats.mode}`} />
-          <div className="absolute top-0 bottom-0 w-0.5 bg-sky-400/70" style={{ left: `${medPos}%` }} title={`Median ${stats.median}`} />
-          <div className="absolute top-0 bottom-0 w-0.5 bg-emerald-400" style={{ left: `${avgPos}%` }} title={`Mean ${stats.mean}`} />
+          <span
+            className="absolute top-0.5 -ml-1 text-[8px] font-black text-amber-400 leading-none"
+            style={{ left: `${minPos}%` }}
+            title={`Min ${stats.min}${unit}`}
+          >
+            ▪
+          </span>
+          <span
+            className="absolute top-0.5 -ml-1 text-[8px] font-black text-rose-400 leading-none"
+            style={{ left: `${maxPos}%` }}
+            title={`Max ${stats.max}${unit}`}
+          >
+            M
+          </span>
+          <span
+            className="absolute bottom-0.5 -ml-1 text-[8px] font-black text-sky-300 leading-none"
+            style={{ left: `${medPos}%` }}
+            title={`Median ${stats.median}${unit}`}
+          >
+            D
+          </span>
+          <span
+            className="absolute top-0.5 -ml-1 text-[9px] font-black text-cyan-300 leading-none"
+            style={{ left: `${modePos}%` }}
+            title={`Mode ${stats.mode}${unit}`}
+          >
+            ★
+          </span>
+          <div className="absolute top-0 bottom-0 w-0.5 bg-emerald-400/70" style={{ left: `${avgPos}%` }} title={`Mean ${stats.mean}${unit}`} />
           <div
-            className="absolute top-0.5 bottom-0.5 w-2 -ml-1 rounded-sm bg-emerald-400 border border-slate-950 shadow"
+            className="absolute top-1 bottom-1 w-2 -ml-1 rounded-sm bg-emerald-400 border border-slate-950 shadow"
             style={{ left: `${curPos}%` }}
             title={`Current ${value}${unit}`}
           />

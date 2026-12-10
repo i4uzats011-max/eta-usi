@@ -37,7 +37,9 @@ export interface ILoadingSequenceItem {
   china_customs_remarks: string;
   india_customs_remarks: string;
   customer_description: string;
+  why_loading: string;
   document_remarks: string;
+  other_remarks: string;
   why_risky: string;
   china_export_tax_flag: boolean;
   china_export_tax_reason: string;
@@ -47,6 +49,8 @@ export interface ILoadingSequenceItem {
   risk_reasons: string[];
   bis_required: boolean;
   received_cartons: number;
+  received_cbm: number;
+  received_weight_kg: number;
   loaded_cartons: number;
   available_cartons: number;
   available_cbm: number;
