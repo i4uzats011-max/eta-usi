@@ -22,7 +22,15 @@ import type {
   StockBalanceMlAuditReport,
   StockBalanceMlItem,
   StockExceptionCategory,
+  ZeroBalanceErrorType,
 } from '@/lib/stockBalanceMlEngine';
+
+const ERROR_TYPE_LABELS: Record<ZeroBalanceErrorType, { label: string; tone: string }> = {
+  NO_CONTAINER_RECORD: { label: 'No Container Record', tone: 'bg-rose-100 text-rose-800' },
+  OVER_LOADED_RECORD: { label: 'Loaded > Received', tone: 'bg-orange-100 text-orange-800' },
+  PARTIAL_CONTAINER_RECORD: { label: 'Partial Container Record', tone: 'bg-amber-100 text-amber-900' },
+  FULLY_LOADED_DELIVERED: { label: 'Fully Loaded / Delivered', tone: 'bg-slate-200 text-slate-700' },
+};
 
 interface Props {
   readOnly?: boolean;
@@ -146,6 +154,8 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
   const [partyFilter, setPartyFilter] = useState<string>('ALL');
   const [search, setSearch] = useState<string>('');
   const [expandedReceipt, setExpandedReceipt] = useState<string | null>(null);
+  const [showErrorReport, setShowErrorReport] = useState(false);
+  const [errorTypeFilter, setErrorTypeFilter] = useState<'ALL' | ZeroBalanceErrorType>('ALL');
   const [editingRow, setEditingRow] = useState<{
     receipt: string;
     cartons: number;
@@ -299,6 +309,26 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
     }));
     const wsSum = XLSX.utils.json_to_sheet(summaryRows);
     XLSX.utils.book_append_sheet(wb, wsSum, 'Warehouse_6Pillar_Summary');
+
+    const errRows = (report.error_report || []).map((e) => ({
+      'Receipt No': e.receipt,
+      Warehouse: e.warehouse,
+      Date: e.date,
+      'Party / Marka': e.main_marka || e.party,
+      Item: e.commodity,
+      'DB Status': e.db_status,
+      'Received CTN': e.db_received.ctn,
+      'Loaded in Container CTN': e.db_loaded.ctn,
+      'Available to Load CTN': 0,
+      'DB Stored Remaining CTN': e.db_stored_remaining.ctn,
+      Containers: e.containers.join(', '),
+      'China Status': e.china_sync_label,
+      'Error Type': ERROR_TYPE_LABELS[e.error_type].label,
+      'Error Reason': e.error_reason,
+    }));
+    if (errRows.length > 0) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(errRows), 'Error_Report_Zero_Balance');
+    }
 
     XLSX.writeFile(wb, `ML_Stock_Balance_Exception_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
@@ -665,6 +695,101 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
           </div>
         </div>
       </div>
+
+      {/* Error Report: Zero Available-to-Load in Our Warehouse (Received − Loaded in Container = 0) */}
+      {(report.error_report || []).length > 0 && (
+        <div className="overflow-hidden rounded-2xl border border-rose-200 bg-white shadow-sm">
+          <button
+            type="button"
+            onClick={() => setShowErrorReport((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 bg-rose-50 px-4 py-3 text-left"
+          >
+            <div>
+              <div className="flex items-center gap-2 text-xs font-bold text-rose-900">
+                <ShieldAlert className="h-4 w-4 text-rose-600" />
+                Error Report — Zero Balance in Our Warehouse ({report.error_report.length})
+              </div>
+              <div className="text-[11px] text-rose-700">
+                Available to Load = Total Received in DB − Loaded in Container = 0 CTN. Removed from Exception Report &amp; Loading Plan.
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 text-[10px] font-bold">
+              {(Object.keys(ERROR_TYPE_LABELS) as ZeroBalanceErrorType[]).map((t) =>
+                report.error_counts?.[t] ? (
+                  <span key={t} className={`rounded px-1.5 py-0.5 ${ERROR_TYPE_LABELS[t].tone}`}>
+                    {ERROR_TYPE_LABELS[t].label}: {report.error_counts[t]}
+                  </span>
+                ) : null
+              )}
+              {showErrorReport ? <ChevronDown className="h-4 w-4 text-rose-700" /> : <ChevronRight className="h-4 w-4 text-rose-700" />}
+            </div>
+          </button>
+          {showErrorReport && (
+            <div className="space-y-2 p-3">
+              <div className="flex flex-wrap gap-1.5">
+                {(['ALL', ...Object.keys(ERROR_TYPE_LABELS)] as Array<'ALL' | ZeroBalanceErrorType>).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setErrorTypeFilter(t)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-semibold ${
+                      errorTypeFilter === t ? 'bg-rose-700 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {t === 'ALL' ? `All (${report.error_report.length})` : `${ERROR_TYPE_LABELS[t].label} (${report.error_counts?.[t] || 0})`}
+                  </button>
+                ))}
+              </div>
+              <div className="max-h-[420px] overflow-auto rounded-xl border border-slate-200">
+                <table className="w-full min-w-[1000px] border-collapse text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    <tr className="border-b border-slate-200">
+                      <th className="px-2.5 py-2">Receipt / WH</th>
+                      <th className="px-2.5 py-2">Party / Marka</th>
+                      <th className="px-2.5 py-2">Item</th>
+                      <th className="px-2.5 py-2 text-right">Received CTN</th>
+                      <th className="px-2.5 py-2 text-right">Loaded CTN</th>
+                      <th className="px-2.5 py-2 text-right">Avail. to Load</th>
+                      <th className="px-2.5 py-2 text-right">DB Stored Rem.</th>
+                      <th className="px-2.5 py-2">Containers</th>
+                      <th className="px-2.5 py-2">Error</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {report.error_report
+                      .filter((e) => errorTypeFilter === 'ALL' || e.error_type === errorTypeFilter)
+                      .filter((e) => warehouseFilter === 'ALL' || e.warehouse === warehouseFilter)
+                      .slice(0, 300)
+                      .map((e) => (
+                        <tr key={e.receipt_id} className="hover:bg-rose-50/30">
+                          <td className="px-2.5 py-2">
+                            <div className="font-bold text-slate-900">{e.receipt}</div>
+                            <div className="text-[10px] text-slate-500">{e.warehouse} {e.date ? `• ${e.date}` : ''}</div>
+                          </td>
+                          <td className="px-2.5 py-2 font-semibold text-indigo-700">{e.main_marka || e.party || '-'}</td>
+                          <td className="max-w-[180px] whitespace-normal break-words px-2.5 py-2 text-[11px] text-slate-700">{e.commodity}</td>
+                          <td className="px-2.5 py-2 text-right tabular-nums">{e.db_received.ctn}</td>
+                          <td className="px-2.5 py-2 text-right tabular-nums text-indigo-800">{e.db_loaded.ctn}</td>
+                          <td className="px-2.5 py-2 text-right font-bold tabular-nums text-rose-700">0</td>
+                          <td className={`px-2.5 py-2 text-right tabular-nums ${e.db_stored_remaining.ctn > 0 ? 'font-bold text-orange-700' : 'text-slate-500'}`}>
+                            {e.db_stored_remaining.ctn}
+                          </td>
+                          <td className="px-2.5 py-2 text-[10px] text-slate-600">{e.containers.join(', ') || '—'}</td>
+                          <td className="max-w-[280px] whitespace-normal break-words px-2.5 py-2">
+                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${ERROR_TYPE_LABELS[e.error_type].tone}`}>
+                              {ERROR_TYPE_LABELS[e.error_type].label}
+                            </span>
+                            <p className="mt-0.5 text-[11px] text-slate-600">{e.error_reason}</p>
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Main 6-Pillar Comparison & ML Exception Table */}
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">

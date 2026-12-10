@@ -145,6 +145,8 @@ export interface StockBalanceMlAuditReport {
     kg_diff: number;
   };
   items: StockBalanceMlItem[];
+  error_report: ZeroBalanceErrorItem[];
+  error_counts: Record<ZeroBalanceErrorType, number>;
   available_warehouses: string[];
   available_parties: string[];
 }
@@ -253,6 +255,78 @@ interface RawReconciledRecord {
   cbm_per_ctn: number;
   kg_per_ctn: number;
   china_equation_drift_ctn: number;
+  zero_in_our_wh: boolean;
+  db_status_label: string;
+}
+
+export type ZeroBalanceErrorType =
+  | 'NO_CONTAINER_RECORD'
+  | 'PARTIAL_CONTAINER_RECORD'
+  | 'OVER_LOADED_RECORD'
+  | 'FULLY_LOADED_DELIVERED';
+
+export interface ZeroBalanceErrorItem {
+  receipt_id: string;
+  receipt: string;
+  warehouse: string;
+  date: string;
+  party: string;
+  main_marka: string;
+  commodity: string;
+  containers: string[];
+  db_status: string;
+  db_received: MetricTriple;
+  db_loaded: MetricTriple;
+  db_stored_remaining: MetricTriple;
+  china_sync_label: string;
+  china_delivered: MetricTriple | null;
+  china_balance: MetricTriple | null;
+  error_type: ZeroBalanceErrorType;
+  error_reason: string;
+}
+
+function isZeroErrorRecord(r: RawReconciledRecord): boolean {
+  // Zero balance in OUR warehouse AND China WH also holds nothing (or never synced) => Error Report, not Exception Report
+  return r.zero_in_our_wh && !(r.china_balance && r.china_balance.ctn > 0);
+}
+
+function buildZeroBalanceErrorItem(r: RawReconciledRecord): ZeroBalanceErrorItem {
+  const recv = r.db_received.ctn;
+  const load = r.db_loaded.ctn;
+  let error_type: ZeroBalanceErrorType = 'FULLY_LOADED_DELIVERED';
+  let error_reason = `Available to Load = ${recv} received − ${load} loaded in container = 0 CTN.`;
+  if (r.db_stored_remaining.ctn > 0) {
+    error_reason += ` DB still stores ${r.db_stored_remaining.ctn} CTN remaining — correct it to 0.`;
+  }
+  if (recv > 0 && load === 0) {
+    error_type = 'NO_CONTAINER_RECORD';
+    error_reason = `0 CTN left in our warehouse, but NO container shipment found for ${recv} CTN received.`;
+  } else if (load > recv) {
+    error_type = 'OVER_LOADED_RECORD';
+    error_reason = `Container records show ${load} CTN loaded, but only ${recv} CTN were received (+${load - recv} CTN extra).`;
+  } else if (load < recv) {
+    error_type = 'PARTIAL_CONTAINER_RECORD';
+    error_reason = `0 CTN left in our warehouse, but only ${load} of ${recv} CTN found in containers (${recv - load} CTN untraced).`;
+  }
+  return {
+    receipt_id: r.receipt_id,
+    receipt: r.receipt,
+    warehouse: r.warehouse,
+    date: r.date,
+    party: r.party,
+    main_marka: r.main_marka,
+    commodity: r.commodity,
+    containers: r.containers,
+    db_status: r.db_status_label,
+    db_received: r.db_received,
+    db_loaded: r.db_loaded,
+    db_stored_remaining: r.db_stored_remaining,
+    china_sync_label: r.china_sync_label,
+    china_delivered: r.china_delivered,
+    china_balance: r.china_balance,
+    error_type,
+    error_reason,
+  };
 }
 
 /**
@@ -539,6 +613,15 @@ async function loadReconciledDataset(options?: {
     const diffDeliveredVsLoaded = chinaDelivered ? subTriple(chinaDelivered, dbLoaded) : null;
     const diffBalance = chinaBalance ? subTriple(chinaBalance, dbBalance) : null;
 
+    const rawStatus = String(doc.status || '').trim();
+    const rawStockStatus = String(doc.stockstatus || '').trim();
+    const statusClosed =
+      doc.isDelivered === true ||
+      /^(delivered|fully loaded)$/i.test(rawStatus) ||
+      /^(delivered|dispatched|out of stock)$/i.test(rawStockStatus);
+    // Available to Load = Total Received in DB WH − Loaded in Container. Zero => Error Report.
+    const zeroInOurWh = dbBalance.ctn === 0 || storedRemCtn === 0 || statusClosed;
+
     const density = dbReceived.cbm > 0.01 ? r2(dbReceived.kg / dbReceived.cbm) : 0;
     const cbmPerCtn = dbReceived.ctn > 0 ? r3(dbReceived.cbm / dbReceived.ctn) : 0;
     const kgPerCtn = dbReceived.ctn > 0 ? r2(dbReceived.kg / dbReceived.ctn) : 0;
@@ -575,6 +658,8 @@ async function loadReconciledDataset(options?: {
       cbm_per_ctn: cbmPerCtn,
       kg_per_ctn: kgPerCtn,
       china_equation_drift_ctn: chinaEquationDriftCtn,
+      zero_in_our_wh: zeroInOurWh,
+      db_status_label: [rawStatus, rawStockStatus].filter(Boolean).join(' / ') || 'Unknown',
     });
   }
 
@@ -814,7 +899,9 @@ export async function trainStockBalanceMlModel(options?: {
 }): Promise<IStockBalanceMlModel> {
   const startedAt = Date.now();
   const iterations = Math.max(4, Math.min(30, options?.iterations || 12));
-  const records = await loadReconciledDataset({ includeFullyMatchedClosed: true, limitReceipts: 3000 });
+  const records = (await loadReconciledDataset({ includeFullyMatchedClosed: true, limitReceipts: 3000 })).filter(
+    (r) => !isZeroErrorRecord(r)
+  );
 
   // 1. Learn per-warehouse robust distributions (median & IQR)
   const whGroups = new Map<string, RawReconciledRecord[]>();
@@ -1073,7 +1160,29 @@ export async function runStockBalanceMlAudit(options?: {
     limitReceipts: 2500,
   });
 
-  const scoredAll = records.map((rec) => scoreRecordWithRulesAndMl(rec, weights, baselines));
+  // Zero balance in our warehouse (fully loaded / delivered) => moved OUT of Exception Report into Error Report
+  const zeroErrorRecs = records.filter(isZeroErrorRecord);
+  const activeRecs = records.filter((r) => !isZeroErrorRecord(r));
+  const errorReport = zeroErrorRecs
+    .map(buildZeroBalanceErrorItem)
+    .sort((a, b) => {
+      const rank: Record<ZeroBalanceErrorType, number> = {
+        NO_CONTAINER_RECORD: 0,
+        OVER_LOADED_RECORD: 1,
+        PARTIAL_CONTAINER_RECORD: 2,
+        FULLY_LOADED_DELIVERED: 3,
+      };
+      return rank[a.error_type] - rank[b.error_type] || b.db_received.cbm - a.db_received.cbm;
+    });
+  const errorCounts: Record<ZeroBalanceErrorType, number> = {
+    NO_CONTAINER_RECORD: 0,
+    PARTIAL_CONTAINER_RECORD: 0,
+    OVER_LOADED_RECORD: 0,
+    FULLY_LOADED_DELIVERED: 0,
+  };
+  for (const e of errorReport) errorCounts[e.error_type]++;
+
+  const scoredAll = activeRecs.map((rec) => scoreRecordWithRulesAndMl(rec, weights, baselines));
 
   // Sort: Critical exceptions first -> highest ML anomaly score -> largest CBM impact
   const sevRank: Record<ExceptionSeverity, number> = {
@@ -1205,6 +1314,8 @@ export async function runStockBalanceMlAudit(options?: {
     severity_counts: severityCounts,
     parameter_counts: parameterCounts,
     items: outputItems,
+    error_report: errorReport,
+    error_counts: errorCounts,
     available_warehouses: warehouseTotals.map((w) => w.warehouse),
     available_parties: Array.from(partySet).sort((a, b) => a.localeCompare(b)),
   };
