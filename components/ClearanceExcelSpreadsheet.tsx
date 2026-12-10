@@ -130,6 +130,7 @@ export default function ClearanceExcelSpreadsheet({
   const [editDraft, setEditDraft] = useState('');
   const [statusNotice, setStatusNotice] = useState('');
   const [previewImageIdx, setPreviewImageIdx] = useState<number | null>(null);
+  const [showImageGallery, setShowImageGallery] = useState(false);
   const [localTargetUsd, setLocalTargetUsd] = useState(targetTotalUsd);
 
   useEffect(() => {
@@ -142,13 +143,61 @@ export default function ClearanceExcelSpreadsheet({
   const gridRef = useRef<HTMLDivElement>(null);
   const cellInputRef = useRef<HTMLInputElement>(null);
 
-  // Auto-scroll active cell into view when moving with arrow keys (Excel-like scrolling)
+  // Auto-scroll active cell into view like native Excel (accounting for sticky header & sticky row-# column!)
   useEffect(() => {
-    const cellEl = gridRef.current?.querySelector(`[data-cell="${activeCell.row}-${activeCell.col}"]`) as HTMLElement | null;
-    if (cellEl) {
-      cellEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const container = gridRef.current;
+    if (!container) return;
+    const cellEl = container.querySelector(`[data-cell="${activeCell.row}-${activeCell.col}"]`) as HTMLElement | null;
+    if (!cellEl) return;
+
+    const theadEl = container.querySelector('thead') as HTMLElement | null;
+    const stickyTopPx = (theadEl?.offsetHeight || 54) + 6;
+    const stickyLeftPx = 46; // sticky row-# column width
+    const cRect = container.getBoundingClientRect();
+    const elRect = cellEl.getBoundingClientRect();
+
+    // Vertical scroll inside spreadsheet container
+    if (elRect.top < cRect.top + stickyTopPx) {
+      container.scrollTop -= cRect.top + stickyTopPx - elRect.top;
+    } else if (elRect.bottom > cRect.bottom - 12) {
+      container.scrollTop += elRect.bottom - (cRect.bottom - 12);
+    }
+
+    // Horizontal scroll inside spreadsheet container
+    if (elRect.left < cRect.left + stickyLeftPx) {
+      container.scrollLeft -= cRect.left + stickyLeftPx - elRect.left;
+    } else if (elRect.right > cRect.right - 12) {
+      container.scrollLeft += elRect.right - (cRect.right - 12);
     }
   }, [activeCell.row, activeCell.col]);
+
+  // Summarize Packing List vs Loading List (Master Receipt) CTN / CBM / Weight mismatches
+  const plVsLoadingMismatches = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{
+      key: string;
+      receipt: string;
+      mark: string;
+      ctnDiff: number;
+      cbmDiff: number;
+      wtDiff: number;
+    }> = [];
+    for (const it of items) {
+      if (!it?.hasPlVsLoadingMismatch) continue;
+      const key = `${it.receipt || ''}::${it.mark || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        key,
+        receipt: String(it.receipt || '-'),
+        mark: String(it.mark || '-'),
+        ctnDiff: Number(it.plVsLoadingCtnDiff || 0),
+        cbmDiff: Number(it.plVsLoadingCbmDiff || 0),
+        wtDiff: Number(it.plVsLoadingWtDiff || 0),
+      });
+    }
+    return out;
+  }, [items]);
 
   const baseColumns: ColumnDef[] = useMemo(() => {
     const std: ColumnDef[] =
@@ -1087,6 +1136,15 @@ export default function ClearanceExcelSpreadsheet({
           </button>
           <button
             type="button"
+            onClick={() => setShowImageGallery(true)}
+            disabled={itemsWithImagesCount === 0}
+            className="px-2 py-0.5 rounded bg-indigo-900/70 hover:bg-indigo-800 disabled:opacity-40 border border-indigo-700 text-indigo-200 inline-flex items-center gap-1 font-semibold"
+            title="Open organized Packing List Image Gallery (preview & download)"
+          >
+            <ImageIcon className="w-3 h-3" /> Gallery ({itemsWithImagesCount})
+          </button>
+          <button
+            type="button"
             onClick={() => setShowColMenu((s) => !s)}
             className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 inline-flex items-center gap-1"
           >
@@ -1164,6 +1222,29 @@ export default function ClearanceExcelSpreadsheet({
           )}
         </span>
       </div>
+
+      {/* PL vs Loading List Mismatch Alert Banner (CTN / CBM / Weight) */}
+      {plVsLoadingMismatches.length > 0 && (
+        <div className="bg-rose-950/70 border-b border-rose-800/80 px-3 py-1.5 flex flex-wrap items-center gap-2 text-[11px] text-rose-200">
+          <span className="font-bold text-rose-300 uppercase tracking-wide">
+            ⚠ PL vs Loading List Mismatch ({plVsLoadingMismatches.length}):
+          </span>
+          {plVsLoadingMismatches.slice(0, 6).map((m) => (
+            <span
+              key={m.key}
+              className="rounded bg-rose-900/70 border border-rose-700/80 px-2 py-0.5 text-[10px] font-semibold"
+            >
+              {m.mark} {m.receipt !== '-' ? `(#${m.receipt})` : ''}:{' '}
+              {m.ctnDiff !== 0 ? `CTN ${m.ctnDiff > 0 ? `+${m.ctnDiff}` : m.ctnDiff} ` : ''}
+              {Math.abs(m.cbmDiff) > 0.1 ? `CBM ${m.cbmDiff > 0 ? `+${m.cbmDiff.toFixed(2)}` : m.cbmDiff.toFixed(2)} ` : ''}
+              {Math.abs(m.wtDiff) > 5 ? `WT ${m.wtDiff > 0 ? `+${Math.round(m.wtDiff)}` : Math.round(m.wtDiff)}kg` : ''}
+            </span>
+          ))}
+          {plVsLoadingMismatches.length > 6 && (
+            <span className="text-[10px] text-rose-300">+{plVsLoadingMismatches.length - 6} more</span>
+          )}
+        </div>
+      )}
 
       {/* Interactive Spreadsheet Matrix */}
       <div
@@ -1259,11 +1340,22 @@ export default function ClearanceExcelSpreadsheet({
                     const isEditing = editingCell?.row === rIdx && editingCell?.col === cIdx;
                     const st: SpreadsheetCellStyle | undefined = it.cellStyles?.[col.key];
                     const rawVal = getCellRawValue(rIdx, col);
+                    const isCtnMismatchCell = col.key === 'ctn' && Boolean(it.plVsLoadingCtnDiff) && Math.abs(Number(it.plVsLoadingCtnDiff)) > 0;
+                    const isCbmMismatchCell = col.key === 'cbm' && Boolean(it.plVsLoadingCbmDiff) && Math.abs(Number(it.plVsLoadingCbmDiff)) > 0.1;
+                    const isWtMismatchCell = col.key === 'grossWtKg' && Boolean(it.plVsLoadingWtDiff) && Math.abs(Number(it.plVsLoadingWtDiff)) > 5;
+                    const mismatchTooltip = isCtnMismatchCell
+                      ? `CTN Mismatch vs Loading List: Loading=${it.loadingListCtn} CTN, Diff=${it.plVsLoadingCtnDiff > 0 ? `+${it.plVsLoadingCtnDiff}` : it.plVsLoadingCtnDiff}`
+                      : isCbmMismatchCell
+                        ? `CBM Mismatch vs Loading List: Loading=${it.loadingListCbm} m³, Diff=${it.plVsLoadingCbmDiff > 0 ? `+${it.plVsLoadingCbmDiff}` : it.plVsLoadingCbmDiff} m³`
+                        : isWtMismatchCell
+                          ? `Weight Mismatch vs Loading List: Loading=${it.loadingListWtKg} kg, Diff=${it.plVsLoadingWtDiff > 0 ? `+${it.plVsLoadingWtDiff}` : it.plVsLoadingWtDiff} kg`
+                          : undefined;
 
                     return (
                       <td
                         key={`${rIdx}_${col.key}`}
                         data-cell={`${rIdx}-${cIdx}`}
+                        title={mismatchTooltip}
                         onClick={(e) => {
                           if (e.shiftKey) {
                             setActiveCell({ row: rIdx, col: cIdx });
@@ -1289,7 +1381,9 @@ export default function ClearanceExcelSpreadsheet({
                             ? 'ring-2 ring-inset ring-blue-500 z-10'
                             : inSelection
                               ? 'ring-1 ring-inset ring-blue-400/50 bg-blue-950/30'
-                              : ''
+                              : isCtnMismatchCell || isCbmMismatchCell || isWtMismatchCell
+                                ? 'bg-rose-950/75 text-rose-200 font-bold ring-1 ring-inset ring-rose-500/70'
+                                : ''
                         } ${col.type === 'readonly' && !st?.bg ? 'bg-slate-900/40 text-slate-400' : ''}`}
                       >
                         {col.type === 'image' ? (
@@ -1472,6 +1566,105 @@ export default function ClearanceExcelSpreadsheet({
           Sheet: <strong className="text-white">{sheetTab === 'ci' ? 'COMMERCIAL INVOICE' : 'DETAILED PACKING LIST'}</strong> | {customColumns.length} custom column(s)
         </div>
       </div>
+
+      {/* Organized Packing List Image Gallery Modal (Preview + Download All) */}
+      {showImageGallery && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          onClick={() => setShowImageGallery(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 text-slate-100 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Packing List Product Images ({itemsWithImagesCount}) — {containerNo || 'Container'}
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Organized by Sr.No, Receipt, Marka &amp; Product Name — click any image to zoom or download individually / all.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadAllImages}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                >
+                  <Download className="h-3.5 w-3.5" /> Download All ({itemsWithImagesCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowImageGallery(false)}
+                  className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 overflow-y-auto p-4 sm:grid-cols-3 md:grid-cols-4">
+              {items.map((it, idx) =>
+                it?.imageDataUrl && String(it.imageDataUrl).trim() ? (
+                  <div
+                    key={`gal_${idx}`}
+                    className="flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-950/70"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowImageGallery(false);
+                        setPreviewImageIdx(idx);
+                      }}
+                      className="group relative flex h-36 w-full items-center justify-center bg-slate-900 p-2"
+                      title="Click to zoom full image"
+                    >
+                      <img
+                        src={it.imageDataUrl}
+                        alt={it.description || `Item ${idx + 1}`}
+                        className="max-h-full max-w-full object-contain transition group-hover:scale-105"
+                      />
+                      <span className="absolute left-2 top-2 rounded bg-slate-950/80 px-1.5 py-0.5 text-[10px] font-bold text-cyan-300">
+                        #{idx + 1}
+                      </span>
+                    </button>
+                    <div className="flex flex-1 flex-col justify-between gap-1.5 p-2.5 text-[11px]">
+                      <div>
+                        <div className="line-clamp-2 font-semibold text-white">
+                          {it.description || it.originalDescription || 'Product'}
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-slate-400">
+                          {it.mark || '-'} {it.receipt ? `· #${it.receipt}` : ''} · {it.ctn || 0} CTN
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between pt-1 border-t border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowImageGallery(false);
+                            setPreviewImageIdx(idx);
+                          }}
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-blue-400 hover:text-blue-300"
+                        >
+                          <Eye className="h-3 w-3" /> Preview
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => downloadItemImageDataUrl(it, idx)}
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400 hover:text-emerald-300"
+                        >
+                          <Download className="h-3 w-3" /> Download
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Item-wise Image Viewer & Download Modal */}
       {previewImageIdx !== null && items[previewImageIdx] && (

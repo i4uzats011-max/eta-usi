@@ -39,6 +39,13 @@ export interface ParsedClearanceItem {
   suggestedSplitParts?: string[];
   suggestedSubItems?: any[];
   sourceTag?: string;
+  loadingListCtn?: number;
+  loadingListCbm?: number;
+  loadingListWtKg?: number;
+  plVsLoadingCtnDiff?: number;
+  plVsLoadingCbmDiff?: number;
+  plVsLoadingWtDiff?: number;
+  hasPlVsLoadingMismatch?: boolean;
 }
 
 /**
@@ -281,6 +288,22 @@ function isDimensionLike(v: any): boolean {
 function isCargoStatusNoise(v: any): boolean {
   const s = String(v ?? '').trim().toUpperCase();
   return /^(NORMAL|CUSTOM|COPY|BATTERY|SENSITIVE|库存中|分装|已出库|出库|IN_WAREHOUSE)$/.test(s);
+}
+
+/**
+ * Hard guard: Rejects pure serial numbers (e.g. "7", "8", "9", "10", "15", "1.)", "#12")
+ * so index numbers NEVER become an Item Name or receive a bogus HSN code!
+ */
+function isGarbageOrNumericItemName(v: any): boolean {
+  const s = String(v ?? '').replace(/\s+/g, ' ').trim();
+  if (!s) return true;
+  // Pure digits, decimals, punctuation, or serial markers like "7", "8.", "10)", "#15"
+  if (/^[#\-\s]*\d+(?:[.,\-/\s)]+\d*)*$/.test(s)) return true;
+  // Must contain at least 2 alphabetic letters OR 2 Chinese characters
+  const letterCount = (s.match(/[A-Za-z]/g) || []).length;
+  const cnCount = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (letterCount < 2 && cnCount < 2) return true;
+  return false;
 }
 
 function splitBilingualDescription(rawDesc: string, existingCn = ''): { english: string; chinese: string } {
@@ -721,15 +744,15 @@ function parseRowsMatrixToRawItems(
     let desc = colMap.description !== undefined ? String(row[colMap.description] ?? '').trim() : '';
     let cn = colMap.chineseName !== undefined ? String(row[colMap.chineseName] ?? '').trim() : '';
     let mod = colMap.modelNo !== undefined ? String(row[colMap.modelNo] ?? '').trim() : '';
-    if (isHeaderJunkVal(desc)) desc = '';
-    if (isHeaderJunkVal(cn)) cn = '';
+    if (isHeaderJunkVal(desc) || isGarbageOrNumericItemName(desc)) desc = '';
+    if (isHeaderJunkVal(cn) || isGarbageOrNumericItemName(cn)) cn = '';
     if (isHeaderJunkVal(mod)) mod = '';
-    const hasOwnDesc = Boolean(desc || cn || mod);
-    if (!desc && mod) desc = mod;
+    const hasOwnDesc = Boolean(desc || cn || (mod && !isGarbageOrNumericItemName(mod)));
+    if (!desc && mod && !isGarbageOrNumericItemName(mod)) desc = mod;
     if (!desc && !cn && colMap.description === undefined) {
       for (let fb = 1; fb <= 5; fb++) {
         const s = String(row[fb] ?? '').trim();
-        if (/[A-Za-z\u4e00-\u9fff]{2,}/.test(s) && !/DISPIMG/i.test(s) && !isHeaderJunkVal(s)) {
+        if (!isGarbageOrNumericItemName(s) && !/DISPIMG/i.test(s) && !isHeaderJunkVal(s)) {
           desc = s;
           break;
         }
@@ -1190,9 +1213,20 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
         if (mIdx >= 0) matchedMasterIdxs.add(mIdx);
 
         // Layer 4: If detail sheet is missing Gross Wt or CBM, proportionally backfill from Master Sheet by CTN share
+        // AND compute exact Packing List vs Loading List (Master Receipt) CTN / CBM / Weight mismatch!
         const detailTotalCtn = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.ctn || 0)), 0);
         const detailTotalGw = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.grossWtKg || 0)), 0);
         const detailTotalCbm = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.cbm || 0)), 0);
+
+        const diffCtn = mRef ? Math.round(detailTotalCtn - mRef.ctn) : 0;
+        const diffCbm = mRef && detailTotalCbm > 0 ? Math.round((detailTotalCbm - mRef.cbm) * 100) / 100 : 0;
+        const diffWt = mRef && detailTotalGw > 0 ? Math.round((detailTotalGw - mRef.grossWtKg) * 100) / 100 : 0;
+        const hasPlMismatch = Boolean(
+          mRef &&
+            (Math.abs(diffCtn) > 0 ||
+              (detailTotalCbm > 0 && Math.abs(diffCbm) > 0.1) ||
+              (detailTotalGw > 0 && Math.abs(diffWt) > 5))
+        );
 
         for (const d of ext.detailRows) {
           if (mRef) {
@@ -1200,6 +1234,13 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
             d.mark = mRef.mark || d.mark;
             d.cargoType = d.cargoType || mRef.cargoType;
             d.material = d.material || mRef.material;
+            d.loadingListCtn = mRef.ctn;
+            d.loadingListCbm = mRef.cbm;
+            d.loadingListWtKg = mRef.grossWtKg;
+            d.plVsLoadingCtnDiff = diffCtn;
+            d.plVsLoadingCbmDiff = diffCbm;
+            d.plVsLoadingWtDiff = diffWt;
+            d.hasPlVsLoadingMismatch = hasPlMismatch;
             const share =
               detailTotalCtn > 0
                 ? Math.max(0, Number(d.ctn || 0)) / detailTotalCtn
@@ -1212,8 +1253,8 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
               d.cbm = Math.round(mRef.cbm * share * 1000) / 1000;
             }
             const masterEngClean = mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english) ? mRef.english : '';
-            if (masterEngClean && (!d.description || (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))) {
-              d.description = d.modelNo ? `${masterEngClean} (${d.modelNo})` : masterEngClean;
+            if (masterEngClean && (!d.description || isGarbageOrNumericItemName(d.description) || (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))) {
+              d.description = d.modelNo && !isGarbageOrNumericItemName(d.modelNo) ? `${masterEngClean} (${d.modelNo})` : masterEngClean;
             } else if (masterEngClean && d.description && d.description.length < 10 && !d.description.toUpperCase().includes(masterEngClean.toUpperCase())) {
               d.description = `${masterEngClean} (${d.description})`;
             }
@@ -1441,10 +1482,12 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       commodity: curDesc,
     });
     const cleanDesc = mlSug?.suggestedCustomsName && /[\u4e00-\u9fff]/.test(curDesc) ? mlSug.suggestedCustomsName : curDesc;
+    const isValidNamedProduct = !isGarbageOrNumericItemName(cleanDesc);
     const learnedPrice = Number(expImg.rule?.medianUnitPriceUsd || 0);
+    const costTagPrice = Number((costTag.costTagDetails as any)?.estimatedPriceUsd || 0);
     const learnedQpc = Number(expImg.rule?.subItems?.[0]?.qtyPerCtn || 0);
     const ctnVal = Math.max(0, Number(it.ctn || 0));
-    const qpcVal = Math.max(0, Number(it.qtyPerCtn || 0));
+    const qpcVal = Math.max(0, Number(it.qtyPerCtn || 0) || learnedQpc);
     const qtyVal = Math.max(
       0,
       Number(it.qty && it.qty > 0 ? it.qty : qpcVal > 0 && ctnVal > 0 ? ctnVal * qpcVal : 0)
@@ -1456,7 +1499,9 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
     const ruleUse = isHeaderJunkVal(expImg.rule?.typicalUseFor) ? '' : expImg.rule?.typicalUseFor || '';
     const ruleUnit = normalizeTradeUnit(it.uqc || mlSug?.uqc || expImg.rule?.commonUnit || 'PCS');
     const netWtVal = Math.round(Number(it.netWtKg || 0) * 100) / 100;
-    const finalUnitPrice = Math.max(0, Number(it.unitPriceUsd || 0));
+    const rawSupPrice = Math.max(0, Number(it.unitPriceUsd || 0));
+    // Apply ML learned historical unit rate when supplier Excel has no USD price!
+    const finalUnitPrice = rawSupPrice > 0 ? rawSupPrice : learnedPrice > 0 ? learnedPrice : costTagPrice > 0 ? costTagPrice : 0;
 
     return {
       sno: idx + 1,
@@ -1473,7 +1518,10 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       bluetooth: it.bluetooth || 'NO',
       battery: it.battery || 'NO',
       logo: it.logo || 'NO BRAND',
-      hsnCode: it.hsnCode || costTag.costTagDetails?.hsnCode || mlSug?.hsnCode || '',
+      // STRICT HSN GUARD: NEVER assign an HSN to a pure number/serial-number item name!
+      hsnCode: isValidNamedProduct
+        ? it.hsnCode || costTag.costTagDetails?.hsnCode || mlSug?.hsnCode || ''
+        : '',
       uqc: ruleUnit,
       ctn: ctnVal,
       qtyPerCtn: qpcVal,
@@ -1488,6 +1536,13 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       suggestedSplitParts: mlSug?.splitParts || [],
       suggestedSubItems: (expImg.rule?.subItems || []).filter((s: any) => !isHeaderJunkVal(s?.englishName)),
       sourceTag: it.sourceTag || 'EXCEL',
+      loadingListCtn: it.loadingListCtn,
+      loadingListCbm: it.loadingListCbm,
+      loadingListWtKg: it.loadingListWtKg,
+      plVsLoadingCtnDiff: it.plVsLoadingCtnDiff,
+      plVsLoadingCbmDiff: it.plVsLoadingCbmDiff,
+      plVsLoadingWtDiff: it.plVsLoadingWtDiff,
+      hasPlVsLoadingMismatch: it.hasPlVsLoadingMismatch,
     };
   });
 
