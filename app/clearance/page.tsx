@@ -10,6 +10,7 @@ import ClearanceExcelSpreadsheet, { SpreadsheetCustomCol } from '@/components/Cl
 import { adjustItemsToTargetUsd, clubPackingListItems } from '@/lib/clearanceDocGenerator';
 import { clearancePdfFilename, ClearancePdfKind, generateClearancePdf } from '@/lib/clearancePdfGenerator';
 import ItemImageModal, { downloadItemImageDataUrl } from '@/components/ItemImageModal';
+import { unpackExcelFileInBrowser } from '@/lib/clientExcelUnpacker';
 
 type LineItem = {
   sno: number;
@@ -135,6 +136,18 @@ export default function ClearanceDashboardPage() {
   const [customsPredBusy, setCustomsPredBusy] = useState(false);
   const [customsPredRes, setCustomsPredRes] = useState<any>(null);
   const [rowImagePreviewIdx, setRowImagePreviewIdx] = useState<number | null>(null);
+  const [toastBanner, setToastBanner] = useState<{
+    tone: 'success' | 'error';
+    title: string;
+    detail: string;
+  } | null>(null);
+
+  function showToastBanner(tone: 'success' | 'error', title: string, detail: string) {
+    setToastBanner({ tone, title, detail });
+    setTimeout(() => {
+      setToastBanner((cur) => (cur?.title === title && cur?.detail === detail ? null : cur));
+    }, 9000);
+  }
 
   function handleClubItemsInPage() {
     if (isContainerDelivered || items.length < 2) return;
@@ -429,59 +442,113 @@ export default function ClearanceDashboardPage() {
   async function handleProcessUnstructuredData(replaceExisting = false) {
     if (isContainerDelivered) {
       setStatusMsg('🔒 Container is Delivered — uploading/modifying clearance documents is locked.');
+      showToastBanner('error', 'Container Locked', 'Container is marked Delivered — uploading is locked.');
       return;
     }
     if (unstructuredFiles.length === 0 && !unstructuredText.trim() && !bisNumbersInput.trim() && !supplementalNotes.trim()) {
       setStatusMsg('Upload Chinese Excel / India BIS PDF / Images, or enter BIS No. / Clearance Notes first.');
+      showToastBanner('error', 'No File Selected', 'Please select an Excel/PDF/Image file or paste text first.');
       return;
     }
     setProcessingUnstructured(true);
-    setStatusMsg('');
+    setStatusMsg('Unpacking Excel & compressing product images in browser...');
     try {
-      const fd = new FormData();
-      fd.append('action', 'process_unstructured');
-      fd.append('containerNo', containerNo || selectedContainer || '');
-      fd.append('docRole', docRole);
-      fd.append('bisNumbers', bisNumbersInput);
-      fd.append('supplementalNotes', supplementalNotes);
-      fd.append('saveToVector', 'true');
-      fd.append('replaceExisting', String(replaceExisting));
-      fd.append('pastedText', unstructuredText);
-      for (const f of unstructuredFiles) {
-        fd.append('files', f);
+      const excelFiles = unstructuredFiles.filter((f) => /\.xls[xm]?$/i.test(f.name));
+      const otherFiles = unstructuredFiles.filter((f) => !/\.xls[xm]?$/i.test(f.name));
+
+      let res: Response;
+      if (excelFiles.length > 0 && otherFiles.length === 0) {
+        // Unpack 10MB–100MB Excel workbooks right in the browser (bypasses Vercel 4.5MB 413 limit & preserves compressed images!)
+        const preParsedWorkbooks = [];
+        for (const ef of excelFiles) {
+          preParsedWorkbooks.push(await unpackExcelFileInBrowser(ef));
+        }
+        setStatusMsg('Running 4-Layer Customs ML Parser & saving to Vector DB...');
+        res = await fetch('/api/clearance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'process_unstructured_client_sheets',
+            containerNo: containerNo || selectedContainer || '',
+            docRole,
+            bisNumbers: bisNumbersInput,
+            supplementalNotes,
+            saveToVector: true,
+            replaceExisting,
+            pastedText: unstructuredText,
+            preParsedWorkbooks,
+          }),
+        });
+      } else {
+        const fd = new FormData();
+        fd.append('action', 'process_unstructured');
+        fd.append('containerNo', containerNo || selectedContainer || '');
+        fd.append('docRole', docRole);
+        fd.append('bisNumbers', bisNumbersInput);
+        fd.append('supplementalNotes', supplementalNotes);
+        fd.append('saveToVector', 'true');
+        fd.append('replaceExisting', String(replaceExisting));
+        fd.append('pastedText', unstructuredText);
+        for (const f of unstructuredFiles) {
+          fd.append('files', f);
+        }
+        res = await fetch('/api/clearance', { method: 'POST', body: fd });
       }
-      const res = await fetch('/api/clearance', { method: 'POST', body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to process unstructured supplier files');
+
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(
+          res.status === 413
+            ? 'File payload too large for server (HTTP 413). Please upload .xlsx directly so browser compression activates.'
+            : `Server returned HTTP ${res.status}: ${rawText.slice(0, 140)}`
+        );
+      }
+      if (!res.ok) throw new Error(data?.error || 'Failed to process unstructured supplier files');
+
       if (data.vectorDoc) {
         setVectorDocMeta(data.vectorDoc);
       }
       if (Array.isArray(data.bisNumbers) && data.bisNumbers.length > 0) {
         setBisNumbersInput(data.bisNumbers.join(', '));
       }
-      const incoming: LineItem[] = (data.items || []).map((it: any, idx: number) => ({
+      const incoming: LineItem[] = (data.vectorDoc?.items || data.items || []).map((it: any, idx: number) => ({
         ...it,
         sno: idx + 1,
       }));
       if (incoming.length === 0 && !data.vectorDoc) {
         setStatusMsg('No structured rows detected in upload — try selecting exact Excel/CSV/Text or add rows below.');
+        showToastBanner('error', 'No Rows Detected', 'No valid packing list rows were found in the uploaded file.');
       } else {
         if (incoming.length > 0) {
-          setItems((prev) => {
-            const base = replaceExisting ? [] : prev;
-            const merged = [...base, ...incoming].map((row, idx) => ({ ...row, sno: idx + 1 }));
-            return clubPackingListItems(merged as any, true) as LineItem[];
-          });
+          if (data.vectorDoc?.items) {
+            setItems(incoming);
+          } else {
+            setItems((prev) => {
+              const base = replaceExisting ? [] : prev;
+              const merged = [...base, ...incoming].map((row, idx) => ({ ...row, sno: idx + 1 }));
+              return clubPackingListItems(merged as any, true) as LineItem[];
+            });
+          }
         }
-        setStatusMsg(
-          `✅ Saved to Vector DB (${data.vectorDoc ? `Rev #${data.vectorDoc.revisionCount}` : 'Memory'}) · Parsed ${incoming.length} items (${(data.formatsDetected || []).join(', ') || docRole}) • Excel Images: ${data.extractedExcelImagesCount || 0} • AI Translated: ${data.aiTranslatedCount || 0}`
+        const imgCount = incoming.filter((r) => Boolean(r.imageDataUrl)).length || data.extractedExcelImagesCount || 0;
+        const msg = `✅ Upload Successful (${data.vectorDoc ? `Rev #${data.vectorDoc.revisionCount}` : 'Memory'}) · ${incoming.length} clean items · ${imgCount} product images attached`;
+        setStatusMsg(msg);
+        showToastBanner(
+          'success',
+          replaceExisting ? '✅ Replaced & Saved Successfully!' : '✅ Data Uploaded Successfully!',
+          `${incoming.length} items parsed in clean English · ${imgCount} product images attached · Sheet refreshed.`
         );
         setUnstructuredFiles([]);
         setUnstructuredText('');
-        loadWorkspaceData();
+        await loadWorkspaceData();
       }
     } catch (e: any) {
-      setStatusMsg(`Unstructured Parse Error: ${e.message}`);
+      const errMsg = e?.message || 'Upload failed';
+      setStatusMsg(`Unstructured Parse Error: ${errMsg}`);
+      showToastBanner('error', 'Upload Failed', errMsg);
     } finally {
       setProcessingUnstructured(false);
     }
@@ -544,10 +611,17 @@ export default function ClearanceDashboardPage() {
       if (!res.ok) throw new Error(data.error || 'Failed to save container vector document');
       if (data.vectorDoc) setVectorDocMeta(data.vectorDoc);
       if (Array.isArray(data.items) && data.items.length > 0) setItems(data.items);
-      setStatusMsg(data.message || 'Saved into Vector DB & refreshed ML/AI Packing List + Invoice.');
-      loadWorkspaceData();
+      const okMsg = data.message || 'Saved into Vector DB & refreshed ML/AI Packing List + Invoice.';
+      setStatusMsg(okMsg);
+      showToastBanner(
+        'success',
+        finalize ? '✅ Final Clearance Submitted!' : runMlAi ? '✅ ML/AI Model Completed & Saved!' : '✅ Draft Saved Successfully!',
+        okMsg
+      );
+      await loadWorkspaceData();
     } catch (e: any) {
       setStatusMsg(`Error: ${e.message}`);
+      showToastBanner('error', 'Save / ML Error', e.message || 'Failed to save');
     } finally {
       setSavingVector(false);
     }
@@ -757,6 +831,28 @@ export default function ClearanceDashboardPage() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-6">
+      {/* Prominent Floating Success / Error Toast Notification */}
+      {toastBanner && (
+        <div
+          className={`fixed right-5 top-5 z-50 flex max-w-md items-start gap-3 rounded-2xl border px-4 py-3 shadow-2xl backdrop-blur-md transition-all ${
+            toastBanner.tone === 'success'
+              ? 'border-emerald-400/70 bg-emerald-950/95 text-emerald-100'
+              : 'border-rose-400/70 bg-rose-950/95 text-rose-100'
+          }`}
+        >
+          <div className="flex-1">
+            <div className="text-sm font-bold">{toastBanner.title}</div>
+            <div className="mt-0.5 text-xs opacity-90">{toastBanner.detail}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToastBanner(null)}
+            className="rounded-md px-1.5 py-0.5 text-xs font-bold opacity-75 hover:opacity-100"
+          >
+            ✕
+          </button>
+        </div>
+      )}
       <div className="max-w-7xl mx-auto space-y-5">
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
           <div>

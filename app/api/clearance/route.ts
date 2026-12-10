@@ -585,6 +585,107 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const action = body?.action;
 
+    if (action === 'process_unstructured_client_sheets') {
+      const containerNoInput = String(body.containerNo || '').trim().toUpperCase();
+      const docRole = String(body.docRole || 'CHINA_EXCEL_PL');
+      const bisInput = String(body.bisNumbers || '');
+      const supplementalNotes = String(body.supplementalNotes || '');
+      const pastedText = String(body.pastedText || '');
+      const saveToVector = body.saveToVector !== false;
+      const replaceItems = Boolean(body.replaceExisting);
+      const preParsedWorkbooks = Array.isArray(body.preParsedWorkbooks) ? body.preParsedWorkbooks : [];
+
+      if (containerNoInput && saveToVector) {
+        const existingLocked = (await ClearanceVectorDoc.findOne({ containerNo: containerNoInput })
+          .select('isDelivered')
+          .lean()) as any;
+        if (existingLocked?.isDelivered) {
+          return NextResponse.json(
+            { error: `Container ${containerNoInput} is marked DELIVERED. Editing or uploading new clearance files is locked.` },
+            { status: 403 }
+          );
+        }
+      }
+
+      const parsedRes = await parseAndEnrichUnstructuredClearanceInputs({
+        files: [],
+        preParsedWorkbooks,
+        pastedText: [pastedText, supplementalNotes, bisInput].filter(Boolean).join('\n'),
+        containerNo: containerNoInput,
+      });
+
+      const regexBis = Array.from(
+        new Set(
+          `${bisInput} ${supplementalNotes} ${pastedText}`
+            .toUpperCase()
+            .match(/R-\d{6,10}/g) || []
+        )
+      );
+      const manualBis = bisInput
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => s.length >= 4);
+      const mergedBis = Array.from(new Set([...regexBis, ...manualBis]));
+
+      if (mergedBis.length > 0 && Array.isArray(parsedRes.items)) {
+        parsedRes.items = parsedRes.items.map((it: any, idx: number) => ({
+          ...it,
+          bisRNumber: it.bisRNumber || (idx === 0 || /LED|LIGHT|CAMERA|ELECTRONIC|TOY/i.test(it.description || '') ? mergedBis[0] : ''),
+        }));
+      }
+
+      let vectorDoc = null;
+      if (saveToVector && containerNoInput) {
+        const existing = (await ClearanceVectorDoc.findOne({ containerNo: containerNoInput }).lean()) as any;
+        const combinedItems = clubPackingListItems(
+          (replaceItems ? parsedRes.items : [...(existing?.items || []), ...(parsedRes.items || [])]).map(
+            (r: any, idx: number) => ({ ...r, sno: idx + 1 })
+          ),
+          true
+        );
+        const allBis = Array.from(new Set([...(existing?.bisNumbers || []), ...mergedBis]));
+        const combinedNotes = [existing?.supplementalNotes, supplementalNotes].filter(Boolean).join('\n').trim();
+        const newDocs = preParsedWorkbooks.map((wb: any) => ({
+          fileName: String(wb.fileName || 'Excel Upload'),
+          docRole,
+          uploadedAt: new Date(),
+          uploadedBy: user?.username || 'clearance_user',
+          itemCount: parsedRes.items?.length || 0,
+          summary: `XLSX_CLIENT (${parsedRes.items?.length || 0} rows, ${wb.extractedImagesCount || 0} images)`,
+        }));
+        const allSourceDocs = [...(existing?.sourceDocuments || []), ...newDocs];
+        const vectorData = buildClearanceVectorPayload(containerNoInput, combinedItems, allBis, combinedNotes);
+
+        vectorDoc = await ClearanceVectorDoc.findOneAndUpdate(
+          { containerNo: containerNoInput },
+          {
+            $set: {
+              containerNo: containerNoInput,
+              isDelivered: false,
+              bisNumbers: allBis,
+              supplementalNotes: combinedNotes,
+              sourceDocuments: allSourceDocs,
+              items: combinedItems,
+              vectorData,
+              updatedBy: user?.username || 'clearance_user',
+              revisionCount: Number(existing?.revisionCount || 0) + 1,
+            },
+          },
+          { upsert: true, new: true }
+        ).lean();
+
+        await mirrorClearanceVectorToMlCollection(containerNoInput, combinedItems, vectorData, allBis);
+      }
+
+      return NextResponse.json({
+        success: true,
+        containerNo: containerNoInput,
+        bisNumbers: mergedBis,
+        vectorDoc,
+        ...parsedRes,
+      });
+    }
+
     if (action === 'save_template') {
       const key = String(body.templateKey || '').trim().toUpperCase() || `TPL_${Date.now()}`;
       const doc = await ClearanceTemplate.findOneAndUpdate(

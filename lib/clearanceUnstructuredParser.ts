@@ -1129,8 +1129,21 @@ async function recognizeProductPhotoOnline(
   return null;
 }
 
+export interface PreParsedWorkbookInput {
+  fileName: string;
+  sheets: Array<{
+    sheetName: string;
+    rows: any[][];
+    formulas?: Record<string, string>;
+    rowImages?: Record<number, string>;
+  }>;
+  dispimgById?: Record<string, string>;
+  extractedImagesCount?: number;
+}
+
 export async function parseAndEnrichUnstructuredClearanceInputs(params: {
   files: Array<{ name: string; buffer: Buffer; mime: string }>;
+  preParsedWorkbooks?: PreParsedWorkbookInput[];
   pastedText?: string;
   containerNo?: string;
 }): Promise<{
@@ -1146,6 +1159,165 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
   const sheetDiagnostics: ClearanceSheetDiagnostic[] = [];
   const formats = new Set<string>();
   let extractedExcelImagesCount = 0;
+
+  // Handle large 10MB–100MB Excel workbooks unpacked directly in the browser (bypasses Vercel 4.5MB limit!)
+  for (const preWb of params.preParsedWorkbooks || []) {
+    formats.add('XLSX_CLIENT');
+    extractedExcelImagesCount += Number(preWb.extractedImagesCount || 0);
+    const wbMasters: ParsedSheetExtraction['masterRows'] = [];
+    const wbExtractions: ParsedSheetExtraction[] = [];
+    const workbookSheets: Array<{
+      sheetName: string;
+      rows: any[][];
+      formulaFn: (r: number, c: number) => string;
+      rowImgs?: Record<number, string>;
+      extraction: ParsedSheetExtraction;
+    }> = [];
+
+    for (const sh of preWb.sheets || []) {
+      const fMap = sh.formulas || {};
+      const formulaFn = (r: number, c: number) => fMap[`${r}:${c}`] || '';
+      const rowImgs = sh.rowImages || {};
+      const ext = parseRowsMatrixToRawItems(
+        sh.rows || [],
+        formulaFn,
+        rowImgs,
+        preWb.dispimgById || {},
+        `${preWb.fileName} :: ${sh.sheetName}`,
+        sh.sheetName
+      );
+      workbookSheets.push({ sheetName: sh.sheetName, rows: sh.rows || [], formulaFn, rowImgs, extraction: ext });
+    }
+
+    const sheetsNeedingAi = workbookSheets.filter((sheet) => needsAiSheetMapping(sheet.extraction));
+    const aiMappingResult = await inferSheetColumnMappings(
+      preWb.fileName,
+      sheetsNeedingAi.map(({ sheetName, rows }) => ({ sheetName, rows }))
+    );
+
+    for (const sheet of workbookSheets) {
+      let ext = sheet.extraction;
+      let mappingSource: ClearanceSheetDiagnostic['status'] = ext.isMasterSheet ? 'master' : 'heuristic';
+      let confidence: number | undefined;
+      const mapping = aiMappingResult.mappings.get(sheet.sheetName);
+      if (mapping) {
+        const aiExtraction = parseRowsMatrixToRawItems(
+          sheet.rows,
+          sheet.formulaFn,
+          sheet.rowImgs,
+          preWb.dispimgById || {},
+          `${preWb.fileName} :: ${sheet.sheetName}`,
+          sheet.sheetName,
+          mapping
+        );
+        if (
+          !aiExtraction.isMasterSheet &&
+          aiExtraction.detailRows.length > 0 &&
+          extractionQualityScore(aiExtraction) >= extractionQualityScore(ext)
+        ) {
+          ext = aiExtraction;
+          mappingSource = 'ai_mapped';
+          confidence = mapping.confidence;
+        }
+      }
+      if (ext.isMasterSheet) wbMasters.push(...ext.masterRows);
+      else wbExtractions.push(ext);
+
+      const missingFields = missingCoreSheetFields(ext.columnMap);
+      sheetDiagnostics.push({
+        fileName: preWb.fileName,
+        sheetName: sheet.sheetName,
+        status: ext.isMasterSheet ? 'master' : ext.detailRows.length === 0 ? 'needs_review' : mappingSource,
+        itemCount: ext.detailRows.length || ext.masterRows.length,
+        missingFields,
+        confidence,
+      });
+    }
+
+    // Reconcile Master Summary <-> Detail Sheets
+    const matchedMasterIdxs = new Set<number>();
+    for (const ext of wbExtractions) {
+      if (ext.detailRows.length === 0) continue;
+      if (wbMasters.length > 0 && /^(拼柜箱单|总箱单|SHEET\d+\s*\(\d+\))$/i.test(ext.sheetName.trim())) continue;
+      let mIdx = wbMasters.findIndex((m) => m.receipt && ext.detailRows.some((d) => d.receipt && d.receipt === m.receipt));
+      if (mIdx < 0 && ext.markaKey) {
+        mIdx = wbMasters.findIndex(
+          (m) => m.markaKey && (m.markaKey === ext.markaKey || m.markaKey.includes(ext.markaKey) || ext.markaKey.includes(m.markaKey))
+        );
+      }
+      const mRef = mIdx >= 0 ? wbMasters[mIdx] : null;
+      if (mIdx >= 0) matchedMasterIdxs.add(mIdx);
+
+      const detailTotalCtn = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.ctn || 0)), 0);
+      const detailTotalGw = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.grossWtKg || 0)), 0);
+      const detailTotalCbm = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.cbm || 0)), 0);
+      const diffCtn = mRef ? Math.round(detailTotalCtn - mRef.ctn) : 0;
+      const diffCbm = mRef && detailTotalCbm > 0 ? Math.round((detailTotalCbm - mRef.cbm) * 100) / 100 : 0;
+      const diffWt = mRef && detailTotalGw > 0 ? Math.round((detailTotalGw - mRef.grossWtKg) * 100) / 100 : 0;
+      const hasPlMismatch = Boolean(
+        mRef && (Math.abs(diffCtn) > 0 || (detailTotalCbm > 0 && Math.abs(diffCbm) > 0.1) || (detailTotalGw > 0 && Math.abs(diffWt) > 5))
+      );
+
+      for (const d of ext.detailRows) {
+        if (mRef) {
+          d.receipt = d.receipt || mRef.receipt;
+          d.mark = mRef.mark || d.mark;
+          d.cargoType = d.cargoType || mRef.cargoType;
+          d.material = d.material || mRef.material;
+          d.loadingListCtn = mRef.ctn;
+          d.loadingListCbm = mRef.cbm;
+          d.loadingListWtKg = mRef.grossWtKg;
+          d.plVsLoadingCtnDiff = diffCtn;
+          d.plVsLoadingCbmDiff = diffCbm;
+          d.plVsLoadingWtDiff = diffWt;
+          d.hasPlVsLoadingMismatch = hasPlMismatch;
+          const share = detailTotalCtn > 0 ? Math.max(0, Number(d.ctn || 0)) / detailTotalCtn : 1 / Math.max(1, ext.detailRows.length);
+          if (detailTotalGw <= 0 && mRef.grossWtKg > 0) {
+            d.grossWtKg = Math.round(mRef.grossWtKg * share * 100) / 100;
+            d.netWtKg = Math.round(d.grossWtKg * 0.92 * 100) / 100;
+          }
+          if (detailTotalCbm <= 0 && mRef.cbm > 0) {
+            d.cbm = Math.round(mRef.cbm * share * 1000) / 1000;
+          }
+          const masterEngClean =
+            (mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english)
+              ? mRef.english
+              : lookupFastCnToCustomsEnglish(mRef.commodity || '')) || '';
+          const detailNoCn = String(d.description || '').replace(/[\u4e00-\u9fff\u0600-\u06ff]+/g, ' ').replace(/\s+/g, ' ').trim();
+          if (masterEngClean && (!d.description || isGarbageOrNumericItemName(d.description) || (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))) {
+            d.description = d.modelNo && !isGarbageOrNumericItemName(d.modelNo) ? `${masterEngClean} (${d.modelNo})` : masterEngClean;
+          } else if (masterEngClean && detailNoCn && (isModelCodeOnly(detailNoCn) || detailNoCn.length < 10) && !isGarbageOrNumericItemName(detailNoCn) && !detailNoCn.toUpperCase().includes(masterEngClean.toUpperCase())) {
+            d.description = `${masterEngClean} (${detailNoCn})`;
+          } else if (masterEngClean && /[\u4e00-\u9fff]/.test(String(d.description || ''))) {
+            d.description = masterEngClean;
+          }
+        }
+        rawItems.push(d);
+      }
+    }
+
+    wbMasters.forEach((m, idx) => {
+      if (matchedMasterIdxs.has(idx)) return;
+      rawItems.push({
+        receipt: m.receipt,
+        mark: m.mark,
+        originalDescription: m.english || m.commodity || 'GENERAL MERCHANDISE',
+        description: m.english || lookupFastCnToCustomsEnglish(m.commodity || '') || m.commodity || 'GENERAL MERCHANDISE',
+        chineseName: m.commodity || '',
+        material: m.material || '',
+        cargoType: m.cargoType || 'normal',
+        uqc: 'PCS',
+        ctn: m.ctn,
+        qtyPerCtn: 1,
+        qty: m.ctn,
+        grossWtKg: m.grossWtKg || m.ctn * 16,
+        netWtKg: Math.round((m.grossWtKg || m.ctn * 16) * 0.92 * 100) / 100,
+        cbm: m.cbm || Math.round(m.ctn * 0.08 * 1000) / 1000,
+        unitPriceUsd: 0,
+        sourceTag: `${preWb.fileName} :: MASTER_SUMMARY`,
+      });
+    });
+  }
 
   for (const f of params.files) {
     const low = f.name.toLowerCase();
