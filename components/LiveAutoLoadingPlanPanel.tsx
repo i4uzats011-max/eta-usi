@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import {
   AlertTriangle,
   Boxes,
@@ -278,70 +278,275 @@ export default function LiveAutoLoadingPlanPanel() {
 
   const activeContainer = plan?.containers?.[selectedContainerIdx] || plan?.containers?.[0] || null;
 
-  const handleDownloadFullLoadingExcel = () => {
+  const handleDownloadFullLoadingExcel = async () => {
     if (!plan || !plan.containers.length) return;
-    const wb = XLSX.utils.book_new();
-    for (const c of plan.containers) {
-      const rows = c.loading_sequence.map((r) => {
-        const remarkCell = [
-          r.zone === 'FRONT_SAFE' ? 'Z1 FRONT SAFE' : r.zone === 'MID_MODERATE' ? 'Z2 MIDDLE' : 'Z3 DOOR RISKY',
-          r.warehouse_remarks,
-          r.warehouse_notes,
-          r.sales_remarks,
-        ]
-          .filter(Boolean)
-          .join(' | ');
-        const docRemark =
-          r.document_remarks ||
-          `CN: ${r.china_customs_remarks || 'GACC Standard'} | IN: ${r.india_customs_remarks || 'CBIC Standard'}`;
-        const whyRisky =
-          r.why_risky ||
-          (r.risk_tier === 'SAFE'
-            ? 'Safe — Standard General Cargo'
-            : (r.risk_reasons || []).join(' • ') || `${r.risk_tier} (${Math.round(r.risk_score * 100)}%)`);
-        return {
-          'Remark': remarkCell,
-          'Receipt No.': r.receipt,
-          'Receipt Date': r.date || r.china_raw_date || '',
-          'Main Marka': r.main_marka || '',
-          'Sub Marka': r.sub_marka || '',
-          'Item Name': [r.english || r.commodity, r.chinese ? `(${r.chinese})` : ''].filter(Boolean).join(' '),
-          'Description As Per Customer': r.customer_description || r.english || r.commodity,
-          'Total CTN': r.available_cartons,
-          'Loading CTN': r.loaded_cartons,
-          'Total CBM': r.available_cbm ?? r.loaded_cbm,
-          'Loading CBM': r.loaded_cbm,
-          'Total Weight (KG)': r.available_weight_kg ?? r.loaded_weight_kg,
-          'Loading Weight (KG)': r.loaded_weight_kg,
-          'Remarks for Document': docRemark,
-          'Why Risky This Product': whyRisky,
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'Automated 40ft Container Loading Engine';
+    wb.created = new Date();
+
+    const HEADER_FILL = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FF17365D' } };
+    const TOTAL_FILL = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFE2E8F0' } };
+    const RISK_FILL: Record<'SAFE' | 'MODERATE' | 'HIGH_RISK', { bg: string; text: string }> = {
+      SAFE: { bg: 'FFDCFCE7', text: 'FF166534' },       // Green — Zone 1 Front Safe
+      MODERATE: { bg: 'FFFEF3C7', text: 'FF92400E' },   // Amber — Zone 2 Middle Moderate
+      HIGH_RISK: { bg: 'FFFFE4E6', text: 'FF9F1239' },  // Rose Red — Zone 3 Door Risky
+    };
+
+    const styleHeader = (ws: ExcelJS.Worksheet, widths: number[]) => {
+      ws.views = [{ state: 'frozen', ySplit: 1 }];
+      const hdr = ws.getRow(1);
+      hdr.height = 24;
+      hdr.eachCell((cell) => {
+        cell.fill = HEADER_FILL;
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+          bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
+          left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+          right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
         };
       });
-      const ws = XLSX.utils.json_to_sheet(rows);
-      XLSX.utils.book_append_sheet(wb, ws, c.container_no.slice(0, 31));
+      widths.forEach((w, idx) => {
+        ws.getColumn(idx + 1).width = w;
+      });
+      ws.autoFilter = {
+        from: { row: 1, column: 1 },
+        to: { row: 1, column: widths.length },
+      };
+    };
+
+    const styleRiskRow = (row: ExcelJS.Row, tier: 'SAFE' | 'MODERATE' | 'HIGH_RISK') => {
+      const palette = RISK_FILL[tier] || RISK_FILL.SAFE;
+      row.eachCell((cell, colNumber) => {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: palette.bg } };
+        cell.font = {
+          size: 10,
+          bold: colNumber === 1 || colNumber === 2,
+          color: { argb: colNumber === 1 ? palette.text : 'FF0F172A' },
+        };
+        cell.alignment = { vertical: 'top', wrapText: true };
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+      });
+    };
+
+    const styleTotalRow = (row: ExcelJS.Row) => {
+      row.height = 20;
+      row.eachCell((cell) => {
+        cell.fill = TOTAL_FILL;
+        cell.font = { bold: true, size: 10, color: { argb: 'FF0F172A' } };
+        cell.border = {
+          top: { style: 'medium', color: { argb: 'FF475569' } },
+          bottom: { style: 'medium', color: { argb: 'FF0F172A' } },
+        };
+      });
+    };
+
+    const formatRowCells = (r: LoadingSequenceItem) => {
+      const remarkCell = [
+        r.zone === 'FRONT_SAFE' ? 'Z1 FRONT SAFE' : r.zone === 'MID_MODERATE' ? 'Z2 MIDDLE' : 'Z3 DOOR RISKY',
+        r.warehouse_remarks,
+        r.warehouse_notes,
+        r.sales_remarks,
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      const docRemark =
+        r.document_remarks ||
+        `CN: ${r.china_customs_remarks || 'GACC Standard'} | IN: ${r.india_customs_remarks || 'CBIC Standard'}`;
+      const whyRisky =
+        r.why_risky ||
+        (r.risk_tier === 'SAFE'
+          ? 'Safe — Standard General Cargo'
+          : (r.risk_reasons || []).join(' • ') || `${r.risk_tier} (${Math.round(r.risk_score * 100)}%)`);
+      return [
+        remarkCell,
+        r.receipt,
+        r.date || r.china_raw_date || '',
+        r.main_marka || '',
+        r.sub_marka || '',
+        [r.english || r.commodity, r.chinese ? `(${r.chinese})` : ''].filter(Boolean).join(' '),
+        r.customer_description || r.english || r.commodity,
+        r.available_cartons,
+        r.loaded_cartons,
+        r.available_cbm ?? r.loaded_cbm,
+        r.loaded_cbm,
+        r.available_weight_kg ?? r.loaded_weight_kg,
+        r.loaded_weight_kg,
+        docRemark,
+        `${whyRisky} (${Math.round(r.risk_score * 100)}%)`,
+      ];
+    };
+
+    const CORE_HEADERS = [
+      'Remark',
+      'Receipt No.',
+      'Receipt Date',
+      'Main Marka',
+      'Sub Marka',
+      'Item Name',
+      'Description As Per Customer',
+      'Total CTN',
+      'Loading CTN',
+      'Total CBM',
+      'Loading CBM',
+      'Total Weight (KG)',
+      'Loading Weight (KG)',
+      'Remarks for Document',
+      'Why Risky This Product',
+    ];
+    const CORE_WIDTHS = [20, 15, 13, 16, 14, 28, 30, 11, 12, 11, 12, 15, 15, 42, 30];
+
+    // 1. FIRST SHEET: ALL PLANS COMBINED (Color-Coded Safe -> Risky)
+    const allWs = wb.addWorksheet('ALL_LOADING_PLANS');
+    allWs.addRow(['Container Plan', 'Warehouse', ...CORE_HEADERS]);
+    let grandLoadCtn = 0;
+    let grandLoadCbm = 0;
+    let grandLoadWt = 0;
+
+    for (const c of plan.containers) {
+      for (const r of c.loading_sequence) {
+        const xlRow = allWs.addRow([c.container_no, c.warehouse || r.warehouse, ...formatRowCells(r)]);
+        styleRiskRow(xlRow, r.risk_tier);
+      }
+      const subRow = allWs.addRow([
+        `${c.container_no} TOTAL`,
+        c.warehouse || '',
+        `Safe ${c.safe_cbm_pct}% | Mid ${c.moderate_cbm_pct}% | Risky ${c.high_risk_cbm_pct}%`,
+        '',
+        '',
+        '',
+        '',
+        `${c.item_count} lots`,
+        '',
+        '',
+        c.total_cartons,
+        '',
+        c.total_cbm,
+        '',
+        c.total_weight_kg,
+        `Target ${c.target_cbm} CBM (${c.cbm_utilization_pct}%) | Max 28,000 kg`,
+        `Risk Ratio: ${c.risk_ratio_pct}%`,
+      ]);
+      styleTotalRow(subRow);
+      grandLoadCtn += c.total_cartons;
+      grandLoadCbm += c.total_cbm;
+      grandLoadWt += c.total_weight_kg;
     }
+
+    const grandRow = allWs.addRow([
+      'GRAND TOTAL',
+      `${plan.containers.length} Containers`,
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      grandLoadCtn,
+      '',
+      Math.round(grandLoadCbm * 1000) / 1000,
+      '',
+      Math.round(grandLoadWt * 100) / 100,
+      plan.mix_warehouses ? 'Mode: Mixed Warehouses' : 'Mode: Strictly Warehouse-Wise',
+      '',
+    ]);
+    styleTotalRow(grandRow);
+    styleHeader(allWs, [18, 12, ...CORE_WIDTHS]);
+
+    // 2. SHEET-WISE PLANS: One dedicated color-coded tab per container
+    const usedSheetNames = new Set<string>(['ALL_LOADING_PLANS']);
+    for (const c of plan.containers) {
+      let tabName = c.container_no.replace(/[\\/?*[\]:]/g, '_').slice(0, 31) || `Plan_${c.container_index}`;
+      while (usedSheetNames.has(tabName)) {
+        tabName = `${tabName.slice(0, 28)}_${c.container_index}`;
+      }
+      usedSheetNames.add(tabName);
+
+      const ws = wb.addWorksheet(tabName);
+      ws.addRow(CORE_HEADERS);
+      for (const r of c.loading_sequence) {
+        const xlRow = ws.addRow(formatRowCells(r));
+        styleRiskRow(xlRow, r.risk_tier);
+      }
+      const totRow = ws.addRow([
+        `TOTAL (${c.container_no})`,
+        '',
+        '',
+        '',
+        '',
+        `${c.item_count} lots`,
+        `Safe ${c.safe_cbm_pct}% | Mid ${c.moderate_cbm_pct}% | Risky ${c.high_risk_cbm_pct}%`,
+        '',
+        c.total_cartons,
+        '',
+        c.total_cbm,
+        '',
+        c.total_weight_kg,
+        `Target ${c.target_cbm} CBM (${c.cbm_utilization_pct}%) | Weight ${Math.round(c.total_weight_kg).toLocaleString()} / 28,000 kg`,
+        `High-Risk Share: ${c.risk_ratio_pct}%`,
+      ]);
+      styleTotalRow(totRow);
+      styleHeader(ws, CORE_WIDTHS);
+    }
+
+    // 3. UNASSIGNED / EXCLUDED WAREHOUSE STOCK SHEET (Color-Coded)
     if (plan.unassigned_warehouse_goods.length > 0) {
-      const uRows = plan.unassigned_warehouse_goods.map((u: any) => ({
-        'Receipt #': u.receipt,
-        'Warehouse': u.warehouse,
-        'Date': u.date || '',
-        'Party': u.party || '',
-        'Main Marka': u.main_marka || '',
-        'Sub Marka': u.sub_marka || '',
-        'English': u.english || u.commodity,
-        'Chinese': u.chinese || '',
-        'CTN': u.remaining_cartons,
-        'CBM': u.remaining_cbm,
-        'Weight (KG)': u.remaining_weight_kg,
-        'Risk Tier': u.risk_tier,
-        'Excluded By User': u.excluded_by_user ? 'YES' : 'NO',
-        'China Customs Remarks': u.china_customs_remarks || '',
-        'India Customs Remarks': u.india_customs_remarks || '',
-        'Reason': u.reason,
-      }));
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(uRows), 'Unassigned_WH_Stock');
+      const uWs = wb.addWorksheet('Unassigned_WH_Stock');
+      uWs.addRow([
+        'Status',
+        'Warehouse',
+        'Receipt No.',
+        'Receipt Date',
+        'Main Marka',
+        'Sub Marka',
+        'Item Name',
+        'Total CTN',
+        'Total CBM',
+        'Total Weight (KG)',
+        'Remarks for Document',
+        'Why Risky / Hold Reason',
+      ]);
+      for (const u of plan.unassigned_warehouse_goods as any[]) {
+        const uRow = uWs.addRow([
+          u.excluded_by_user ? 'EXCLUDED BY USER' : 'QUEUED NEXT CONTAINER',
+          u.warehouse || '',
+          u.receipt || '',
+          u.date || '',
+          u.main_marka || '',
+          u.sub_marka || '',
+          [u.english || u.commodity, u.chinese ? `(${u.chinese})` : ''].filter(Boolean).join(' '),
+          u.remaining_cartons,
+          u.remaining_cbm,
+          u.remaining_weight_kg,
+          `CN: ${u.china_customs_remarks || 'GACC Standard'} | IN: ${u.india_customs_remarks || 'CBIC Standard'}`,
+          `${u.reason || ''} (${Math.round(Number(u.risk_score || 0) * 100)}%)`,
+        ]);
+        styleRiskRow(uRow, (u.risk_tier as 'SAFE' | 'MODERATE' | 'HIGH_RISK') || 'SAFE');
+      }
+      styleHeader(uWs, [22, 12, 15, 13, 16, 14, 28, 11, 11, 15, 42, 34]);
     }
-    XLSX.writeFile(wb, `Auto_40FT_Loading_Plan_68CBM_${new Date().toISOString().slice(0, 10)}.xlsx`);
+
+    const buffer = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buffer], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Auto_40FT_Loading_Plan_68CBM_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -762,7 +967,16 @@ export default function LiveAutoLoadingPlanPanel() {
                           ? 'Safe — Standard General Cargo'
                           : (row.risk_reasons || []).join(' • ') || `${row.risk_tier} (${Math.round(row.risk_score * 100)}%)`);
                       return (
-                        <tr key={`${row.receipt}-${row.sequence_no}`} className="hover:bg-slate-50 align-top">
+                        <tr
+                          key={`${row.receipt}-${row.sequence_no}`}
+                          className={`align-top border-l-4 transition ${
+                            row.risk_tier === 'HIGH_RISK'
+                              ? 'bg-rose-50/70 hover:bg-rose-100/70 border-l-rose-500'
+                              : row.risk_tier === 'MODERATE'
+                                ? 'bg-amber-50/60 hover:bg-amber-100/60 border-l-amber-400'
+                                : 'bg-emerald-50/50 hover:bg-emerald-100/60 border-l-emerald-500'
+                          }`}
+                        >
                           <td className="px-2.5 py-2 whitespace-nowrap">
                             <span
                               className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-black ${
