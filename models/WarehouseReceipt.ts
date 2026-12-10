@@ -146,6 +146,15 @@ export interface IWarehouseReceipt extends Document {
   chinaRawDate?: string;        // Exact full date+time string from China portal (CST)
   chinaId?: string;             // Internal ID from China warehouse portal
   chinaStockState?: number;     // 0 = In Stock, 1 = Out of Stock / Dispatched
+  chinaReceivedQty?: number;    // China Total Stock = Delivered + Balance (CTN)
+  chinaDeliveredQty?: number;   // China Delivered / Dispatched from China WH (CTN)
+  chinaBalanceQty?: number;     // China Balance Available in China WH (CTN)
+  chinaReceivedVolume?: number; // China Total Stock Volume (CBM)
+  chinaDeliveredVolume?: number;// China Delivered Volume (CBM)
+  chinaBalanceVolume?: number;  // China Balance Available Volume (CBM)
+  chinaReceivedWeight?: number; // China Total Stock Weight (KG)
+  chinaDeliveredWeight?: number;// China Delivered Weight (KG)
+  chinaBalanceWeight?: number;  // China Balance Available Weight (KG)
   hasMismatch?: boolean;        // Whether receipt has an unresolved discrepancy with China portal
   createdAt: Date;
   updatedAt: Date;
@@ -286,6 +295,15 @@ const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
     unloadedAt: { type: Date, default: null },
     unloadedBy: { type: String, default: '', trim: true },
     chinaRawDate: { type: String, default: '', trim: true },
+    chinaReceivedQty: { type: Number, default: null },
+    chinaDeliveredQty: { type: Number, default: null },
+    chinaBalanceQty: { type: Number, default: null },
+    chinaReceivedVolume: { type: Number, default: null },
+    chinaDeliveredVolume: { type: Number, default: null },
+    chinaBalanceVolume: { type: Number, default: null },
+    chinaReceivedWeight: { type: Number, default: null },
+    chinaDeliveredWeight: { type: Number, default: null },
+    chinaBalanceWeight: { type: Number, default: null },
   },
   {
     timestamps: true,

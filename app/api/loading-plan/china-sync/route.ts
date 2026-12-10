@@ -3,6 +3,7 @@ import { connectToDatabase } from '@/lib/mongodb';
 import { isClearanceUserAuthenticated, isStaffOrAdminAuthenticated } from '@/lib/auth';
 import { runChinaWarehouseSync } from '@/lib/chinaSyncEngine';
 import { tuneChinaSyncProcessMlModel } from '@/lib/chinaSyncMlModel';
+import { trainStockBalanceMlModel } from '@/lib/stockBalanceMlEngine';
 import DraftLoadingPlan from '@/models/DraftLoadingPlan';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
@@ -185,8 +186,9 @@ export async function POST(req: NextRequest) {
         ? 'China portal sync timed out — using latest synced DB snapshot.'
         : `Checked ${syncResult?.totalChecked || 0} China WH records (${syncResult?.insertedCount || 0} new, ${syncResult?.matchedCount || 0} updated, ${syncResult?.mismatchCount || 0} mismatches).`;
 
-      // Retrain China Sync ML verification model on updated portal & mismatch state (non-blocking)
+      // Retrain China Sync ML & 6-Pillar Stock Balance ML models on updated portal & mismatch state (non-blocking)
       tuneChinaSyncProcessMlModel({ iterations: 5, trainedSource: 'loading_plan_china_sync' }).catch(() => null);
+      trainStockBalanceMlModel({ iterations: 12, trainedSource: 'loading_plan_china_sync' }).catch(() => null);
     }
 
     const { plan, stock, frozenPlans, chinaAudit } = await recomputeWithExistingPrefs(`china_sync_${action}`);

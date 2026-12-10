@@ -129,6 +129,8 @@ export interface IDraftLoadingPlan extends Document {
   target_cbm: number;
   max_weight_kg: number;
   strict_target_cbm?: boolean;
+  only_safe_containers?: boolean;
+  safe_containers_count?: number;
   goods_order_mode?: GoodsOrderMode;
   recent_days_only?: number;
   china_synced_only?: boolean;
@@ -186,6 +188,8 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
     target_cbm: { type: Number, default: 68.0 },
     max_weight_kg: { type: Number, default: 28000 },
     strict_target_cbm: { type: Boolean, default: true },
+    only_safe_containers: { type: Boolean, default: false },
+    safe_containers_count: { type: Number, default: 0 },
     goods_order_mode: { type: String, enum: ['BALANCED', 'LIFO_RECENT', 'FIFO_OLDEST'], default: 'LIFO_RECENT' },
     recent_days_only: { type: Number, default: 0 },
     china_synced_only: { type: Boolean, default: true },

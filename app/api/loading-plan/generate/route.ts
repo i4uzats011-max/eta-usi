@@ -48,6 +48,11 @@ function parseCommonParams(body: any) {
       ? Number(body.max_weight_kg)
       : MAX_WEIGHT_KG;
   const strict_target_cbm = body?.strict_target_cbm !== false;
+  const only_safe_containers = Boolean(body?.only_safe_containers);
+  const safe_containers_count =
+    Number.isFinite(Number(body?.safe_containers_count)) && Number(body.safe_containers_count) >= 0
+      ? Math.min(10, Math.floor(Number(body.safe_containers_count)))
+      : 0;
   const goods_order_mode: GoodsOrderMode =
     body?.goods_order_mode === 'LIFO_RECENT' || body?.goods_order_mode === 'FIFO_OLDEST'
       ? body.goods_order_mode
@@ -88,6 +93,8 @@ function parseCommonParams(body: any) {
     target_cbm,
     max_weight_kg,
     strict_target_cbm,
+    only_safe_containers,
+    safe_containers_count,
     goods_order_mode,
     recent_days_only,
     china_synced_only,

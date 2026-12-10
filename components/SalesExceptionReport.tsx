@@ -36,6 +36,7 @@ import {
   Flame,
   Cpu,
 } from 'lucide-react';
+import StockBalanceMlExceptionReport from '@/components/StockBalanceMlExceptionReport';
 
 interface SalesExceptionReportProps {
   currentUser?: {
@@ -46,10 +47,18 @@ interface SalesExceptionReportProps {
 }
 
 export default function SalesExceptionReport({ currentUser }: SalesExceptionReportProps) {
-  // Top-level two-part mode:
+  // Top-level three-part mode:
   // 'STANDARD' = Existing formula (b = r - l) optimized + click breakdown
   // 'ML' = Machine Learning UI (Container-wise + Customer Marka Leaderboard + Record-level Trace, Sunday tuned)
-  const [activeTab, setActiveTab] = useState<'STANDARD' | 'ML'>('STANDARD');
+  // 'STOCK_ML' = 6-Pillar ML Stock Balance Reconciliation (Our DB Received/Loaded/Balance vs China WH Total/Delivered/Balance)
+  const [activeTab, setActiveTab] = useState<'STANDARD' | 'ML' | 'STOCK_ML'>(() => {
+    if (typeof window !== 'undefined') {
+      const p = new URLSearchParams(window.location.search).get('tab');
+      if (p === 'stock_ml') return 'STOCK_ML';
+      if (p === 'ml') return 'ML';
+    }
+    return 'STANDARD';
+  });
   const [mlSubView, setMlSubView] = useState<'ALL' | 'CONTAINERS' | 'MARKAS' | 'RECORDS'>('ALL');
   const [expandedMlContainer, setExpandedMlContainer] = useState<string | null>(null);
   const [mlFilterTrace, setMlFilterTrace] = useState<string>('ALL');
@@ -695,6 +704,21 @@ export default function SalesExceptionReport({ currentUser }: SalesExceptionRepo
                 {mlSummary.totalMlFlagged || 0}
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('STOCK_ML')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition flex items-center space-x-2 ${
+                activeTab === 'STOCK_ML'
+                  ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+              }`}
+            >
+              <Warehouse className="w-3.5 h-3.5" />
+              <span>3. China WH vs DB Stock ML</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${activeTab === 'STOCK_ML' ? 'bg-slate-950/20 text-slate-950' : 'bg-emerald-950 text-emerald-300'}`}>
+                6-Pillar
+              </span>
+            </button>
           </div>
 
           <div className="flex items-center space-x-2 text-[11px] text-slate-300 bg-slate-800/70 border border-slate-700 rounded-xl px-3 py-1.5">
@@ -720,7 +744,7 @@ export default function SalesExceptionReport({ currentUser }: SalesExceptionRepo
         </div>
 
         {/* ─── 2. KPI METRIC SUMMARY CARDS ─── */}
-        {activeTab === 'STANDARD' ? (
+        {activeTab === 'STOCK_ML' ? null : activeTab === 'STANDARD' ? (
         <>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4 pt-4 border-t border-slate-700/80">
           {/* Card 1: Total Mismatches */}
@@ -885,8 +909,16 @@ export default function SalesExceptionReport({ currentUser }: SalesExceptionRepo
         )}
       </div>
 
+      {/* ─── 3. CHINA WH VS DB 6-PILLAR ML STOCK BALANCE EXCEPTION REPORT ─── */}
+      {activeTab === 'STOCK_ML' && (
+        <StockBalanceMlExceptionReport
+          readOnly={currentUser?.role === 'staff'}
+          initialWarehouse={selectedWarehouse}
+        />
+      )}
+
       {/* ─── 2B. METRIC DEFINITIONS & HOW BALANCE EXCEPTION WORKS (STANDARD TAB) ─── */}
-      {dataErrors.length > 0 && (
+      {activeTab !== 'STOCK_ML' && dataErrors.length > 0 && (
         <section aria-labelledby="data-entry-errors-heading" className="bg-rose-50 rounded-2xl border border-rose-200 shadow-md overflow-hidden">
           <div className="px-4 py-3 bg-rose-900 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>

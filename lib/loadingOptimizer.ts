@@ -121,6 +121,8 @@ export interface LoadingOptimizerOptions {
   target_cbm?: number;
   max_weight_kg?: number;
   strict_target_cbm?: boolean;         // Default true: strictly enforce target_cbm (+/- 0.5)
+  only_safe_containers?: boolean;      // Default false: when true, build ONLY 100% SAFE containers (0% High-Risk / 0% BIS)
+  safe_containers_count?: number;      // Default 0: guarantee first N containers per warehouse are 100% SAFE (0% High-Risk / 0% BIS)
   goods_order_mode?: GoodsOrderMode;   // 'LIFO_RECENT' | 'BALANCED' | 'FIFO_OLDEST'
   recent_days_only?: number;           // 0 = all; >0 = only goods received/updated within last N days
   china_synced_only?: boolean;         // Default true: live China-synced stock (chinaStockState===0)
@@ -162,6 +164,8 @@ export interface LoadingPlanResult {
   target_cbm: number;
   max_weight_kg: number;
   strict_target_cbm: boolean;
+  only_safe_containers: boolean;
+  safe_containers_count: number;
   goods_order_mode: GoodsOrderMode;
   recent_days_only: number;
   china_synced_only: boolean;
@@ -478,6 +482,8 @@ export function solveContainerLoadingPlan(params: {
   target_cbm?: number;
   max_weight_kg?: number;
   strict_target_cbm?: boolean;
+  only_safe_containers?: boolean;
+  safe_containers_count?: number;
   goods_order_mode?: GoodsOrderMode;
   risk_cap_pct?: number;
   fifo_priority_pct?: number;
@@ -532,6 +538,8 @@ export function solveContainerLoadingPlan(params: {
   const targetCbm = params.target_cbm ?? TARGET_CBM;
   const maxWeightKg = params.max_weight_kg ?? MAX_WEIGHT_KG;
   const strictTargetCbm = params.strict_target_cbm !== false;
+  const onlySafeContainers = Boolean(params.only_safe_containers);
+  const safeContainersCount = Math.max(0, Math.floor(Number(params.safe_containers_count || 0)));
   const goodsOrderMode: GoodsOrderMode = params.goods_order_mode || 'BALANCED';
   const splitMode: SplitPreferenceMode = params.split_mode ?? 'EXCEPTION_ONLY';
   const partyPriors = params.party_priority_priors || {};
@@ -589,6 +597,38 @@ export function solveContainerLoadingPlan(params: {
       Boolean(mKey && includeMarkaSet.has(mKey)) ||
       Boolean(pKey && includeMarkaSet.has(pKey)) ||
       Boolean(raw.mandatory);
+
+    // If user selected "Only Safe Containers (0% Risk)", hold all HIGH_RISK & BIS lots cleanly in Unassigned Stock (unless explicitly force-included by user)
+    if (onlySafeContainers && !isMandatory && (raw.risk_tier === 'HIGH_RISK' || raw.bis_required)) {
+      unassigned.push({
+        receipt_id: raw.receipt_id,
+        receipt: raw.receipt,
+        warehouse: raw.warehouse,
+        warehouse_entry: raw.warehouse_entry || '',
+        party: raw.party,
+        phone: raw.phone || '',
+        main_marka: raw.main_marka,
+        sub_marka: raw.sub_marka || '',
+        packaging: raw.packaging || 'Carton',
+        commodity: raw.commodity,
+        chinese: raw.chinese || '',
+        english: raw.english,
+        hsn_code: raw.hsn_code || '',
+        date: raw.date,
+        warehouse_remarks: raw.warehouse_remarks || raw.warehouse_notes || '',
+        china_customs_remarks: raw.china_customs_remarks || 'China GACC Standard Export Declaration',
+        india_customs_remarks: raw.india_customs_remarks || 'India CBIC Standard Assessment',
+        remaining_cartons: raw.cartons,
+        remaining_cbm: round3(raw.cbm),
+        remaining_weight_kg: round2(raw.weight_kg),
+        risk_score: raw.risk_score,
+        risk_tier: raw.risk_tier,
+        excluded_by_user: false,
+        reason: 'Held out — Only Safe Container Mode (0% High-Risk / 0% BIS)',
+      });
+      continue;
+    }
+
     activePool.push({ ...raw, mandatory: isMandatory });
   }
 
@@ -755,10 +795,14 @@ export function solveContainerLoadingPlan(params: {
   }
 
   // Step 4: Fill Containers via CBM-First -> Weight-Balanced Knapsack with Systematic Risk Cap
+  // Supports dedicated Fully Safe Containers (index <= safeContainersCount OR onlySafeContainers = true -> 0% High-Risk & 0% BIS!)
+  const isSafeOnlyBin = (bin: WorkingBin) => onlySafeContainers || (safeContainersCount > 0 && bin.index <= safeContainersCount);
+
   const fillSingleBin = (bin: WorkingBin, enforceRiskCap: boolean) => {
     let guard = 0;
     const stopGap = strictTargetCbm ? 0.02 : 0.15;
     const upperTol = strictTargetCbm ? 0.15 : CBM_TOLERANCE;
+    const strictSafeBin = isSafeOnlyBin(bin);
     while (remaining.size > 0 && bin.cbm < targetCbm - stopGap && guard < 400) {
       guard++;
       const cbmLeft = targetCbm - bin.cbm;
@@ -783,6 +827,9 @@ export function solveContainerLoadingPlan(params: {
       for (const entry of pool) {
         if (entry.cbm > cbmHardCap || entry.weight_kg > wtLeft) continue;
         const isHighRisk = entry.item.risk_tier === 'HIGH_RISK';
+        if (strictSafeBin && (isHighRisk || entry.item.bis_required)) {
+          continue;
+        }
         if (enforceRiskCap && isHighRisk && bin.risky_cbm + entry.cbm > perContainerRiskCapCbm + 0.25) {
           continue;
         }
@@ -867,6 +914,7 @@ export function solveContainerLoadingPlan(params: {
           const curItem = bin.items[bi];
           if (curItem.mandatory_included || curItem.is_partial_split) continue;
           for (const cand of pool) {
+            if (strictSafeBin && (cand.item.risk_tier === 'HIGH_RISK' || cand.item.bis_required)) continue;
             const newCbm = bin.cbm - curItem.loaded_cbm + cand.cbm;
             const newWt = bin.weight_kg - curItem.loaded_weight_kg + cand.weight_kg;
             if (newCbm > targetCbm + upperTol || newWt > maxWeightKg) continue;
@@ -920,6 +968,7 @@ export function solveContainerLoadingPlan(params: {
       let bestSplit: { entry: typeof pool[0]; fitCtn: number; fitCbm: number; fitWt: number; score: number; reason: string } | null = null;
       for (const entry of pool) {
         if (entry.cartons <= 1 || entry.cbm <= 0) continue;
+        if (strictSafeBin && (entry.item.risk_tier === 'HIGH_RISK' || entry.item.bis_required)) continue;
         const cbmPerCtn = entry.cbm / entry.cartons;
         const wtPerCtn = entry.weight_kg / entry.cartons;
         const isHighRisk = entry.item.risk_tier === 'HIGH_RISK';
@@ -1235,7 +1284,11 @@ export function solveContainerLoadingPlan(params: {
         it.is_labbler_goods ? 'Labbler Goods' : '',
         whyRiskyText,
       ].filter(Boolean);
-      const customerDesc = [it.english || it.commodity, it.item_use && it.item_use !== 'Commercial Use' ? `(${it.item_use})` : '']
+      const customerDesc = [
+        it.english || it.commodity,
+        it.packaging && it.packaging !== 'Carton' ? `(${it.packaging})` : '',
+        it.chinese && it.chinese !== it.english ? `[${it.chinese}]` : '',
+      ]
         .filter(Boolean)
         .join(' ')
         .trim();
@@ -1414,6 +1467,16 @@ export interface UnverifiedStockOption {
   cartons: number;
   cbm: number;
   weight_kg: number;
+  china_cartons: number | null;
+  china_cbm: number | null;
+  china_weight_kg: number | null;
+  china_status: string;
+  db_cartons: number;
+  db_cbm: number;
+  db_weight_kg: number;
+  diff_cartons: number | null;
+  diff_cbm: number | null;
+  diff_weight_kg: number | null;
   reason: string;
   mismatch_id?: string;
 }
@@ -1453,7 +1516,6 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       isDelivered: { $ne: true },
       status: { $nin: ['Delivered', 'Fully Loaded'] },
       stockstatus: { $nin: ['Delivered', 'Dispatched', 'Out of Stock'] },
-      chinaStockState: { $ne: 1 },
       $or: [
         { remainingQuantity: { $gt: 0 } },
         { remainingQuantity: { $exists: false } },
@@ -1481,7 +1543,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
         ],
       },
     })
-      .select('receipt mismatchType')
+      .select('receipt mismatchType portalData dbData diffSummary')
       .lean()
       .catch(() => []),
   ]);
@@ -1571,10 +1633,10 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
   const unverifiedReceipts: UnverifiedStockOption[] = [];
   const whTotalsMap = new Map<string, WarehouseStockSummary>();
 
-  const mismatchIdByReceipt = new Map<string, string>();
+  const mismatchByReceipt = new Map<string, any>();
   for (const m of pendingChinaMismatches as any[]) {
     const rk = normalizeReceiptKey(m.receipt);
-    if (rk && !mismatchIdByReceipt.has(rk)) mismatchIdByReceipt.set(rk, String(m._id || ''));
+    if (rk && !mismatchByReceipt.has(rk)) mismatchByReceipt.set(rk, m);
   }
 
   for (const doc of rawReceipts as any[]) {
@@ -1596,7 +1658,6 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     const rawStockStatus = String(doc.stockstatus || '').trim();
     if (
       doc.isDelivered === true ||
-      doc.chinaStockState === 1 ||
       /^(delivered|fully loaded)$/i.test(rawStatus) ||
       /^(delivered|dispatched|out of stock)$/i.test(rawStockStatus)
     ) {
@@ -1633,7 +1694,9 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     const disc = doc.salesDiscrepancy || {};
     const isChinaSynced = doc.chinaStockState === 0 && Boolean(doc.lastChinaSyncAt);
     let unverifiedReason = '';
-    if (unresolvedSet.has(rKey)) {
+    if (doc.chinaStockState === 1) {
+      unverifiedReason = 'China WH Dispatched / DB Still Open';
+    } else if (unresolvedSet.has(rKey)) {
       unverifiedReason = 'Unresolved Inventory Balance Exception';
     } else if (criticalChinaMismatchSet.has(rKey)) {
       unverifiedReason = 'China WH vs DB Qty/CBM/Status Mismatch';
@@ -1654,6 +1717,35 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       else if (unverifiedReason === 'Not Verified in Live China WH Sync') excludedUnsyncedLegacy++;
       else excludedShippedOrZero++;
 
+      const mDoc = mismatchByReceipt.get(rKey);
+      const pData = mDoc?.portalData;
+      const dbCtn = Math.round(baseAvailQty);
+      const dbCbm = round2(Math.max(0, baseAvailCbm));
+      const dbWt = round2(Math.max(0, baseAvailWt));
+
+      let chinaCtn: number | null = null;
+      let chinaCbm: number | null = null;
+      let chinaWt: number | null = null;
+      let chinaStatus = 'Not Synced';
+
+      if (pData) {
+        const isDisp = pData.stockState === 1 || Number(pData.actualQuantity ?? -1) === 0;
+        chinaCtn = Math.max(0, Math.round(Number(pData.actualQuantity ?? 0)));
+        chinaCbm = round2(Math.max(0, parseMetricNumber(pData.volume)));
+        chinaWt = round2(Math.max(0, parseMetricNumber(pData.weight)));
+        chinaStatus = isDisp ? 'China Dispatched' : 'China In-Stock';
+      } else if (doc.chinaStockState === 1) {
+        chinaCtn = 0;
+        chinaCbm = 0;
+        chinaWt = 0;
+        chinaStatus = 'China Dispatched';
+      } else if (isChinaSynced && hasDbRemField) {
+        chinaCtn = dbRemQtyNum;
+        chinaCbm = round2(Math.max(0, parseMetricNumber(doc.remainingVolume || doc.volume)));
+        chinaWt = round2(Math.max(0, parseMetricNumber(doc.remainingWeight || doc.weight)));
+        chinaStatus = 'China Synced';
+      }
+
       unverifiedReceipts.push({
         receipt_id: idStr,
         receipt: rNo,
@@ -1662,11 +1754,21 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
         main_marka: String(doc.mainMarka || ''),
         commodity: String(doc.english || doc.commodity || 'GENERAL GOODS'),
         date: String(doc.date || ''),
-        cartons: Math.round(baseAvailQty),
-        cbm: round2(Math.max(0, baseAvailCbm)),
-        weight_kg: round2(Math.max(0, baseAvailWt)),
+        cartons: dbCtn,
+        cbm: dbCbm,
+        weight_kg: dbWt,
+        china_cartons: chinaCtn,
+        china_cbm: chinaCbm,
+        china_weight_kg: chinaWt,
+        china_status: chinaStatus,
+        db_cartons: dbCtn,
+        db_cbm: dbCbm,
+        db_weight_kg: dbWt,
+        diff_cartons: chinaCtn !== null ? chinaCtn - dbCtn : null,
+        diff_cbm: chinaCbm !== null ? round2(chinaCbm - dbCbm) : null,
+        diff_weight_kg: chinaWt !== null ? round2(chinaWt - dbWt) : null,
         reason: unverifiedReason,
-        mismatch_id: mismatchIdByReceipt.get(rKey),
+        mismatch_id: mDoc?._id ? String(mDoc._id) : undefined,
       });
       continue;
     }
@@ -1789,6 +1891,14 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     });
   }
 
+  // Sort unverified stock: China WH vs DB metric mismatches FIRST so user immediately sees CTN/CBM/KG diffs!
+  unverifiedReceipts.sort((a, b) => {
+    const aHasDiff = a.diff_cartons !== null && (a.diff_cartons !== 0 || Math.abs(a.diff_cbm || 0) > 0.05 || Math.abs(a.diff_weight_kg || 0) > 1) ? 0 : 1;
+    const bHasDiff = b.diff_cartons !== null && (b.diff_cartons !== 0 || Math.abs(b.diff_cbm || 0) > 0.05 || Math.abs(b.diff_weight_kg || 0) > 1) ? 0 : 1;
+    if (aHasDiff !== bHasDiff) return aHasDiff - bHasDiff;
+    return b.db_cbm - a.db_cbm;
+  });
+
   const warehouseTotals = Array.from(whTotalsMap.values()).sort((a, b) => a.warehouse.localeCompare(b.warehouse));
   const totalAvailCbm = round3(availableReceipts.reduce((s, r) => s + r.cbm, 0));
 
@@ -1823,6 +1933,8 @@ export async function generateLiveContainerLoadingPlan(
   const targetCbm = options.target_cbm ?? TARGET_CBM;
   const maxWeightKg = options.max_weight_kg ?? MAX_WEIGHT_KG;
   const strictTargetCbm = options.strict_target_cbm !== false;
+  const onlySafeContainers = Boolean(options.only_safe_containers);
+  const safeContainersCount = Math.max(0, Math.floor(Number(options.safe_containers_count || 0)));
   const goodsOrderMode: GoodsOrderMode =
     options.goods_order_mode === 'LIFO_RECENT' || options.goods_order_mode === 'FIFO_OLDEST'
       ? options.goods_order_mode
@@ -1872,6 +1984,8 @@ export async function generateLiveContainerLoadingPlan(
     target_cbm: targetCbm,
     max_weight_kg: maxWeightKg,
     strict_target_cbm: strictTargetCbm,
+    only_safe_containers: onlySafeContainers,
+    safe_containers_count: safeContainersCount,
     goods_order_mode: goodsOrderMode,
     risk_cap_pct: options.risk_cap_pct,
     fifo_priority_pct: options.fifo_priority_pct,
@@ -1941,6 +2055,8 @@ export async function generateLiveContainerLoadingPlan(
     target_cbm: targetCbm,
     max_weight_kg: maxWeightKg,
     strict_target_cbm: strictTargetCbm,
+    only_safe_containers: onlySafeContainers,
+    safe_containers_count: safeContainersCount,
     goods_order_mode: goodsOrderMode,
     recent_days_only: recentDaysOnly,
     china_synced_only: chinaSyncedOnly,

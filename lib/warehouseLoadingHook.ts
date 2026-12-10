@@ -29,9 +29,10 @@ export function ensureBackgroundChinaSyncAndAudit(triggerSource = 'auto_backgrou
 
   const run = async () => {
     try {
-      const [{ runChinaWarehouseSync }, { tuneChinaSyncProcessMlModel }] = await Promise.all([
+      const [{ runChinaWarehouseSync }, { tuneChinaSyncProcessMlModel }, { trainStockBalanceMlModel }] = await Promise.all([
         import('@/lib/chinaSyncEngine'),
         import('@/lib/chinaSyncMlModel'),
+        import('@/lib/stockBalanceMlEngine'),
       ]);
 
       // 1. Sync last 21 days from all 3 China Warehouses (RS-21, AS-14, YW-55) with 30s safety guard
@@ -40,8 +41,9 @@ export function ensureBackgroundChinaSyncAndAudit(triggerSource = 'auto_backgrou
         new Promise((resolve) => setTimeout(resolve, 30000)),
       ]);
 
-      // 2. Retrain China Sync ML process model silently
+      // 2. Retrain China Sync ML & 6-Pillar Stock Balance ML models silently
       tuneChinaSyncProcessMlModel({ iterations: 5, trainedSource: triggerSource }).catch(() => null);
+      trainStockBalanceMlModel({ iterations: 12, trainedSource: triggerSource }).catch(() => null);
 
       // 3. Recompute live optimal Loading Plan & China-vs-DB Exception Audit and store both ready in DraftLoadingPlan
       const existing: any = await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' })

@@ -153,6 +153,16 @@ interface UnverifiedStockOption {
   cartons: number;
   cbm: number;
   weight_kg: number;
+  china_cartons?: number | null;
+  china_cbm?: number | null;
+  china_weight_kg?: number | null;
+  china_status?: string;
+  db_cartons?: number;
+  db_cbm?: number;
+  db_weight_kg?: number;
+  diff_cartons?: number | null;
+  diff_cbm?: number | null;
+  diff_weight_kg?: number | null;
   reason: string;
   mismatch_id?: string;
 }
@@ -245,6 +255,8 @@ interface LivePlanPayload {
   target_cbm: number;
   max_weight_kg: number;
   strict_target_cbm?: boolean;
+  only_safe_containers?: boolean;
+  safe_containers_count?: number;
   goods_order_mode?: 'LIFO_RECENT' | 'BALANCED' | 'FIFO_OLDEST';
   recent_days_only?: number;
   china_synced_only?: boolean;
@@ -315,6 +327,43 @@ function fmtDateShort(iso?: string): string {
   return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
+/**
+ * Clean & translate raw Chinese warehouse remarks (e.g. "何/11托" -> "11 Pallets", "特" -> "Special Handling",
+ * strip meaningless 1-char staff surnames like "管", "方", "何") into readable English remarks.
+ */
+function formatWarehouseRemarkEnglish(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  // Skip standalone single Chinese staff surname/initial characters
+  if (/^[管方何王李张刘陈杨黄赵周吴徐孙胡朱高林郭马罗梁宋郑谢韩唐冯于董萧程曹袁邓许傅沈曾彭吕苏卢蒋蔡贾丁魏薛叶阎余潘杜戴夏钟汪田任姜范方石姚谭廖邹熊金陆郝孔白崔康毛邱秦江史顾侯邵孟龙万段雷钱汤尹黎易常武乔贺赖龚文]$/.test(s)) {
+    return '';
+  }
+  let out = s
+    .replace(/([0-9]+)\s*托(?:盘)?/g, '$1 Pallets')
+    .replace(/托盘|托/g, 'Pallet')
+    .replace(/木箱/g, 'Wooden Case')
+    .replace(/木架/g, 'Wooden Frame')
+    .replace(/易碎/g, 'Fragile')
+    .replace(/带电|含电/g, 'Contains Battery')
+    .replace(/带磁/g, 'Magnetic')
+    .replace(/液体/g, 'Liquid')
+    .replace(/粉末/g, 'Powder')
+    .replace(/急货|加急|急/g, 'Urgent')
+    .replace(/特货|特/g, 'Special Cargo')
+    .replace(/散货/g, 'Loose Cargo')
+    .replace(/拼箱/g, 'LCL Consolidated')
+    .replace(/重货/g, 'Heavy Cargo')
+    .replace(/泡货/g, 'Light/Bulky Cargo')
+    .replace(/查验/g, 'Inspection')
+    .replace(/已出库|出库/g, 'Dispatched')
+    .replace(/压货/g, 'Hold')
+    .replace(/^[管方何王李张刘陈杨黄赵周吴徐孙]\s*[/\\-]\s*/, '')
+    .trim();
+  // If nothing meaningful remains after stripping single Chinese surname/slashes
+  if (!out || /^[/\\\-.\s]+$/.test(out)) return '';
+  return out;
+}
+
 export default function LiveAutoLoadingPlanPanel({
   readOnly = false,
   onSendPlanToClearance,
@@ -331,6 +380,7 @@ export default function LiveAutoLoadingPlanPanel({
   const [showChinaExceptions, setShowChinaExceptions] = useState(false);
   const [unverifiedPartyFilter, setUnverifiedPartyFilter] = useState<string>('ALL');
   const [unverifiedWhFilter, setUnverifiedWhFilter] = useState<string>('ALL');
+  const [unverifiedReasonFilter, setUnverifiedReasonFilter] = useState<string>('ALL');
   const [unverifiedSearch, setUnverifiedSearch] = useState<string>('');
   const [editingUnverified, setEditingUnverified] = useState<{
     receipt: string;
@@ -347,6 +397,8 @@ export default function LiveAutoLoadingPlanPanel({
   const [targetCbm, setTargetCbm] = useState<number>(68.0);
   const [maxWeightKg, setMaxWeightKg] = useState<number>(28000);
   const [strictTargetCbm, setStrictTargetCbm] = useState<boolean>(true);
+  const [onlySafeContainers, setOnlySafeContainers] = useState<boolean>(false);
+  const [safeContainersCount, setSafeContainersCount] = useState<number>(0);
   const [goodsOrderMode, setGoodsOrderMode] = useState<'LIFO_RECENT' | 'BALANCED' | 'FIFO_OLDEST'>('LIFO_RECENT');
   const [recentDaysOnly, setRecentDaysOnly] = useState<number>(0);
   const [chinaSyncedOnly, setChinaSyncedOnly] = useState<boolean>(true);
@@ -378,6 +430,10 @@ export default function LiveAutoLoadingPlanPanel({
   const [balanceWarnings, setBalanceWarnings] = useState<string[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [tableSearch, setTableSearch] = useState('');
+  const [tableRiskFilter, setTableRiskFilter] = useState<'ALL' | 'SAFE' | 'MODERATE' | 'HIGH_RISK'>('ALL');
+  const [tableBisFilter, setTableBisFilter] = useState<'ALL' | 'BIS' | 'NO_BIS'>('ALL');
+  const [tableMarkaFilter, setTableMarkaFilter] = useState<string>('ALL');
+  const [showOtherDescription, setShowOtherDescription] = useState<boolean>(false);
 
   // Clean collapsible drawers
   const [showReceiptOverrides, setShowReceiptOverrides] = useState(false);
@@ -425,6 +481,8 @@ export default function LiveAutoLoadingPlanPanel({
       if (Number(p.target_cbm) > 0) setTargetCbm(Number(p.target_cbm));
       if (Number(p.max_weight_kg) > 0) setMaxWeightKg(Number(p.max_weight_kg));
       if (p.strict_target_cbm !== undefined) setStrictTargetCbm(Boolean(p.strict_target_cbm));
+      if (p.only_safe_containers !== undefined) setOnlySafeContainers(Boolean(p.only_safe_containers));
+      if (p.safe_containers_count !== undefined) setSafeContainersCount(Number(p.safe_containers_count || 0));
       if (p.goods_order_mode) setGoodsOrderMode(p.goods_order_mode);
       if (p.recent_days_only !== undefined) setRecentDaysOnly(Number(p.recent_days_only || 0));
       if (p.china_synced_only !== undefined) setChinaSyncedOnly(Boolean(p.china_synced_only));
@@ -517,12 +575,21 @@ export default function LiveAutoLoadingPlanPanel({
     return Array.from(s).sort((a, b) => a.localeCompare(b));
   }, [unverifiedReceipts]);
 
+  const unverifiedReasons = useMemo(() => {
+    const s = new Set<string>();
+    for (const u of unverifiedReceipts) {
+      if (u.reason) s.add(u.reason);
+    }
+    return Array.from(s).sort();
+  }, [unverifiedReceipts]);
+
   const filteredUnverifiedReceipts = useMemo(() => {
     const q = unverifiedSearch.trim().toLowerCase();
     return unverifiedReceipts.filter((u) => {
       if (unverifiedWhFilter !== 'ALL' && u.warehouse !== unverifiedWhFilter) return false;
       const pLabel = (u.main_marka || u.party || '').trim();
       if (unverifiedPartyFilter !== 'ALL' && pLabel !== unverifiedPartyFilter) return false;
+      if (unverifiedReasonFilter !== 'ALL' && u.reason !== unverifiedReasonFilter) return false;
       if (!q) return true;
       return (
         u.receipt.toLowerCase().includes(q) ||
@@ -531,7 +598,40 @@ export default function LiveAutoLoadingPlanPanel({
         u.reason.toLowerCase().includes(q)
       );
     });
-  }, [unverifiedReceipts, unverifiedPartyFilter, unverifiedWhFilter, unverifiedSearch]);
+  }, [unverifiedReceipts, unverifiedPartyFilter, unverifiedWhFilter, unverifiedReasonFilter, unverifiedSearch]);
+
+  const unverifiedTotals = useMemo(() => {
+    let dbCtn = 0;
+    let dbCbm = 0;
+    let dbKg = 0;
+    let cnCtn = 0;
+    let cnCbm = 0;
+    let cnKg = 0;
+    let syncedCount = 0;
+    for (const u of filteredUnverifiedReceipts) {
+      dbCtn += u.db_cartons ?? u.cartons ?? 0;
+      dbCbm += u.db_cbm ?? u.cbm ?? 0;
+      dbKg += u.db_weight_kg ?? u.weight_kg ?? 0;
+      if (u.china_cartons !== null && u.china_cartons !== undefined) {
+        syncedCount++;
+        cnCtn += u.china_cartons;
+        cnCbm += u.china_cbm ?? 0;
+        cnKg += u.china_weight_kg ?? 0;
+      }
+    }
+    return {
+      syncedCount,
+      dbCtn: Math.round(dbCtn),
+      dbCbm: Math.round(dbCbm * 100) / 100,
+      dbKg: Math.round(dbKg),
+      cnCtn: Math.round(cnCtn),
+      cnCbm: Math.round(cnCbm * 100) / 100,
+      cnKg: Math.round(cnKg),
+      diffCtn: Math.round(cnCtn - dbCtn),
+      diffCbm: Math.round((cnCbm - dbCbm) * 100) / 100,
+      diffKg: Math.round(cnKg - dbKg),
+    };
+  }, [filteredUnverifiedReceipts]);
 
   const handleAcceptChinaException = async (receipt: string, mismatchId?: string) => {
     if (readOnly) return;
@@ -601,6 +701,8 @@ export default function LiveAutoLoadingPlanPanel({
       targetCbm: number;
       maxWeightKg: number;
       strictTargetCbm: boolean;
+      onlySafeContainers: boolean;
+      safeContainersCount: number;
       goodsOrderMode: 'LIFO_RECENT' | 'BALANCED' | 'FIFO_OLDEST';
       recentDaysOnly: number;
       chinaSyncedOnly: boolean;
@@ -620,6 +722,8 @@ export default function LiveAutoLoadingPlanPanel({
         target_cbm: overrides?.targetCbm ?? targetCbm,
         max_weight_kg: overrides?.maxWeightKg ?? maxWeightKg,
         strict_target_cbm: overrides?.strictTargetCbm ?? strictTargetCbm,
+        only_safe_containers: overrides?.onlySafeContainers ?? onlySafeContainers,
+        safe_containers_count: overrides?.safeContainersCount ?? safeContainersCount,
         goods_order_mode: overrides?.goodsOrderMode ?? goodsOrderMode,
         recent_days_only: overrides?.recentDaysOnly ?? recentDaysOnly,
         china_synced_only: overrides?.chinaSyncedOnly ?? chinaSyncedOnly,
@@ -645,6 +749,8 @@ export default function LiveAutoLoadingPlanPanel({
       targetCbm,
       maxWeightKg,
       strictTargetCbm,
+      onlySafeContainers,
+      safeContainersCount,
       goodsOrderMode,
       recentDaysOnly,
       chinaSyncedOnly,
@@ -735,6 +841,8 @@ export default function LiveAutoLoadingPlanPanel({
     setTargetCbm(68.0);
     setMaxWeightKg(28000);
     setStrictTargetCbm(true);
+    setOnlySafeContainers(false);
+    setSafeContainersCount(0);
     setGoodsOrderMode('LIFO_RECENT');
     setRecentDaysOnly(0);
     setChinaSyncedOnly(true);
@@ -758,6 +866,8 @@ export default function LiveAutoLoadingPlanPanel({
       targetCbm: 68.0,
       maxWeightKg: 28000,
       strictTargetCbm: true,
+      onlySafeContainers: false,
+      safeContainersCount: 0,
       goodsOrderMode: 'LIFO_RECENT',
       recentDaysOnly: 0,
       chinaSyncedOnly: true,
@@ -916,6 +1026,23 @@ export default function LiveAutoLoadingPlanPanel({
       ? plan.containers[Math.min(Math.max(0, activeContainerIdx), plan.containers.length - 1)]
       : null;
 
+  const tableMarkas = useMemo(() => {
+    if (!plan) return [] as string[];
+    const s = new Set<string>();
+    const targetContainers = isAllView
+      ? plan.containers
+      : activeContainer
+        ? [activeContainer]
+        : [];
+    for (const c of targetContainers) {
+      for (const r of c.loading_sequence) {
+        const m = (r.main_marka || '').trim();
+        if (m) s.add(m);
+      }
+    }
+    return Array.from(s).sort((a, b) => a.localeCompare(b));
+  }, [plan, isAllView, activeContainer]);
+
   const displayedRows = useMemo(() => {
     if (!plan) return [] as Array<{ containerNo: string; containerIdx: number; itemIdx: number; rowKey: string; row: LoadingSequenceItem }>;
     const list: Array<{ containerNo: string; containerIdx: number; itemIdx: number; rowKey: string; row: LoadingSequenceItem }> = [];
@@ -927,6 +1054,10 @@ export default function LiveAutoLoadingPlanPanel({
     const q = tableSearch.trim().toLowerCase();
     for (const { c, idx } of targetContainers) {
       c.loading_sequence.forEach((row, itemIdx) => {
+        if (tableRiskFilter !== 'ALL' && row.risk_tier !== tableRiskFilter) return;
+        if (tableBisFilter === 'BIS' && !row.bis_required) return;
+        if (tableBisFilter === 'NO_BIS' && row.bis_required) return;
+        if (tableMarkaFilter !== 'ALL' && (row.main_marka || '').trim() !== tableMarkaFilter) return;
         if (q) {
           const hit =
             c.container_no.toLowerCase().includes(q) ||
@@ -947,7 +1078,7 @@ export default function LiveAutoLoadingPlanPanel({
       });
     }
     return list;
-  }, [plan, isAllView, activeContainer, activeContainerIdx, tableSearch]);
+  }, [plan, isAllView, activeContainer, activeContainerIdx, tableSearch, tableRiskFilter, tableBisFilter, tableMarkaFilter]);
 
   // -------------------------------------------------------------------------
   // Visual Interactive Plan Editor Helpers (Shift / Swap / Reorder / Inline Qty / ML Re-Balance)
@@ -1827,31 +1958,6 @@ export default function LiveAutoLoadingPlanPanel({
             </button>
           </div>
         </div>
-
-        {/* Clean 3-Stage Process Bar */}
-        <div className="mt-4 grid grid-cols-1 gap-2 rounded-xl bg-slate-50 p-2.5 sm:grid-cols-3">
-          <div className="flex items-center gap-2.5 rounded-lg bg-white px-3 py-2 ring-1 ring-slate-200/70">
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">1</span>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-800">System Draft Plan</div>
-              <div className="truncate text-[11px] text-slate-500">Adjust CBM, Weight & Recent Goods → Download</div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2.5 rounded-lg bg-white px-3 py-2 ring-1 ring-slate-200/70">
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white">2</span>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-800">Freeze & Send to China</div>
-              <div className="truncate text-[11px] text-slate-500">Freeze directly or upload final Excel → locked from next run</div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2.5 rounded-lg bg-white px-3 py-2 ring-1 ring-slate-200/70">
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-xs font-bold text-white">3</span>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-800">Actual Loaded from China</div>
-              <div className="truncate text-[11px] text-slate-500">Mark loaded once actual loading sheet arrives</div>
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* Toast & Error Alerts */}
@@ -2026,8 +2132,8 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
         </div>
 
-        {/* Row B: Directly Adjustable Parameters (CBM, Weight, Recent Goods, Priority, Containers, Split, Risk Cap) */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+        {/* Row B: Directly Adjustable Parameters (CBM, Weight, Recent Goods, Priority, Containers, Split, Safe Mode, Risk Cap) */}
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
           {/* Target CBM */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
             <div className="flex items-center justify-between">
@@ -2187,6 +2293,35 @@ export default function LiveAutoLoadingPlanPanel({
               <option value="EXCEPTION_ONLY">Exception Split Only</option>
               <option value="NO_SPLIT">Never Split Lots</option>
               <option value="ALLOW_SPLIT">Allow Smart Split</option>
+            </select>
+          </div>
+
+          {/* Safe Container Mode (Build 1, 2, or Only Fully Safe 0% Risk Containers!) */}
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 px-3 py-2">
+            <div className="flex items-center justify-between">
+              <label className="text-[11px] font-semibold text-emerald-800">Safe Container</label>
+              {(onlySafeContainers || safeContainersCount > 0) && (
+                <span className="text-[10px] font-bold text-emerald-700">0% Risk</span>
+              )}
+            </div>
+            <select
+              value={onlySafeContainers ? 'ONLY_SAFE' : String(safeContainersCount)}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === 'ONLY_SAFE') {
+                  setOnlySafeContainers(true);
+                  setSafeContainersCount(0);
+                } else {
+                  setOnlySafeContainers(false);
+                  setSafeContainersCount(parseInt(v, 10) || 0);
+                }
+              }}
+              className="mt-1 h-7 w-full rounded-lg border border-emerald-200 bg-white px-1.5 text-xs font-semibold text-slate-800 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="0">Normal (Risk Cap)</option>
+              <option value="1">1 Safe + Balanced</option>
+              <option value="2">2 Safe + Balanced</option>
+              <option value="ONLY_SAFE">Only Safe (0% Risk)</option>
             </select>
           </div>
 
@@ -2511,11 +2646,21 @@ export default function LiveAutoLoadingPlanPanel({
           <div className="rounded-xl border border-amber-200 bg-amber-50/30 p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="text-xs font-bold text-slate-900">
-                  Unverified Stock — Always Excluded Automatically by System ({filteredUnverifiedReceipts.length} of {unverifiedReceipts.length})
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-xs font-bold text-slate-900">
+                    Unverified Stock — Always Excluded Automatically by System ({filteredUnverifiedReceipts.length} of {unverifiedReceipts.length})
+                  </div>
+                  <a
+                    href="/exception-report?tab=stock_ml"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700 hover:bg-indigo-100"
+                  >
+                    Open Full 6-Pillar ML Exception Report ↗
+                  </a>
                 </div>
                 <div className="text-[11px] text-slate-500">
-                  Filter by Party / Marka or Warehouse to manually Include a receipt in the plan OR Edit & Verify its balance.
+                  Compare Our DB vs China WH across CTN / CBM / KG, filter by Party / Reason, or manually Include / Verify.
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2543,6 +2688,18 @@ export default function LiveAutoLoadingPlanPanel({
                     </option>
                   ))}
                 </select>
+                <select
+                  value={unverifiedReasonFilter}
+                  onChange={(e) => setUnverifiedReasonFilter(e.target.value)}
+                  className="h-8 max-w-[200px] rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700"
+                >
+                  <option value="ALL">All Reasons ({unverifiedReasons.length})</option>
+                  {unverifiedReasons.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
                 <div className="relative">
                   <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
                   <input
@@ -2556,29 +2713,83 @@ export default function LiveAutoLoadingPlanPanel({
               </div>
             </div>
 
+            {/* Stacked 3-Tier Summary: 1. Total in DB -> 2. Total in China WH -> 3. Balance Difference */}
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-white p-2.5 text-[11px] sm:grid-cols-3">
+              <div className="rounded-lg bg-slate-50 px-3 py-1.5">
+                <div className="text-[10px] font-bold uppercase text-slate-500">1. Total in Our DB</div>
+                <div className="mt-0.5 font-bold tabular-nums text-slate-900">
+                  {unverifiedTotals.dbCtn.toLocaleString()} ctn · {unverifiedTotals.dbCbm.toFixed(2)} m³ · {unverifiedTotals.dbKg.toLocaleString()} kg
+                </div>
+              </div>
+              <div className="rounded-lg bg-sky-50/70 px-3 py-1.5">
+                <div className="text-[10px] font-bold uppercase text-sky-700">
+                  2. Total in China WH ({unverifiedTotals.syncedCount} synced)
+                </div>
+                <div className="mt-0.5 font-bold tabular-nums text-sky-900">
+                  {unverifiedTotals.cnCtn.toLocaleString()} ctn · {unverifiedTotals.cnCbm.toFixed(2)} m³ · {unverifiedTotals.cnKg.toLocaleString()} kg
+                </div>
+              </div>
+              <div className="rounded-lg bg-rose-50/70 px-3 py-1.5">
+                <div className="text-[10px] font-bold uppercase text-rose-700">3. Balance Difference (China − DB)</div>
+                <div className="mt-0.5 font-bold tabular-nums text-rose-800">
+                  {unverifiedTotals.diffCtn > 0 ? `+${unverifiedTotals.diffCtn}` : unverifiedTotals.diffCtn} ctn ·{' '}
+                  {unverifiedTotals.diffCbm > 0 ? `+${unverifiedTotals.diffCbm.toFixed(2)}` : unverifiedTotals.diffCbm.toFixed(2)} m³ ·{' '}
+                  {unverifiedTotals.diffKg > 0 ? `+${unverifiedTotals.diffKg}` : unverifiedTotals.diffKg} kg
+                </div>
+              </div>
+            </div>
+
             {filteredUnverifiedReceipts.length === 0 ? (
               <div className="rounded-lg bg-white px-4 py-3 text-xs text-slate-500">
                 No unverified receipts match the selected filter.
               </div>
             ) : (
-              <div className="max-h-72 overflow-auto rounded-xl border border-slate-200 bg-white">
-                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+              <div className="max-h-80 overflow-auto rounded-xl border border-slate-200 bg-white">
+                <table className="w-full min-w-[1140px] border-collapse text-left text-xs">
                   <thead className="sticky top-0 bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                     <tr className="border-b border-slate-200">
-                      <th className="px-2.5 py-2">Receipt & WH</th>
-                      <th className="px-2.5 py-2">Party / Marka</th>
-                      <th className="px-2.5 py-2">Item</th>
-                      <th className="px-2 py-2 text-right">CTN</th>
-                      <th className="px-2 py-2 text-right">CBM</th>
-                      <th className="px-2 py-2 text-right">KG</th>
-                      <th className="px-2.5 py-2">Why System Excluded</th>
-                      {!readOnly && <th className="px-2.5 py-2 text-right">Actions</th>}
+                      <th rowSpan={2} className="px-2.5 py-2">Receipt & WH</th>
+                      <th rowSpan={2} className="px-2.5 py-2">Party / Marka</th>
+                      <th rowSpan={2} className="px-2.5 py-2">Item</th>
+                      <th colSpan={3} className="border-x border-slate-200 bg-sky-50/70 px-2 py-1 text-center text-sky-800">
+                        China Warehouse
+                      </th>
+                      <th colSpan={3} className="border-r border-slate-200 bg-slate-100/80 px-2 py-1 text-center text-slate-700">
+                        Our DB Warehouse
+                      </th>
+                      <th colSpan={3} className="border-r border-slate-200 bg-rose-50/70 px-2 py-1 text-center text-rose-800">
+                        Difference (China − DB)
+                      </th>
+                      <th rowSpan={2} className="px-2.5 py-2">Why Excluded</th>
+                      {!readOnly && <th rowSpan={2} className="px-2.5 py-2 text-right">Actions</th>}
+                    </tr>
+                    <tr className="border-b border-slate-200">
+                      <th className="border-l border-slate-200 bg-sky-50/40 px-2 py-1 text-right text-sky-700">CTN</th>
+                      <th className="bg-sky-50/40 px-2 py-1 text-right text-sky-700">CBM</th>
+                      <th className="border-r border-slate-200 bg-sky-50/40 px-2 py-1 text-right text-sky-700">KG</th>
+                      <th className="px-2 py-1 text-right text-slate-700">CTN</th>
+                      <th className="px-2 py-1 text-right text-slate-700">CBM</th>
+                      <th className="border-r border-slate-200 px-2 py-1 text-right text-slate-700">KG</th>
+                      <th className="bg-rose-50/40 px-2 py-1 text-right text-rose-700">Δ CTN</th>
+                      <th className="bg-rose-50/40 px-2 py-1 text-right text-rose-700">Δ CBM</th>
+                      <th className="border-r border-slate-200 bg-rose-50/40 px-2 py-1 text-right text-rose-700">Δ KG</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredUnverifiedReceipts.slice(0, 80).map((u) => {
+                    {filteredUnverifiedReceipts.slice(0, 150).map((u) => {
                       const isEditing = editingUnverified?.receipt === u.receipt;
                       const isBusy = resolvingReceipt === u.receipt;
+                      const fmtDiff = (val?: number | null, dec = 0) => {
+                        if (val === null || val === undefined) return '—';
+                        if (Math.abs(val) < (dec > 0 ? 0.01 : 1)) return '0';
+                        const s = dec > 0 ? val.toFixed(dec) : Math.round(val).toString();
+                        return val > 0 ? `+${s}` : s;
+                      };
+                      const diffClass = (val?: number | null, tol = 0.01) => {
+                        if (val === null || val === undefined) return 'text-slate-400';
+                        if (Math.abs(val) <= tol) return 'text-emerald-600';
+                        return 'font-bold text-rose-700';
+                      };
                       return (
                         <tr key={u.receipt_id} className="hover:bg-amber-50/40">
                           <td className="px-2.5 py-2">
@@ -2590,10 +2801,21 @@ export default function LiveAutoLoadingPlanPanel({
                           <td className="px-2.5 py-2 font-medium text-slate-700">
                             {u.main_marka || u.party || '-'}
                           </td>
-                          <td className="max-w-[180px] truncate px-2.5 py-2 text-slate-700" title={u.commodity}>
+                          <td className="max-w-[160px] whitespace-normal break-words px-2.5 py-2 text-[11px] text-slate-700">
                             {u.commodity}
                           </td>
-                          <td className="px-2 py-2 text-right tabular-nums">
+                          {/* China Warehouse CTN / CBM / KG */}
+                          <td className="border-l border-slate-100 bg-sky-50/20 px-2 py-2 text-right tabular-nums font-semibold text-sky-900">
+                            {u.china_cartons !== null && u.china_cartons !== undefined ? u.china_cartons : '—'}
+                          </td>
+                          <td className="bg-sky-50/20 px-2 py-2 text-right tabular-nums text-sky-800">
+                            {u.china_cbm !== null && u.china_cbm !== undefined ? u.china_cbm.toFixed(2) : '—'}
+                          </td>
+                          <td className="border-r border-slate-100 bg-sky-50/20 px-2 py-2 text-right tabular-nums text-sky-800">
+                            {u.china_weight_kg !== null && u.china_weight_kg !== undefined ? Math.round(u.china_weight_kg).toLocaleString() : '—'}
+                          </td>
+                          {/* Our DB Warehouse CTN / CBM / KG (inline editable!) */}
+                          <td className="px-2 py-2 text-right tabular-nums font-semibold text-slate-900">
                             {isEditing ? (
                               <input
                                 type="number"
@@ -2604,13 +2826,13 @@ export default function LiveAutoLoadingPlanPanel({
                                     prev ? { ...prev, cartons: Math.max(0, parseInt(e.target.value || '0', 10) || 0) } : null
                                   )
                                 }
-                                className="w-16 rounded border border-indigo-300 px-1.5 py-0.5 text-right text-xs font-bold"
+                                className="w-14 rounded border border-indigo-300 px-1 py-0.5 text-right text-xs font-bold"
                               />
                             ) : (
-                              u.cartons
+                              u.db_cartons ?? u.cartons
                             )}
                           </td>
-                          <td className="px-2 py-2 text-right tabular-nums">
+                          <td className="px-2 py-2 text-right tabular-nums text-slate-700">
                             {isEditing ? (
                               <input
                                 type="number"
@@ -2622,13 +2844,13 @@ export default function LiveAutoLoadingPlanPanel({
                                     prev ? { ...prev, cbm: Math.max(0, parseFloat(e.target.value || '0') || 0) } : null
                                   )
                                 }
-                                className="w-16 rounded border border-indigo-300 px-1.5 py-0.5 text-right text-xs font-bold"
+                                className="w-14 rounded border border-indigo-300 px-1 py-0.5 text-right text-xs font-bold"
                               />
                             ) : (
-                              u.cbm.toFixed(2)
+                              (u.db_cbm ?? u.cbm).toFixed(2)
                             )}
                           </td>
-                          <td className="px-2 py-2 text-right tabular-nums">
+                          <td className="border-r border-slate-100 px-2 py-2 text-right tabular-nums text-slate-700">
                             {isEditing ? (
                               <input
                                 type="number"
@@ -2640,16 +2862,29 @@ export default function LiveAutoLoadingPlanPanel({
                                     prev ? { ...prev, weight_kg: Math.max(0, parseFloat(e.target.value || '0') || 0) } : null
                                   )
                                 }
-                                className="w-20 rounded border border-indigo-300 px-1.5 py-0.5 text-right text-xs font-bold"
+                                className="w-16 rounded border border-indigo-300 px-1 py-0.5 text-right text-xs font-bold"
                               />
                             ) : (
-                              Math.round(u.weight_kg).toLocaleString()
+                              Math.round(u.db_weight_kg ?? u.weight_kg).toLocaleString()
                             )}
+                          </td>
+                          {/* Difference (China - DB) across CTN / CBM / KG */}
+                          <td className={`bg-rose-50/20 px-2 py-2 text-right tabular-nums ${diffClass(u.diff_cartons, 0)}`}>
+                            {fmtDiff(u.diff_cartons, 0)}
+                          </td>
+                          <td className={`bg-rose-50/20 px-2 py-2 text-right tabular-nums ${diffClass(u.diff_cbm, 0.05)}`}>
+                            {fmtDiff(u.diff_cbm, 2)}
+                          </td>
+                          <td className={`border-r border-slate-100 bg-rose-50/20 px-2 py-2 text-right tabular-nums ${diffClass(u.diff_weight_kg, 1)}`}>
+                            {fmtDiff(u.diff_weight_kg, 0)}
                           </td>
                           <td className="px-2.5 py-2">
                             <span className="inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
                               {u.reason}
                             </span>
+                            {u.china_status && (
+                              <div className="mt-0.5 text-[9px] font-medium text-sky-700">{u.china_status}</div>
+                            )}
                           </td>
                           {!readOnly && (
                             <td className="px-2.5 py-2 text-right">
@@ -2734,16 +2969,27 @@ export default function LiveAutoLoadingPlanPanel({
               onChange={(next) => {
                 setRulers(next);
                 setTargetCbm(Math.round(((68 * next.spaceUtilizationPct) / 100) * 10) / 10);
+                setMaxWeightKg(Math.max(5000, Math.round((28000 * next.weightUtilizationPct) / 100 / 100) * 100));
+              }}
+              onApplyCurrentParams={(custom) => {
+                setRulers(custom);
+                const nextCbm = Math.round(((68 * custom.spaceUtilizationPct) / 100) * 10) / 10;
+                const nextWt = Math.max(5000, Math.round((28000 * custom.weightUtilizationPct) / 100 / 100) * 100);
+                setTargetCbm(nextCbm);
+                setMaxWeightKg(nextWt);
+                handleGeneratePlan({ rulers: custom, targetCbm: nextCbm, maxWeightKg: nextWt });
               }}
               onApplyBestPlan={(best) => {
                 setRulers(best);
                 const nextCbm = Math.round(((68 * best.spaceUtilizationPct) / 100) * 10) / 10;
+                const nextWt = Math.max(5000, Math.round((28000 * best.weightUtilizationPct) / 100 / 100) * 100);
                 setTargetCbm(nextCbm);
-                handleGeneratePlan({ rulers: best, targetCbm: nextCbm });
+                setMaxWeightKg(nextWt);
+                handleGeneratePlan({ rulers: best, targetCbm: nextCbm, maxWeightKg: nextWt });
               }}
               benchmarks={{
                 containersAnalyzed: plan?.historical_profile?.containers_analyzed || 0,
-                avgCbm: plan?.historical_profile?.learned_avg_cbm || 68,
+                avgCbm: Math.min(72, plan?.historical_profile?.learned_avg_cbm || 68),
                 avgWeightKg: plan?.historical_profile?.learned_avg_weight_kg || 19500,
                 avgRiskPct: plan?.historical_profile?.learned_risky_cbm_pct || 22,
               }}
@@ -3006,6 +3252,11 @@ export default function LiveAutoLoadingPlanPanel({
                     >
                       {c.total_cbm.toFixed(1)} m³ {isUnderCbm ? '⚠' : isOverCbm ? '!' : '✓'}
                     </span>
+                    {c.high_risk_cbm_pct === 0 && (
+                      <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                        SAFE
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-500">
                     <span className={isOverWt ? 'font-bold text-rose-600' : ''}>{(c.total_weight_kg / 1000).toFixed(1)}T</span>
@@ -3154,17 +3405,6 @@ export default function LiveAutoLoadingPlanPanel({
                     </button>
                   )}
 
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-                    <input
-                      type="text"
-                      value={tableSearch}
-                      onChange={(e) => setTableSearch(e.target.value)}
-                      placeholder="Filter rows..."
-                      className="h-8 w-36 rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-2.5 text-xs focus:border-indigo-500 focus:bg-white focus:outline-none"
-                    />
-                  </div>
-
                   {!readOnly && !isAllView && activeContainer && (
                     <button
                       type="button"
@@ -3197,6 +3437,89 @@ export default function LiveAutoLoadingPlanPanel({
                     </button>
                   )}
                 </div>
+              </div>
+
+              {/* Clean Table Filter Strip (Filter Data + Toggle Other Description) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/60 px-4 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                  value={unverifiedReasonFilter}
+                  onChange={(e) => setUnverifiedReasonFilter(e.target.value)}
+                  className="h-8 max-w-[200px] rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700"
+                >
+                  <option value="ALL">All Reasons ({unverifiedReasons.length})</option>
+                  {unverifiedReasons.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+                <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      type="text"
+                      value={tableSearch}
+                      onChange={(e) => setTableSearch(e.target.value)}
+                      placeholder="Filter receipt, item, marka, HSN..."
+                      className="h-7 w-48 rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 text-xs focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                  <select
+                    value={tableRiskFilter}
+                    onChange={(e) => setTableRiskFilter(e.target.value as any)}
+                    className="h-7 rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700"
+                  >
+                    <option value="ALL">All Zones</option>
+                    <option value="SAFE">Safe Zone Only</option>
+                    <option value="MODERATE">Moderate Only</option>
+                    <option value="HIGH_RISK">Door / Risky Only</option>
+                  </select>
+                  <select
+                    value={tableBisFilter}
+                    onChange={(e) => setTableBisFilter(e.target.value as any)}
+                    className="h-7 rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700"
+                  >
+                    <option value="ALL">All BIS</option>
+                    <option value="BIS">BIS Required Only</option>
+                    <option value="NO_BIS">No BIS Only</option>
+                  </select>
+                  <select
+                    value={tableMarkaFilter}
+                    onChange={(e) => setTableMarkaFilter(e.target.value)}
+                    className="h-7 max-w-[160px] rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700"
+                  >
+                    <option value="ALL">All Markas ({tableMarkas.length})</option>
+                    {tableMarkas.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                  {(tableSearch || tableRiskFilter !== 'ALL' || tableBisFilter !== 'ALL' || tableMarkaFilter !== 'ALL') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTableSearch('');
+                        setTableRiskFilter('ALL');
+                        setTableBisFilter('ALL');
+                        setTableMarkaFilter('ALL');
+                      }}
+                      className="text-[11px] font-semibold text-indigo-600 hover:underline"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                  <input
+                    type="checkbox"
+                    checked={showOtherDescription}
+                    onChange={(e) => setShowOtherDescription(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                  />
+                  Show Other Description
+                </label>
               </div>
 
               {/* Bulk Swap / Move Action Strip when items are checked */}
@@ -3305,10 +3628,11 @@ export default function LiveAutoLoadingPlanPanel({
                         row.loaded_cartons <= row.available_cartons &&
                         row.loaded_cbm <= row.available_cbm + 0.05;
 
-                      // Clean deduplicated warehouse/sales/labbler remarks (never repeat same note twice!)
+                      // Clean deduplicated & English-translated warehouse/sales/labbler remarks
                       const seenRem = new Set<string>();
-                      const pushUniqueRem = (prefix: string, val?: string) => {
-                        const clean = String(val || '').trim();
+                      const pushUniqueRem = (prefix: string, val?: string, isWh = false) => {
+                        const rawClean = String(val || '').trim();
+                        const clean = isWh ? formatWarehouseRemarkEnglish(rawClean) : rawClean;
                         if (!clean) return '';
                         const norm = clean.toLowerCase();
                         if (seenRem.has(norm)) return '';
@@ -3316,20 +3640,29 @@ export default function LiveAutoLoadingPlanPanel({
                         return `${prefix}: ${clean}`;
                       };
                       const customRemarkLines = [
-                        pushUniqueRem('WH', row.warehouse_remarks),
-                        pushUniqueRem('Note', row.warehouse_notes),
-                        pushUniqueRem('Sales', row.sales_remarks),
-                        row.is_labbler_goods ? 'LABBLER' : '',
+                        pushUniqueRem('WH', row.warehouse_remarks, true),
+                        pushUniqueRem('Note', row.warehouse_notes, true),
+                        pushUniqueRem('Sales', row.sales_remarks, false),
+                        row.is_labbler_goods ? 'LABBLER GOODS' : '',
                       ].filter(Boolean);
                       const hasSpecialRemark = customRemarkLines.length > 0 || row.risk_tier === 'HIGH_RISK';
 
-                      // Strip repeated item title from customer_description so item name never appears twice
+                      // Full readable Item & Description (NEVER hidden/truncated!)
                       const itemTitle = (row.english || row.commodity || '').trim();
-                      let subDesc = (row.customer_description || '').trim();
+                      const cleanCategory =
+                        row.customer_description &&
+                        !row.customer_description.toLowerCase().includes('teether') &&
+                        !row.customer_description.toLowerCase().includes('hair shampoo')
+                          ? row.customer_description
+                          : '';
+                      let subDesc = cleanCategory.trim();
                       if (subDesc.toLowerCase().startsWith(itemTitle.toLowerCase())) {
                         subDesc = subDesc.slice(itemTitle.length).replace(/^[\s\-—:(]+/, '').replace(/\)+$/, '').trim();
                       }
                       if (subDesc.toLowerCase() === itemTitle.toLowerCase()) subDesc = '';
+                      if (!subDesc && row.chinese && row.chinese !== itemTitle) {
+                        subDesc = row.chinese;
+                      }
 
                       // Extract short tax/duty digest from long document_remarks so rows stay compact (~50px tall!)
                       const rawDoc = row.document_remarks || '';
@@ -3464,14 +3797,42 @@ export default function LiveAutoLoadingPlanPanel({
                             {row.sub_marka && <div className="truncate text-[10px] text-slate-400">{row.sub_marka}</div>}
                           </td>
 
-                          {/* Item & Concise Sub-Description (NO repetition!) */}
-                          <td className="max-w-[220px] px-2.5 py-2 align-middle">
-                            <div className="truncate font-semibold text-slate-900" title={itemTitle}>
+                          {/* Item -> Description -> Toggleable Other Description (NEVER hidden!) */}
+                          <td className="min-w-[210px] max-w-[270px] px-2.5 py-2 align-middle">
+                            <div className="whitespace-normal break-words font-semibold leading-snug text-slate-900">
                               {itemTitle}
                             </div>
                             {subDesc && (
-                              <div className="truncate text-[10px] text-slate-500" title={subDesc}>
+                              <div className="mt-0.5 whitespace-normal break-words text-[11px] leading-snug text-slate-600">
                                 {subDesc}
+                              </div>
+                            )}
+                            {showOtherDescription && (
+                              <div className="mt-1.5 space-y-0.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] leading-snug text-slate-600">
+                                {row.party && (
+                                  <div>
+                                    <span className="font-semibold text-slate-700">Party:</span> {row.party}
+                                  </div>
+                                )}
+                                {row.packaging && (
+                                  <div>
+                                    <span className="font-semibold text-slate-700">Pkg:</span> {row.packaging}
+                                    {row.density_kg_per_cbm > 0 ? ` • ${Math.round(row.density_kg_per_cbm)} kg/m³` : ''}
+                                  </div>
+                                )}
+                                {row.chinese && row.chinese !== itemTitle && (
+                                  <div>
+                                    <span className="font-semibold text-slate-700">CN:</span> {row.chinese}
+                                  </div>
+                                )}
+                                {row.why_loading && (
+                                  <div>
+                                    <span className="font-semibold text-slate-700">Plan:</span> {row.why_loading}
+                                  </div>
+                                )}
+                                {rawDoc && (
+                                  <div className="text-slate-500">{rawDoc}</div>
+                                )}
                               </div>
                             )}
                             {row.is_partial_split && (
@@ -3587,22 +3948,21 @@ export default function LiveAutoLoadingPlanPanel({
                             )}
                           </td>
 
-                          {/* Highlighted Compact Remarks */}
-                          <td className="px-2.5 py-2 align-middle text-[11px]">
+                          {/* Highlighted Clean English Remarks (NEVER hidden/clipped!) */}
+                          <td className="min-w-[160px] max-w-[230px] px-2.5 py-2 align-middle text-[11px]">
                             {hasSpecialRemark ? (
                               <div
-                                className={`rounded border-l-2 px-2 py-1 text-[10px] font-semibold leading-snug ${
+                                className={`space-y-0.5 rounded border-l-2 px-2 py-1 text-[10px] font-semibold leading-snug ${
                                   row.risk_tier === 'HIGH_RISK'
                                     ? 'border-rose-500 bg-rose-50 text-rose-900'
                                     : 'border-amber-400 bg-amber-50 text-amber-950'
                                 }`}
-                                title={[...customRemarkLines, row.why_risky].filter(Boolean).join(' • ')}
                               >
                                 {customRemarkLines.length > 0 && (
-                                  <div className="truncate">{customRemarkLines.join(' • ')}</div>
+                                  <div className="whitespace-normal break-words">{customRemarkLines.join(' • ')}</div>
                                 )}
                                 {row.why_risky && row.risk_tier !== 'SAFE' && (
-                                  <div className="truncate text-rose-700">⚠ {row.why_risky}</div>
+                                  <div className="whitespace-normal break-words text-rose-700">⚠ {row.why_risky}</div>
                                 )}
                               </div>
                             ) : (

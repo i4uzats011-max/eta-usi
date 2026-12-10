@@ -36,6 +36,7 @@ interface MlParameterRulerScalesProps {
   value: MlRulerParameters;
   onChange: (next: MlRulerParameters) => void;
   onApplyBestPlan: (bestParams: MlRulerParameters) => void;
+  onApplyCurrentParams?: (currentParams: MlRulerParameters) => void;
   benchmarks?: Partial<HistoricalBenchmarkProfile>;
   generating?: boolean;
 }
@@ -300,12 +301,14 @@ export default function MlParameterRulerScales({
   value,
   onChange,
   onApplyBestPlan,
+  onApplyCurrentParams,
   benchmarks,
   generating = false,
 }: MlParameterRulerScalesProps) {
   const [activeTopPreset, setActiveTopPreset] = useState<PresetMode | 'best'>('mean');
 
-  const avgCbm = benchmarks?.avgCbm && benchmarks.avgCbm > 20 ? Math.round(benchmarks.avgCbm * 10) / 10 : 65.8;
+  const rawAvgCbm = benchmarks?.avgCbm && benchmarks.avgCbm > 20 ? benchmarks.avgCbm : 65.8;
+  const avgCbm = Math.round(Math.min(72.0, Math.max(25.0, rawAvgCbm)) * 10) / 10;
   const avgSpacePct = Math.max(60, Math.min(102, Math.round((avgCbm / 68.0) * 100)));
   const avgWtKg = benchmarks?.avgWeightKg && benchmarks.avgWeightKg > 3000 ? Math.round(benchmarks.avgWeightKg) : 16600;
   const avgWtPct = Math.max(25, Math.min(95, Math.round((avgWtKg / 28000) * 100)));
@@ -393,6 +396,17 @@ export default function MlParameterRulerScales({
             <Sparkles className="w-3.5 h-3.5" />
             <span>{generating ? 'Applying...' : 'Best Loading Plan'}</span>
           </button>
+          {onApplyCurrentParams && (
+            <button
+              type="button"
+              disabled={generating}
+              onClick={() => onApplyCurrentParams(value)}
+              className="px-3.5 py-1 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white text-[11px] font-black flex items-center gap-1.5 shadow transition"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{generating ? 'Building...' : 'Make Plan with My Parameters'}</span>
+            </button>
+          )}
         </div>
       </div>
 
