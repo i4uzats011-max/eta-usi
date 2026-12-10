@@ -261,6 +261,7 @@ const CN_TO_CUSTOMS_EN_DICT: Array<[RegExp, string]> = [
   [/配件/, 'HARDWARE ACCESSORIES'],
   [/拨叉/, 'AUTOMOTIVE SHIFT FORK'],
   [/手机保护膜|保护膜|钢化膜/, 'MOBILE SCREEN PROTECTOR FILM'],
+  [/十字\/?一字|批头|螺丝刀/, 'PHILLIPS FLATHEAD SCREWDRIVER BIT'],
   [/汽车膜|车膜/, 'AUTOMOTIVE WINDOW TINT FILM'],
   [/不锈钢份数盆|份数盆/, 'STAINLESS STEEL FOOD PANS'],
   [/电容器/, 'ELECTRICAL CAPACITORS'],
@@ -622,7 +623,7 @@ function parseRowsMatrixToRawItems(
     }
 
     const hasDesc =
-      /(英文品名|DESCRIPTION|中文品名|品名|产品名称|商品名称|产品描述|产名|名称|产品型号|型号|款号|客户编码|SR编号|ITEM|COMMODITY|GOODS|OE 型号|PRODUCT NAME|PRODUCT\b|\bNAME\b|英文|中文|MODLE|MODELS|OEM)/.test(joined) ||
+      /(英文品名|DESCRIPTION|中文品名|品名|产品名称|商品名称|产品描述|产名|名称|产品型号|型号|款号|客户编码|SR编号|ITEM|COMMODITY|GOODS|OE 型号|PRODUCT NAME|PRODUCT\b|\bNAME\b|英文|中文|MODLE|MODELS|OEM|اسم المنتج)/.test(joined) ||
       (/\bMODEL\b/.test(joined) && /(QTY|CTN|CTNS|CNT|QUANTITY|PCS\/CTN|BOX|CARTON|件数|箱数|数量)/.test(joined));
     const hasQty = /(CTN|CNT|CARTON|CBM|QTY|QUANTITY|件数|箱数|数量|发货数量|下单数量|总数|WEIGHT|KG|G\.W|N\.W|N\.G|WT\.|TW|BAG|PKS|PACKING QUANTITY|TOTAL BOX|TOTAL CASES|体积|方数|立方)/.test(compactJoined) ||
       /(CTN|CNT|CARTON|CBM|QTY|QUANTITY|WEIGHT|KG|BAG|PKS|PCS|NUMBER)/.test(joined);
@@ -834,10 +835,11 @@ function parseRowsMatrixToRawItems(
     // Preserve valid cargo rows that only have a short numeric/code reference (e.g. "001", "SR10619")
     // so Layer 4 Master Reconciliation can attach the verified English commodity name!
     const rawCodeRef =
-      !desc && !cn && rowCtnPreview > 0
+      !desc && !cn && (rowCtnPreview > 0 || numVal(colMap.grossWtKg !== undefined ? row[colMap.grossWtKg] : 0, 0) > 0)
         ? String(
             (colMap.description !== undefined ? row[colMap.description] : '') ||
               (colMap.modelNo !== undefined ? row[colMap.modelNo] : '') ||
+              row[1] ||
               ''
           ).trim()
         : '';

@@ -29,6 +29,106 @@ import { executeDualAiCompletion } from '@/lib/dualAiService';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
+/**
+ * Receipt-Wise Warehouse History vs Loading vs Packing List Analytics:
+ * For every receipt in the uploaded Packing List, checks:
+ *   1. Total Received in Warehouse (WarehouseReceipt)
+ *   2. Already Loaded in OTHER Containers (Shipment history)
+ *   3. True Available Balance in Warehouse (Received - Already Loaded in Other Containers)
+ *   4. Packing List CTN / CBM / Gross Weight vs Available Balance
+ * Flags any over-loading or CTN/CBM/Weight mismatch cleanly on every item!
+ */
+async function reconcilePackingListWithWarehouseHistory(items: any[], currentContainerNo: string) {
+  if (!Array.isArray(items) || items.length === 0) return items;
+  const normKey = (v: any) => String(v || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+  const curContNorm = normKey(currentContainerNo);
+
+  const receiptNos = Array.from(
+    new Set(items.map((it) => String(it?.receipt || '').trim()).filter((r) => r.length >= 4))
+  );
+  if (receiptNos.length === 0) return items;
+
+  try {
+    const [whDocs, shipDocs] = await Promise.all([
+      WarehouseReceipt.find({ receipt: { $in: receiptNos } })
+        .select('receipt quantity volume weight english commodity')
+        .allowDiskUse(true)
+        .lean(),
+      Shipment.find({ receipt: { $in: receiptNos } })
+        .select('receipt container quantity volume weight')
+        .allowDiskUse(true)
+        .lean(),
+    ]);
+
+    const whByKey = new Map<string, any>();
+    for (const w of whDocs as any[]) {
+      const k = normKey(w.receipt);
+      if (k && !whByKey.has(k)) whByKey.set(k, w);
+    }
+
+    const otherLoadedByKey = new Map<string, { ctn: number; cbm: number; wt: number }>();
+    for (const s of shipDocs as any[]) {
+      const k = normKey(s.receipt);
+      if (!k) continue;
+      // Exclude shipments already recorded for THIS container so re-uploading the same container doesn't self-subtract!
+      if (curContNorm && normKey(s.container) === curContNorm) continue;
+      const cur = otherLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      cur.ctn += Math.max(0, Number(s.quantity || 0));
+      cur.cbm += Math.max(0, parseMetricNumber(s.volume));
+      cur.wt += Math.max(0, parseMetricNumber(s.weight));
+      otherLoadedByKey.set(k, cur);
+    }
+
+    // Aggregate Packing List totals per receipt
+    const plTotalsByKey = new Map<string, { ctn: number; cbm: number; wt: number }>();
+    for (const it of items) {
+      const k = normKey(it?.receipt);
+      if (!k) continue;
+      const cur = plTotalsByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      cur.ctn += Math.max(0, Number(it.ctn || 0));
+      cur.cbm += Math.max(0, Number(it.cbm || 0));
+      cur.wt += Math.max(0, Number(it.grossWtKg || 0));
+      plTotalsByKey.set(k, cur);
+    }
+
+    return items.map((it) => {
+      const k = normKey(it?.receipt);
+      const wh = k ? whByKey.get(k) : null;
+      if (!wh) return it;
+      const recCtn = Math.max(0, Math.round(Number(wh.quantity || 0)));
+      const recCbm = Math.max(0, parseMetricNumber(wh.volume));
+      const recWt = Math.max(0, parseMetricNumber(wh.weight));
+      const prev = otherLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      const availCtn = Math.max(0, Math.round(recCtn - prev.ctn));
+      const availCbm = Math.max(0, Math.round((recCbm - prev.cbm) * 100) / 100);
+      const availWt = Math.max(0, Math.round((recWt - prev.wt) * 100) / 100);
+
+      const pl = plTotalsByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      const ctnDiff = Math.round(pl.ctn - availCtn);
+      const cbmDiff = Math.round((pl.cbm - availCbm) * 100) / 100;
+      const wtDiff = Math.round((pl.wt - availWt) * 100) / 100;
+      const hasMismatch =
+        Boolean(it.hasPlVsLoadingMismatch) ||
+        Math.abs(ctnDiff) > 0 ||
+        (availCbm > 0 && Math.abs(cbmDiff) > 0.15) ||
+        (availWt > 0 && Math.abs(wtDiff) > 10);
+
+      return {
+        ...it,
+        loadingListCtn: it.loadingListCtn ?? availCtn,
+        loadingListCbm: it.loadingListCbm ?? availCbm,
+        loadingListWtKg: it.loadingListWtKg ?? availWt,
+        plVsLoadingCtnDiff: it.plVsLoadingCtnDiff ?? ctnDiff,
+        plVsLoadingCbmDiff: it.plVsLoadingCbmDiff ?? cbmDiff,
+        plVsLoadingWtDiff: it.plVsLoadingWtDiff ?? wtDiff,
+        hasPlVsLoadingMismatch: hasMismatch,
+      };
+    });
+  } catch {
+    return items;
+  }
+}
+
 interface TrainedPlanPayloadEntry {
   stem: string;
   shortCode: string;
@@ -507,6 +607,9 @@ export async function POST(req: NextRequest) {
           pastedText: [pastedText, supplementalNotes, bisInput].filter(Boolean).join('\n'),
           containerNo: containerNoInput,
         });
+        if (Array.isArray(parsedRes.items) && parsedRes.items.length > 0) {
+          parsedRes.items = await reconcilePackingListWithWarehouseHistory(parsedRes.items, containerNoInput);
+        }
 
         const regexBis = Array.from(
           new Set(
@@ -613,6 +716,9 @@ export async function POST(req: NextRequest) {
         pastedText: [pastedText, supplementalNotes, bisInput].filter(Boolean).join('\n'),
         containerNo: containerNoInput,
       });
+      if (Array.isArray(parsedRes.items) && parsedRes.items.length > 0) {
+        parsedRes.items = await reconcilePackingListWithWarehouseHistory(parsedRes.items, containerNoInput);
+      }
 
       const regexBis = Array.from(
         new Set(
