@@ -364,7 +364,10 @@ def _output_sheet_meta(df: pd.DataFrame) -> Optional[Dict[str, str]]:
         return None
     meta: Dict[str, str] = {}
     labels = {"invoice no": "invoice_no", "container no": "container_no", "bl no": "bl_no", "vessel": "vessel",
-              "port of discharged": "port", "port of discharge": "port", "date": "date"}
+              "port of discharged": "port", "port of discharge": "port", "date": "date",
+              "number of cartons": "cartons", "total cartons": "cartons", "gross weight": "gross_weight",
+              "total gross weight": "gross_weight", "cbm": "cbm", "total cbm": "cbm", "volume": "cbm",
+              "total volume": "cbm", "measurement": "cbm"}
     for r, c, text in cells:
         key = labels.get(re.sub(r"[.:\s]+$", "", text.lower()))
         if key and key not in meta:
@@ -386,6 +389,41 @@ def _output_sheet_meta(df: pd.DataFrame) -> Optional[Dict[str, str]]:
     return meta
 
 
+def _declared_pl_marks(df: pd.DataFrame) -> Dict[str, float]:
+    """Cartons per MARK as written in an already-made packing list sheet."""
+    for r in range(min(30, len(df))):
+        heads = [_cell_text(x).lower() for x in df.iloc[r].tolist()]
+        if "mark" in heads and any(h in {"total ctn", "ctn", "ctns", "cartons"} for h in heads):
+            mark_col = heads.index("mark")
+            ctn_col = next(i for i, h in enumerate(heads) if h in {"total ctn", "ctn", "ctns", "cartons"})
+            out: Dict[str, float] = {}
+            for i in range(r + 1, len(df)):
+                mark = _cell_text(df.iat[i, mark_col])
+                if mark and not NOISE_ROW.search(mark):
+                    out[mark] = out.get(mark, 0.0) + _number(df.iat[i, ctn_col])
+            return out
+    return {}
+
+
+def _declared_pl_rows(df: pd.DataFrame) -> List[Dict[str, str]]:
+    """Rows (mark, description, ctn) of an already-made packing list sheet."""
+    for r in range(min(30, len(df))):
+        heads = [_cell_text(x).lower() for x in df.iloc[r].tolist()]
+        ctn_names = {"total ctn", "ctn", "ctns", "cartons"}
+        if "mark" in heads and any(h in ctn_names for h in heads):
+            mark_col = heads.index("mark")
+            ctn_col = next(i for i, h in enumerate(heads) if h in ctn_names)
+            desc_col = next((i for i, h in enumerate(heads) if h in {"discription", "description", "product name", "item"}), None)
+            out: List[Dict[str, str]] = []
+            for i in range(r + 1, len(df)):
+                mark = _cell_text(df.iat[i, mark_col])
+                if mark and not NOISE_ROW.search(mark):
+                    out.append({"mark": mark, "ctn": str(_number(df.iat[i, ctn_col])),
+                                "description": _cell_text(df.iat[i, desc_col]) if desc_col is not None else ""})
+            return out
+    return []
+
+
 def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
     templates = _load_templates()
     items: List[PackingListItem] = []
@@ -398,6 +436,7 @@ def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
     learned = False
     skipped: List[str] = []
     shipment_meta: Dict[str, str] = {}
+    declared_rows: List[Dict[str, str]] = []
     for sheet_name, frame in sheets.items():
         if frame.empty:
             continue
@@ -405,6 +444,7 @@ def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
         meta = _output_sheet_meta(frame)
         if meta is not None:
             skipped.append(sheet_name)
+            declared_rows.extend(_declared_pl_rows(frame))
             for k, v in meta.items():
                 shipment_meta.setdefault(k, v)
             continue
@@ -431,6 +471,7 @@ def extract_workbook(path: Path, allow_ai: bool = True) -> WorkbookExtraction:
         review_sheets=[x.sheet_name for x in summaries if x.needs_review],
         skipped_sheets=skipped,
         shipment_meta=shipment_meta,
+        declared_items=declared_rows,
     )
     _english_names(result, allow_ai)
     return result
@@ -450,7 +491,68 @@ def _style_sheet(ws, widths: Sequence[int]) -> None:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
 
 
-def write_outputs(extraction: WorkbookExtraction, output_dir: Path, consignee: Optional[Dict[str, str]] = None) -> List[Path]:
+RED = PatternFill("solid", fgColor="FFC7CE")
+GREEN = PatternFill("solid", fgColor="C6EFCE")
+YELLOW = PatternFill("solid", fgColor="FFEB9C")
+
+
+def _declared_totals(extraction: WorkbookExtraction) -> Dict[str, float]:
+    """Container / client figures: those typed on the command line win over ones found in the workbook."""
+    meta = extraction.shipment_meta
+    found = {"ctn": _number(meta.get("cartons")), "cbm": _number(meta.get("cbm")), "gross_wt_kg": _number(meta.get("gross_weight"))}
+    out = {k: v for k, v in found.items() if v > 0}
+    out.update({k: v for k, v in extraction.declared_totals.items() if v > 0})
+    return out
+
+
+def reconcile(extraction: WorkbookExtraction, tolerance_pct: float = 0.5) -> List[Dict[str, Any]]:
+    """Compare packing-list totals with the container/client figures. CTN must match exactly."""
+    declared = _declared_totals(extraction)
+    actual = {"ctn": extraction.total_ctn, "cbm": extraction.total_cbm, "gross_wt_kg": extraction.total_gross_wt_kg}
+    labels = {"ctn": "CARTONS (CTN)", "cbm": "VOLUME (CBM)", "gross_wt_kg": "GROSS WEIGHT (KG)"}
+    rows = []
+    for key in ("ctn", "cbm", "gross_wt_kg"):
+        want, have = declared.get(key), actual[key]
+        if want is None:
+            rows.append({"field": labels[key], "container": None, "packing": have, "diff": None, "status": "NOT PROVIDED"})
+            continue
+        diff = have - want
+        limit = 0.0 if key == "ctn" else abs(want) * tolerance_pct / 100.0
+        rows.append({"field": labels[key], "container": want, "packing": have, "diff": diff,
+                     "status": "MATCH" if abs(diff) <= limit + 1e-9 else "MISMATCH"})
+    return rows
+
+
+def _tokens(text: str) -> set:
+    return {t[:-1] if len(t) > 3 and t.endswith("s") else t for t in re.findall(r"[a-z0-9]+", text.lower())}
+
+
+def match_names(extraction: WorkbookExtraction) -> List[Dict[str, Any]]:
+    """For every receipt/loading-list item find the packing-list item name of the same nature."""
+    import difflib
+
+    declared = extraction.declared_items
+    rows = []
+    for item in extraction.packing_list_items:
+        best, best_score = None, 0.0
+        a = _tokens(item.description)
+        for cand in declared:
+            b = _tokens(cand["description"])
+            jaccard = len(a & b) / max(1, len(a | b))
+            ratio = difflib.SequenceMatcher(None, item.description.lower(), cand["description"].lower()).ratio()
+            score = 0.6 * jaccard + 0.4 * ratio
+            if cand["mark"].strip().lower() == item.mark.strip().lower():
+                score += 0.15  # same marka is a strong hint
+            if score > best_score:
+                best, best_score = cand, score
+        status = "NO PACKING LIST" if not declared else ("MATCH" if best_score >= 0.75 else "SIMILAR" if best_score >= 0.45 else "NO MATCH")
+        rows.append({"item": item, "match": best["description"] if best and best_score >= 0.45 else "",
+                     "mark": best["mark"] if best and best_score >= 0.45 else "", "score": round(min(best_score, 1.0), 2), "status": status})
+    return rows
+
+
+def write_outputs(extraction: WorkbookExtraction, output_dir: Path, consignee: Optional[Dict[str, str]] = None,
+                  tolerance_pct: float = 0.5) -> List[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(extraction.source_file).stem
     path = output_dir / f"{stem}_PL_CI.xlsx"
@@ -470,16 +572,17 @@ def write_outputs(extraction: WorkbookExtraction, output_dir: Path, consignee: O
     wb = Workbook()
     pl = wb.active
     pl.title = "DETAILED PACKING LIST"
-    pl.append(["SR.NO", "MARK", "CUSTOMER (INDIA)", "DISCRIPTION", "UNIT", "NET", "TOTAL CTN", "BILLING QTY", "TOTAL QTY IN PCS"])
+    pl.append(["SR.NO", "MARK", "CUSTOMER (INDIA)", "DISCRIPTION", "UNIT", "NET", "TOTAL CTN", "BILLING QTY", "TOTAL QTY IN PCS", "GROSS WT", "CBM"])
     for serial, item in enumerate(extraction.packing_list_items, 1):
         unit = item.uqc
         total_pcs = item.qty
         billing_qty = item.net_wt_kg if unit == "KGS" else item.qty
-        pl.append([serial, item.mark, customer_of(item), item.description, unit, item.net_wt_kg, item.ctn, billing_qty, total_pcs])
+        pl.append([serial, item.mark, customer_of(item), item.description, unit, item.net_wt_kg, item.ctn, billing_qty, total_pcs,
+                   item.gross_wt_kg, item.cbm])
     pl.append(["", "", "", "TOTAL", "", extraction.total_net_wt_kg, extraction.total_ctn,
                sum((x.net_wt_kg if x.uqc == "KGS" else x.qty) for x in extraction.packing_list_items),
-               extraction.total_qty])
-    _style_sheet(pl, [9, 22, 26, 48, 10, 14, 12, 15, 18])
+               extraction.total_qty, extraction.total_gross_wt_kg, extraction.total_cbm])
+    _style_sheet(pl, [9, 22, 26, 48, 10, 14, 12, 15, 18, 14, 12])
 
     ci = wb.create_sheet("COMMERCIAL INVOICE")
     ci.append(["S.NO.", "CUSTOMER (INDIA)", "PRODUCT NAME", "NET WT", "UNIT", "QUANTITY", "PER UNIT", "AMOUNT"])
@@ -519,6 +622,56 @@ def write_outputs(extraction: WorkbookExtraction, output_dir: Path, consignee: O
     info.append(["Country of Destination", "INDIA"])
     info.append(["Currency", "USD"])
     _style_sheet(info, [32, 60])
+
+    # ---- Reconciliation: packing list vs container / client figures (mismatches are highlighted red) ----
+    checks = reconcile(extraction, tolerance_pct)
+    rec = wb.create_sheet("RECONCILIATION")
+    rec.append(["CHECK", "CONTAINER / CLIENT", "PACKING LIST", "DIFFERENCE", "STATUS"])
+    for row in checks:
+        rec.append([row["field"], row["container"], row["packing"], row["diff"], row["status"]])
+    _style_sheet(rec, [24, 20, 18, 14, 16])
+    fills = {"MATCH": GREEN, "MISMATCH": RED, "NOT PROVIDED": YELLOW}
+    for excel_row, row in enumerate(checks, start=2):
+        for cell in rec[excel_row]:
+            cell.fill = fills[row["status"]]
+    total_row = len(extraction.packing_list_items) + 2
+    for row, col in zip(checks, (7, 11, 10)):  # TOTAL CTN, CBM, GROSS WT columns of the packing list
+        if row["status"] == "MISMATCH":
+            pl.cell(row=total_row, column=col).fill = RED
+    # Per-marka carton check against the client's own packing list.
+    declared_by_mark: Dict[str, float] = {}
+    for d in extraction.declared_items:
+        declared_by_mark[d["mark"]] = declared_by_mark.get(d["mark"], 0.0) + _number(d["ctn"])
+    actual_by_mark: Dict[str, float] = {}
+    for item in extraction.packing_list_items:
+        actual_by_mark[item.mark] = actual_by_mark.get(item.mark, 0.0) + item.ctn
+    if declared_by_mark:
+        rec.append([])
+        rec.append(["MARKA", "CLIENT PACKING CTN", "OUR PACKING CTN", "DIFFERENCE", "STATUS"])
+        for cell in rec[rec.max_row]:
+            cell.font = Font(bold=True)
+        for mark in sorted(set(declared_by_mark) | set(actual_by_mark)):
+            want, have = declared_by_mark.get(mark), actual_by_mark.get(mark, 0.0)
+            status = "MISSING IN CLIENT PL" if want is None else "MATCH" if abs(have - want) < 1e-9 else "MISMATCH"
+            rec.append([mark, want, have, None if want is None else have - want, status])
+            if status != "MATCH":
+                for cell in rec[rec.max_row]:
+                    cell.fill = RED
+                for excel_row, item in enumerate(extraction.packing_list_items, start=2):
+                    if item.mark == mark:
+                        for cell in pl[excel_row]:
+                            cell.fill = RED
+
+    # ---- Receipt / loading-list item names matched to packing-list item names of the same nature ----
+    nm = wb.create_sheet("ITEM NAME MATCH")
+    nm.append(["SOURCE SHEET", "MARK", "RECEIPT ITEM NAME", "PACKING LIST ITEM NAME", "PL MARK", "SCORE", "STATUS"])
+    for entry in match_names(extraction):
+        nm.append([entry["item"].source_sheet, entry["item"].mark, entry["item"].description, entry["match"],
+                   entry["mark"], entry["score"], entry["status"]])
+        nm_fill = GREEN if entry["status"] == "MATCH" else YELLOW if entry["status"] in {"SIMILAR", "NO PACKING LIST"} else RED
+        for cell in nm[nm.max_row]:
+            cell.fill = nm_fill
+    _style_sheet(nm, [22, 22, 40, 40, 20, 9, 18])
 
     review = wb.create_sheet("REVIEW ITEMS")
     review.append(["SOURCE SHEET", "SOURCE ROW", "MARK", "DESCRIPTION", "CTN", "QTY", "REASON"])
@@ -565,6 +718,10 @@ def main() -> int:
     parser.add_argument("--gstin", default="")
     parser.add_argument("--port", default="", help="Indian port of discharge, e.g. Nhava Sheva")
     parser.add_argument("--invoice-no", default="")
+    parser.add_argument("--container-ctn", type=float, default=0, help="Cartons in the container / client packing (must match exactly)")
+    parser.add_argument("--container-cbm", type=float, default=0, help="Container CBM to reconcile against")
+    parser.add_argument("--container-weight", type=float, default=0, help="Container gross weight (kg) to reconcile against")
+    parser.add_argument("--tolerance-pct", type=float, default=0.5, help="Allowed CBM/weight difference in percent")
     parser.add_argument("--no-ai", action="store_true", help="Use semantic matching only; do not call Instructor providers")
     args = parser.parse_args()
 
@@ -580,7 +737,12 @@ def main() -> int:
         for workbook in files:
             try:
                 extracted = extract_workbook(workbook, allow_ai=not args.no_ai)
-                written = write_outputs(extracted, output, {"name": args.customer, "address": args.customer_address, "iec": args.iec, "gstin": args.gstin, "port": args.port, "invoice_no": args.invoice_no})
+                extracted.declared_totals = {
+                    k: v for k, v in (("ctn", args.container_ctn), ("cbm", args.container_cbm), ("gross_wt_kg", args.container_weight)) if v > 0}
+                checks = reconcile(extracted, args.tolerance_pct)
+                written = write_outputs(extracted, output, {"name": args.customer, "address": args.customer_address, "iec": args.iec, "gstin": args.gstin, "port": args.port, "invoice_no": args.invoice_no}, args.tolerance_pct)
+                for row in checks:
+                    print(f"[reconcile] {row['field']}: container={row['container']} packing={row['packing']:.3f} -> {row['status']}")
                 succeeded += 1
                 print(json.dumps({
                     "source": str(workbook),

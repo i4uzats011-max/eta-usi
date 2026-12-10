@@ -96,3 +96,6 @@ class WorkbookExtraction(BaseModel):
     review_sheets: List[str] = Field(default_factory=list)
     skipped_sheets: List[str] = Field(default_factory=list)
     shipment_meta: Dict[str, str] = Field(default_factory=dict)
+    declared_items: List[Dict[str, str]] = Field(default_factory=list)  # rows of the client's own packing list: mark, description, ctn
+    declared_ctn_by_mark: Dict[str, float] = Field(default_factory=dict)
+    declared_totals: Dict[str, float] = Field(default_factory=dict)  # container/client figures: ctn, cbm, gross_wt_kg
