@@ -138,6 +138,7 @@ export async function GET(req: NextRequest) {
 
     const [stock, frozenPlans, chinaAudit] = await Promise.all([
       fetchTrueAvailableWarehouseInventory({
+        include_receipts: Array.isArray(plan?.include_receipts) ? plan.include_receipts : [],
         china_synced_only: plan?.china_synced_only !== false,
         include_rnf_receipts: Boolean(plan?.include_rnf_receipts),
         recent_days_only: Number(plan?.recent_days_only || 0),
@@ -155,6 +156,7 @@ export async function GET(req: NextRequest) {
       success: true,
       plan,
       available_receipts: stock.available_receipts,
+      unverified_receipts: stock.unverified_receipts,
       available_warehouses: stock.available_warehouses,
       warehouse_totals: stock.warehouse_totals,
       stock_diagnostics: stock.diagnostics,
@@ -281,6 +283,7 @@ export async function POST(req: NextRequest) {
 
     const [stock, frozenPlans, chinaAudit] = await Promise.all([
       fetchTrueAvailableWarehouseInventory({
+        include_receipts: params.include_receipts,
         china_synced_only: params.china_synced_only,
         include_rnf_receipts: params.include_rnf_receipts,
         recent_days_only: params.recent_days_only,
@@ -297,6 +300,7 @@ export async function POST(req: NextRequest) {
       containers: plan.containers,
       unassigned_warehouse_goods: plan.unassigned_warehouse_goods,
       available_receipts: stock.available_receipts,
+      unverified_receipts: stock.unverified_receipts,
       available_warehouses: stock.available_warehouses,
       warehouse_totals: stock.warehouse_totals,
       stock_diagnostics: stock.diagnostics,

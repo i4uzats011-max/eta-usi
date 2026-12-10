@@ -324,6 +324,7 @@ export async function POST(req: NextRequest) {
       balance_warnings: balanceWarnings,
       plan,
       available_receipts: stock.available_receipts,
+      unverified_receipts: stock.unverified_receipts,
       available_warehouses: stock.available_warehouses,
       warehouse_totals: stock.warehouse_totals,
       stock_diagnostics: stock.diagnostics,

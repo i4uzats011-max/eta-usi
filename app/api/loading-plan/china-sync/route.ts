@@ -5,6 +5,8 @@ import { runChinaWarehouseSync } from '@/lib/chinaSyncEngine';
 import { tuneChinaSyncProcessMlModel } from '@/lib/chinaSyncMlModel';
 import DraftLoadingPlan from '@/models/DraftLoadingPlan';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
+import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
+import InventoryExceptionLog from '@/models/InventoryExceptionLog';
 import {
   acceptChinaStatusForReceipt,
   buildChinaVsDbExceptions,
@@ -72,7 +74,72 @@ export async function POST(req: NextRequest) {
     let syncResult: any = null;
     let actionMessage = '';
 
-    if (action === 'accept_china') {
+    if (action === 'update_and_verify_receipt') {
+      const receipt = String(body?.receipt || '').trim();
+      if (!receipt) {
+        return NextResponse.json({ error: 'Receipt number is required.' }, { status: 400 });
+      }
+      const remCtn = Math.max(0, Math.round(Number(body?.cartons ?? 0)));
+      const remCbm = Math.max(0, Math.round(Number(body?.cbm ?? 0) * 1000) / 1000);
+      const remWt = Math.max(0, Math.round(Number(body?.weight_kg ?? 0) * 100) / 100);
+      const isDispatched = remCtn <= 0;
+
+      const doc: any = await WarehouseReceipt.findOne({ receipt }).lean();
+      if (!doc) {
+        return NextResponse.json({ error: `Receipt ${receipt} not found.` }, { status: 404 });
+      }
+      const nextOrigQty = Math.max(remCtn, Number(doc.quantity || 0));
+      const nextLoadedQty = Math.max(0, nextOrigQty - remCtn);
+
+      await WarehouseReceipt.updateOne(
+        { _id: doc._id },
+        {
+          $set: {
+            quantity: nextOrigQty,
+            loadedQuantity: nextLoadedQty,
+            remainingQuantity: remCtn,
+            remainingVolume: remCbm,
+            remainingWeight: remWt,
+            ...(Number(doc.volume || 0) <= 0 && remCbm > 0 ? { volume: String(remCbm) } : {}),
+            ...(Number(doc.weight || 0) <= 0 && remWt > 0 ? { weight: String(remWt) } : {}),
+            status: isDispatched ? 'Fully Loaded' : nextLoadedQty > 0 ? 'Partially Loaded' : 'Received in Warehouse',
+            stockstatus: isDispatched ? 'Dispatched' : nextLoadedQty > 0 ? 'Partially Dispatched' : 'In Stock',
+            chinaStockState: isDispatched ? 1 : 0,
+            hasMismatch: false,
+            lastChinaSyncAt: new Date(),
+            isVerified: true,
+            verifiedAt: new Date(),
+          },
+        }
+      );
+
+      await Promise.all([
+        ChinaSyncMismatch.updateMany(
+          { receipt, status: 'PENDING' },
+          {
+            $set: {
+              status: 'RESOLVED',
+              resolutionAction: 'MANUAL',
+              resolvedAt: new Date(),
+              resolutionNotes: `Updated & verified from Loading Plan (${remCtn} CTN, ${remCbm} m³, ${remWt} kg)`,
+            },
+          }
+        ).catch(() => null),
+        InventoryExceptionLog.updateMany(
+          { receipt, status: 'UNRESOLVED' },
+          {
+            $set: {
+              status: 'RESOLVED',
+              resolvedAt: new Date(),
+              resolutionMethod: 'LOADING_PLAN_MANUAL_VERIFY',
+              resolutionNotes: `Verified balance: ${remCtn} CTN, ${remCbm} m³, ${remWt} kg`,
+            },
+          }
+        ).catch(() => null),
+      ]);
+
+      actionMessage = `Updated & verified #${receipt} (${remCtn} CTN · ${remCbm.toFixed(2)} m³ · ${remWt} kg).`;
+    } else if (action === 'accept_china') {
       const receipt = String(body?.receipt || '').trim();
       const mismatchId = String(body?.mismatch_id || '').trim() || undefined;
       const res = await acceptChinaStatusForReceipt({ receipt, mismatch_id: mismatchId });
@@ -131,6 +198,7 @@ export async function POST(req: NextRequest) {
       sync_result: syncResult,
       plan,
       available_receipts: stock.available_receipts,
+      unverified_receipts: stock.unverified_receipts,
       available_warehouses: stock.available_warehouses,
       warehouse_totals: stock.warehouse_totals,
       stock_diagnostics: stock.diagnostics,

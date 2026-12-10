@@ -142,6 +142,21 @@ interface AvailableReceiptOption {
   frozen_locked_cartons?: number;
 }
 
+interface UnverifiedStockOption {
+  receipt_id: string;
+  receipt: string;
+  warehouse: string;
+  party: string;
+  main_marka: string;
+  commodity: string;
+  date: string;
+  cartons: number;
+  cbm: number;
+  weight_kg: number;
+  reason: string;
+  mismatch_id?: string;
+}
+
 interface WarehouseStockSummary {
   warehouse: string;
   receipts: number;
@@ -306,13 +321,23 @@ export default function LiveAutoLoadingPlanPanel({
 }: LiveAutoLoadingPlanPanelProps) {
   const [plan, setPlan] = useState<LivePlanPayload | null>(null);
   const [availableReceipts, setAvailableReceipts] = useState<AvailableReceiptOption[]>([]);
+  const [unverifiedReceipts, setUnverifiedReceipts] = useState<UnverifiedStockOption[]>([]);
   const [availableWarehouses, setAvailableWarehouses] = useState<string[]>([]);
   const [warehouseTotals, setWarehouseTotals] = useState<WarehouseStockSummary[]>([]);
   const [diagnostics, setDiagnostics] = useState<StockDiagnostics | null>(null);
   const [frozenPlans, setFrozenPlans] = useState<FrozenPlanRecord[]>([]);
   const [chinaAudit, setChinaAudit] = useState<ChinaSyncAuditReport | null>(null);
   const [syncingChina, setSyncingChina] = useState(false);
-  const [showChinaExceptions, setShowChinaExceptions] = useState(true);
+  const [showChinaExceptions, setShowChinaExceptions] = useState(false);
+  const [unverifiedPartyFilter, setUnverifiedPartyFilter] = useState<string>('ALL');
+  const [unverifiedWhFilter, setUnverifiedWhFilter] = useState<string>('ALL');
+  const [unverifiedSearch, setUnverifiedSearch] = useState<string>('');
+  const [editingUnverified, setEditingUnverified] = useState<{
+    receipt: string;
+    cartons: number;
+    cbm: number;
+    weight_kg: number;
+  } | null>(null);
   const [resolvingReceipt, setResolvingReceipt] = useState<string | null>(null);
   const autoChinaSyncTriggeredRef = useRef(false);
 
@@ -343,6 +368,7 @@ export default function LiveAutoLoadingPlanPanel({
   const [editMode, setEditMode] = useState<boolean>(true);
   const [savingArrangement, setSavingArrangement] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
+  const [expandedDocKey, setExpandedDocKey] = useState<string | null>(null);
   const [bulkMoveTarget, setBulkMoveTarget] = useState<string>('');
   const [dragInfo, setDragInfo] = useState<{ containerNo: string; itemIdx: number } | null>(null);
   const [manualPins, setManualPins] = useState<
@@ -380,6 +406,7 @@ export default function LiveAutoLoadingPlanPanel({
     const p: LivePlanPayload | null = data.plan || null;
     setPlan(p);
     setAvailableReceipts(Array.isArray(data.available_receipts) ? data.available_receipts : []);
+    setUnverifiedReceipts(Array.isArray(data.unverified_receipts) ? data.unverified_receipts : []);
     setAvailableWarehouses(Array.isArray(data.available_warehouses) ? data.available_warehouses : []);
     setWarehouseTotals(Array.isArray(data.warehouse_totals) ? data.warehouse_totals : []);
     setDiagnostics(data.stock_diagnostics || p?.stock_diagnostics || null);
@@ -452,6 +479,59 @@ export default function LiveAutoLoadingPlanPanel({
     },
     [hydrateResponse, showToast]
   );
+
+  const handleUpdateAndVerifyReceipt = async () => {
+    if (!editingUnverified || readOnly) return;
+    setResolvingReceipt(editingUnverified.receipt);
+    setError(null);
+    try {
+      const res = await fetch('/api/loading-plan/china-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'update_and_verify_receipt',
+          receipt: editingUnverified.receipt,
+          cartons: editingUnverified.cartons,
+          cbm: editingUnverified.cbm,
+          weight_kg: editingUnverified.weight_kg,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update receipt');
+      hydrateResponse(data);
+      setEditingUnverified(null);
+      if (data.message) showToast(data.message);
+    } catch (err: any) {
+      setError(err?.message || 'Update & verify failed');
+    } finally {
+      setResolvingReceipt(null);
+    }
+  };
+
+  const unverifiedParties = useMemo(() => {
+    const s = new Set<string>();
+    for (const u of unverifiedReceipts) {
+      const p = (u.main_marka || u.party || '').trim();
+      if (p) s.add(p);
+    }
+    return Array.from(s).sort((a, b) => a.localeCompare(b));
+  }, [unverifiedReceipts]);
+
+  const filteredUnverifiedReceipts = useMemo(() => {
+    const q = unverifiedSearch.trim().toLowerCase();
+    return unverifiedReceipts.filter((u) => {
+      if (unverifiedWhFilter !== 'ALL' && u.warehouse !== unverifiedWhFilter) return false;
+      const pLabel = (u.main_marka || u.party || '').trim();
+      if (unverifiedPartyFilter !== 'ALL' && pLabel !== unverifiedPartyFilter) return false;
+      if (!q) return true;
+      return (
+        u.receipt.toLowerCase().includes(q) ||
+        pLabel.toLowerCase().includes(q) ||
+        u.commodity.toLowerCase().includes(q) ||
+        u.reason.toLowerCase().includes(q)
+      );
+    });
+  }, [unverifiedReceipts, unverifiedPartyFilter, unverifiedWhFilter, unverifiedSearch]);
 
   const handleAcceptChinaException = async (receipt: string, mismatchId?: string) => {
     if (readOnly) return;
@@ -2164,6 +2244,20 @@ export default function LiveAutoLoadingPlanPanel({
 
             <button
               type="button"
+              onClick={() => setShowChinaExceptions((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                showChinaExceptions
+                  ? 'border-amber-400 bg-amber-50 text-amber-900'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+              Unverified Stock ({unverifiedReceipts.length})
+              {showChinaExceptions ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowRulers((v) => !v)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
                 showRulers
@@ -2412,6 +2506,226 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
         )}
 
+        {/* Collapsible Unverified / System-Excluded Stock Drawer (Party Filter + Manual Include + Inline Edit & Verify!) */}
+        {showChinaExceptions && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/30 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-slate-900">
+                  Unverified Stock — Always Excluded Automatically by System ({filteredUnverifiedReceipts.length} of {unverifiedReceipts.length})
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Filter by Party / Marka or Warehouse to manually Include a receipt in the plan OR Edit & Verify its balance.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={unverifiedPartyFilter}
+                  onChange={(e) => setUnverifiedPartyFilter(e.target.value)}
+                  className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700"
+                >
+                  <option value="ALL">All Parties / Markas ({unverifiedParties.length})</option>
+                  {unverifiedParties.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={unverifiedWhFilter}
+                  onChange={(e) => setUnverifiedWhFilter(e.target.value)}
+                  className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700"
+                >
+                  <option value="ALL">All WH</option>
+                  {availableWarehouses.map((w) => (
+                    <option key={w} value={w}>
+                      {w}
+                    </option>
+                  ))}
+                </select>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={unverifiedSearch}
+                    onChange={(e) => setUnverifiedSearch(e.target.value)}
+                    placeholder="Search receipt, party, item..."
+                    className="h-8 w-44 rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 text-xs focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {filteredUnverifiedReceipts.length === 0 ? (
+              <div className="rounded-lg bg-white px-4 py-3 text-xs text-slate-500">
+                No unverified receipts match the selected filter.
+              </div>
+            ) : (
+              <div className="max-h-72 overflow-auto rounded-xl border border-slate-200 bg-white">
+                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr className="border-b border-slate-200">
+                      <th className="px-2.5 py-2">Receipt & WH</th>
+                      <th className="px-2.5 py-2">Party / Marka</th>
+                      <th className="px-2.5 py-2">Item</th>
+                      <th className="px-2 py-2 text-right">CTN</th>
+                      <th className="px-2 py-2 text-right">CBM</th>
+                      <th className="px-2 py-2 text-right">KG</th>
+                      <th className="px-2.5 py-2">Why System Excluded</th>
+                      {!readOnly && <th className="px-2.5 py-2 text-right">Actions</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredUnverifiedReceipts.slice(0, 80).map((u) => {
+                      const isEditing = editingUnverified?.receipt === u.receipt;
+                      const isBusy = resolvingReceipt === u.receipt;
+                      return (
+                        <tr key={u.receipt_id} className="hover:bg-amber-50/40">
+                          <td className="px-2.5 py-2">
+                            <div className="font-bold text-slate-900">{u.receipt}</div>
+                            <div className="text-[10px] text-slate-400">
+                              {u.warehouse} {u.date ? `• ${u.date}` : ''}
+                            </div>
+                          </td>
+                          <td className="px-2.5 py-2 font-medium text-slate-700">
+                            {u.main_marka || u.party || '-'}
+                          </td>
+                          <td className="max-w-[180px] truncate px-2.5 py-2 text-slate-700" title={u.commodity}>
+                            {u.commodity}
+                          </td>
+                          <td className="px-2 py-2 text-right tabular-nums">
+                            {isEditing ? (
+                              <input
+                                type="number"
+                                min={0}
+                                value={editingUnverified.cartons}
+                                onChange={(e) =>
+                                  setEditingUnverified((prev) =>
+                                    prev ? { ...prev, cartons: Math.max(0, parseInt(e.target.value || '0', 10) || 0) } : null
+                                  )
+                                }
+                                className="w-16 rounded border border-indigo-300 px-1.5 py-0.5 text-right text-xs font-bold"
+                              />
+                            ) : (
+                              u.cartons
+                            )}
+                          </td>
+                          <td className="px-2 py-2 text-right tabular-nums">
+                            {isEditing ? (
+                              <input
+                                type="number"
+                                step={0.01}
+                                min={0}
+                                value={editingUnverified.cbm}
+                                onChange={(e) =>
+                                  setEditingUnverified((prev) =>
+                                    prev ? { ...prev, cbm: Math.max(0, parseFloat(e.target.value || '0') || 0) } : null
+                                  )
+                                }
+                                className="w-16 rounded border border-indigo-300 px-1.5 py-0.5 text-right text-xs font-bold"
+                              />
+                            ) : (
+                              u.cbm.toFixed(2)
+                            )}
+                          </td>
+                          <td className="px-2 py-2 text-right tabular-nums">
+                            {isEditing ? (
+                              <input
+                                type="number"
+                                step={1}
+                                min={0}
+                                value={editingUnverified.weight_kg}
+                                onChange={(e) =>
+                                  setEditingUnverified((prev) =>
+                                    prev ? { ...prev, weight_kg: Math.max(0, parseFloat(e.target.value || '0') || 0) } : null
+                                  )
+                                }
+                                className="w-20 rounded border border-indigo-300 px-1.5 py-0.5 text-right text-xs font-bold"
+                              />
+                            ) : (
+                              Math.round(u.weight_kg).toLocaleString()
+                            )}
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <span className="inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                              {u.reason}
+                            </span>
+                          </td>
+                          {!readOnly && (
+                            <td className="px-2.5 py-2 text-right">
+                              <div className="inline-flex items-center gap-1">
+                                {isEditing ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={handleUpdateAndVerifyReceipt}
+                                      className="rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                                    >
+                                      {isBusy ? 'Saving...' : 'Save & Verify'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingUnverified(null)}
+                                      className="rounded-md border border-slate-200 px-2 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-50"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const nextInc = Array.from(new Set([...includeReceipts, u.receipt.toUpperCase()]));
+                                        const nextExc = excludeReceipts.filter((x) => x !== u.receipt.toUpperCase());
+                                        setIncludeReceipts(nextInc);
+                                        setExcludeReceipts(nextExc);
+                                        handleGeneratePlan({ include: nextInc, exclude: nextExc });
+                                      }}
+                                      className="rounded-md bg-indigo-50 px-2 py-1 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                                    >
+                                      + Include
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditingUnverified({
+                                          receipt: u.receipt,
+                                          cartons: u.cartons,
+                                          cbm: u.cbm,
+                                          weight_kg: u.weight_kg,
+                                        })
+                                      }
+                                      className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-50"
+                                    >
+                                      Edit / Verify
+                                    </button>
+                                    {u.mismatch_id && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleAcceptChinaException(u.receipt, u.mismatch_id)}
+                                        className="rounded-md bg-slate-900 px-2 py-1 text-[10px] font-semibold text-white hover:bg-indigo-600 disabled:opacity-50"
+                                      >
+                                        Sync China
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Collapsible ML Parameter Rulers */}
         {showRulers && (
           <div className="pt-1">
@@ -2438,151 +2752,6 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
         )}
       </div>
-
-      {/* 3B. LIVE CHINA WAREHOUSE VS DB EXCEPTION HIGHLIGHT PANEL */}
-      {chinaAudit && (
-        chinaAudit.total_exceptions === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 text-xs text-emerald-900">
-            <div className="flex items-center gap-2 font-semibold">
-              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-              <span>China Warehouse & DB Balance 100% Matched — 0 Exceptions</span>
-            </div>
-            <span className="text-[11px] text-emerald-700">
-              {chinaAudit.last_sync_at ? `Last China WH check: ${fmtDateShort(chinaAudit.last_sync_at)}` : 'Ready to sync'}
-            </span>
-          </div>
-        ) : (
-          <div className="rounded-2xl border border-rose-200 bg-white p-4 shadow-sm space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-100 text-rose-700">
-                  <AlertTriangle className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-sm font-bold text-slate-900">
-                      China Warehouse vs DB Warehouse Exceptions ({chinaAudit.total_exceptions})
-                    </h3>
-                    {chinaAudit.critical_count > 0 && (
-                      <span className="rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white">
-                        {chinaAudit.critical_count} Critical (Auto-Blocked)
-                      </span>
-                    )}
-                    {chinaAudit.warning_count > 0 && (
-                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                        {chinaAudit.warning_count} Warnings
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Critical mismatches (China Delivered/Dispatched or Qty/CBM diff) are automatically excluded from the loading plan so we never load delivered goods.
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {!readOnly && chinaAudit.exceptions.some((e) => e.source === 'CHINA_DISPATCHED_DB_OPEN') && (
-                  <button
-                    type="button"
-                    disabled={resolvingReceipt === '__ALL_DISPATCHED__'}
-                    onClick={handleAcceptAllChinaDispatched}
-                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    {resolvingReceipt === '__ALL_DISPATCHED__' ? 'Syncing...' : 'Sync All China-Delivered → DB'}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowChinaExceptions((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  {showChinaExceptions ? 'Hide Table' : 'Show Exceptions'}
-                  {showChinaExceptions ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                </button>
-              </div>
-            </div>
-
-            {showChinaExceptions && (
-              <div className="max-h-72 overflow-auto rounded-xl border border-slate-200">
-                <table className="w-full min-w-[920px] border-collapse text-left text-xs">
-                  <thead className="sticky top-0 bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    <tr className="border-b border-slate-200">
-                      <th className="px-3 py-2">Severity</th>
-                      <th className="px-3 py-2">WH & Receipt</th>
-                      <th className="px-3 py-2">Exception Type</th>
-                      <th className="bg-sky-50/70 px-3 py-2 text-sky-800">China Warehouse (Live)</th>
-                      <th className="bg-rose-50/50 px-3 py-2 text-rose-800">Our DB Warehouse</th>
-                      <th className="px-3 py-2">Difference / Action</th>
-                      {!readOnly && <th className="px-3 py-2 text-right">Sync</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {chinaAudit.exceptions.map((ex) => (
-                      <tr
-                        key={ex.id}
-                        className={ex.severity === 'CRITICAL' ? 'bg-rose-50/30 hover:bg-rose-50/60' : 'bg-amber-50/20 hover:bg-amber-50/50'}
-                      >
-                        <td className="px-3 py-2 align-top">
-                          <span
-                            className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                              ex.severity === 'CRITICAL' ? 'bg-rose-600 text-white' : 'bg-amber-100 text-amber-800'
-                            }`}
-                          >
-                            {ex.severity}
-                          </span>
-                          {ex.blocked_from_loading && (
-                            <div className="mt-1 text-[9px] font-semibold text-rose-700">Blocked from Plan</div>
-                          )}
-                        </td>
-                        <td className="px-3 py-2 align-top">
-                          <div className="font-bold text-slate-900">{ex.receipt}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {ex.warehouse} {ex.main_marka ? `• ${ex.main_marka}` : ''}
-                          </div>
-                          <div className="max-w-[160px] truncate text-[10px] text-slate-400">{ex.commodity}</div>
-                        </td>
-                        <td className="px-3 py-2 align-top">
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-800">
-                            {ex.exception_type}
-                          </span>
-                        </td>
-                        <td className="bg-sky-50/40 px-3 py-2 align-top">
-                          <div className="font-semibold text-sky-900">{ex.china_status}</div>
-                          <div className="text-[11px] text-sky-700">{ex.china_balance}</div>
-                        </td>
-                        <td className="bg-rose-50/25 px-3 py-2 align-top">
-                          <div className="font-semibold text-rose-900">{ex.db_status}</div>
-                          <div className="text-[11px] text-rose-700">{ex.db_balance}</div>
-                        </td>
-                        <td className="max-w-[240px] px-3 py-2 align-top text-[11px] text-slate-700">
-                          {ex.diff_summary}
-                        </td>
-                        {!readOnly && (
-                          <td className="px-3 py-2 text-right align-top">
-                            {(ex.source === 'CHINA_PORTAL_MISMATCH' || ex.source === 'CHINA_DISPATCHED_DB_OPEN') ? (
-                              <button
-                                type="button"
-                                disabled={resolvingReceipt === ex.receipt}
-                                onClick={() => handleAcceptChinaException(ex.receipt, ex.mismatch_id)}
-                                className="rounded-lg bg-slate-900 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-indigo-600 disabled:opacity-50"
-                              >
-                                {resolvingReceipt === ex.receipt ? 'Syncing...' : 'Accept China WH'}
-                              </button>
-                            ) : (
-                              <span className="text-[10px] text-slate-400">Verify</span>
-                            )}
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )
-      )}
 
       {/* 4. STAGE-2 IN-PROCESS / FROZEN PLANS SENT TO CHINA */}
       {(activeFrozenList.length > 0 || loadedFrozenList.length > 0) && (
@@ -3082,41 +3251,40 @@ export default function LiveAutoLoadingPlanPanel({
                 </div>
               )}
 
-              {/* ULTRA-CLEAN INTERACTIVE LOADING MANIFEST TABLE */}
+              {/* RAZOR-SHARP COMPACT INTERACTIVE LOADING MANIFEST TABLE */}
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[1440px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[1140px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                      {!readOnly && editMode && <th rowSpan={2} className="w-20 px-2 py-2.5 text-center">Order</th>}
-                      <th rowSpan={2} className="w-40 px-3 py-2.5">Container / Plan ID</th>
-                      <th rowSpan={2} className="w-24 px-3 py-2.5">Zone</th>
-                      <th rowSpan={2} className="px-3 py-2.5">Receipt & Date</th>
-                      <th rowSpan={2} className="px-3 py-2.5">Main / Sub Marka</th>
-                      <th rowSpan={2} className="px-3 py-2.5">Item & Description</th>
-                      <th colSpan={3} className="border-x border-slate-200 bg-indigo-50/50 px-3 py-1.5 text-center text-indigo-700">
-                        Loading to Container
+                      {!readOnly && editMode && <th rowSpan={2} className="w-16 px-2 py-2 text-center">Move</th>}
+                      <th rowSpan={2} className="w-36 px-2.5 py-2">Container</th>
+                      <th rowSpan={2} className="w-32 px-2.5 py-2">Receipt & Zone</th>
+                      <th rowSpan={2} className="w-24 px-2.5 py-2">Marka</th>
+                      <th rowSpan={2} className="min-w-[175px] max-w-[220px] px-2.5 py-2">Item & Description</th>
+                      <th colSpan={3} className="border-x border-slate-200 bg-indigo-50/60 px-2 py-1 text-center text-indigo-700">
+                        Loading
                       </th>
-                      <th colSpan={3} className="border-r border-slate-200 bg-emerald-50/50 px-3 py-1.5 text-center text-emerald-700">
-                        Live Balance (Verified)
+                      <th colSpan={3} className="border-r border-slate-200 bg-emerald-50/60 px-2 py-1 text-center text-emerald-700">
+                        Balance
                       </th>
-                      <th colSpan={3} className="border-r border-slate-200 bg-slate-100/70 px-3 py-1.5 text-center text-slate-600">
-                        Received in WH
+                      <th colSpan={3} className="border-r border-slate-200 bg-slate-100/80 px-2 py-1 text-center text-slate-600">
+                        Received
                       </th>
-                      <th rowSpan={2} className="px-3 py-2.5">Why Loading</th>
-                      <th rowSpan={2} className="px-3 py-2.5">Document / BIS Remarks</th>
-                      <th rowSpan={2} className="px-3 py-2.5">Highlighted Remarks</th>
-                      {!readOnly && <th rowSpan={2} className="w-16 px-2 py-2.5 text-center">Rules</th>}
+                      <th rowSpan={2} className="w-36 px-2.5 py-2">Why Loading</th>
+                      <th rowSpan={2} className="w-48 px-2.5 py-2">Doc / BIS</th>
+                      <th rowSpan={2} className="w-44 px-2.5 py-2">Remarks</th>
+                      {!readOnly && <th rowSpan={2} className="w-14 px-2 py-2 text-center">Rules</th>}
                     </tr>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                      <th className="border-l border-slate-200 bg-indigo-50/30 px-2 py-1.5 text-right text-indigo-700">CTN</th>
-                      <th className="bg-indigo-50/30 px-2 py-1.5 text-right text-indigo-700">CBM</th>
-                      <th className="border-r border-slate-200 bg-indigo-50/30 px-2 py-1.5 text-right text-indigo-700">KG</th>
-                      <th className="bg-emerald-50/30 px-2 py-1.5 text-right text-emerald-700">CTN</th>
-                      <th className="bg-emerald-50/30 px-2 py-1.5 text-right text-emerald-700">CBM</th>
-                      <th className="border-r border-slate-200 bg-emerald-50/30 px-2 py-1.5 text-right text-emerald-700">KG</th>
-                      <th className="px-2 py-1.5 text-right">CTN</th>
-                      <th className="px-2 py-1.5 text-right">CBM</th>
-                      <th className="border-r border-slate-200 px-2 py-1.5 text-right">KG</th>
+                      <th className="border-l border-slate-200 bg-indigo-50/30 px-2 py-1 text-right text-indigo-700">CTN</th>
+                      <th className="bg-indigo-50/30 px-2 py-1 text-right text-indigo-700">CBM</th>
+                      <th className="border-r border-slate-200 bg-indigo-50/30 px-2 py-1 text-right text-indigo-700">KG</th>
+                      <th className="bg-emerald-50/30 px-2 py-1 text-right text-emerald-700">CTN</th>
+                      <th className="bg-emerald-50/30 px-2 py-1 text-right text-emerald-700">CBM</th>
+                      <th className="border-r border-slate-200 bg-emerald-50/30 px-2 py-1 text-right text-emerald-700">KG</th>
+                      <th className="px-2 py-1 text-right">CTN</th>
+                      <th className="px-2 py-1 text-right">CBM</th>
+                      <th className="border-r border-slate-200 px-2 py-1 text-right">KG</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -3136,18 +3304,51 @@ export default function LiveAutoLoadingPlanPanel({
                       const balOk =
                         row.loaded_cartons <= row.available_cartons &&
                         row.loaded_cbm <= row.available_cbm + 0.05;
+
+                      // Clean deduplicated warehouse/sales/labbler remarks (never repeat same note twice!)
+                      const seenRem = new Set<string>();
+                      const pushUniqueRem = (prefix: string, val?: string) => {
+                        const clean = String(val || '').trim();
+                        if (!clean) return '';
+                        const norm = clean.toLowerCase();
+                        if (seenRem.has(norm)) return '';
+                        seenRem.add(norm);
+                        return `${prefix}: ${clean}`;
+                      };
                       const customRemarkLines = [
-                        row.warehouse_remarks ? `WH: ${row.warehouse_remarks}` : '',
-                        row.warehouse_notes ? `Note: ${row.warehouse_notes}` : '',
-                        row.sales_remarks ? `Sales: ${row.sales_remarks}` : '',
-                        row.is_labbler_goods ? 'LABBLER GOODS' : '',
+                        pushUniqueRem('WH', row.warehouse_remarks),
+                        pushUniqueRem('Note', row.warehouse_notes),
+                        pushUniqueRem('Sales', row.sales_remarks),
+                        row.is_labbler_goods ? 'LABBLER' : '',
                       ].filter(Boolean);
                       const hasSpecialRemark = customRemarkLines.length > 0 || row.risk_tier === 'HIGH_RISK';
+
+                      // Strip repeated item title from customer_description so item name never appears twice
+                      const itemTitle = (row.english || row.commodity || '').trim();
+                      let subDesc = (row.customer_description || '').trim();
+                      if (subDesc.toLowerCase().startsWith(itemTitle.toLowerCase())) {
+                        subDesc = subDesc.slice(itemTitle.length).replace(/^[\s\-—:(]+/, '').replace(/\)+$/, '').trim();
+                      }
+                      if (subDesc.toLowerCase() === itemTitle.toLowerCase()) subDesc = '';
+
+                      // Extract short tax/duty digest from long document_remarks so rows stay compact (~50px tall!)
+                      const rawDoc = row.document_remarks || '';
+                      const totalDutyMatch = rawDoc.match(/Total\s*~?([0-9.]+%)/i);
+                      const vatRebateMatch = rawDoc.match(/VAT\s*Rebate\s*([0-9.]+%)/i);
+                      const shortDocSummary = [
+                        vatRebateMatch ? `CN Rebate ${vatRebateMatch[1]}` : '',
+                        totalDutyMatch ? `IN Duty ~${totalDutyMatch[1]}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' • ');
+                      const isDocExpanded = expandedDocKey === rowKey;
+
                       const rKey = row.receipt.trim().toUpperCase();
                       const isLockedInclude = includeReceipts.includes(rKey);
                       const isChecked = selectedRowKeys.includes(rowKey);
                       const containerLen = plan.containers[containerIdx]?.loading_sequence.length || 0;
                       const isPinnedByUser = Boolean(manualPins[rKey]);
+                      const shortContainerLabel = (no: string) => no.replace('-40FT-', '-');
 
                       return (
                         <tr
@@ -3167,11 +3368,11 @@ export default function LiveAutoLoadingPlanPanel({
                             }
                             setDragInfo(null);
                           }}
-                          className={`${accentBar} ${isChecked ? 'bg-indigo-50/50' : 'hover:bg-slate-50/80'}`}
+                          className={`${accentBar} ${isChecked ? 'bg-indigo-50/50' : 'hover:bg-slate-50/90'}`}
                         >
                           {!readOnly && editMode && (
-                            <td className="px-2 py-2.5 align-top">
-                              <div className="flex items-center gap-1">
+                            <td className="px-2 py-2 align-middle">
+                              <div className="flex items-center justify-center gap-1">
                                 <input
                                   type="checkbox"
                                   checked={isChecked}
@@ -3182,7 +3383,7 @@ export default function LiveAutoLoadingPlanPanel({
                                   }
                                   className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
                                 />
-                                <span title="Drag to reorder or drop onto another container tab" className="cursor-grab text-slate-400 hover:text-slate-700">
+                                <span title="Drag row to reorder or drop onto a container tab" className="cursor-grab text-slate-400 hover:text-slate-700">
                                   <GripVertical className="h-3.5 w-3.5" />
                                 </span>
                                 <div className="flex flex-col">
@@ -3193,7 +3394,7 @@ export default function LiveAutoLoadingPlanPanel({
                                     onClick={() => handleReorderRow(containerNo, itemIdx, itemIdx - 1)}
                                     className="rounded p-0.5 text-slate-500 hover:bg-slate-200 disabled:opacity-25"
                                   >
-                                    <ArrowUp className="h-3 w-3" />
+                                    <ArrowUp className="h-2.5 w-2.5" />
                                   </button>
                                   <button
                                     type="button"
@@ -3202,77 +3403,86 @@ export default function LiveAutoLoadingPlanPanel({
                                     onClick={() => handleReorderRow(containerNo, itemIdx, itemIdx + 1)}
                                     className="rounded p-0.5 text-slate-500 hover:bg-slate-200 disabled:opacity-25"
                                   >
-                                    <ArrowDown className="h-3 w-3" />
+                                    <ArrowDown className="h-2.5 w-2.5" />
                                   </button>
                                 </div>
                               </div>
                             </td>
                           )}
-                          <td className="px-3 py-2.5 align-top">
+
+                          {/* Container / Plan ID */}
+                          <td className="px-2.5 py-2 align-middle">
                             {!readOnly && editMode ? (
                               <select
                                 value={containerNo}
+                                title={containerNo}
                                 onChange={(e) => handleMoveRowToContainer(containerNo, itemIdx, e.target.value)}
-                                className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold text-indigo-700 focus:border-indigo-500 focus:outline-none"
+                                className="w-full rounded-md border border-slate-200 bg-white px-1.5 py-1 text-[11px] font-bold text-indigo-700 focus:border-indigo-500 focus:outline-none"
                               >
                                 {plan.containers.map((c) => (
                                   <option key={c.container_no} value={c.container_no}>
-                                    {c.container_no} ({c.total_cbm.toFixed(1)}m³)
+                                    {shortContainerLabel(c.container_no)} ({c.total_cbm.toFixed(1)}m³)
                                   </option>
                                 ))}
                                 <option value="__NEW_CONTAINER__">+ New Container</option>
-                                <option value="__UNASSIGN__">✕ Remove to WH Stock</option>
+                                <option value="__UNASSIGN__">✕ Remove to WH</option>
                               </select>
                             ) : (
-                              <span className="inline-block rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-bold text-indigo-700">
-                                {containerNo}
+                              <span className="inline-block rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-700">
+                                {shortContainerLabel(containerNo)}
                               </span>
                             )}
                             {isPinnedByUser && (
-                              <div className="mt-1 text-[9px] font-semibold text-indigo-600">Pinned by You</div>
+                              <div className="mt-0.5 text-[9px] font-semibold text-indigo-600">Pinned</div>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 align-top">
-                            <span className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold ${zonePill}`}>
-                              #{row.sequence_no} {row.zone === 'FRONT_SAFE' ? 'Safe' : row.zone === 'MID_MODERATE' ? 'Mid' : 'Door'}
-                            </span>
-                            <div className="mt-1">
+
+                          {/* Receipt, Date & Zone (compact 2-line cell) */}
+                          <td className="px-2.5 py-2 align-middle">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-bold text-slate-900">{row.receipt}</span>
+                              <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${zonePill}`}>
+                                #{row.sequence_no} {row.zone === 'FRONT_SAFE' ? 'Safe' : row.zone === 'MID_MODERATE' ? 'Mid' : 'Door'}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+                              <span>{row.date || '-'}</span>
                               {balOk ? (
-                                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-50 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-700">
-                                  ✓ Bal OK
-                                </span>
+                                <span className="font-semibold text-emerald-600">✓ Bal</span>
                               ) : (
-                                <span className="inline-flex items-center gap-0.5 rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-bold text-rose-700">
-                                  ! Check Bal
-                                </span>
+                                <span className="font-bold text-rose-600">! Bal</span>
+                              )}
+                              {row.mandatory_included && (
+                                <span className="rounded bg-emerald-600 px-1 text-[9px] font-bold text-white">★</span>
                               )}
                             </div>
                           </td>
-                          <td className="px-3 py-2.5 align-top">
-                            <div className="font-semibold text-slate-900">{row.receipt}</div>
-                            <div className="text-[11px] text-slate-400">{row.date || '-'}</div>
-                            {row.mandatory_included && (
-                              <span className="mt-0.5 inline-block rounded bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
-                                ★ Compulsory Load
-                              </span>
-                            )}
+
+                          {/* Main / Sub Marka */}
+                          <td className="px-2.5 py-2 align-middle">
+                            <div className="truncate font-semibold text-slate-800">{row.main_marka || '-'}</div>
+                            {row.sub_marka && <div className="truncate text-[10px] text-slate-400">{row.sub_marka}</div>}
                           </td>
-                          <td className="px-3 py-2.5 align-top">
-                            <div className="font-medium text-slate-800">{row.main_marka || '-'}</div>
-                            {row.sub_marka && <div className="text-[11px] text-slate-400">{row.sub_marka}</div>}
-                          </td>
-                          <td className="max-w-[210px] px-3 py-2.5 align-top">
-                            <div className="font-medium text-slate-900">{row.english || row.commodity}</div>
-                            {row.customer_description && row.customer_description !== (row.english || row.commodity) && (
-                              <div className="mt-0.5 text-[11px] text-slate-500">{row.customer_description}</div>
+
+                          {/* Item & Concise Sub-Description (NO repetition!) */}
+                          <td className="max-w-[220px] px-2.5 py-2 align-middle">
+                            <div className="truncate font-semibold text-slate-900" title={itemTitle}>
+                              {itemTitle}
+                            </div>
+                            {subDesc && (
+                              <div className="truncate text-[10px] text-slate-500" title={subDesc}>
+                                {subDesc}
+                              </div>
                             )}
                             {row.is_partial_split && (
-                              <span className="mt-1 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                                Partial Split ({row.loaded_cartons}/{row.available_cartons} bal)
+                              <span className="mt-0.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">
+                                Split {row.loaded_cartons}/{row.available_cartons}
                               </span>
                             )}
                           </td>
-                          <td className="border-l border-slate-100 bg-indigo-50/15 px-2 py-2.5 text-right align-top font-bold tabular-nums text-slate-900">
+
+                          {/* Loading to Container */}
+                          <td className="border-l border-slate-100 bg-indigo-50/15 px-1.5 py-2 text-right align-middle font-bold tabular-nums text-slate-900">
                             {!readOnly && editMode ? (
                               <input
                                 type="number"
@@ -3289,90 +3499,123 @@ export default function LiveAutoLoadingPlanPanel({
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                 }}
-                                className="w-14 rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-right text-xs font-bold text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                className="w-12 rounded border border-indigo-200 bg-white px-1 py-0.5 text-right text-xs font-bold text-slate-900 focus:border-indigo-500 focus:outline-none"
                               />
                             ) : (
                               row.loaded_cartons
                             )}
                           </td>
-                          <td className="bg-indigo-50/15 px-2 py-2.5 text-right align-top font-bold tabular-nums text-indigo-700">
+                          <td className="bg-indigo-50/15 px-1.5 py-2 text-right align-middle font-bold tabular-nums text-indigo-700">
                             {row.loaded_cbm.toFixed(2)}
                           </td>
-                          <td className="border-r border-slate-100 bg-indigo-50/15 px-2 py-2.5 text-right align-top font-medium tabular-nums text-slate-700">
+                          <td className="border-r border-slate-100 bg-indigo-50/15 px-1.5 py-2 text-right align-middle font-medium tabular-nums text-slate-700">
                             {Math.round(row.loaded_weight_kg).toLocaleString()}
                           </td>
-                          <td className="bg-emerald-50/15 px-2 py-2.5 text-right align-top font-semibold tabular-nums text-emerald-800">
+
+                          {/* Verified Balance */}
+                          <td className="bg-emerald-50/15 px-1.5 py-2 text-right align-middle font-semibold tabular-nums text-emerald-800">
                             {row.available_cartons}
                           </td>
-                          <td className="bg-emerald-50/15 px-2 py-2.5 text-right align-top font-semibold tabular-nums text-emerald-700">
+                          <td className="bg-emerald-50/15 px-1.5 py-2 text-right align-middle font-semibold tabular-nums text-emerald-700">
                             {row.available_cbm.toFixed(2)}
                           </td>
-                          <td className="border-r border-slate-100 bg-emerald-50/15 px-2 py-2.5 text-right align-top tabular-nums text-emerald-700">
+                          <td className="border-r border-slate-100 bg-emerald-50/15 px-1.5 py-2 text-right align-middle tabular-nums text-emerald-700">
                             {Math.round(row.available_weight_kg).toLocaleString()}
                           </td>
-                          <td className="px-2 py-2.5 text-right align-top tabular-nums text-slate-500">
+
+                          {/* Received in WH */}
+                          <td className="px-1.5 py-2 text-right align-middle tabular-nums text-slate-500">
                             {row.received_cartons ?? row.available_cartons}
                           </td>
-                          <td className="px-2 py-2.5 text-right align-top tabular-nums text-slate-500">
+                          <td className="px-1.5 py-2 text-right align-middle tabular-nums text-slate-500">
                             {(row.received_cbm ?? row.available_cbm).toFixed(2)}
                           </td>
-                          <td className="border-r border-slate-100 px-2 py-2.5 text-right align-top tabular-nums text-slate-500">
+                          <td className="border-r border-slate-100 px-1.5 py-2 text-right align-middle tabular-nums text-slate-500">
                             {Math.round(row.received_weight_kg ?? row.available_weight_kg).toLocaleString()}
                           </td>
-                          <td className="max-w-[165px] px-3 py-2.5 align-top text-[11px] text-slate-700">
-                            {row.why_loading || '-'}
+
+                          {/* Compact Why Loading Pills */}
+                          <td className="px-2.5 py-2 align-middle">
+                            <div className="flex flex-wrap gap-1">
+                              <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${zonePill}`}>
+                                {row.zone === 'FRONT_SAFE' ? 'Front Safe' : row.zone === 'MID_MODERATE' ? 'Mid Zone' : 'Door Risk'}
+                              </span>
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                {row.mandatory_included
+                                  ? 'User Lock'
+                                  : row.is_partial_split
+                                    ? '68 CBM Split'
+                                    : 'Whole Lot'}
+                              </span>
+                            </div>
                           </td>
-                          <td className="max-w-[215px] px-3 py-2.5 align-top text-[11px]">
+
+                          {/* Compact Doc / BIS (2 lines + expandable full details!) */}
+                          <td className="px-2.5 py-2 align-middle">
                             <div className="flex flex-wrap items-center gap-1">
-                              {row.bis_required && (
-                                <span className="inline-flex items-center gap-0.5 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 ring-1 ring-inset ring-rose-200">
-                                  BIS REQUIRED
+                              {row.bis_required ? (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                                  BIS REQ
+                                </span>
+                              ) : (
+                                <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                  No BIS
                                 </span>
                               )}
                               {row.hsn_code && (
                                 <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
-                                  HSN {row.hsn_code}
+                                  {row.hsn_code}
                                 </span>
                               )}
                             </div>
-                            <div
-                              className={`mt-1 rounded px-2 py-1 text-[11px] ${
-                                row.bis_required
-                                  ? 'border-l-2 border-rose-400 bg-rose-50/80 font-medium text-rose-900'
-                                  : 'bg-slate-50 text-slate-700'
-                              }`}
-                            >
-                              {row.document_remarks || '-'}
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+                              <span className="truncate">{shortDocSummary || 'Standard Clearance'}</span>
+                              {rawDoc && (
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedDocKey(isDocExpanded ? null : rowKey)}
+                                  className="shrink-0 font-semibold text-indigo-600 hover:underline"
+                                >
+                                  {isDocExpanded ? 'Hide' : 'Details'}
+                                </button>
+                              )}
                             </div>
+                            {isDocExpanded && (
+                              <div className="mt-1.5 max-w-[260px] rounded-md border border-slate-200 bg-slate-50 p-2 text-[10px] leading-relaxed text-slate-700">
+                                {rawDoc}
+                              </div>
+                            )}
                           </td>
-                          <td className="max-w-[220px] px-3 py-2.5 align-top text-[11px]">
+
+                          {/* Highlighted Compact Remarks */}
+                          <td className="px-2.5 py-2 align-middle text-[11px]">
                             {hasSpecialRemark ? (
                               <div
-                                className={`space-y-1 rounded-md border-l-2 px-2 py-1.5 font-medium ${
+                                className={`rounded border-l-2 px-2 py-1 text-[10px] font-semibold leading-snug ${
                                   row.risk_tier === 'HIGH_RISK'
-                                    ? 'border-rose-500 bg-rose-50 text-rose-950'
+                                    ? 'border-rose-500 bg-rose-50 text-rose-900'
                                     : 'border-amber-400 bg-amber-50 text-amber-950'
                                 }`}
+                                title={[...customRemarkLines, row.why_risky].filter(Boolean).join(' • ')}
                               >
-                                {customRemarkLines.map((line, idx) => (
-                                  <div key={idx} className="leading-snug">
-                                    {line}
-                                  </div>
-                                ))}
+                                {customRemarkLines.length > 0 && (
+                                  <div className="truncate">{customRemarkLines.join(' • ')}</div>
+                                )}
                                 {row.why_risky && row.risk_tier !== 'SAFE' && (
-                                  <div className="text-[10px] font-semibold text-rose-700">⚠ {row.why_risky}</div>
+                                  <div className="truncate text-rose-700">⚠ {row.why_risky}</div>
                                 )}
                               </div>
                             ) : (
-                              <span className="text-slate-500">{row.other_remarks || row.why_risky || 'Standard Safe Cargo'}</span>
+                              <span className="text-[11px] text-slate-400">Safe General Cargo</span>
                             )}
                           </td>
+
                           {!readOnly && (
-                            <td className="px-2 py-2.5 align-top text-center">
+                            <td className="px-1.5 py-2 align-middle text-center">
                               <div className="flex items-center justify-center gap-1">
                                 <button
                                   type="button"
-                                  title={isLockedInclude ? 'Remove Compulsory Load' : 'Mark Compulsory Load'}
+                                  title={isLockedInclude ? 'Remove Compulsory Load' : 'Compulsory Load'}
                                   onClick={() => {
                                     const nextInc = isLockedInclude
                                       ? includeReceipts.filter((x) => x !== rKey)
@@ -3382,17 +3625,17 @@ export default function LiveAutoLoadingPlanPanel({
                                     setExcludeReceipts(nextExc);
                                     handleGeneratePlan({ include: nextInc, exclude: nextExc });
                                   }}
-                                  className={`rounded-md p-1 transition ${
+                                  className={`rounded p-1 transition ${
                                     isLockedInclude
                                       ? 'bg-emerald-600 text-white'
                                       : 'bg-slate-100 text-slate-500 hover:bg-emerald-100 hover:text-emerald-700'
                                   }`}
                                 >
-                                  <Star className="h-3.5 w-3.5" />
+                                  <Star className="h-3 w-3" />
                                 </button>
                                 <button
                                   type="button"
-                                  title="Compulsory Exclude this receipt"
+                                  title="Compulsory Exclude"
                                   onClick={() => {
                                     const nextExc = Array.from(new Set([...excludeReceipts, rKey]));
                                     const nextInc = includeReceipts.filter((x) => x !== rKey);
@@ -3400,9 +3643,9 @@ export default function LiveAutoLoadingPlanPanel({
                                     setIncludeReceipts(nextInc);
                                     handleGeneratePlan({ include: nextInc, exclude: nextExc });
                                   }}
-                                  className="rounded-md bg-slate-100 p-1 text-slate-500 transition hover:bg-rose-100 hover:text-rose-700"
+                                  className="rounded bg-slate-100 p-1 text-slate-500 transition hover:bg-rose-100 hover:text-rose-700"
                                 >
-                                  <Ban className="h-3.5 w-3.5" />
+                                  <Ban className="h-3 w-3" />
                                 </button>
                               </div>
                             </td>
@@ -3411,6 +3654,45 @@ export default function LiveAutoLoadingPlanPanel({
                       );
                     })}
                   </tbody>
+                  {displayedRows.length > 0 && (
+                    <tfoot>
+                      <tr className="border-t-2 border-slate-200 bg-slate-50 font-bold text-slate-900">
+                        <td colSpan={!readOnly && editMode ? 5 : 4} className="px-3 py-2.5 text-xs">
+                          TOTAL ({displayedRows.length} lots)
+                        </td>
+                        <td className="border-l border-slate-200 bg-indigo-50/40 px-1.5 py-2.5 text-right tabular-nums">
+                          {displayedRows.reduce((s, d) => s + d.row.loaded_cartons, 0).toLocaleString()}
+                        </td>
+                        <td className="bg-indigo-50/40 px-1.5 py-2.5 text-right tabular-nums text-indigo-700">
+                          {displayedRows.reduce((s, d) => s + d.row.loaded_cbm, 0).toFixed(2)}
+                        </td>
+                        <td className="border-r border-slate-200 bg-indigo-50/40 px-1.5 py-2.5 text-right tabular-nums">
+                          {Math.round(displayedRows.reduce((s, d) => s + d.row.loaded_weight_kg, 0)).toLocaleString()}
+                        </td>
+                        <td className="bg-emerald-50/40 px-1.5 py-2.5 text-right tabular-nums text-emerald-800">
+                          {displayedRows.reduce((s, d) => s + d.row.available_cartons, 0).toLocaleString()}
+                        </td>
+                        <td className="bg-emerald-50/40 px-1.5 py-2.5 text-right tabular-nums text-emerald-700">
+                          {displayedRows.reduce((s, d) => s + d.row.available_cbm, 0).toFixed(2)}
+                        </td>
+                        <td className="border-r border-slate-200 bg-emerald-50/40 px-1.5 py-2.5 text-right tabular-nums text-emerald-700">
+                          {Math.round(displayedRows.reduce((s, d) => s + d.row.available_weight_kg, 0)).toLocaleString()}
+                        </td>
+                        <td className="px-1.5 py-2.5 text-right tabular-nums text-slate-600">
+                          {displayedRows.reduce((s, d) => s + (d.row.received_cartons ?? d.row.available_cartons), 0).toLocaleString()}
+                        </td>
+                        <td className="px-1.5 py-2.5 text-right tabular-nums text-slate-600">
+                          {displayedRows.reduce((s, d) => s + (d.row.received_cbm ?? d.row.available_cbm), 0).toFixed(2)}
+                        </td>
+                        <td className="border-r border-slate-200 px-1.5 py-2.5 text-right tabular-nums text-slate-600">
+                          {Math.round(displayedRows.reduce((s, d) => s + (d.row.received_weight_kg ?? d.row.available_weight_kg), 0)).toLocaleString()}
+                        </td>
+                        <td colSpan={!readOnly ? 4 : 3} className="px-2.5 py-2.5 text-[11px] font-medium text-slate-500">
+                          {isAllView ? `${plan.containers.length} full 40ft container(s)` : activeContainer ? `${activeContainer.cbm_utilization_pct}% of ${activeContainer.target_cbm} m³` : ''}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  )}
                 </table>
               </div>
             </>

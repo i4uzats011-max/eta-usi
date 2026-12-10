@@ -757,12 +757,14 @@ export function solveContainerLoadingPlan(params: {
   // Step 4: Fill Containers via CBM-First -> Weight-Balanced Knapsack with Systematic Risk Cap
   const fillSingleBin = (bin: WorkingBin, enforceRiskCap: boolean) => {
     let guard = 0;
-    while (remaining.size > 0 && bin.cbm < targetCbm - 0.15 && guard < 400) {
+    const stopGap = strictTargetCbm ? 0.02 : 0.15;
+    const upperTol = strictTargetCbm ? 0.15 : CBM_TOLERANCE;
+    while (remaining.size > 0 && bin.cbm < targetCbm - stopGap && guard < 400) {
       guard++;
       const cbmLeft = targetCbm - bin.cbm;
-      const cbmHardCap = targetCbm + CBM_TOLERANCE - bin.cbm;
+      const cbmHardCap = targetCbm + upperTol - bin.cbm;
       const wtLeft = maxWeightKg - bin.weight_kg;
-      if (cbmLeft <= 0.15 || wtLeft <= 20) break;
+      if (cbmLeft <= stopGap || wtLeft <= 20) break;
 
       const desiredDensity =
         cbmLeft > 0
@@ -857,15 +859,59 @@ export function solveContainerLoadingPlan(params: {
         continue;
       }
 
-      // Pass 2: Exception-Only Split Policy (Respects User Loading Plan Preference!)
-      // - NO_SPLIT: never split normal lots (keep 100% whole lots).
-      // - EXCEPTION_ONLY (default): split at most 1 receipt per container ONLY as an exception when
-      //   no whole lot fits and a gap >= 1.5 CBM prevents hitting mandatory 68.0 CBM (or a high-risk lot must be capped).
-      // - ALLOW_SPLIT: allow smart partial carton splits whenever needed.
+      // Pass 1B: Exact 68.00 CBM 1-for-1 Whole-Lot Swap Closer (no split needed if swapping 1 item hits 68.00 exact!)
+      if (strictTargetCbm && cbmLeft > 0.03 && cbmLeft <= 12.0 && bin.items.length > 0) {
+        let bestSwap: { binIdx: number; entry: typeof pool[0]; newErr: number } | null = null;
+        const curErr = Math.abs(targetCbm - bin.cbm);
+        for (let bi = 0; bi < bin.items.length; bi++) {
+          const curItem = bin.items[bi];
+          if (curItem.mandatory_included || curItem.is_partial_split) continue;
+          for (const cand of pool) {
+            const newCbm = bin.cbm - curItem.loaded_cbm + cand.cbm;
+            const newWt = bin.weight_kg - curItem.loaded_weight_kg + cand.weight_kg;
+            if (newCbm > targetCbm + upperTol || newWt > maxWeightKg) continue;
+            const newRisky =
+              bin.risky_cbm -
+              (curItem.risk_tier === 'HIGH_RISK' ? curItem.loaded_cbm : 0) +
+              (cand.item.risk_tier === 'HIGH_RISK' ? cand.cbm : 0);
+            if (enforceRiskCap && newRisky > perContainerRiskCapCbm + 0.25) continue;
+            const newErr = Math.abs(targetCbm - newCbm);
+            if (newErr < curErr - 0.03 && (!bestSwap || newErr < bestSwap.newErr)) {
+              bestSwap = { binIdx: bi, entry: cand, newErr };
+            }
+          }
+        }
+        if (bestSwap) {
+          const removed = bin.items.splice(bestSwap.binIdx, 1)[0];
+          bin.cbm = round3(bin.cbm - removed.loaded_cbm);
+          bin.weight_kg = round2(bin.weight_kg - removed.loaded_weight_kg);
+          if (removed.risk_tier === 'HIGH_RISK') {
+            bin.risky_cbm = round3(Math.max(0, bin.risky_cbm - removed.loaded_cbm));
+          }
+          // Return removed whole item cleanly back to remaining pool
+          const existingRem = remaining.get(removed.receipt_id);
+          if (existingRem) {
+            existingRem.cartons += removed.loaded_cartons;
+            existingRem.cbm = round3(existingRem.cbm + removed.loaded_cbm);
+            existingRem.weight_kg = round2(existingRem.weight_kg + removed.loaded_weight_kg);
+          } else {
+            remaining.set(removed.receipt_id, {
+              item: removed,
+              cartons: removed.loaded_cartons,
+              cbm: removed.loaded_cbm,
+              weight_kg: removed.loaded_weight_kg,
+            });
+          }
+          assignToBin(bin, bestSwap.entry, bestSwap.entry.cartons, bestSwap.entry.cbm, bestSwap.entry.weight_kg, false);
+          continue;
+        }
+      }
+
+      // Pass 2: Exception-Only Split Policy (Precision Closer for Exact 68.00 CBM!)
       if (splitMode === 'NO_SPLIT') {
         break;
       }
-      const minGapForExceptionSplit = strictTargetCbm ? 0.15 : 1.5;
+      const minGapForExceptionSplit = strictTargetCbm ? 0.03 : 1.5;
       const maxExceptionSplits = strictTargetCbm ? 2 : 1;
       if (splitMode === 'EXCEPTION_ONLY' && (bin.exception_splits >= maxExceptionSplits || cbmLeft < minGapForExceptionSplit)) {
         break;
@@ -878,7 +924,7 @@ export function solveContainerLoadingPlan(params: {
         const wtPerCtn = entry.weight_kg / entry.cartons;
         const isHighRisk = entry.item.risk_tier === 'HIGH_RISK';
         let maxCbmAllowed = cbmLeft;
-        let reason = 'Exception Split: Closed 68.0 CBM symmetry gap';
+        let reason = `Exception Split: Exact ${targetCbm.toFixed(1)} CBM match`;
         if (enforceRiskCap && isHighRisk) {
           const riskRoom = perContainerRiskCapCbm - bin.risky_cbm;
           if (riskRoom < cbmPerCtn) continue;
@@ -887,22 +933,30 @@ export function solveContainerLoadingPlan(params: {
             reason = 'Exception Split: High-risk lot capped proportionally across containers';
           }
         }
-        const byCbm = Math.floor((maxCbmAllowed + 0.05) / cbmPerCtn);
         const byWt = wtPerCtn > 0 ? Math.floor(wtLeft / wtPerCtn) : entry.cartons;
-        const fitCtn = Math.min(entry.cartons - 1, byCbm, byWt);
-        if (fitCtn < 1) continue;
-        const fitCbm = round3(fitCtn * cbmPerCtn);
-        const fitWt = round2(fitCtn * wtPerCtn);
-        if (bin.cbm + fitCbm > targetCbm + CBM_TOLERANCE || bin.weight_kg + fitWt > maxWeightKg) continue;
+        // Try both floor and rounded carton count to hit exact 68.00 CBM cleanly
+        const ctnCandidates = Array.from(
+          new Set([
+            Math.floor(maxCbmAllowed / cbmPerCtn),
+            Math.round(maxCbmAllowed / cbmPerCtn),
+          ])
+        ).filter((n) => n >= 1 && n <= Math.min(entry.cartons - 1, byWt));
 
-        const residualGap = Math.abs(targetCbm - (bin.cbm + fitCbm));
-        const projectedCbm = bin.cbm + fitCbm;
-        const projectedWt = bin.weight_kg + fitWt;
-        const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
-        const densityScore = Math.max(0, 1 - Math.abs(projectedDensity - poolAvgDensity) / 350) * 2.5;
-        const score = (10 - residualGap) * 2.5 + densityScore + (isHighRisk ? -0.3 : 0.3);
-        if (!bestSplit || score > bestSplit.score) {
-          bestSplit = { entry, fitCtn, fitCbm, fitWt, score, reason };
+        for (const fitCtn of ctnCandidates) {
+          const fitCbm = round3(fitCtn * cbmPerCtn);
+          const fitWt = round2(fitCtn * wtPerCtn);
+          if (bin.cbm + fitCbm > targetCbm + upperTol || bin.weight_kg + fitWt > maxWeightKg) continue;
+
+          const residualGap = Math.abs(targetCbm - (bin.cbm + fitCbm));
+          const projectedCbm = bin.cbm + fitCbm;
+          const projectedWt = bin.weight_kg + fitWt;
+          const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
+          const densityScore = Math.max(0, 1 - Math.abs(projectedDensity - poolAvgDensity) / 350) * 1.5;
+          // Strongly prioritize smallest residualGap to hit EXACT 68.00 CBM!
+          const score = (20 - residualGap * 12) * 3.0 + densityScore + (isHighRisk ? -0.3 : 0.3);
+          if (!bestSplit || score > bestSplit.score) {
+            bestSplit = { entry, fitCtn, fitCbm, fitWt, score, reason };
+          }
         }
       }
 
@@ -925,9 +979,12 @@ export function solveContainerLoadingPlan(params: {
     // Fill any under-utilized existing bin first
     let progressed = false;
     for (const bin of bins) {
-      if (bin.cbm < targetCbm - 0.5 && bin.weight_kg < maxWeightKg - 50) {
+      if (bin.cbm < targetCbm - 0.03 && bin.weight_kg < maxWeightKg - 50) {
         const beforeCbm = bin.cbm;
         fillSingleBin(bin, true);
+        if (bin.cbm < targetCbm - 0.05) {
+          fillSingleBin(bin, false);
+        }
         if (bin.cbm > beforeCbm + 0.001) progressed = true;
       }
     }
@@ -1346,8 +1403,24 @@ export interface AvailableReceiptOption {
  *   5. Optional recent_days_only filter (goods received or updated within last N days)
  *   6. Active Stage-2 FrozenLoadingPlan (IN_PROCESS_CHINA) subtraction so frozen plans are NEVER double-booked!
  */
+export interface UnverifiedStockOption {
+  receipt_id: string;
+  receipt: string;
+  warehouse: string;
+  party: string;
+  main_marka: string;
+  commodity: string;
+  date: string;
+  cartons: number;
+  cbm: number;
+  weight_kg: number;
+  reason: string;
+  mismatch_id?: string;
+}
+
 export async function fetchTrueAvailableWarehouseInventory(params?: {
   warehouse_filter?: string[];
+  include_receipts?: string[];
   china_synced_only?: boolean;
   include_rnf_receipts?: boolean;
   recent_days_only?: number;
@@ -1355,12 +1428,16 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
 }): Promise<{
   inventory: OptimizerReceiptInput[];
   available_receipts: AvailableReceiptOption[];
+  unverified_receipts: UnverifiedStockOption[];
   available_warehouses: string[];
   warehouse_totals: WarehouseStockSummary[];
   diagnostics: StockDiagnostics;
 }> {
   const warehouseFilter = Array.from(
     new Set((params?.warehouse_filter || []).map((w) => canonicalizeMlWarehouseName(w)).filter(Boolean))
+  );
+  const explicitUserIncludes = new Set(
+    (params?.include_receipts || []).map((x) => normalizeReceiptKey(x)).filter(Boolean)
   );
   const chinaSyncedOnly = params?.china_synced_only !== false;
   const includeRnf = Boolean(params?.include_rnf_receipts);
@@ -1393,7 +1470,16 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     FrozenLoadingPlan.find({ status: 'IN_PROCESS_CHINA' }).sort({ frozen_at: -1 }).lean().catch(() => []),
     ChinaSyncMismatch.find({
       status: 'PENDING',
-      mismatchType: { $in: ['STOCK_STATE_MISMATCH', 'QUANTITY_MISMATCH', 'VOLUME_MISMATCH', 'WEIGHT_MISMATCH'] },
+      mismatchType: {
+        $in: [
+          'STOCK_STATE_MISMATCH',
+          'QUANTITY_MISMATCH',
+          'VOLUME_MISMATCH',
+          'WEIGHT_MISMATCH',
+          'RECEIVING_MISMATCH',
+          'MISSING_IN_PORTAL',
+        ],
+      },
     })
       .select('receipt mismatchType')
       .lean()
@@ -1482,23 +1568,21 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
 
   const inventory: OptimizerReceiptInput[] = [];
   const availableReceipts: AvailableReceiptOption[] = [];
+  const unverifiedReceipts: UnverifiedStockOption[] = [];
   const whTotalsMap = new Map<string, WarehouseStockSummary>();
+
+  const mismatchIdByReceipt = new Map<string, string>();
+  for (const m of pendingChinaMismatches as any[]) {
+    const rk = normalizeReceiptKey(m.receipt);
+    if (rk && !mismatchIdByReceipt.has(rk)) mismatchIdByReceipt.set(rk, String(m._id || ''));
+  }
 
   for (const doc of rawReceipts as any[]) {
     const rNo = String(doc.receipt || '').trim();
     const rKey = normalizeReceiptKey(rNo);
     const idStr = String(doc._id || rNo);
-
-    // 1. Exclude unresolved inventory exceptions, critical China Portal mismatches & unapproved discrepancies
-    if (unresolvedSet.has(rKey) || criticalChinaMismatchSet.has(rKey)) {
-      excludedShippedOrZero++;
-      continue;
-    }
-    const disc = doc.salesDiscrepancy || {};
-    if (disc.status !== 'Approved' && (doc.hasMismatch || disc.hasDiscrepancy)) {
-      excludedShippedOrZero++;
-      continue;
-    }
+    const isExplicitUserInclude = explicitUserIncludes.has(rKey);
+    const wh = canonicalizeMlWarehouseName(doc.warehouse || '') || String(doc.warehouse || 'CHINA').trim().toUpperCase();
 
     const origQty = Math.max(0, Number(doc.quantity || 0));
     const origCbm = Math.max(0, parseMetricNumber(doc.volume));
@@ -1520,55 +1604,82 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       continue;
     }
 
-    // 2. Exclude RNF (Receipt Not Found) placeholder records unless explicitly enabled
-    if (!includeRnf && /^RNF/i.test(rNo)) {
-      excludedRnfPlaceholders++;
-      continue;
-    }
-
-    // 3. Live China-synced filter (eliminates stale legacy null-state records that inflate CBM by 2x!)
-    const isChinaSynced = doc.chinaStockState === 0;
-    if (chinaSyncedOnly && !isChinaSynced) {
-      excludedUnsyncedLegacy++;
-      continue;
-    }
-
-    // 4. Recent-days filter (checks receipt date OR updatedAt — honor "only recently updated goods")
-    const ts = parseSafeReceiptTimestampMs(doc);
-    if (recentDaysOnly > 0) {
-      // Check receiptDateMs directly when available so old receipts touched by a bulk job aren't treated as newly arrived
-      const checkMs = ts.receiptDateMs;
-      if (checkMs < recentCutoffMs) {
-        excludedOutsideRecentDays++;
-        continue;
-      }
-    }
-
-    // 5. Subtract active Shipments using exact calculateReceiptBalance()
+    // Check Shipment-subtracted balance early so we know real cartons/cbm/weight for both verified & unverified buckets
     const matchedShips = (shipsById.get(idStr) || []).length > 0 ? shipsById.get(idStr)! : shipsByNo.get(rKey) || [];
     const bal = calculateReceiptBalance(doc, matchedShips);
-    const baseAvailQty =
-      doc.remainingQuantity !== undefined && doc.remainingQuantity !== null
-        ? Math.min(bal.balanceQty, Math.max(0, Number(doc.remainingQuantity)))
-        : bal.balanceQty;
+    const hasDbRemField = doc.remainingQuantity !== undefined && doc.remainingQuantity !== null;
+    const dbRemQtyNum = hasDbRemField ? Math.max(0, Math.round(Number(doc.remainingQuantity))) : Math.round(bal.balanceQty);
+    const baseAvailQty = hasDbRemField ? Math.min(bal.balanceQty, dbRemQtyNum) : bal.balanceQty;
     if (baseAvailQty <= 0) {
       excludedShippedOrZero++;
       continue;
     }
 
     const baseRatio = origQty > 0 ? Math.min(1, baseAvailQty / origQty) : 1;
-    let baseAvailCbm =
+    const baseAvailCbm =
       bal.balanceCbm > 0
         ? doc.remainingVolume !== undefined && parseMetricNumber(doc.remainingVolume) > 0
           ? Math.min(bal.balanceCbm, parseMetricNumber(doc.remainingVolume))
           : bal.balanceCbm
         : origCbm * baseRatio;
-    let baseAvailWt =
+    const baseAvailWt =
       bal.balanceWeight > 0
         ? doc.remainingWeight !== undefined && parseMetricNumber(doc.remainingWeight) > 0
           ? Math.min(bal.balanceWeight, parseMetricNumber(doc.remainingWeight))
           : bal.balanceWeight
         : origWt * baseRatio;
+
+    // Detect any reason why this receipt is UNVERIFIED (system ALWAYS excludes it unless user explicitly includes it!)
+    const disc = doc.salesDiscrepancy || {};
+    const isChinaSynced = doc.chinaStockState === 0 && Boolean(doc.lastChinaSyncAt);
+    let unverifiedReason = '';
+    if (unresolvedSet.has(rKey)) {
+      unverifiedReason = 'Unresolved Inventory Balance Exception';
+    } else if (criticalChinaMismatchSet.has(rKey)) {
+      unverifiedReason = 'China WH vs DB Qty/CBM/Status Mismatch';
+    } else if (disc.status !== 'Approved' && (doc.hasMismatch || disc.hasDiscrepancy)) {
+      unverifiedReason = 'Unapproved Discrepancy Flagged';
+    } else if (!includeRnf && /^RNF/i.test(rNo)) {
+      unverifiedReason = 'RNF Placeholder Receipt';
+    } else if (chinaSyncedOnly && !isChinaSynced) {
+      unverifiedReason = 'Not Verified in Live China WH Sync';
+    } else if (chinaSyncedOnly && hasDbRemField && dbRemQtyNum !== Math.round(bal.balanceQty)) {
+      unverifiedReason = `China WH Balance (${dbRemQtyNum} ctn) ≠ DB Balance (${Math.round(bal.balanceQty)} ctn)`;
+    } else if (chinaSyncedOnly && (origCbm <= 0.001 || origWt <= 0.1)) {
+      unverifiedReason = 'Missing CBM or Weight Metric';
+    }
+
+    if (unverifiedReason && !isExplicitUserInclude) {
+      if (unverifiedReason === 'RNF Placeholder Receipt') excludedRnfPlaceholders++;
+      else if (unverifiedReason === 'Not Verified in Live China WH Sync') excludedUnsyncedLegacy++;
+      else excludedShippedOrZero++;
+
+      unverifiedReceipts.push({
+        receipt_id: idStr,
+        receipt: rNo,
+        warehouse: wh,
+        party: String(doc.party || doc.mainMarka || 'General Party'),
+        main_marka: String(doc.mainMarka || ''),
+        commodity: String(doc.english || doc.commodity || 'GENERAL GOODS'),
+        date: String(doc.date || ''),
+        cartons: Math.round(baseAvailQty),
+        cbm: round2(Math.max(0, baseAvailCbm)),
+        weight_kg: round2(Math.max(0, baseAvailWt)),
+        reason: unverifiedReason,
+        mismatch_id: mismatchIdByReceipt.get(rKey),
+      });
+      continue;
+    }
+
+    // 4. Recent-days filter (checks receipt date — honor "only recently updated goods")
+    const ts = parseSafeReceiptTimestampMs(doc);
+    if (recentDaysOnly > 0 && !isExplicitUserInclude) {
+      const checkMs = ts.receiptDateMs;
+      if (checkMs < recentCutoffMs) {
+        excludedOutsideRecentDays++;
+        continue;
+      }
+    }
 
     if (baseAvailCbm <= 0.001 && baseAvailWt <= 0.1) {
       excludedShippedOrZero++;
@@ -1594,8 +1705,6 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       freeCbm = round3(baseAvailCbm * fRatio);
       freeWt = round2(baseAvailWt * fRatio);
     }
-
-    const wh = canonicalizeMlWarehouseName(doc.warehouse || '') || String(doc.warehouse || 'CHINA').trim().toUpperCase();
 
     // Always aggregate warehouse pill totals across ALL warehouses matching the active stock freshness filters
     const whSum = whTotalsMap.get(wh) || { warehouse: wh, receipts: 0, cartons: 0, cbm: 0, weight_kg: 0 };
@@ -1686,6 +1795,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
   return {
     inventory,
     available_receipts: availableReceipts,
+    unverified_receipts: unverifiedReceipts,
     available_warehouses: warehouseTotals.map((w) => w.warehouse),
     warehouse_totals: warehouseTotals,
     diagnostics: {
@@ -1739,9 +1849,10 @@ export async function generateLiveContainerLoadingPlan(
   // Step 1: Learn historical risk distribution & item priors
   const histProfile = await learnHistoricalRiskProfile(targetCbm);
 
-  // Step 2: Fetch TRUE available balance stock (minus Shipments & Stage-2 Frozen In-Process Plans)
+  // Step 2: Fetch TRUE available balance stock (system ALWAYS excludes unverified stock unless explicitly included by user!)
   const stockResult = await fetchTrueAvailableWarehouseInventory({
     warehouse_filter: warehouseFilter,
+    include_receipts: includeReceipts,
     china_synced_only: chinaSyncedOnly,
     include_rnf_receipts: includeRnfReceipts,
     recent_days_only: recentDaysOnly,
@@ -2102,9 +2213,9 @@ export async function buildChinaVsDbExceptions(): Promise<ChinaSyncAuditReport> 
       commodity: String(d.english || d.commodity || p.commodity || 'General Goods'),
       exception_type: String(m.mismatchType || 'MISMATCH').replace(/_/g, ' '),
       china_status: p.stockState === 1 ? 'Dispatched / Loaded in China' : p.stockState === 0 ? 'In Stock (China)' : 'Portal Record',
-      china_balance: `${p.actualQuantity ?? '-'} ctn · ${p.volume ?? '-'} m³ · ${p.weight ?? '-'} kg`,
+      china_balance: `${p.actualQuantity ?? '-'} ctn · ${p.volume !== undefined ? round2(parseMetricNumber(p.volume)) : '-'} m³ · ${p.weight !== undefined ? round2(parseMetricNumber(p.weight)) : '-'} kg`,
       db_status: String(d.status || d.stockstatus || 'In DB'),
-      db_balance: `${d.remainingQuantity ?? d.quantity ?? '-'} ctn · ${d.volume ?? '-'} m³ · ${d.weight ?? '-'} kg`,
+      db_balance: `${d.remainingQuantity ?? d.quantity ?? '-'} ctn · ${d.volume !== undefined ? round2(parseMetricNumber(d.volume)) : '-'} m³ · ${d.weight !== undefined ? round2(parseMetricNumber(d.weight)) : '-'} kg`,
       diff_summary: String(m.diffSummary || 'Difference detected between China Warehouse Portal and DB'),
       blocked_from_loading: isCritical,
       mismatch_id: String(m._id || ''),
