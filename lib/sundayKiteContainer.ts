@@ -46,9 +46,39 @@ const LETTER_TO_DIGIT: Record<string, string> = {
   E: '0',
 };
 
-// 16 alphabet letters strictly OUTSIDE {S, U, N, D, A, Y, K, I, T, E}
-const SALT_ALPHABET = 'BCFGHJLMOPQRVWXZ';
+// 3 fixed salt letters strictly OUTSIDE {S, U, N, D, A, Y, K, I, T, E} — repeatedly ignored on decode!
+// O, R, L (1 vowel + 2 common consonants) produce clean, pronounceable 6-letter codes for every 4-digit container (0001..2000)!
+export const SUNDAYKITE_SALT_ALPHABET = 'ORL';
+export const SUNDAYKITE_SALT_LETTERS = ['O', 'R', 'L'] as const;
+const SALT_ALPHABET = SUNDAYKITE_SALT_ALPHABET;
+// Accept both new 3-letter salt (O, R, L) and legacy 16-letter salt on decode so old shared links keep working
+const LEGACY_SALT_SET = new Set('BCFGHJLMOPQRVWXZ'.split(''));
 const SALT_SET = new Set(SALT_ALPHABET.split(''));
+
+/**
+ * Returns current Indian Financial Year label (April -> March resets container sequence 0001..2000).
+ */
+export function getSundayKiteFinancialYear(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = date.getMonth(); // 0=Jan .. 3=Apr
+  const startYear = m >= 3 ? y : y - 1;
+  return `FY${String(startYear).slice(-2)}-${String(startYear + 1).slice(-2)}`;
+}
+
+/**
+ * Splits a 6-letter SUNDAYKITE code into per-character metadata for Green (SUNDAYKITE) / Red (Salt) UI rendering.
+ */
+export function splitSundayKiteCode(code: string): Array<{ char: string; isSalt: boolean; digit?: string }> {
+  const clean = String(code || '').trim().toUpperCase().replace(/\s+/g, '');
+  return clean.split('').map((char) => {
+    const digit = LETTER_TO_DIGIT[char];
+    return {
+      char,
+      isSalt: digit === undefined,
+      digit,
+    };
+  });
+}
 
 // Pure-JS deterministic FNV-1a + Murmur-mix hash (works identically on server & browser)
 function deterministicHash(input: string): number {
@@ -93,21 +123,21 @@ export function encodeSundayKiteContainer(internalContainerNo: string): string {
   const digits4 = extractContainerDigits4(raw);
   if (!digits4) return raw;
 
+  // Strictly 4 SUNDAYKITE letters for every container number (e.g. 1 -> 0001 -> EEES, 301 -> 0301 -> ENES)
   const core4 = digits4
     .split('')
     .map((d) => DIGIT_TO_LETTER[d] || 'E');
 
-  const secret = process.env.SUNDAYKITE_SALT_SECRET || 'USI_SK_2026_V1';
+  const secret = process.env.SUNDAYKITE_SALT_SECRET || 'USI_SK_2026_V2';
   const h1 = deterministicHash(`${secret}:pos:${digits4}`);
   const h2 = deterministicHash(`${secret}:chr:${digits4}`);
 
-  // Pick 2 distinct positions out of 6 slots (0..5)
+  // Pick 2 distinct positions out of 6 slots (0..5) using the 3 fixed O/R/L salt letters
   const pos1 = h1 % 6;
   let pos2 = ((h1 >>> 8) % 5);
   if (pos2 >= pos1) pos2 += 1;
   const [pA, pB] = pos1 < pos2 ? [pos1, pos2] : [pos2, pos1];
 
-  // Pick 2 salt characters from the 16 non-SUNDAYKITE letters
   const salt1 = SALT_ALPHABET[h2 % SALT_ALPHABET.length];
   const salt2 = SALT_ALPHABET[(h2 >>> 8) % SALT_ALPHABET.length];
 
@@ -125,8 +155,8 @@ export function encodeSundayKiteContainer(internalContainerNo: string): string {
 }
 
 /**
- * Decodes a 6-letter salted SUNDAYKITE public container code back to its 4-digit container number.
- * Returns { valid: false } for anything that is not a strict 6-letter code (4 SUNDAYKITE + 2 salt).
+ * Decodes a salted SUNDAYKITE public container code (strictly 4 SUNDAYKITE digits + 2-3 O/R/L or legacy salt letters)
+ * back to its exact 4-digit container number (0001..2000 per Financial Year).
  */
 export function decodeSundayKiteContainer(publicCode: string): {
   valid: boolean;
@@ -137,7 +167,7 @@ export function decodeSundayKiteContainer(publicCode: string): {
   matchRegex?: RegExp;
 } {
   const clean = String(publicCode || '').trim().toUpperCase().replace(/\s+/g, '');
-  if (!/^[A-Z]{6}$/.test(clean)) {
+  if (!/^[A-Z]{6,7}$/.test(clean)) {
     return { valid: false };
   }
 
@@ -146,14 +176,14 @@ export function decodeSundayKiteContainer(publicCode: string): {
   for (const ch of clean) {
     if (LETTER_TO_DIGIT[ch] !== undefined) {
       coreDigits.push(LETTER_TO_DIGIT[ch]);
-    } else if (SALT_SET.has(ch)) {
+    } else if (SALT_SET.has(ch) || LEGACY_SALT_SET.has(ch)) {
       saltCount++;
     } else {
       return { valid: false };
     }
   }
 
-  if (coreDigits.length !== 4 || saltCount !== 2) {
+  if (coreDigits.length !== 4 || saltCount < 2 || saltCount > 3) {
     return { valid: false };
   }
 

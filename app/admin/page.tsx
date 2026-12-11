@@ -20,6 +20,7 @@ import {
 import { addFilingBufferDays } from '@/lib/jsoncargo';
 import { translateToEnglish } from '@/lib/translate';
 import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
 import CargoMasterTable from '@/components/CargoMasterTable';
 import LoaderHub from '@/components/LoaderHub';
 import ChinaWarehouseSyncManager from '@/components/ChinaWarehouseSyncManager';
@@ -2229,12 +2230,12 @@ export default function AdminDashboardPage() {
                                         {item.alias}
                                       </span>
                                       {encodeSundayKiteContainer(item.alias) !== item.alias && (
-                                        <span
-                                          title="6-Letter Public Container Code (SUNDAYKITE)"
-                                          className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold"
-                                        >
-                                          Public: {encodeSundayKiteContainer(item.alias)}
-                                        </span>
+                                        <SundayKiteCodeBadge
+                                          code={encodeSundayKiteContainer(item.alias)}
+                                          prefix="Public:"
+                                          showPill
+                                          className="text-[10px]"
+                                        />
                                       )}
                                       {item.containerNumber && (
                                         <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 truncate">

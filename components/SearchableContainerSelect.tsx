@@ -3,6 +3,7 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Search, X, Check, Boxes, ChevronDown, Plus } from 'lucide-react';
 import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
 
 export interface SearchableContainerSelectProps {
   containers: Array<{
@@ -196,9 +197,11 @@ export default function SearchableContainerSelect({
                           {c.container}
                         </span>
                         {encodeSundayKiteContainer(c.container) !== c.container && (
-                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold">
-                            {encodeSundayKiteContainer(c.container)}
-                          </span>
+                          <SundayKiteCodeBadge
+                            code={encodeSundayKiteContainer(c.container)}
+                            showPill
+                            className="text-[10px]"
+                          />
                         )}
                         {c.containerNumber && (
                           <span className="text-[11px] font-mono text-slate-500">

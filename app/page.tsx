@@ -10,6 +10,7 @@ import { fetchGraphQL } from '@/lib/graphql';
 import { formatGlobalDate } from '@/lib/dateUtils';
 import { translateToEnglish } from '@/lib/translate';
 import { getSavedMobileSession } from '@/lib/mobileBridge';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
 import {
   Package,
   Truck,
@@ -2014,7 +2015,7 @@ export default function PublicTrackerPage() {
                                 {item.hasContainer ? 'Internal Container' : 'Schedule Status'}
                               </span>
                               <span className="font-mono font-black text-base text-white tracking-wide">
-                                {item.hasContainer ? item.container : 'In Transit (ETA Confirmed)'}
+                                {item.hasContainer ? <SundayKiteCodeBadge code={item.container} /> : 'In Transit (ETA Confirmed)'}
                               </span>
                             </div>
                           </div>
@@ -2160,7 +2161,7 @@ export default function PublicTrackerPage() {
                         <div className="flex flex-wrap items-center gap-2">
                           {hasItemContainer && (
                             <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-slate-800 text-amber-400 border border-slate-700">
-                              Container: {item.container}
+                              Container: <SundayKiteCodeBadge code={item.container} />
                             </span>
                           )}
 
@@ -2277,7 +2278,7 @@ export default function PublicTrackerPage() {
                   <div className="space-y-2">
                     <span className="text-xs uppercase font-bold text-slate-500 tracking-wider">Container No.</span>
                     <div className="text-3xl font-black font-mono text-slate-950">
-                      {containerResult.container}
+                      <SundayKiteCodeBadge code={containerResult.container} />
                     </div>
                     {isDelivered && (
                       <div className="pt-1">
