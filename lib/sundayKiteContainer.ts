@@ -168,7 +168,7 @@ export function decodeSundayKiteContainer(publicCode: string): {
   matchRegex?: RegExp;
 } {
   const clean = String(publicCode || '').trim().toUpperCase().replace(/\s+/g, '');
-  if (!/^[A-Z]{6,7}$/.test(clean)) {
+  if (!/^[A-Z]{4,9}$/.test(clean)) {
     return { valid: false };
   }
 
@@ -184,11 +184,11 @@ export function decodeSundayKiteContainer(publicCode: string): {
     }
   }
 
-  if (coreDigits.length !== 4 || saltCount < 2 || saltCount > 3) {
+  if (coreDigits.length < 1 || coreDigits.length > 4 || saltCount < 1 || saltCount > 6) {
     return { valid: false };
   }
 
-  const digits4 = coreDigits.join('');
+  const digits4 = coreDigits.join('').padStart(4, '0');
   const numberValue = parseInt(digits4, 10);
   const numberStr = String(numberValue);
   // Matches "USSI-301", "USSI 301", "USSI301", "0301", "301" (without matching 1301 or 3010)

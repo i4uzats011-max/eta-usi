@@ -13,30 +13,11 @@ interface SundayKiteCodeBadgeProps {
   showPill?: boolean;
 }
 
-const E_RANDOM_COLORS = [
-  'text-blue-600 font-black',
-  'text-violet-600 font-black',
-  'text-amber-600 font-black',
-  'text-cyan-600 font-black',
-  'text-fuchsia-600 font-black',
-  'text-indigo-600 font-black',
-];
-
-function pickRandomColorForE(code: string, idx: number): string {
-  let hash = 0;
-  const seed = `${code}:${idx}`;
-  for (let i = 0; i < seed.length; i++) {
-    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
-  }
-  return E_RANDOM_COLORS[hash % E_RANDOM_COLORS.length];
-}
-
 /**
- * Renders a SUNDAYKITE public container code with color coding:
- *   - GREEN:  SUNDAYKITE digit letters (S=1 U=2 N=3 D=4 A=5 Y=6 K=7 I=8 T=9)
- *   - RANDOM: Letter 'E' (0) gets a random non-green/non-red color so zero patterns are disguised
- *   - RED:    3 fixed Salt letters (O, R, L — ignore)
- * Falls back cleanly to plain text for internal container numbers or non-code labels.
+ * Renders a public container code with color coding (zero tooltips / zero formula exposure):
+ *   - GREEN: core letters (S, U, N, D, A, Y, K, I, T)
+ *   - BLUE:  letter 'E'
+ *   - RED:   salt letters
  */
 export default function SundayKiteCodeBadge({
   code,
@@ -63,8 +44,8 @@ export default function SundayKiteCodeBadge({
     <span
       className={
         showPill
-          ? `inline-flex items-center font-mono tracking-wider rounded px-1.5 py-0.5 bg-slate-50 border border-slate-200 ${className}`
-          : `inline-flex items-center font-mono tracking-wider ${className}`
+          ? `inline font-mono tracking-wider rounded px-1.5 py-0.5 bg-slate-50 border border-slate-200 ${className}`
+          : `inline font-mono tracking-wider ${className}`
       }
     >
       {prefix && <span className="mr-1 font-sans font-semibold text-slate-500">{prefix}</span>}
@@ -75,7 +56,7 @@ export default function SundayKiteCodeBadge({
             c.isSalt
               ? 'text-rose-600 font-black'
               : c.char === 'E'
-                ? pickRandomColorForE(raw, idx)
+                ? 'text-blue-600 font-black'
                 : 'text-emerald-600 font-black'
           }
         >
