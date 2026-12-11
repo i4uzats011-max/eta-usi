@@ -92,21 +92,24 @@ function buildContainerMongoFilter(containerNo: string) {
  */
 async function reconcilePackingListWithWarehouseHistory(items: any[], currentContainerNo: string) {
   if (!Array.isArray(items) || items.length === 0) return items;
-  const normKey = (v: any) => String(v || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+  const primaryReceipt = (v: any) => String(v || '').split(',')[0].trim();
+  const normKey = (v: any) => primaryReceipt(v).replace(/[^A-Z0-9]/gi, '').toUpperCase();
 
   const receiptNos = Array.from(
-    new Set(items.map((it) => String(it?.receipt || '').trim()).filter((r) => r.length >= 4))
+    new Set(items.map((it) => primaryReceipt(it?.receipt)).filter((r) => r.length >= 4))
   );
   if (receiptNos.length === 0) return items;
 
   try {
+    const receiptRegexes = receiptNos.map((r) => new RegExp(`^${r.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'));
     const [whDocs, shipDocs] = await Promise.all([
-      WarehouseReceipt.find({ receipt: { $in: receiptNos } })
-        .select('receipt quantity volume weight english commodity')
+      WarehouseReceipt.find({ receipt: { $in: receiptRegexes } })
+        .select('receipt warehouse date mainMarka party quantity volume weight english commodity status')
         .allowDiskUse(true)
         .lean(),
-      Shipment.find({ receipt: { $in: receiptNos } })
-        .select('receipt container quantity volume weight')
+      Shipment.find({ receipt: { $in: receiptRegexes } })
+        .select('receipt container containerNumber loadingDate date status quantity volume weight')
+        .sort({ _id: 1 })
         .allowDiskUse(true)
         .lean(),
     ]);
@@ -119,25 +122,48 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
 
     const otherLoadedByKey = new Map<string, { ctn: number; cbm: number; wt: number }>();
     const thisContainerLoadedByKey = new Map<string, { ctn: number; cbm: number; wt: number }>();
+    const loadHistoryByKey = new Map<
+      string,
+      Array<{ container: string; containerNumber: string; loadingDate: string; status: string; ctn: number; cbm: number; wt: number; isCurrent: boolean }>
+    >();
     for (const s of shipDocs as any[]) {
       const k = normKey(s.receipt);
       if (!k) continue;
       const isThisContainer = Boolean(currentContainerNo && sameCanonicalContainer(s.container, currentContainerNo));
+      const ctnVal = Math.max(0, Number(s.quantity || 0));
+      const cbmVal = Math.max(0, parseMetricNumber(s.volume));
+      const wtVal = Math.max(0, parseMetricNumber(s.weight));
+
       const targetMap = isThisContainer ? thisContainerLoadedByKey : otherLoadedByKey;
       const cur = targetMap.get(k) || { ctn: 0, cbm: 0, wt: 0 };
-      cur.ctn += Math.max(0, Number(s.quantity || 0));
-      cur.cbm += Math.max(0, parseMetricNumber(s.volume));
-      cur.wt += Math.max(0, parseMetricNumber(s.weight));
+      cur.ctn += ctnVal;
+      cur.cbm += cbmVal;
+      cur.wt += wtVal;
       targetMap.set(k, cur);
+
+      const hist = loadHistoryByKey.get(k) || [];
+      hist.push({
+        container: String(s.container || 'Unassigned'),
+        containerNumber: String(s.containerNumber || ''),
+        loadingDate: String(s.loadingDate || s.date || ''),
+        status: String(s.status || 'Loaded'),
+        ctn: Math.round(ctnVal),
+        cbm: Math.round(cbmVal * 1000) / 1000,
+        wt: Math.round(wtVal * 100) / 100,
+        isCurrent: isThisContainer,
+      });
+      loadHistoryByKey.set(k, hist);
     }
 
-    // Aggregate Packing List totals per receipt
-    const plTotalsByKey = new Map<string, { ctn: number; cbm: number; wt: number }>();
+    // Aggregate Packing List totals per receipt (1 Receipt -> 1 Packing List, possibly across many rows)
+    const plTotalsByKey = new Map<string, { rows: number; ctn: number; qty: number; cbm: number; wt: number }>();
     for (const it of items) {
       const k = normKey(it?.receipt);
       if (!k) continue;
-      const cur = plTotalsByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      const cur = plTotalsByKey.get(k) || { rows: 0, ctn: 0, qty: 0, cbm: 0, wt: 0 };
+      cur.rows += 1;
       cur.ctn += Math.max(0, Number(it.ctn || 0));
+      cur.qty += Math.max(0, Number(it.qty || 0));
       cur.cbm += Math.max(0, Number(it.cbm || 0));
       cur.wt += Math.max(0, Number(it.grossWtKg || 0));
       plTotalsByKey.set(k, cur);
@@ -152,6 +178,8 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       const recWt = Math.max(0, parseMetricNumber(wh.weight));
       const prev = otherLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
       const thisCont = thisContainerLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      const hist = loadHistoryByKey.get(k) || [];
+      const pl = plTotalsByKey.get(k) || { rows: 1, ctn: 0, qty: 0, cbm: 0, wt: 0 };
 
       // Check 1: Total Received in WH == Loaded in All Containers (this + other) + Available Balance in WH
       const totalLoadedAllCtn = Math.round(prev.ctn + thisCont.ctn);
@@ -165,16 +193,41 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       const expectedCbm = thisCont.cbm > 0 ? Math.round(thisCont.cbm * 100) / 100 : availForThisCbm;
       const expectedWt = thisCont.wt > 0 ? Math.round(thisCont.wt * 100) / 100 : availForThisWt;
 
-      const pl = plTotalsByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      // Check 3: Multi-Load Cumulative Conservation (Earlier Loads + This PL vs WH Received)
+      const cumulativeCtn = Math.round(prev.ctn + pl.ctn);
+      const cumulativeCbm = Math.round((prev.cbm + pl.cbm) * 1000) / 1000;
+      const cumulativeWt = Math.round((prev.wt + pl.wt) * 100) / 100;
+      const remAfterPlCtn = Math.round(recCtn - cumulativeCtn);
+      const remAfterPlCbm = Math.round((recCbm - cumulativeCbm) * 1000) / 1000;
+      const remAfterPlWt = Math.round((recWt - cumulativeWt) * 100) / 100;
+
       const ctnDiff = Math.round(pl.ctn - expectedCtn);
       const cbmDiff = Math.round((pl.cbm - expectedCbm) * 100) / 100;
       const wtDiff = Math.round((pl.wt - expectedWt) * 100) / 100;
-      const whOverloaded = whBalanceCtn < 0 || pl.ctn > availForThisCtn;
+      const whOverloaded = whBalanceCtn < 0 || remAfterPlCtn < 0 || pl.ctn > availForThisCtn;
+      const isFullReceiptPlForPartialLoad =
+        prev.ctn > 0 && recCtn > 0 && Math.abs(pl.ctn - recCtn) <= 1 && pl.ctn > expectedCtn;
       const hasMismatch =
         whOverloaded ||
+        isFullReceiptPlForPartialLoad ||
         Math.abs(ctnDiff) > 0 ||
         (expectedCbm > 0 && Math.abs(cbmDiff) > 0.15) ||
         (expectedWt > 0 && Math.abs(wtDiff) > 10);
+
+      const multiLoadStatus = isFullReceiptPlForPartialLoad
+        ? 'FULL_RECEIPT_PL_FOR_PARTIAL_LOAD'
+        : remAfterPlCtn < 0
+          ? 'OVER_LOADED'
+          : hasMismatch
+            ? 'MISMATCH'
+            : prev.ctn > 0 && remAfterPlCtn === 0
+              ? 'MULTI_LOAD_COMPLETE'
+              : remAfterPlCtn > 0
+                ? 'MULTI_LOAD_PARTIAL_OK'
+                : 'SINGLE_LOAD_COMPLETE';
+
+      const distinctEarlierContainers = hist.filter((h) => !h.isCurrent).length;
+      const receiptLoadCount = distinctEarlierContainers + (pl.ctn > 0 || thisCont.ctn > 0 ? 1 : 0);
 
       // Layer 5 DB WarehouseReceipt Item Name Back-Reference when packing list name is missing/generic
       let nextDesc = String(it.description || '').trim();
@@ -189,11 +242,17 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       return {
         ...it,
         description: nextDesc || it.description,
+        warehouseName: wh.warehouse || it.warehouseName || '',
+        warehouseReceivedDate: wh.date || it.warehouseReceivedDate || '',
         warehouseReceivedCtn: recCtn,
         warehouseReceivedCbm: recCbm,
         warehouseReceivedWtKg: recWt,
         otherLoadedCtn: Math.round(prev.ctn),
+        otherLoadedCbm: Math.round(prev.cbm * 1000) / 1000,
+        otherLoadedWtKg: Math.round(prev.wt * 100) / 100,
         thisContainerLoadedCtn: Math.round(thisCont.ctn),
+        thisContainerLoadedCbm: Math.round(thisCont.cbm * 1000) / 1000,
+        thisContainerLoadedWtKg: Math.round(thisCont.wt * 100) / 100,
         warehouseBalanceCtn: whBalanceCtn,
         availableToLoadCtn: availForThisCtn,
         availableToLoadCbm: availForThisCbm,
@@ -201,6 +260,20 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
         loadingListCtn: expectedCtn,
         loadingListCbm: expectedCbm,
         loadingListWtKg: expectedWt,
+        plGroupRowCount: pl.rows,
+        plGroupTotalCtn: Math.round(pl.ctn),
+        plGroupTotalQty: Math.round(pl.qty),
+        plGroupTotalCbm: Math.round(pl.cbm * 1000) / 1000,
+        plGroupTotalWtKg: Math.round(pl.wt * 100) / 100,
+        cumulativeLoadedWithPlCtn: cumulativeCtn,
+        cumulativeLoadedWithPlCbm: cumulativeCbm,
+        cumulativeLoadedWithPlWtKg: cumulativeWt,
+        remainingAfterThisPlCtn: remAfterPlCtn,
+        remainingAfterThisPlCbm: remAfterPlCbm,
+        remainingAfterThisPlWtKg: remAfterPlWt,
+        receiptLoadCount,
+        receiptLoadHistory: hist,
+        multiLoadStatus,
         plVsLoadingCtnDiff: ctnDiff,
         plVsLoadingCbmDiff: cbmDiff,
         plVsLoadingWtDiff: wtDiff,

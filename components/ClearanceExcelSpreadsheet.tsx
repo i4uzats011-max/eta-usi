@@ -136,6 +136,8 @@ export default function ClearanceExcelSpreadsheet({
   const [statusNotice, setStatusNotice] = useState('');
   const [previewImageIdx, setPreviewImageIdx] = useState<number | null>(null);
   const [showImageGallery, setShowImageGallery] = useState(false);
+  const [showMultiLoadAudit, setShowMultiLoadAudit] = useState(false);
+  const [multiLoadFilter, setMultiLoadFilter] = useState<'all' | 'multi' | 'mismatch'>('all');
   const [checkedRows, setCheckedRows] = useState<number[]>([]);
   const [mismatchInspect, setMismatchInspect] = useState<{
     rowIdx: number;
@@ -1269,6 +1271,15 @@ export default function ClearanceExcelSpreadsheet({
           </button>
           <button
             type="button"
+            onClick={() => setShowMultiLoadAudit(true)}
+            disabled={items.length === 0}
+            className="px-2 py-0.5 rounded bg-emerald-900/70 hover:bg-emerald-800 disabled:opacity-40 border border-emerald-600 text-emerald-100 inline-flex items-center gap-1 font-semibold"
+            title="Track & Match every Receipt's Packing List calculation against Warehouse Received & Multiple Container Loads"
+          >
+            Receipt Multi-Load Tracking
+          </button>
+          <button
+            type="button"
             onClick={() => setShowImageGallery(true)}
             disabled={itemsWithImagesCount === 0}
             className="px-2 py-0.5 rounded bg-indigo-900/70 hover:bg-indigo-800 disabled:opacity-40 border border-indigo-700 text-indigo-200 inline-flex items-center gap-1 font-semibold"
@@ -1865,6 +1876,450 @@ export default function ClearanceExcelSpreadsheet({
           onUpdateImages={(urls) => handleUpdateRowImages(previewImageIdx, urls)}
         />
       )}
+
+      {/* Receipt-Wise Actual Calculation, Multi-Load & Goods Tracking Modal */}
+      {showMultiLoadAudit && (() => {
+        const groupMap = new Map<
+          string,
+          {
+            receipt: string;
+            mark: string;
+            firstRowIdx: number;
+            firstItem: any;
+            rowIdxs: number[];
+            plCtn: number;
+            plQty: number;
+            plCbm: number;
+            plGross: number;
+            whRecCtn: number;
+            whRecCbm: number;
+            whRecWt: number;
+            hasWh: boolean;
+            otherLoadedCtn: number;
+            otherLoadedCbm: number;
+            otherLoadedWt: number;
+            thisContCtn: number;
+            expectedCtn: number;
+            expectedCbm: number;
+            expectedWt: number;
+            loadHistory: any[];
+            loadCount: number;
+            remAfterPlCtn: number;
+            remAfterPlCbm: number;
+            remAfterPlWt: number;
+            ctnDiff: number;
+            cbmDiff: number;
+            wtDiff: number;
+            isFullPlForPartial: boolean;
+            hasMismatch: boolean;
+            status: string;
+          }
+        >();
+
+        items.forEach((row, idx) => {
+          const rec = String(row.receipt || '').split(',')[0].trim();
+          const key = rec ? rec.replace(/[^A-Z0-9]/gi, '').toUpperCase() : `__NO_REC_${idx}`;
+          const existing = groupMap.get(key);
+          if (!existing) {
+            const hasWh = row.warehouseReceivedCtn !== undefined && Number(row.warehouseReceivedCtn) > 0;
+            const whRecCtn = Number(row.warehouseReceivedCtn || 0);
+            const whRecCbm = Number(row.warehouseReceivedCbm || 0);
+            const whRecWt = Number(row.warehouseReceivedWtKg || 0);
+            const otherLoadedCtn = Number(row.otherLoadedCtn || 0);
+            const otherLoadedCbm = Number(row.otherLoadedCbm || 0);
+            const otherLoadedWt = Number(row.otherLoadedWtKg || 0);
+            const thisContCtn = Number(row.thisContainerLoadedCtn || 0);
+            const expectedCtn =
+              row.loadingListCtn !== undefined ? Number(row.loadingListCtn) : Math.max(0, whRecCtn - otherLoadedCtn);
+            const expectedCbm =
+              row.loadingListCbm !== undefined ? Number(row.loadingListCbm) : Math.max(0, whRecCbm - otherLoadedCbm);
+            const expectedWt =
+              row.loadingListWtKg !== undefined ? Number(row.loadingListWtKg) : Math.max(0, whRecWt - otherLoadedWt);
+            const loadHistory = Array.isArray(row.receiptLoadHistory) ? row.receiptLoadHistory : [];
+            groupMap.set(key, {
+              receipt: rec || '(No Receipt)',
+              mark: String(row.mark || ''),
+              firstRowIdx: idx,
+              firstItem: row,
+              rowIdxs: [idx],
+              plCtn: Number(row.ctn || 0),
+              plQty: Number(row.qty || 0),
+              plCbm: Number(row.cbm || 0),
+              plGross: Number(row.grossWtKg || 0),
+              whRecCtn,
+              whRecCbm,
+              whRecWt,
+              hasWh,
+              otherLoadedCtn,
+              otherLoadedCbm,
+              otherLoadedWt,
+              thisContCtn,
+              expectedCtn,
+              expectedCbm,
+              expectedWt,
+              loadHistory,
+              loadCount: Number(row.receiptLoadCount || (otherLoadedCtn > 0 ? 2 : 1)),
+              remAfterPlCtn: 0,
+              remAfterPlCbm: 0,
+              remAfterPlWt: 0,
+              ctnDiff: 0,
+              cbmDiff: 0,
+              wtDiff: 0,
+              isFullPlForPartial: false,
+              hasMismatch: false,
+              status: 'OK',
+            });
+          } else {
+            existing.rowIdxs.push(idx);
+            existing.plCtn += Number(row.ctn || 0);
+            existing.plQty += Number(row.qty || 0);
+            existing.plCbm += Number(row.cbm || 0);
+            existing.plGross += Number(row.grossWtKg || 0);
+          }
+        });
+
+        const groups = Array.from(groupMap.values()).map((g) => {
+          const cumCtn = g.otherLoadedCtn + g.plCtn;
+          const cumCbm = g.otherLoadedCbm + g.plCbm;
+          const cumWt = g.otherLoadedWt + g.plGross;
+          g.remAfterPlCtn = g.hasWh ? Math.round(g.whRecCtn - cumCtn) : 0;
+          g.remAfterPlCbm = g.hasWh ? Math.round((g.whRecCbm - cumCbm) * 100) / 100 : 0;
+          g.remAfterPlWt = g.hasWh ? Math.round((g.whRecWt - cumWt) * 100) / 100 : 0;
+          g.ctnDiff = g.hasWh || g.firstItem.loadingListCtn !== undefined ? Math.round(g.plCtn - g.expectedCtn) : 0;
+          g.cbmDiff =
+            g.hasWh || g.firstItem.loadingListCbm !== undefined ? Math.round((g.plCbm - g.expectedCbm) * 100) / 100 : 0;
+          g.wtDiff =
+            g.hasWh || g.firstItem.loadingListWtKg !== undefined ? Math.round((g.plGross - g.expectedWt) * 100) / 100 : 0;
+          g.isFullPlForPartial =
+            g.hasWh && g.otherLoadedCtn > 0 && Math.abs(g.plCtn - g.whRecCtn) <= 1 && g.plCtn > g.expectedCtn;
+          const overLoaded = g.hasWh && g.remAfterPlCtn < 0;
+          g.hasMismatch =
+            overLoaded ||
+            g.isFullPlForPartial ||
+            Math.abs(g.ctnDiff) > 0 ||
+            (g.expectedCbm > 0 && Math.abs(g.cbmDiff) > 0.15) ||
+            (g.expectedWt > 0 && Math.abs(g.wtDiff) > 10);
+          g.status = !g.hasWh
+            ? 'UNLINKED'
+            : g.isFullPlForPartial
+              ? 'FULL_PL_FOR_PARTIAL'
+              : overLoaded
+                ? 'OVER_LOADED'
+                : g.hasMismatch
+                  ? 'MISMATCH'
+                  : g.otherLoadedCtn > 0 && g.remAfterPlCtn === 0
+                    ? 'MULTI_COMPLETE'
+                    : g.remAfterPlCtn > 0
+                      ? 'PARTIAL_OK'
+                      : 'EXACT_MATCH';
+          return g;
+        });
+
+        const multiLoadGroups = groups.filter((g) => g.loadCount >= 2 || g.otherLoadedCtn > 0 || g.remAfterPlCtn > 0);
+        const mismatchGroups = groups.filter((g) => g.hasMismatch);
+        const matchedGroups = groups.filter((g) => g.hasWh && !g.hasMismatch);
+        const visibleGroups =
+          multiLoadFilter === 'multi'
+            ? multiLoadGroups
+            : multiLoadFilter === 'mismatch'
+              ? mismatchGroups
+              : groups;
+
+        const handleScaleGroupToExpected = (g: (typeof groups)[0]) => {
+          if (isDelivered || g.expectedCtn <= 0 || g.plCtn <= 0) return;
+          const ratio = g.expectedCtn / g.plCtn;
+          const nextItems = [...items];
+          let remCtn = g.expectedCtn;
+          let remCbm = g.expectedCbm;
+          let remWt = g.expectedWt;
+          g.rowIdxs.forEach((rowIdx, pos) => {
+            const r = { ...nextItems[rowIdx] };
+            const isLast = pos === g.rowIdxs.length - 1;
+            const newCtn = isLast ? Math.max(0, remCtn) : Math.max(0, Math.round(Number(r.ctn || 0) * ratio));
+            remCtn -= newCtn;
+            r.ctn = newCtn;
+            if (Number(r.qty || 0) > 0) {
+              r.qty = Math.max(0, Math.round(Number(r.qty || 0) * ratio));
+            }
+            if (g.expectedCbm > 0) {
+              const share = g.expectedCtn > 0 ? newCtn / g.expectedCtn : 1 / g.rowIdxs.length;
+              const newCbm = isLast ? Math.max(0, Math.round(remCbm * 1000) / 1000) : Math.round(g.expectedCbm * share * 1000) / 1000;
+              remCbm -= newCbm;
+              r.cbm = newCbm;
+            }
+            if (g.expectedWt > 0) {
+              const share = g.expectedCtn > 0 ? newCtn / g.expectedCtn : 1 / g.rowIdxs.length;
+              const newWt = isLast ? Math.max(0, Math.round(remWt * 100) / 100) : Math.round(g.expectedWt * share * 100) / 100;
+              remWt -= newWt;
+              r.grossWtKg = newWt;
+              r.netWtKg = Math.round(newWt * 0.92 * 100) / 100;
+            }
+            r.plVsLoadingCtnDiff = 0;
+            r.plVsLoadingCbmDiff = 0;
+            r.plVsLoadingWtDiff = 0;
+            r.hasPlVsLoadingMismatch = false;
+            nextItems[rowIdx] = r;
+          });
+          onChangeItems(nextItems);
+        };
+
+        return (
+          <div
+            className="fixed inset-0 z-[72] flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
+            onClick={() => setShowMultiLoadAudit(false)}
+          >
+            <div
+              className="w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden rounded-2xl border border-slate-300 bg-white text-slate-900 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+                <div>
+                  <h3 className="text-sm font-black text-slate-900">
+                    Receipt-Wise Actual Calculation &amp; Multi-Load Goods Tracking ({containerNo || 'Current Container'})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Every Receipt No. = 1 Packing List (multi-line sum) · Tracked end-to-end across Warehouse Received → Multiple Container Loads → Remaining Balance
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowMultiLoadAudit(false)}
+                  className="rounded-lg bg-slate-200 p-1.5 text-slate-600 hover:bg-slate-300 hover:text-slate-900"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* KPI Strip + Filter */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() => setMultiLoadFilter('all')}
+                    className={`rounded-lg border px-2.5 py-1 font-bold transition ${
+                      multiLoadFilter === 'all' ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-200 bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    All Receipts ({groups.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMultiLoadFilter('multi')}
+                    className={`rounded-lg border px-2.5 py-1 font-bold transition ${
+                      multiLoadFilter === 'multi' ? 'border-indigo-700 bg-indigo-700 text-white' : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                    }`}
+                  >
+                    Multi-Load Splits ({multiLoadGroups.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMultiLoadFilter('mismatch')}
+                    className={`rounded-lg border px-2.5 py-1 font-bold transition ${
+                      multiLoadFilter === 'mismatch' ? 'border-rose-700 bg-rose-700 text-white' : 'border-rose-200 bg-rose-50 text-rose-800'
+                    }`}
+                  >
+                    Mismatches / Over-Load ({mismatchGroups.length})
+                  </button>
+                  <span className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-bold text-emerald-800">
+                    Exact Match ✓ ({matchedGroups.length})
+                  </span>
+                </div>
+                <div className="text-[11px] font-semibold text-slate-600 tabular-nums">
+                  Total PL: <strong>{totalCtns} CTN</strong> · <strong>{totalCbm.toFixed(2)} m³</strong> ·{' '}
+                  <strong>{Math.round(totalGross)} kg</strong>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-auto">
+                <table className="w-full text-[11px] tabular-nums">
+                  <thead className="sticky top-0 z-10 bg-slate-100 text-[9px] font-bold uppercase text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th className="px-3 py-2 text-left">Receipt &amp; Marka</th>
+                      <th className="px-3 py-2 text-right">1. WH Received</th>
+                      <th className="px-3 py-2 text-left">2. Multi-Load Tracking Chain</th>
+                      <th className="px-3 py-2 text-right">3. This PL Sum</th>
+                      <th className="px-3 py-2 text-right">4. Balance After PL</th>
+                      <th className="px-3 py-2 text-left">Match Status &amp; Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {visibleGroups.map((g, gi) => {
+                      const earlierPct = g.hasWh && g.whRecCtn > 0 ? Math.min(100, Math.round((g.otherLoadedCtn / g.whRecCtn) * 100)) : 0;
+                      const thisPlPct =
+                        g.hasWh && g.whRecCtn > 0 ? Math.min(100 - earlierPct, Math.round((g.plCtn / g.whRecCtn) * 100)) : 0;
+                      const totalTrackedPct =
+                        g.hasWh && g.whRecCtn > 0 ? Math.round(((g.otherLoadedCtn + g.plCtn) / g.whRecCtn) * 100) : 0;
+                      return (
+                        <tr key={gi} className={g.hasMismatch ? 'bg-rose-50/30 hover:bg-rose-50/60' : 'hover:bg-slate-50'}>
+                          <td className="px-3 py-2 align-top">
+                            <div className="font-mono font-bold text-indigo-800">#{g.receipt}</div>
+                            <div className="text-[10px] font-semibold text-slate-700">{g.mark || '-'}</div>
+                            <div className="text-[9px] text-slate-500">
+                              {g.rowIdxs.length} PL {g.rowIdxs.length === 1 ? 'line' : 'lines'}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 align-top text-right">
+                            {g.hasWh ? (
+                              <>
+                                <div className="font-bold text-slate-900">{g.whRecCtn} CTN</div>
+                                <div className="text-[10px] text-slate-500">
+                                  {g.whRecCbm.toFixed(2)} m³ · {Math.round(g.whRecWt)} kg
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-slate-400">Not in DB</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 align-top min-w-[210px]">
+                            {g.hasWh && (
+                              <div className="mb-1.5">
+                                <div className="flex items-center justify-between text-[9px] font-bold text-slate-600 mb-0.5">
+                                  <span>Loaded Track: {totalTrackedPct}%</span>
+                                  <span>
+                                    {g.otherLoadedCtn + g.plCtn}/{g.whRecCtn} CTN
+                                  </span>
+                                </div>
+                                <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                                  <div style={{ width: `${earlierPct}%` }} className="bg-blue-500" title="Earlier Containers" />
+                                  <div
+                                    style={{ width: `${thisPlPct}%` }}
+                                    className={totalTrackedPct > 100 ? 'bg-rose-600' : 'bg-emerald-500'}
+                                    title="This Packing List"
+                                  />
+                                </div>
+                              </div>
+                            )}
+                            {g.loadHistory.length > 0 ? (
+                              <div className="space-y-0.5">
+                                {g.loadHistory.map((h: any, hi: number) => (
+                                  <div key={hi} className="flex items-center gap-1.5 text-[10px]">
+                                    <span
+                                      className={`rounded px-1 py-0.5 font-bold ${
+                                        h.isCurrent ? 'bg-indigo-100 text-indigo-800' : 'bg-blue-50 text-blue-800'
+                                      }`}
+                                    >
+                                      {h.container}
+                                    </span>
+                                    <span className="font-semibold text-slate-700">{h.ctn} CTN</span>
+                                    <span className="text-slate-400">
+                                      ({Number(h.cbm || 0).toFixed(2)} m³{h.loadingDate ? ` · ${h.loadingDate}` : ''})
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : g.otherLoadedCtn > 0 ? (
+                              <span className="text-[10px] font-semibold text-blue-800">
+                                Earlier Loaded: {g.otherLoadedCtn} CTN ({g.otherLoadedCbm.toFixed(2)} m³)
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-slate-400">1st Load (No earlier containers)</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 align-top text-right">
+                            <div className="font-bold text-slate-900">{g.plCtn} CTN</div>
+                            <div className="text-[10px] text-slate-500">
+                              {g.plCbm.toFixed(2)} m³ · {Math.round(g.plGross)} kg
+                            </div>
+                            {g.plQty > 0 && <div className="text-[9px] text-slate-400">{g.plQty.toLocaleString()} PCS</div>}
+                          </td>
+                          <td className="px-3 py-2 align-top text-right">
+                            {g.hasWh ? (
+                              <>
+                                <div
+                                  className={`font-extrabold ${
+                                    g.remAfterPlCtn < 0
+                                      ? 'text-rose-700'
+                                      : g.remAfterPlCtn === 0
+                                        ? 'text-emerald-700'
+                                        : 'text-amber-800'
+                                  }`}
+                                >
+                                  {g.remAfterPlCtn} CTN
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  {g.remAfterPlCbm.toFixed(2)} m³ · {Math.round(g.remAfterPlWt)} kg
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 align-top">
+                            <div className="flex flex-col items-start gap-1">
+                              {g.status === 'EXACT_MATCH' && (
+                                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-extrabold text-emerald-800">
+                                  EXACT MATCH ✓
+                                </span>
+                              )}
+                              {g.status === 'MULTI_COMPLETE' && (
+                                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-extrabold text-emerald-800">
+                                  MULTI-LOAD 100% DONE ✓
+                                </span>
+                              )}
+                              {g.status === 'PARTIAL_OK' && (
+                                <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-extrabold text-sky-800">
+                                  PARTIAL LOAD OK ({g.remAfterPlCtn} CTN left)
+                                </span>
+                              )}
+                              {g.status === 'FULL_PL_FOR_PARTIAL' && (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-extrabold text-rose-800">
+                                  FULL RECEIPT PL UPLOADED FOR PARTIAL LOAD!
+                                </span>
+                              )}
+                              {g.status === 'OVER_LOADED' && (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-extrabold text-rose-800">
+                                  OVER-LOADED BY {Math.abs(g.remAfterPlCtn)} CTN
+                                </span>
+                              )}
+                              {g.status === 'MISMATCH' && (
+                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-extrabold text-amber-900">
+                                  DIFF: {g.ctnDiff !== 0 ? `${g.ctnDiff > 0 ? '+' : ''}${g.ctnDiff} CTN ` : ''}
+                                  {Math.abs(g.cbmDiff) > 0.15 ? `${g.cbmDiff > 0 ? '+' : ''}${g.cbmDiff.toFixed(2)} m³ ` : ''}
+                                  {Math.abs(g.wtDiff) > 10 ? `${g.wtDiff > 0 ? '+' : ''}${Math.round(g.wtDiff)} kg` : ''}
+                                </span>
+                              )}
+                              {g.status === 'UNLINKED' && (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">
+                                  NO WH LINK
+                                </span>
+                              )}
+                              <div className="flex flex-wrap items-center gap-1">
+                                {g.isFullPlForPartial && !isDelivered && g.expectedCtn > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleScaleGroupToExpected(g)}
+                                    className="rounded bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white hover:bg-emerald-700"
+                                  >
+                                    Scale PL → {g.expectedCtn} CTN
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setShowMultiLoadAudit(false);
+                                    setMismatchInspect({
+                                      rowIdx: g.firstRowIdx,
+                                      field: Math.abs(g.ctnDiff) > 0 ? 'ctn' : Math.abs(g.cbmDiff) > 0.15 ? 'cbm' : 'grossWtKg',
+                                      item: g.firstItem,
+                                    });
+                                  }}
+                                  className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-bold text-indigo-700 hover:bg-indigo-100"
+                                >
+                                  Inspect / Edit Lines
+                                </button>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Clickable ? Mismatch Reason & Stage-Wise Warehouse/Container Calculation Modal */}
       {mismatchInspect && (
