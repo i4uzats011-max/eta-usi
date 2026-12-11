@@ -4,7 +4,6 @@ import React from 'react';
 import {
   decodeSundayKiteContainer,
   splitSundayKiteCode,
-  SUNDAYKITE_SALT_LETTERS,
 } from '@/lib/sundayKiteContainer';
 
 interface SundayKiteCodeBadgeProps {
@@ -59,11 +58,9 @@ export default function SundayKiteCodeBadge({
   }
 
   const chars = splitSundayKiteCode(raw);
-  const titleText = `SUNDAYKITE Code • Green = Digit (S1 U2 N3 D4 A5 Y6 K7 I8 T9 E0) • Red = Salt (${SUNDAYKITE_SALT_LETTERS.join(', ')} — ignore)`;
 
   return (
     <span
-      title={titleText}
       className={
         showPill
           ? `inline-flex items-center font-mono tracking-wider rounded px-1.5 py-0.5 bg-slate-50 border border-slate-200 ${className}`
