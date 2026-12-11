@@ -1525,6 +1525,10 @@ export default function ClearanceExcelSpreadsheet({
                         style={{
                           minWidth: col.widthPx,
                           width: col.widthPx,
+                          maxWidth:
+                            col.type === 'text' || (col.type === 'readonly' && col.key !== 'totalUsd' && col.key !== 'billQty')
+                              ? col.widthPx
+                              : undefined,
                           backgroundColor: st?.bg || undefined,
                           color: st?.color || (st?.bg ? '#0F172A' : undefined),
                           fontWeight: st?.bold ? 700 : undefined,
@@ -1690,7 +1694,11 @@ export default function ClearanceExcelSpreadsheet({
                         ) : (
                           <div className="flex items-center justify-between gap-1">
                             <div
-                              className={`flex-1 truncate whitespace-nowrap text-xs ${
+                              className={`flex-1 text-xs ${
+                                col.type === 'number' || col.key === 'totalUsd' || col.key === 'billQty' || col.type === 'select'
+                                  ? 'truncate whitespace-nowrap'
+                                  : 'whitespace-normal break-words [overflow-wrap:anywhere] leading-snug'
+                              } ${
                                 col.type === 'number' || col.key === 'totalUsd' ? 'text-right font-mono' : 'text-left'
                               } ${col.key === 'totalUsd' && !st?.color ? 'text-emerald-700 font-bold' : ''}`}
                             >
