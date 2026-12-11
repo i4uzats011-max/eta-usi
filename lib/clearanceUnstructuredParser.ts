@@ -329,6 +329,8 @@ const CN_TO_CUSTOMS_EN_DICT: Array<[RegExp, string]> = [
 function lookupFastCnToCustomsEnglish(raw: string): string {
   const s = String(raw || '').trim();
   if (!s) return '';
+  if (/接近开关配件|接近开关/.test(s)) return 'PROXIMITY SWITCH ACCESSORIES';
+  if (/开关配件/.test(s)) return 'SWITCH ACCESSORIES';
   for (const [re, en] of CN_TO_CUSTOMS_EN_DICT) {
     if (re.test(s)) return en;
   }
@@ -432,6 +434,8 @@ function isGarbageOrNumericItemName(v: any): boolean {
   if (/^[#\-\s:：¥￥$.,/()（）]*\d*(?:[.,\-/\s:：)（）]+\d*)*$/.test(s)) return true;
   // Metric-only strings like "2.85CBM", "45KG", "100CTN", or footer/pallet noise like "TOTAL", "托盘"
   if (/^\d+(?:\.\d+)?\s*(?:CBM|M3|KG|KGS|CTN|CTNS|PCS|MM|CM)$/i.test(s)) return true;
+  // Dimension / column sub-header noise like "L(cm", "W(cm)", "H(cm)", "SR.NO"
+  if (/^(?:L|W|H|NO|SR|S\.?NO|CTN|PCS|QTY|CBM|NW|GW)\s*[\(\.\-\s]*(?:CM|MM|KG|M3)?\)?$/i.test(s)) return true;
   if (/^(?:TOTAL|GRAND TOTAL|SUBTOTAL|托盘|木托|木架|PALLET|合计|总计|小计)$/i.test(s)) return true;
   // Must contain at least 2 alphabetic letters OR 2 Chinese characters
   const letterCount = (s.match(/[A-Za-z]/g) || []).length;
@@ -1481,8 +1485,17 @@ function resolveDetailDescriptionWithMaster(
   const masterEngClean =
     (mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english)
       ? mRef.english
-      : lookupFastCnToCustomsEnglish(mRef.commodity || '')) || '';
-  if (!masterEngClean) return;
+      : lookupFastCnToCustomsEnglish(mRef.commodity || '') || lookupFastCnToCustomsEnglish(d.originalDescription || '')) || '';
+  if (!masterEngClean) {
+    // Even if fast English dict didn't match, NEVER leave serial numbers ("1","2","3") or "L(cm" as item description!
+    if (isGarbageOrNumericItemName(d.description)) {
+      const fallbackRaw = String(mRef.commodity || d.originalDescription || '').trim();
+      if (fallbackRaw && !isGarbageOrNumericItemName(fallbackRaw)) {
+        d.description = fallbackRaw;
+      }
+    }
+    return;
+  }
 
   const detailNoCn = String(d.description || '')
     .replace(/^ITEM REF\s+/i, '')

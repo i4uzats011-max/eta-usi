@@ -2395,13 +2395,18 @@ export default function ClearanceExcelSpreadsheet({
                     : Number(mismatchInspect.item.grossWtKg || 0);
 
                 // Match Total Received in WH vs (Earlier Containers Loaded + This Packing List)
-                // If current container is already in container_history, avoid double counting it in "Earlier Loaded"
-                const curContainerUpper = String(containerNo || '').trim().toUpperCase();
-                const currentAlreadyInHistory =
-                  Boolean(curContainerUpper) &&
-                  containersList.some((c) => String(c.container || '').trim().toUpperCase() === curContainerUpper);
+                // Match BOTH internal alias (e.g. USSI-350) AND ISO container number (e.g. CMAU7817342) so current container is NEVER double-counted!
+                const normCont = (v: any) => String(v || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+                const curContainerNorm = normCont(containerNo);
+                const isSameContainerRow = (c: any) => {
+                  if (!curContainerNorm) return false;
+                  const cAlias = normCont(c.container);
+                  const cIso = normCont(c.container_number || c.containerNumber);
+                  return (Boolean(cAlias) && cAlias === curContainerNorm) || (Boolean(cIso) && cIso === curContainerNorm);
+                };
+                const currentAlreadyInHistory = Boolean(curContainerNorm) && containersList.some(isSameContainerRow);
                 const earlierContainers = currentAlreadyInHistory
-                  ? containersList.filter((c) => String(c.container || '').trim().toUpperCase() !== curContainerUpper)
+                  ? containersList.filter((c) => !isSameContainerRow(c))
                   : containersList;
                 const earlierLoadedCtn = earlierContainers.reduce((s, c) => s + Number(c.cartons ?? c.ctn ?? 0), 0);
                 const earlierLoadedCbm = earlierContainers.reduce((s, c) => s + Number(c.cbm ?? 0), 0);
@@ -2439,7 +2444,7 @@ export default function ClearanceExcelSpreadsheet({
                     _remCtn: runCtn,
                     _remCbm: runCbm,
                     _remKg: runKg,
-                    _isCurrent: Boolean(curContainerUpper) && String(c.container || '').trim().toUpperCase() === curContainerUpper,
+                    _isCurrent: isSameContainerRow(c),
                   };
                 });
 
@@ -2864,6 +2869,103 @@ export default function ClearanceExcelSpreadsheet({
                 syncGroupDiffsAndCommit(nextItems);
               };
 
+              const handleMatchTotalCtnCbmWt = () => {
+                if (isDelivered || relatedRows.length === 0) return;
+                const targetCtnTotal =
+                  mismatchInspect.item.loadingListCtn !== undefined && Number(mismatchInspect.item.loadingListCtn) > 0
+                    ? Math.round(Number(mismatchInspect.item.loadingListCtn))
+                    : Math.round(Number(mismatchHistory?.db_totals?.received?.ctn || 0));
+                const targetCbmTotal =
+                  mismatchInspect.item.loadingListCbm !== undefined && Number(mismatchInspect.item.loadingListCbm) > 0
+                    ? Number(mismatchInspect.item.loadingListCbm)
+                    : Number(mismatchHistory?.db_totals?.received?.cbm || 0);
+                const targetWtTotal =
+                  mismatchInspect.item.loadingListWtKg !== undefined && Number(mismatchInspect.item.loadingListWtKg) > 0
+                    ? Number(mismatchInspect.item.loadingListWtKg)
+                    : Number(mismatchHistory?.db_totals?.received?.kg || 0);
+                if (targetCtnTotal <= 0 && targetCbmTotal <= 0 && targetWtTotal <= 0) return;
+
+                const nextItems = [...items];
+                const rawWeights = relatedRows.map(({ row }) => {
+                  const v = Number(row.ctn || 0);
+                  return v > 0 ? v : 0;
+                });
+                const totalWeightBasis = rawWeights.reduce((s, v) => s + v, 0);
+
+                // Distribute exact integer CTN across lines (so Sum(CTN) === targetCtnTotal with 0 diff)
+                const ctnAlloc: number[] = [];
+                if (targetCtnTotal > 0) {
+                  const exactShares = relatedRows.map((_, pos) => {
+                    const share = totalWeightBasis > 0 ? rawWeights[pos] / totalWeightBasis : 1 / relatedRows.length;
+                    return targetCtnTotal * share;
+                  });
+                  const floors = exactShares.map((v) => Math.floor(v));
+                  let rem = targetCtnTotal - floors.reduce((s, v) => s + v, 0);
+                  const order = exactShares
+                    .map((v, i) => ({ i, frac: v - Math.floor(v) }))
+                    .sort((a, b) => b.frac - a.frac);
+                  for (let k = 0; k < rem && k < order.length; k++) {
+                    floors[order[k].i] += 1;
+                  }
+                  ctnAlloc.push(...floors);
+                } else {
+                  relatedRows.forEach(({ row }) => ctnAlloc.push(Math.round(Number(row.ctn || 0))));
+                }
+
+                const finalCtnSum = ctnAlloc.reduce((s, v) => s + v, 0);
+                const activeCount = ctnAlloc.filter((v) => v > 0).length || relatedRows.length;
+                let remCbm = targetCbmTotal;
+                let remWt = targetWtTotal;
+                let lastActivePos = relatedRows.length - 1;
+                for (let p = relatedRows.length - 1; p >= 0; p--) {
+                  if (ctnAlloc[p] > 0) {
+                    lastActivePos = p;
+                    break;
+                  }
+                }
+
+                relatedRows.forEach(({ idx }, pos) => {
+                  const r = { ...nextItems[idx] };
+                  const newCtn = ctnAlloc[pos];
+                  r.ctn = newCtn;
+                  const share = finalCtnSum > 0 ? newCtn / finalCtnSum : 1 / activeCount;
+                  const isLastActive = pos === lastActivePos;
+
+                  if (targetCbmTotal > 0) {
+                    if (newCtn === 0 && finalCtnSum > 0) {
+                      r.cbm = 0;
+                    } else {
+                      const allocCbm = isLastActive
+                        ? Math.max(0, Math.round(remCbm * 1000) / 1000)
+                        : Math.round(targetCbmTotal * share * 1000) / 1000;
+                      r.cbm = allocCbm;
+                      remCbm -= allocCbm;
+                    }
+                  }
+                  if (targetWtTotal > 0) {
+                    if (newCtn === 0 && finalCtnSum > 0) {
+                      r.grossWtKg = 0;
+                      r.netWtKg = 0;
+                    } else {
+                      const allocWt = isLastActive
+                        ? Math.max(0, Math.round(remWt * 100) / 100)
+                        : Math.round(targetWtTotal * share * 100) / 100;
+                      r.grossWtKg = allocWt;
+                      r.netWtKg = Math.round(allocWt * 0.92 * 100) / 100;
+                      remWt -= allocWt;
+                    }
+                  }
+                  nextItems[idx] = r;
+                });
+                syncGroupDiffsAndCommit(nextItems);
+              };
+
+              const handleDeleteLine = (rowIdx: number) => {
+                if (isDelivered || relatedRows.length <= 1) return;
+                const nextItems = items.filter((_, i) => i !== rowIdx);
+                syncGroupDiffsAndCommit(nextItems);
+              };
+
               return (
                 <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
                   <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-100 px-3 py-2 border-b border-slate-200">
@@ -2885,14 +2987,26 @@ export default function ClearanceExcelSpreadsheet({
                     </div>
                     {!isDelivered && (
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {(Number(mismatchInspect.item.loadingListCtn || 0) > 0 ||
+                          Number(mismatchInspect.item.loadingListCbm || 0) > 0 ||
+                          Number(mismatchInspect.item.loadingListWtKg || 0) > 0) && (
+                          <button
+                            type="button"
+                            onClick={handleMatchTotalCtnCbmWt}
+                            title="Match Total CTN, CBM & Weight across all lines to exact Loading / WH figures (Zero Diff)"
+                            className="rounded-md bg-emerald-700 px-2.5 py-1 text-[10px] font-extrabold text-white shadow-xs hover:bg-emerald-800"
+                          >
+                            ✓ Match Total CTN, CBM &amp; Wt
+                          </button>
+                        )}
                         {(Number(mismatchInspect.item.loadingListCbm || 0) > 0 || Number(mismatchInspect.item.loadingListWtKg || 0) > 0) && (
                           <button
                             type="button"
                             onClick={handleAutoDistributeCbmWt}
-                            title="Proportionally split Loading / WH CBM & Weight across all lines by CTN share"
-                            className="rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
+                            title="Keep CTN as-is and split Loading / WH CBM & Weight across all lines by CTN share"
+                            className="rounded-md bg-teal-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-teal-700"
                           >
-                            Auto-Split CBM &amp; Wt by CTN
+                            Split CBM &amp; Wt Only
                           </button>
                         )}
                         <button
@@ -2918,6 +3032,7 @@ export default function ClearanceExcelSpreadsheet({
                           <th className="px-2 py-1.5 text-right w-20">CBM</th>
                           <th className="px-2 py-1.5 text-right w-20">Gross (kg)</th>
                           <th className="px-2 py-1.5 text-right w-20">Net (kg)</th>
+                          {!isDelivered && relatedRows.length > 1 && <th className="px-1 py-1.5 w-7"></th>}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
@@ -3042,6 +3157,18 @@ export default function ClearanceExcelSpreadsheet({
                                   <span className="text-slate-600">{Math.round(Number(row.netWtKg || 0))}</span>
                                 )}
                               </td>
+                              {!isDelivered && relatedRows.length > 1 && (
+                                <td className="px-1 py-1.5 align-middle text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteLine(idx)}
+                                    title="Remove this line"
+                                    className="rounded px-1 py-0.5 text-[10px] font-bold text-slate-400 hover:bg-rose-100 hover:text-rose-700"
+                                  >
+                                    ×
+                                  </button>
+                                </td>
+                              )}
                             </tr>
                           );
                         })}
@@ -3051,11 +3178,12 @@ export default function ClearanceExcelSpreadsheet({
                           <td colSpan={3} className="px-2 py-1.5 text-left uppercase text-[10px]">
                             Total ({relatedRows.length} {relatedRows.length === 1 ? 'line' : 'lines'})
                           </td>
-                          <td className="px-2 py-1.5 text-right">{sumCtn}</td>
-                          <td className="px-2 py-1.5 text-right">{sumQty.toLocaleString()}</td>
+                          <td className="px-2 py-1.5 text-right">{Math.round(sumCtn * 100) / 100}</td>
+                          <td className="px-2 py-1.5 text-right">{Math.round(sumQty).toLocaleString()}</td>
                           <td className="px-2 py-1.5 text-right">{sumCbm.toFixed(3)}</td>
                           <td className="px-2 py-1.5 text-right">{Math.round(sumGross)}</td>
                           <td className="px-2 py-1.5 text-right">{Math.round(sumNet)}</td>
+                          {!isDelivered && relatedRows.length > 1 && <td />}
                         </tr>
                       </tfoot>
                     </table>

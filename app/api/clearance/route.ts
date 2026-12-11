@@ -28,6 +28,7 @@ import {
   parseAndEnrichUnstructuredClearanceInputs,
 } from '@/lib/clearanceUnstructuredParser';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
+import { translateCommodity } from '@/lib/translate';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -229,13 +230,29 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       const distinctEarlierContainers = hist.filter((h) => !h.isCurrent).length;
       const receiptLoadCount = distinctEarlierContainers + (pl.ctn > 0 || thisCont.ctn > 0 ? 1 : 0);
 
-      // Layer 5 DB WarehouseReceipt Item Name Back-Reference when packing list name is missing/generic
+      // Layer 5 DB WarehouseReceipt Item Name Back-Reference when packing list name is missing, numeric ("1","2","3"), or header noise ("L(cm")
       let nextDesc = String(it.description || '').trim();
-      const isWeakDesc = !nextDesc || /^GENERAL MERCHANDISE$/i.test(nextDesc) || /^ITEM REF/i.test(nextDesc);
+      const isWeakDesc =
+        !nextDesc ||
+        /^GENERAL MERCHANDISE$/i.test(nextDesc) ||
+        /^ITEM REF/i.test(nextDesc) ||
+        /^[#\-\s:.,/()]*\d+(?:[.,\-/\s)]+\d*)*$/.test(nextDesc) ||
+        /^(?:L|W|H|NO|SR|S\.?NO|CTN|PCS|QTY|CBM|NW|GW)\s*[\(\.\-\s]*(?:CM|MM|KG|M3)?\)?$/i.test(nextDesc) ||
+        !/[A-Za-z]{2,}/.test(nextDesc);
       if (isWeakDesc) {
         const dbEng = String(wh.english || '').trim();
         if (dbEng && /[A-Za-z]{3,}/.test(dbEng) && !/[\u4e00-\u9fff]/.test(dbEng)) {
           nextDesc = dbEng;
+        } else {
+          const cnSrc = String(wh.commodity || it.originalDescription || '').trim();
+          if (cnSrc) {
+            const translated = /接近开关配件|接近开关/.test(cnSrc)
+              ? 'PROXIMITY SWITCH ACCESSORIES'
+              : String(translateCommodity(cnSrc)?.english || '').trim();
+            if (translated && /[A-Za-z]{2,}/.test(translated) && !/[\u4e00-\u9fff]/.test(translated)) {
+              nextDesc = translated.toUpperCase();
+            }
+          }
         }
       }
 
