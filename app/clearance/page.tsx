@@ -2,11 +2,14 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { FileSpreadsheet, Stamp, Layers, Truck, Sparkles, Download, Plus, Trash2, Save, LogOut, Split, RotateCcw, Combine, Eye } from 'lucide-react';
+import { FileSpreadsheet, Stamp, Layers, Truck, Sparkles, Download, Plus, Trash2, Save, LogOut, Split, RotateCcw, Combine, Eye, ShieldCheck } from 'lucide-react';
 import { verifyOrRestoreAuthSession, clearMobileSession } from '@/lib/mobileBridge';
 import { useRouter } from 'next/navigation';
 import MlLoadingPlanPredictor from '@/components/MlLoadingPlanPredictor';
 import ClearanceExcelSpreadsheet, { SpreadsheetCustomCol } from '@/components/ClearanceExcelSpreadsheet';
+import ClearanceBoeTrackerTable from '@/components/ClearanceBoeTrackerTable';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
+import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { adjustItemsToTargetUsd, clubPackingListItems } from '@/lib/clearanceDocGenerator';
 import { clearancePdfFilename, ClearancePdfKind, generateClearancePdf } from '@/lib/clearancePdfGenerator';
 import ItemImageModal, { downloadItemImageDataUrl } from '@/components/ItemImageModal';
@@ -47,7 +50,7 @@ export default function ClearanceDashboardPage() {
   const [authReady, setAuthReady] = useState(false);
   const [userName, setUserName] = useState('');
   const [userRole, setUserRole] = useState('');
-  const [activeTab, setActiveTab] = useState<'loading' | 'chinese_upload' | 'packing_list' | 'invoice' | 'ml'>('packing_list');
+  const [activeTab, setActiveTab] = useState<'loading' | 'chinese_upload' | 'packing_list' | 'invoice' | 'boe_tracker' | 'ml'>('packing_list');
   const [importedPlanLabel, setImportedPlanLabel] = useState<string>('');
 
   // Presets & Containers
@@ -167,7 +170,7 @@ export default function ClearanceDashboardPage() {
 
   useEffect(() => {
     verifyOrRestoreAuthSession().then((sess) => {
-      if (!sess.authenticated || !['developer', 'admin'].includes(sess.role || '')) {
+      if (!sess.authenticated || !['developer', 'admin', 'clearance_user'].includes(sess.role || '')) {
         router.replace('/clearance/login');
         return;
       }
@@ -958,6 +961,17 @@ export default function ClearanceDashboardPage() {
               <span>4. Commercial Invoice</span>
             </button>
             <button
+              onClick={() => setActiveTab('boe_tracker')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition ${
+                activeTab === 'boe_tracker'
+                  ? 'bg-gradient-to-r from-emerald-600 to-green-600 text-white shadow-lg shadow-emerald-950/50'
+                  : 'bg-slate-950 border border-emerald-700/60 text-emerald-300 hover:bg-slate-800'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>5. BOE &amp; Clearance Tracker</span>
+            </button>
+            <button
               onClick={() => setActiveTab('ml')}
               className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition ${
                 activeTab === 'ml'
@@ -1081,11 +1095,27 @@ export default function ClearanceDashboardPage() {
                       .filter((c) => !savedVectorDocs.some((vd: any) => String(vd.containerNo || '').toUpperCase() === String(c.container || '').toUpperCase()))
                       .map((c) => (
                         <option key={c.container} value={c.container}>
-                          {c.container} ({c.shipmentCount || 0} items · {c.blNumber || 'No BL'}){c.isDelivered || /deliver/i.test(String(c.status || '')) ? ' 🔒 DELIVERED' : ''}
+                          [{encodeSundayKiteContainer(c.container)}] {c.container}{c.containerNumber ? ` · ${c.containerNumber}` : ''} ({c.shipmentCount || 0} items · {c.blNumber || 'No BL'}){c.isDelivered || /deliver/i.test(String(c.status || '')) ? ' 🔒 DELIVERED' : ''}
                         </option>
                       ))}
                   </select>
                 </div>
+                {(selectedContainer || containerNo) && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-slate-400 font-semibold">3 Container Nos:</span>
+                    <SundayKiteCodeBadge
+                      code={encodeSundayKiteContainer(selectedContainer || containerNo)}
+                      showPill
+                      className="text-[10px]"
+                    />
+                    <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono font-bold text-cyan-200">
+                      Internal: {selectedContainer || containerNo}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono font-bold text-emerald-300">
+                      Actual: {containerNo || 'Pending'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -2016,6 +2046,17 @@ export default function ClearanceDashboardPage() {
               }}
             />
           </div>
+        )}
+
+        {activeTab === 'boe_tracker' && (
+          <ClearanceBoeTrackerTable
+            selectedContainerNo={selectedContainer || containerNo}
+            onSelectContainer={(cNo) => {
+              handleLoadContainer(cNo);
+              setActiveTab('packing_list');
+              setPlCiViewMode('preview_pl');
+            }}
+          />
         )}
 
         {activeTab === 'ml' && (

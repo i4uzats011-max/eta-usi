@@ -2,17 +2,25 @@ import { evaluateItemCustomsRisk, resolveWarehouseGroup } from '@/lib/customsRul
 import { getHsnTaxProfile } from '@/lib/hsnCatalog';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
-import { TradeNewsModel } from '@/lib/tradeNewsService';
+import { TradeNewsModel, fetchAndStoreTradeNews } from '@/lib/tradeNewsService';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import AiCommodityBisCache from '@/models/AiCommodityBisCache';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
+import {
+  classifySpecialLoadingGoods,
+  CopyMlPriors,
+  ensureDefaultSalesHeadAlertRules,
+  learnCopyItemMlPriors,
+} from '@/lib/copyItemMlAndAlerts';
 
 export interface RemarkComputationContext {
   modelState?: any;
   tradeNews?: any[];
   aiBisMap?: Map<string, any>;
+  copyPriors?: CopyMlPriors | null;
+  alertRules?: any[];
 }
 
 function normalizeCommodityCacheKey(raw?: string): string {
@@ -550,20 +558,61 @@ export function buildSimpleEnglishClearanceRemark(
     });
   }
 
+  const specialGoods = classifySpecialLoadingGoods(
+    {
+      mainMarka: doc.mainMarka,
+      subMarka: doc.subMarka,
+      party: doc.party,
+      commodity: doc.commodity,
+      english: doc.english,
+      chinese: doc.chinese,
+      remarks: doc.remarks,
+      notes: doc.notes,
+      bisRequired,
+    },
+    opts.context?.alertRules || [],
+    opts.context?.copyPriors || null
+  );
+  if (specialGoods.is_restricted_block) {
+    riskScore = Math.max(riskScore, 90);
+    riskCalcSteps.push(`Restricted Cargo (${specialGoods.matched_groups.join(', ')}) -> ${riskScore}%`);
+    weightedPoints.push({
+      weight: 96,
+      text: `RESTRICTED CARGO (${specialGoods.matched_groups.join(', ')}): Auto-blocked from standard loading; requires explicit Sales Head / Customs clearance approval.`,
+    });
+  } else if (specialGoods.copy_ml.copy_verdict === 'CONFIRMED_COPY') {
+    riskScore = Math.max(riskScore, 85);
+    riskCalcSteps.push(`Copy ML ${specialGoods.copy_ml.copy_probability_pct}% -> ${riskScore}%`);
+    weightedPoints.push({
+      weight: 93,
+      text: `COPY GOODS DETECTED (${specialGoods.copy_ml.copy_probability_pct}% ML${specialGoods.copy_ml.has_cp_marka ? ' • /CP Marka' : ''}): Distribute small share at Door Side (Zone 3) & verify IPR risk.`,
+    });
+  } else if (specialGoods.copy_ml.copy_verdict === 'POSSIBLE_COPY') {
+    riskScore = Math.max(riskScore, 58);
+    riskCalcSteps.push(`Possible Copy ML ${specialGoods.copy_ml.copy_probability_pct}% -> ${riskScore}%`);
+  }
+
   const finalRiskPct = Math.max(5, Math.min(95, Math.round(riskScore)));
   const riskLabel: 'Low' | 'Medium' | 'High' | 'Very High' =
     finalRiskPct >= 75 ? 'Very High' : finalRiskPct >= 55 ? 'High' : finalRiskPct >= 29 ? 'Medium' : 'Low';
 
-  const isExplicitlyBanned = /\b(VAPE|E-CIGARETTE|DRONE|UAV|LASER POINTER|COUNTERFEIT|REPLICA|FIRST COPY|WEAPON|PROHIBITED|BANNED|NARCOTIC)\b/i.test(upperTxt);
+  const isExplicitlyBanned =
+    specialGoods.is_restricted_block ||
+    /\b(VAPE|E-CIGARETTE|DRONE|UAV|LASER POINTER|COUNTERFEIT|REPLICA|FIRST COPY|WEAPON|PROHIBITED|BANNED|NARCOTIC)\b/i.test(upperTxt);
   const isHoldStatus = String(doc.salesStatus || '').toLowerCase() === 'hold';
   const movementStatus: MovementClearanceStatus =
     isHoldStatus ||
     isExplicitlyBanned ||
     (aiEntry?.movementRule === 'Movement Not Allowed' && finalRiskPct >= 65) ||
     (evalRes.cargoType === 'battery' && finalRiskPct >= 85) ||
-    (evalRes.cargoType === 'copy' && finalRiskPct >= 82)
+    ((evalRes.cargoType === 'copy' || specialGoods.copy_ml.copy_verdict === 'CONFIRMED_COPY') && finalRiskPct >= 85 && specialGoods.is_restricted_block)
       ? 'Movement Not Allowed'
-      : bisRequired || chinaExportTaxFlag || itemNewsCategoryHint === 'CHEM_COSMETIC' || finalRiskPct >= 55
+      : bisRequired ||
+        chinaExportTaxFlag ||
+        specialGoods.copy_ml.copy_verdict !== 'CLEAN' ||
+        specialGoods.is_last_priority ||
+        itemNewsCategoryHint === 'CHEM_COSMETIC' ||
+        finalRiskPct >= 55
       ? 'Movement Restricted'
       : 'Movement Allowed';
 
@@ -707,7 +756,14 @@ export function buildSimpleEnglishClearanceRemark(
     whGroup.groupKey === 'YIWU_GROUP' ? 'CN MODE 1039 (Yiwu)' : 'CN GZ 0110/1039',
     ...otherCompliances,
     ...(itemNewsCategoryHint === 'CHEM_COSMETIC' ? ['CDSCO / MSDS'] : []),
-    ...(evalRes.cargoType === 'copy' ? ['IPR / BRAND NOC'] : []),
+    ...(specialGoods.is_restricted_block ? [`RESTRICTED: ${specialGoods.matched_groups.join(', ')}`] : []),
+    ...(specialGoods.copy_ml.copy_verdict === 'CONFIRMED_COPY'
+      ? [`COPY GOODS (${specialGoods.copy_ml.copy_probability_pct}% ML)`]
+      : specialGoods.copy_ml.copy_verdict === 'POSSIBLE_COPY'
+      ? [`POSSIBLE COPY (${specialGoods.copy_ml.copy_probability_pct}%)`]
+      : evalRes.cargoType === 'copy'
+      ? ['IPR / BRAND NOC']
+      : []),
     ...(evalRes.cargoType === 'battery' ? ['UN38.3 DG'] : []),
     ...(wtVal > 0 && volVal > 0 && wtVal / volVal > 260 ? ['SOLAS VGM WEIGHT'] : []),
   ];
@@ -783,16 +839,18 @@ export async function loadRemarkComputationContext(options?: { forceFresh?: bool
   if (!options?.forceFresh && remarkContextCache && Date.now() - remarkContextCache.cachedAt < REMARK_CONTEXT_TTL_MS) {
     return remarkContextCache.value;
   }
-  const [modelState, tradeNews, aiCacheDocs] = await Promise.all([
+  const [modelState, tradeNews, aiCacheDocs, copyPriors, alertRules] = await Promise.all([
     LoadingPlanModelState.findOne({ modelKey: 'primary_loading_plan_model' }).lean().catch(() => null),
     TradeNewsModel.find({}).sort({ publishedAt: -1 }).limit(120).lean().catch(() => []),
     AiCommodityBisCache.find({}).lean().catch(() => []),
+    learnCopyItemMlPriors(Boolean(options?.forceFresh)).catch(() => null),
+    ensureDefaultSalesHeadAlertRules().catch(() => []),
   ]);
   const aiBisMap = new Map<string, any>();
   for (const doc of aiCacheDocs as any[]) {
     if (doc.commodityKey) aiBisMap.set(String(doc.commodityKey).toUpperCase(), doc);
   }
-  const ctx = { modelState, tradeNews, aiBisMap };
+  const ctx: RemarkComputationContext = { modelState, tradeNews, aiBisMap, copyPriors, alertRules };
   remarkContextCache = { value: ctx, cachedAt: Date.now() };
   return ctx;
 }
@@ -900,6 +958,7 @@ b=1 ONLY when India legally mandates BIS QCO/CRS on import. Generic auto/machine
  */
 export async function backfillAllSalesClearanceRemarks(options?: {
   forceAll?: boolean;
+  forceFreshContext?: boolean;
   scope?: 'all' | 'warehouse' | 'shipments';
   receiptFilter?: Record<string, any>;
   shipmentFilter?: Record<string, any>;
@@ -913,7 +972,7 @@ export async function backfillAllSalesClearanceRemarks(options?: {
   clearedAutoSalesRemarks: number;
   totalProcessed: number;
 }> {
-  const context = await loadRemarkComputationContext();
+  const context = await loadRemarkComputationContext({ forceFresh: Boolean(options?.forceFreshContext || options?.forceAll) });
   const forceAll = Boolean(options?.forceAll);
   const scope = options?.scope || 'all';
   const doWh = scope === 'all' || scope === 'warehouse';
@@ -951,7 +1010,7 @@ export async function backfillAllSalesClearanceRemarks(options?: {
 
     const whQuery: Record<string, any> = options?.receiptFilter ? { ...options.receiptFilter } : {};
     let whCursor = WarehouseReceipt.find(whQuery).select(
-      '_id receipt warehouse date status stockstatus isDelivered deliveryDate unloadStatus goodsReceivedStatus loadedQuantity commodity english chinese notes remarks isLabblerGoods mainMarka subMarka party items goodsItems quantity remainingQuantity weight volume type salesStatus salesRemarks salesRemarksUpdatedBy salesRemarksLockedBySalesHead aiClearanceSummary aiRemarksEvaluatedOnce clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus'
+      '_id receipt warehouse date status stockstatus isDelivered deliveryDate unloadStatus goodsReceivedStatus loadedQuantity commodity english chinese notes remarks isLabblerGoods mainMarka subMarka party items goodsItems quantity remainingQuantity weight volume type salesStatus salesRemarks salesRemarksUpdatedBy salesRemarksLockedBySalesHead aiClearanceSummary aiClearanceDetails aiRemarksEvaluatedOnce clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus'
     );
     if (options?.batchLimit && options.batchLimit > 0) {
       whCursor = whCursor.limit(options.batchLimit);
@@ -974,7 +1033,13 @@ export async function backfillAllSalesClearanceRemarks(options?: {
       );
 
       const isFullyLoadedNoRem = !hasWarehouseBalance && Boolean(mappedShip?.container || resolvedDelivered);
-      if (!forceAll && isFullyLoadedNoRem && doc.aiRemarksEvaluatedOnce && doc.aiClearanceSummary) {
+      if (
+        !forceAll &&
+        isFullyLoadedNoRem &&
+        doc.aiRemarksEvaluatedOnce &&
+        doc.aiClearanceSummary &&
+        (!resolvedLd || doc.aiClearanceDetails?.referenceDate === resolvedLd)
+      ) {
         skippedAlreadyEvaluated++;
         continue;
       }
@@ -1001,7 +1066,10 @@ export async function backfillAllSalesClearanceRemarks(options?: {
         !wasOldAutoSalesRemark &&
         doc.aiClearanceSummary === comp.remark &&
         doc.cargoLocationStatus === comp.cargoLocationStatus &&
-        doc.bisRequired === comp.bisRequired
+        doc.bisRequired === comp.bisRequired &&
+        doc.clearanceRiskPct === comp.riskPct &&
+        doc.clearanceMovementStatus === comp.movementStatus &&
+        doc.aiClearanceDetails?.referenceDate === comp.details.referenceDate
       ) {
         continue;
       }
@@ -1043,7 +1111,7 @@ export async function backfillAllSalesClearanceRemarks(options?: {
   if (doSh) {
     const shQuery: Record<string, any> = options?.shipmentFilter ? { ...options.shipmentFilter } : {};
     let shCursor = Shipment.find(shQuery).select(
-      '_id receipt container warehouse date loadingDate startDate status isDelivered deliveryDate eta destinationDate unloadStatus commodity english chinese notes remarks isLabblerGoods mainMarka subMarka party goodsItems quantity weight volume type salesStatus salesRemarks salesRemarksUpdatedBy salesRemarksLockedBySalesHead aiClearanceSummary aiRemarksEvaluatedOnce clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus'
+      '_id receipt container warehouse date loadingDate startDate status isDelivered deliveryDate eta destinationDate unloadStatus commodity english chinese notes remarks isLabblerGoods mainMarka subMarka party goodsItems quantity weight volume type salesStatus salesRemarks salesRemarksUpdatedBy salesRemarksLockedBySalesHead aiClearanceSummary aiClearanceDetails aiRemarksEvaluatedOnce clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus'
     );
     if (options?.batchLimit && options.batchLimit > 0) {
       shCursor = shCursor.limit(options.batchLimit);
@@ -1053,14 +1121,18 @@ export async function backfillAllSalesClearanceRemarks(options?: {
 
     const shOps: any[] = [];
     for (const s of shDocs as any[]) {
-      if (!forceAll && s.aiRemarksEvaluatedOnce && s.aiClearanceSummary) {
-        skippedAlreadyEvaluated++;
-        continue;
-      }
-
       const cKey = String(s.container || '').trim().toUpperCase();
       const contMeta = cKey ? contMetaMap.get(cKey) : null;
       const resolvedLoadingDate = parseCleanIsoDate(s.loadingDate || s.startDate) || parseCleanIsoDate(contMeta?.loadingDate || contMeta?.startDate) || '';
+      if (
+        !forceAll &&
+        s.aiRemarksEvaluatedOnce &&
+        s.aiClearanceSummary &&
+        (!resolvedLoadingDate || s.aiClearanceDetails?.referenceDate === resolvedLoadingDate)
+      ) {
+        skippedAlreadyEvaluated++;
+        continue;
+      }
       const resolvedDelivered = Boolean(
         s.isDelivered ||
           /^delivered$/i.test(String(s.status || '')) ||
@@ -1089,7 +1161,10 @@ export async function backfillAllSalesClearanceRemarks(options?: {
         !wasOldAutoSalesRemark &&
         s.aiClearanceSummary === comp.remark &&
         s.cargoLocationStatus === comp.cargoLocationStatus &&
-        s.bisRequired === comp.bisRequired
+        s.bisRequired === comp.bisRequired &&
+        s.clearanceRiskPct === comp.riskPct &&
+        s.clearanceMovementStatus === comp.movementStatus &&
+        s.aiClearanceDetails?.referenceDate === comp.details.referenceDate
       ) {
         continue;
       }
@@ -1446,6 +1521,31 @@ export async function tuneClearanceRiskMlModel(options: { iterations?: number; t
     avgTrainMaePct: avgTrainMae,
     avgValMaePct: avgValMae,
     overfitGapPct,
+  };
+}
+
+/**
+ * Autonomous Nightly 12:00 AM Midnight IST Customs ML & Inventory Tagging Agent:
+ * 1. Fetches live international trade/customs/threat news (`fetchAndStoreTradeNews`).
+ * 2. Retrains Copy-Goods ML priors (`learnCopyItemMlPriors(true)`) & 80-iteration Regularized Clearance Risk ML (`tuneClearanceRiskMlModel`).
+ * 3. Re-tags ALL Available-to-Load Warehouse Balance items strictly using TODAY'S India-China customs rules, BIS, Chinese Export Tax, Indian Import Tax, Copy & Restricted status.
+ * 4. Syncs ALL Loaded Container Shipments strictly according to their Container `loadingDate`.
+ */
+export async function runNightlyCustomsMlTaggingAgent(options?: { forceAll?: boolean }) {
+  const newsRes = await fetchAndStoreTradeNews().catch(() => null);
+  const mlTuneRes = await tuneClearanceRiskMlModel({
+    iterations: 80,
+    triggerSource: 'nightly_12am_ist_customs_ml_agent',
+  }).catch(() => null);
+  const tagRes = await backfillAllSalesClearanceRemarks({
+    forceAll: Boolean(options?.forceAll),
+    forceFreshContext: true,
+    scope: 'all',
+  });
+  return {
+    newsFetched: newsRes ? true : false,
+    mlTune: mlTuneRes,
+    tagging: tagRes,
   };
 }
 

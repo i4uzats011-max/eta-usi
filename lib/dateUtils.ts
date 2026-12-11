@@ -627,6 +627,154 @@ export function calculateRailTransitInfo(
   };
 }
 
+import { getEventsForDate } from '@/lib/calendarData';
+
+/**
+ * Detects an actual recorded Rail-Out date (YYYY-MM-DD) from explicit field, container remarks, or live LDB RAIL_OUT status.
+ */
+export function detectActualRailOutDate(
+  remarks?: any[],
+  ldbData?: { found?: boolean; statusType?: string; orgName?: string },
+  explicitRailOutDate?: string
+): string {
+  const cleanExplicit =
+    explicitRailOutDate &&
+    explicitRailOutDate !== 'Pending' &&
+    explicitRailOutDate !== 'N/A' &&
+    explicitRailOutDate !== '—' &&
+    /^\d{4}-\d{2}-\d{2}/.test(explicitRailOutDate.trim())
+      ? explicitRailOutDate.trim().slice(0, 10)
+      : '';
+  if (cleanExplicit) return cleanExplicit;
+
+  if (Array.isArray(remarks) && remarks.length > 0) {
+    const asc = [...remarks].sort((a: any, b: any) => String(a?.date || '').localeCompare(String(b?.date || '')));
+    for (const r of asc) {
+      const text = String(typeof r === 'string' ? r : r?.remarks || '').toUpperCase();
+      const rawDt = String(typeof r === 'object' ? r?.date || '' : '').trim();
+      const dt = /^\d{4}-\d{2}-\d{2}/.test(rawDt) ? rawDt.slice(0, 10) : '';
+      if (!dt) continue;
+      if (
+        (text.includes('RAIL OUT') ||
+          text.includes('RAILED OUT') ||
+          text.includes('RAIL-OUT') ||
+          text.includes('RAKE OUT') ||
+          text.includes('CONCOR RAIL') ||
+          text.includes('LOADED ON RAIL')) &&
+        !text.includes('PENDING') &&
+        !text.includes('AWAITING') &&
+        !text.includes('EXPECTED')
+      ) {
+        return dt;
+      }
+    }
+  }
+
+  if (ldbData?.statusType === 'RAIL_OUT') {
+    const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
+    return nowIst.toISOString().slice(0, 10);
+  }
+
+  return '';
+}
+
+/**
+ * ML Holiday-Aware Post-Rail-Out 4 to 7 Day Buffer Calculator:
+ * Calculates the dynamic 4..7 day clearance & delivery buffer starting from the day AFTER Rail-Out
+ * based on Indian Bank Holidays, Gazetted Festivals, 2nd/4th Saturdays, Sundays, and ML clearance complexity.
+ */
+export function computeMlPostRailOutBufferEta(params: {
+  anchorDate: string;
+  learnedBaseDays?: number;
+  newsDelayDays?: number;
+  entryCount?: number;
+  uniqueItemCount?: number;
+  isHighRiskCargo?: boolean;
+}): {
+  bufferDays: number;
+  eta: string;
+  holidayNames: string[];
+  sundayCount: number;
+  reason: string;
+} {
+  const anchor = String(params.anchorDate || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(anchor)) {
+    return { bufferDays: 5, eta: 'Pending', holidayNames: [], sundayCount: 0, reason: 'Awaiting Rail-Out anchor date' };
+  }
+
+  const holidayNames: string[] = [];
+  let bankOrFestivalCount = 0;
+  let sundayCount = 0;
+
+  // Scan the 7-day window starting from the day AFTER Rail-Out (day +1 to +7)
+  for (let offset = 1; offset <= 7; offset++) {
+    const dStr = addFilingBufferDays(anchor, offset);
+    const dt = new Date(`${dStr}T00:00:00Z`);
+    const isSun = !isNaN(dt.getTime()) && dt.getUTCDay() === 0;
+    if (isSun && offset <= 6) {
+      sundayCount += 1;
+    }
+    const evs = getEventsForDate(dStr).filter(
+      (e) => e.category === 'BANK_HOLIDAY' || e.category === 'FESTIVAL'
+    );
+    if (evs.length > 0 && offset <= 6) {
+      bankOrFestivalCount += 1;
+      for (const ev of evs) {
+        if (!holidayNames.includes(`${ev.title} (${dStr})`)) {
+          holidayNames.push(`${ev.title} (${dStr})`);
+        }
+      }
+    }
+  }
+
+  // Start from ML learned baseline (centered at 4.5d when clean, clamped into [4, 7])
+  let rawDays =
+    params.learnedBaseDays !== undefined && Number.isFinite(params.learnedBaseDays)
+      ? Math.max(4, Math.min(6, Math.round(params.learnedBaseDays)))
+      : 4;
+
+  // Add holiday, weekend, and clearance friction adjustments
+  if (bankOrFestivalCount >= 2) rawDays += 2;
+  else if (bankOrFestivalCount === 1) rawDays += 1;
+
+  if (sundayCount >= 1 && rawDays < 5) rawDays += 1;
+
+  const complexityBump =
+    (params.isHighRiskCargo ? 1 : 0) +
+    ((params.entryCount || 0) >= 12 || (params.uniqueItemCount || 0) >= 6 ? 1 : 0) +
+    ((params.newsDelayDays || 0) >= 1.5 ? 1 : 0);
+  if (complexityBump >= 2) rawDays += 2;
+  else if (complexityBump === 1) rawDays += 1;
+
+  let bufferDays = Math.max(4, Math.min(7, rawDays));
+  let eta = addFilingBufferDays(anchor, bufferDays);
+
+  // If the resulting ETA lands directly on a Sunday or Bank/Festival Holiday, step forward within the 4..7 day cap
+  while (bufferDays < 7) {
+    const dt = new Date(`${eta}T00:00:00Z`);
+    const isSun = !isNaN(dt.getTime()) && dt.getUTCDay() === 0;
+    const isHol = getEventsForDate(eta).some(
+      (e) => e.category === 'BANK_HOLIDAY' || e.category === 'FESTIVAL'
+    );
+    if (!isSun && !isHol) break;
+    bufferDays += 1;
+    eta = addFilingBufferDays(anchor, bufferDays);
+  }
+
+  const parts: string[] = [`Rail-Out + ${bufferDays}d ML buffer`];
+  if (holidayNames.length > 0) parts.push(`Holidays: ${holidayNames.join(', ')}`);
+  if (sundayCount > 0) parts.push(`${sundayCount} Sunday`);
+  if (params.isHighRiskCargo) parts.push('customs exam buffer');
+
+  return {
+    bufferDays,
+    eta,
+    holidayNames,
+    sundayCount,
+    reason: parts.join(' | '),
+  };
+}
+
 /**
  * Calculates Destination Arrival Date (reaching Dry Port / ICD) and Customer Delivery ETA
  * based on user logistics rules:
@@ -634,8 +782,9 @@ export function calculateRailTransitInfo(
  *    destinationDate = portDate, eta = portDate + 15 days.
  * 2. Rail Out -> Derail -> Dry Port / ICD Destination =>
  *    railTransitDays = ceil(distanceKm / 250 km/day) (Indian Railways freight average).
- *    Reaching Final Dry Port / ICD (destinationDate) = portDate + railTransitDays (or explicitDryPortDate if provided).
- *    Customer Delivery ETA (eta) = Dry Port Date + 4 to 7 days (baseline +6 days).
+ *    When actual Rail-Out date is recorded, ML adds a dynamic 4 to 7 day holiday-aware buffer
+ *    directly from the day AFTER Rail-Out (railOutDate + 4..7 days). Otherwise estimates Rail-Out
+ *    from portDate + port-to-rail handling and adds the 4..7 day ML holiday-aware buffer.
  */
 export function calculateContainerEtaDates(
   portDate: string,
@@ -643,9 +792,19 @@ export function calculateContainerEtaDates(
   explicitDryPortDate?: string,
   destinationStr?: string,
   remarks?: any[],
-  ldbData?: { orgName?: string; statusType?: string }
-): { destinationDate: string; eta: string; railTransitDays: number; distanceKm: number } {
+  ldbData?: { orgName?: string; statusType?: string },
+  explicitRailOutDate?: string
+): {
+  destinationDate: string;
+  eta: string;
+  railTransitDays: number;
+  distanceKm: number;
+  railOutDate?: string;
+  postRailBufferDays?: number;
+  postRailReason?: string;
+} {
   const railInfo = calculateRailTransitInfo(destinationStr, remarks, ldbData);
+  const actualRailOut = isRailOut ? detectActualRailOutDate(remarks, ldbData, explicitRailOutDate) : '';
   const cleanExplicitDry =
     explicitDryPortDate &&
     explicitDryPortDate !== 'Pending' &&
@@ -655,26 +814,38 @@ export function calculateContainerEtaDates(
       : '';
 
   if (!portDate || portDate === 'Pending' || portDate === 'N/A' || portDate === '—') {
-    if (isRailOut && cleanExplicitDry) {
-      const eta = addFilingBufferDays(cleanExplicitDry, 6);
+    const anchor = actualRailOut || cleanExplicitDry;
+    if (isRailOut && anchor) {
+      const mlPostRail = computeMlPostRailOutBufferEta({ anchorDate: anchor });
       return {
-        destinationDate: cleanExplicitDry,
-        eta,
+        destinationDate: cleanExplicitDry || addFilingBufferDays(anchor, Math.max(1, Math.min(3, railInfo.railTransitDays - 1))),
+        eta: mlPostRail.eta,
         railTransitDays: railInfo.railTransitDays,
         distanceKm: railInfo.distanceKm,
+        railOutDate: actualRailOut || undefined,
+        postRailBufferDays: mlPostRail.bufferDays,
+        postRailReason: mlPostRail.reason,
       };
     }
     return { destinationDate: 'Pending', eta: 'Pending', railTransitDays: 0, distanceKm: 0 };
   }
   const cleanPort = portDate.slice(0, 10);
   if (isRailOut) {
+    const portToRailDays = Math.min(3, Math.max(1, Math.round(railInfo.railTransitDays * 0.4)));
+    const effectiveRailOut = actualRailOut || addFilingBufferDays(cleanPort, portToRailDays);
     const destDate = cleanExplicitDry || addFilingBufferDays(cleanPort, railInfo.railTransitDays);
-    const eta = addFilingBufferDays(destDate, 6);
+    // Anchor 4..7 day ML holiday-aware buffer from the day AFTER Rail-Out (ensuring ETA is never before Dry Port arrival + 2d)
+    const mlPostRail = computeMlPostRailOutBufferEta({ anchorDate: effectiveRailOut });
+    const minFromDry = addFilingBufferDays(destDate, 4);
+    const eta = actualRailOut ? mlPostRail.eta : (mlPostRail.eta >= minFromDry ? mlPostRail.eta : computeMlPostRailOutBufferEta({ anchorDate: destDate }).eta);
     return {
       destinationDate: destDate,
       eta,
       railTransitDays: railInfo.railTransitDays,
       distanceKm: railInfo.distanceKm,
+      railOutDate: effectiveRailOut,
+      postRailBufferDays: mlPostRail.bufferDays,
+      postRailReason: mlPostRail.reason,
     };
   } else {
     const eta = addFilingBufferDays(cleanPort, 15);

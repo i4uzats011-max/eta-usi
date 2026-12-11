@@ -16,12 +16,15 @@ export interface SearchableContainerSelectProps {
   }>;
   selectedContainers: string[]; // List of selected container strings
   onChangeContainers: (containers: string[]) => void;
+  /** When true (Operation Head & Sales Head), shows Coding Container Number instead of raw Internal alias */
+  preferCodingOnly?: boolean;
 }
 
 export default function SearchableContainerSelect({
   containers,
   selectedContainers,
   onChangeContainers,
+  preferCodingOnly = false,
 }: SearchableContainerSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
@@ -111,21 +114,31 @@ export default function SearchableContainerSelect({
         <Boxes className="w-3.5 h-3.5 text-emerald-600 shrink-0 mr-1" />
 
         {/* Selected Tags */}
-        {selectedContainers.map((cName) => (
-          <span
-            key={cName}
-            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-mono text-[11px] font-bold shadow-2xs"
-          >
-            <span>{cName}</span>
-            <button
-              type="button"
-              onClick={(e) => removeContainer(cName, e)}
-              className="hover:text-rose-600 text-emerald-700"
+        {selectedContainers.map((cName) => {
+          const coded = encodeSundayKiteContainer(cName);
+          return (
+            <span
+              key={cName}
+              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-mono text-[11px] font-bold shadow-2xs"
             >
-              <X className="w-3 h-3" />
-            </button>
-          </span>
-        ))}
+              {preferCodingOnly ? (
+                <SundayKiteCodeBadge code={coded} className="text-[11px]" />
+              ) : (
+                <>
+                  <span>{cName}</span>
+                  {coded !== cName && <SundayKiteCodeBadge code={coded} showPill className="text-[10px]" />}
+                </>
+              )}
+              <button
+                type="button"
+                onClick={(e) => removeContainer(cName, e)}
+                className="hover:text-rose-600 text-emerald-700"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          );
+        })}
 
         {/* Search input inside container box */}
         <input
@@ -193,15 +206,25 @@ export default function SearchableContainerSelect({
                           onChange={() => {}} // handled by parent onClick
                           className="rounded text-emerald-600 focus:ring-emerald-500 h-3.5 w-3.5 pointer-events-none"
                         />
-                        <span className="font-mono font-bold text-slate-900">
-                          {c.container}
-                        </span>
-                        {encodeSundayKiteContainer(c.container) !== c.container && (
+                        {preferCodingOnly ? (
                           <SundayKiteCodeBadge
                             code={encodeSundayKiteContainer(c.container)}
                             showPill
-                            className="text-[10px]"
+                            className="text-xs"
                           />
+                        ) : (
+                          <>
+                            <span className="font-mono font-bold text-slate-900">
+                              {c.container}
+                            </span>
+                            {encodeSundayKiteContainer(c.container) !== c.container && (
+                              <SundayKiteCodeBadge
+                                code={encodeSundayKiteContainer(c.container)}
+                                showPill
+                                className="text-[10px]"
+                              />
+                            )}
+                          </>
                         )}
                         {c.containerNumber && (
                           <span className="text-[11px] font-mono text-slate-500">

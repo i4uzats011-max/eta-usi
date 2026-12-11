@@ -54,6 +54,25 @@ export interface IContainer extends Document {
   rawEta?: string;              // Carrier raw ETA before filing buffer
   portDate?: string;            // Vessel arrival port date (alias for rawEta)
   etaBufferDays?: number;       // Clearance procedure buffer days added to raw ETA (default: 7)
+  // BOE (Bill of Entry) & Customs Clearance Tracking Fields
+  boeNumber?: string;           // 7-digit ICEGATE Bill of Entry number
+  boeDate?: string;             // BOE filing date (YYYY-MM-DD)
+  boeStatus?: string;           // Not Filed | Filed | Under Assessment | Examination | Duty Pending | Duty Paid | Out of Charge (OOC) | Cleared
+  portCode?: string;            // Indian Customs Port / ICD Code (e.g. INMUN1, INTKD6, INNSA1, INPPG6, INDER6)
+  igmNumber?: string;           // Import General Manifest (IGM) Number
+  igmDate?: string;             // IGM Date (YYYY-MM-DD)
+  invoiceAmountUsd?: number | null; // Commercial Invoice total amount (USD)
+  assessableValueInr?: number | null; // Customs Assessable Value (INR)
+  dutyAmountInr?: number | null; // Total Customs Duty (BCD + SWS + IGST) in INR
+  dutyPaidStatus?: string;      // Pending | Paid | Challan Generated
+  dutyPaidDate?: string;        // Duty payment date (YYYY-MM-DD)
+  oocDate?: string;             // Out of Charge (OOC) date (YYYY-MM-DD)
+  railOutDate?: string;         // Confirmed CONCOR / LDB Rail-Out date (YYYY-MM-DD)
+  gateOutDate?: string;         // ICD / Port Final Gate-Out date (YYYY-MM-DD)
+  chaName?: string;             // Customs House Agent (CHA) / Broker name
+  examinationRemarks?: string;  // RMS / First Check / Second Check / BOE clearance notes
+  boeSource?: string;           // Manual | Auto-Agent (Remarks/Docs) | ULIP-ICEGATE | LDB+Docs
+  boeLastTrackedAt?: Date | null; // Timestamp when BOE Tracking Agent last synced this container
   lastModifiedBy?: string;      // Username of the user who last changed/updated data
   lastModifiedByRole?: string;  // Role of the user who last changed/updated data
   modifiedHistory?: Array<{ timestamp: Date; username: string; action: string; details?: any }>; // Change audit trail
@@ -91,6 +110,24 @@ const ContainerSchema = new Schema<IContainer>(
     rawEta: { type: String, default: '' },
     portDate: { type: String, default: '' },
     etaBufferDays: { type: Number, default: 7 },
+    boeNumber: { type: String, default: '', index: true, trim: true },
+    boeDate: { type: String, default: '', trim: true },
+    boeStatus: { type: String, default: '', trim: true },
+    portCode: { type: String, default: '', trim: true },
+    igmNumber: { type: String, default: '', trim: true },
+    igmDate: { type: String, default: '', trim: true },
+    invoiceAmountUsd: { type: Number, default: null },
+    assessableValueInr: { type: Number, default: null },
+    dutyAmountInr: { type: Number, default: null },
+    dutyPaidStatus: { type: String, default: '', trim: true },
+    dutyPaidDate: { type: String, default: '', trim: true },
+    oocDate: { type: String, default: '', trim: true },
+    railOutDate: { type: String, default: '', trim: true },
+    gateOutDate: { type: String, default: '', trim: true },
+    chaName: { type: String, default: '', trim: true },
+    examinationRemarks: { type: String, default: '', trim: true },
+    boeSource: { type: String, default: '', trim: true },
+    boeLastTrackedAt: { type: Date, default: null },
     lastModifiedBy: { type: String, default: '', index: true, trim: true },
     lastModifiedByRole: { type: String, default: '', trim: true },
     modifiedHistory: { type: [Schema.Types.Mixed], default: [] },
@@ -141,17 +178,10 @@ const ContainerSchema = new Schema<IContainer>(
   }
 );
 
-// Fast search indexes for public tracking, admin, and employee lookup
 ContainerSchema.index({ containerNumber: 1, container: 1 });
 ContainerSchema.index({ warehouse: 1, planStatus: 1 });
 ContainerSchema.index({ status: 1, lastApiSync: 1 });
 
-// Container Status System Rules:
-// - Delivered if isDelivered/deliveryDate/Delivered
-// - Pending if actual containerNumber is NOT entered
-// - In Transit if containerNumber IS entered and before final destination arrival
-// - Arrived on final destination arrival day
-// - Processing for Clearance after day one from final destination arrival
 ContainerSchema.pre('save', function (next) {
   const doc = this as any;
   const computed = computeContainerStatus({
@@ -223,7 +253,7 @@ ContainerSchema.pre(['findOneAndUpdate', 'updateOne'], function (next) {
   next();
 });
 
-
-// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
-if (MODEL_ENCRYPTION_CONFIG.Container) { ContainerSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Container); }
+if (MODEL_ENCRYPTION_CONFIG.Container) {
+  ContainerSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Container);
+}
 export default mongoose.models.Container || mongoose.model<IContainer>('Container', ContainerSchema);

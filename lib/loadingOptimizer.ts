@@ -423,9 +423,36 @@ export function scoreWarehouseReceipt(
     if (!reasons.some((r) => /BIS/i.test(r))) reasons.push('BIS / Restricted QCO category');
   }
 
-  if (/COPY|BRAND|REPLICA|LOGO|NIKE|ADIDAS|APPLE|GUCCI/i.test(desc)) {
+  const specialGoods = classifySpecialLoadingGoods({
+    mainMarka: doc.mainMarka,
+    subMarka: doc.subMarka,
+    party: doc.party,
+    commodity: doc.commodity,
+    english: doc.english,
+    chinese: doc.chinese,
+    remarks: doc.remarks || doc.notes,
+    notes: doc.notes,
+    bisRequired,
+  });
+
+  let inferredCargoType = String(evalRes.cargoType || 'normal');
+  if (specialGoods.is_restricted_block) {
+    score = Math.max(score, 0.94);
+    inferredCargoType = 'restricted';
+    reasons.unshift(`[RESTRICTED CARGO] ${specialGoods.matched_groups.join(', ')}`);
+  } else if (specialGoods.copy_ml.copy_verdict === 'CONFIRMED_COPY' || /COPY|BRAND|REPLICA|LOGO|NIKE|ADIDAS|APPLE|GUCCI/i.test(desc)) {
     score = Math.max(score, 0.88);
-    if (!reasons.some((r) => /IPR|Brand/i.test(r))) reasons.push('IPR / Branded cargo check');
+    inferredCargoType = 'copy';
+    reasons.unshift(
+      `[COPY GOODS ${specialGoods.copy_ml.copy_probability_pct}% ML] ${specialGoods.copy_ml.has_cp_marka ? '/CP Marka' : 'IPR / Branded Copy Check'}`
+    );
+  } else if (specialGoods.copy_ml.copy_verdict === 'POSSIBLE_COPY') {
+    score = Math.max(score, 0.62);
+    if (inferredCargoType === 'normal') inferredCargoType = 'copy';
+    reasons.push(`[POSSIBLE COPY ${specialGoods.copy_ml.copy_probability_pct}% ML] Verify brand/logo before full load`);
+  } else if (specialGoods.is_last_priority) {
+    score = Math.max(score, 0.58);
+    reasons.push(`Sensitive Door-Side Cargo (${specialGoods.matched_groups.join(', ')})`);
   }
 
   if (/FRAGILE|GLASS|CERAMIC|LIQUID|COSMETIC|CHEMICAL|POWDER|MAGNET/i.test(desc)) {
@@ -454,7 +481,7 @@ export function scoreWarehouseReceipt(
     bis_required: bisRequired,
     hsn_code: hsnCode,
     gst_rate: Number(evalRes.gstRate || 18),
-    cargo_type: String(evalRes.cargoType || 'normal'),
+    cargo_type: inferredCargoType,
     item_category: String(evalRes.itemCategory || 'General Cargo'),
     item_use: String(evalRes.itemUse || 'Commercial Use'),
     china_customs_remarks: chinaRemarks || 'China GACC Standard Export Declaration',
@@ -620,6 +647,37 @@ export function solveContainerLoadingPlan(params: {
       Boolean(pKey && includeMarkaSet.has(pKey)) ||
       Boolean(raw.mandatory);
 
+    // Hold RESTRICTED cargo (e.g. Lighter Parts, Sex Toys, Sales-Head Restricted items) in Unassigned Stock unless user explicitly force-included it
+    if (!isMandatory && raw.cargo_type === 'restricted') {
+      unassigned.push({
+        receipt_id: raw.receipt_id,
+        receipt: raw.receipt,
+        warehouse: raw.warehouse,
+        warehouse_entry: raw.warehouse_entry || '',
+        party: raw.party,
+        phone: raw.phone || '',
+        main_marka: raw.main_marka,
+        sub_marka: raw.sub_marka || '',
+        packaging: raw.packaging || 'Carton',
+        commodity: raw.commodity,
+        chinese: raw.chinese || '',
+        english: raw.english,
+        hsn_code: raw.hsn_code || '',
+        date: raw.date,
+        warehouse_remarks: raw.warehouse_remarks || raw.warehouse_notes || '',
+        china_customs_remarks: raw.china_customs_remarks || 'China GACC Restricted Check',
+        india_customs_remarks: raw.india_customs_remarks || 'India Customs Restricted / Prohibited Check',
+        remaining_cartons: raw.cartons,
+        remaining_cbm: round3(raw.cbm),
+        remaining_weight_kg: round2(raw.weight_kg),
+        risk_score: raw.risk_score,
+        risk_tier: raw.risk_tier,
+        excluded_by_user: false,
+        reason: `RESTRICTED CARGO (${raw.risk_reasons?.[0] || 'Requires explicit approval'}) — held out unless force-loaded`,
+      });
+      continue;
+    }
+
     // If user selected "Only Safe Containers (0% Risk)", hold all HIGH_RISK & BIS lots cleanly in Unassigned Stock (unless explicitly force-included by user)
     if (onlySafeContainers && !isMandatory && (raw.risk_tier === 'HIGH_RISK' || raw.bis_required)) {
       unassigned.push({
@@ -663,15 +721,16 @@ export function solveContainerLoadingPlan(params: {
   const totalRiskyPoolCbm = activePool.filter((x) => x.risk_tier === 'HIGH_RISK').reduce((s, x) => s + x.cbm, 0);
   const estimatedContainers = Math.max(1, Math.ceil(totalPoolCbm / targetCbm));
 
-  // Systematic Weight Target: steer EVERY 68 CBM container toward the pool's average density
-  // so heavy & light cargo are paired systematically across containers (no 18T vs 26T imbalance,
-  // and no container ever hits 28,000 kg before reaching mandatory 68.0 CBM).
+  // Systematic Weight Maximization up to 28,000 kg (28 MT) inside 68.0 CBM:
+  // Push target container density up toward 28T/68m³ (~411.76 kg/m³) when heavy stock is available,
+  // while guarding weight headroom so the container always hits full 68.0 CBM before hitting 28,000 kg.
   const poolAvgDensity = totalPoolCbm > 0 ? totalPoolWeightKg / totalPoolCbm : IDEAL_DENSITY_KG_PER_CBM;
+  const maxAchievableDensity = Math.min(IDEAL_DENSITY_KG_PER_CBM, Math.max(poolAvgDensity * 1.32, 398));
   const effectiveTargetDensity =
     params.target_density_kg_per_cbm && params.target_density_kg_per_cbm >= 80 && params.target_density_kg_per_cbm <= 480
-      ? params.target_density_kg_per_cbm * 0.55 + poolAvgDensity * 0.45
-      : poolAvgDensity;
-  const targetWeightPerContainerKg = Math.min(maxWeightKg * 0.96, round2(effectiveTargetDensity * targetCbm));
+      ? Math.max(params.target_density_kg_per_cbm, maxAchievableDensity * 0.85)
+      : maxAchievableDensity;
+  const targetWeightPerContainerKg = Math.min(maxWeightKg * 0.99, round2(effectiveTargetDensity * targetCbm));
 
   // Systematic Risk Distribution Cap (honors user Risk Cap ruler when provided):
   const learnedCap =
@@ -916,20 +975,21 @@ export function solveContainerLoadingPlan(params: {
         // Primary (MANDATORY): CBM fit toward binTargetCbm
         const cbmUtilizationGain = entry.cbm / Math.max(1, cbmLeft);
         const gapBonus = Math.abs(cbmLeft - entry.cbm) <= CBM_TOLERANCE ? 2.2 : 0;
-        // Secondary (SYSTEMATIC WEIGHT): pull running container density directly toward binTargetWtKg / binTargetCbm
+        // Secondary (SYSTEMATIC WEIGHT): pull running container density directly toward effectiveTargetDensity (binTargetWtKg / binTargetCbm)
         const projectedCbm = bin.cbm + entry.cbm;
         const projectedWt = bin.weight_kg + entry.weight_kg;
-        const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
-        const projectedDensityErr = Math.abs(projectedDensity - poolAvgDensity);
+        const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : effectiveTargetDensity;
+        const projectedDensityErr = Math.abs(projectedDensity - effectiveTargetDensity);
         const stepDensityErr = Math.abs(density - desiredDensity);
         const weightBalanceScore =
-          Math.max(0, 1.0 - projectedDensityErr / 350) * 2.2 +
-          Math.max(0, 1.0 - stepDensityErr / 450) * 1.2;
-        // Guard against packing too heavy too early (leave weight headroom so container still hits binTargetCbm)
+          Math.max(0, 1.0 - projectedDensityErr / 320) * 2.6 +
+          Math.max(0, 1.0 - stepDensityErr / 420) * 1.4;
+        // Guard against packing too heavy too early (leave weight headroom so container always reaches full 68.0 CBM within 28T limit)
         const remainingWtAfter = binMaxWeightKg - projectedWt;
         const remainingCbmAfter = Math.max(0, binTargetCbm - projectedCbm);
+        const minSafeHeadroomDensity = Math.min(200, Math.max(130, effectiveTargetDensity * 0.72));
         const weightHeadroomPenalty =
-          remainingCbmAfter > 1.0 && remainingWtAfter / remainingCbmAfter < 180 ? -3.0 : 0;
+          remainingCbmAfter > 1.0 && remainingWtAfter / remainingCbmAfter < minSafeHeadroomDensity ? -3.6 : 0;
         // Systematic risk distribution: pull high-risk items proportionally into EVERY container (respecting binRiskCapCbm)
         const targetRiskForBin = Math.min(binRiskCapCbm, Math.max(0, proportionalRiskShare));
         const riskBonus = isHighRisk
@@ -1040,15 +1100,16 @@ export function solveContainerLoadingPlan(params: {
       if (splitMode === 'NO_SPLIT') {
         break;
       }
-      const minGapForExceptionSplit = strictTargetCbm ? 0.03 : 1.5;
-      const maxExceptionSplits = strictTargetCbm ? 2 : 1;
+      const minGapForExceptionSplit = strictTargetCbm ? 0.02 : 1.5;
+      const maxExceptionSplits = strictTargetCbm ? (cbmLeft > 0.25 ? 5 : 3) : 1;
       if (splitMode === 'EXCEPTION_ONLY' && (bin.exception_splits >= maxExceptionSplits || cbmLeft < minGapForExceptionSplit)) {
         break;
       }
 
-      let bestSplit: { entry: typeof pool[0]; fitCtn: number; fitCbm: number; fitWt: number; score: number; reason: string } | null = null;
+      let bestSplit: { entry: typeof pool[0]; fitCtn: number; fitCbm: number; fitWt: number; score: number; reason: string; isPartial: boolean } | null = null;
       for (const entry of pool) {
-        if (entry.cartons <= 1 || entry.cbm <= 0) continue;
+        if (entry.cartons <= 0 || entry.cbm <= 0) continue;
+        if (entry.cartons <= 1 && enforceRiskCap) continue;
         if (binStrictSafe && (entry.item.risk_tier === 'HIGH_RISK' || entry.item.bis_required)) continue;
         const cbmPerCtn = entry.cbm / entry.cartons;
         const wtPerCtn = entry.weight_kg / entry.cartons;
@@ -1064,13 +1125,15 @@ export function solveContainerLoadingPlan(params: {
           }
         }
         const byWt = wtPerCtn > 0 ? Math.floor(wtLeft / wtPerCtn) : entry.cartons;
-        // Try both floor and rounded carton count to hit exact binTargetCbm cleanly
+        const maxAllowedCtns = enforceRiskCap ? Math.min(entry.cartons - 1, byWt) : Math.min(entry.cartons, byWt);
+        // Try floor, round, and ceil carton counts within upperTol so containers cleanly reach 67.6–68.2 CBM
         const ctnCandidates = Array.from(
           new Set([
             Math.floor(maxCbmAllowed / cbmPerCtn),
             Math.round(maxCbmAllowed / cbmPerCtn),
+            Math.ceil(maxCbmAllowed / cbmPerCtn),
           ])
-        ).filter((n) => n >= 1 && n <= Math.min(entry.cartons - 1, byWt));
+        ).filter((n) => n >= 1 && n <= maxAllowedCtns);
 
         for (const fitCtn of ctnCandidates) {
           const fitCbm = round3(fitCtn * cbmPerCtn);
@@ -1080,22 +1143,72 @@ export function solveContainerLoadingPlan(params: {
           const residualGap = Math.abs(binTargetCbm - (bin.cbm + fitCbm));
           const projectedCbm = bin.cbm + fitCbm;
           const projectedWt = bin.weight_kg + fitWt;
-          const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
-          const densityScore = Math.max(0, 1 - Math.abs(projectedDensity - poolAvgDensity) / 350) * 1.5;
-          // Strongly prioritize smallest residualGap to hit EXACT 68.00 CBM!
+          const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : effectiveTargetDensity;
+          const densityScore = Math.max(0, 1 - Math.abs(projectedDensity - effectiveTargetDensity) / 320) * 2.2;
+          // Strongly prioritize smallest residualGap to hit EXACT 68.00 CBM while balancing container weight!
           const score = (20 - residualGap * 12) * 3.0 + densityScore + (isHighRisk ? -0.3 : 0.3);
           if (!bestSplit || score > bestSplit.score) {
-            bestSplit = { entry, fitCtn, fitCbm, fitWt, score, reason };
+            bestSplit = { entry, fitCtn, fitCbm, fitWt, score, reason, isPartial: fitCtn < entry.cartons };
           }
         }
       }
 
       if (bestSplit) {
-        assignToBin(bin, bestSplit.entry, bestSplit.fitCtn, bestSplit.fitCbm, bestSplit.fitWt, true, bestSplit.reason);
+        assignToBin(bin, bestSplit.entry, bestSplit.fitCtn, bestSplit.fitCbm, bestSplit.fitWt, bestSplit.isPartial, bestSplit.isPartial ? bestSplit.reason : '');
         continue;
       }
 
       break;
+    }
+
+    // Pass 1C: Weight-Maximizing 28-Ton Upgrade Swap Pass (keeps exact ~68.0 CBM while packing maximum weight up to 28,000 kg!)
+    let wtSwapGuard = 0;
+    while (bin.cbm >= binTargetCbm - CBM_TOLERANCE && bin.weight_kg < binMaxWeightKg - 350 && remaining.size > 0 && wtSwapGuard < 25) {
+      wtSwapGuard++;
+      const pool = Array.from(remaining.values());
+      let bestWtUpgrade: { binIdx: number; entry: typeof pool[0]; wtGain: number } | null = null;
+      for (let bi = 0; bi < bin.items.length; bi++) {
+        const cur = bin.items[bi];
+        if (cur.mandatory_included || cur.is_partial_split) continue;
+        for (const cand of pool) {
+          if (cand.item.cargo_type === 'restricted') continue;
+          if (binStrictSafe && (cand.item.risk_tier === 'HIGH_RISK' || cand.item.bis_required)) continue;
+          const wtGain = cand.weight_kg - cur.loaded_weight_kg;
+          if (wtGain < 150) continue;
+          const newWt = bin.weight_kg + wtGain;
+          const newCbm = bin.cbm - cur.loaded_cbm + cand.cbm;
+          if (newWt > binMaxWeightKg || newCbm < binTargetCbm - CBM_TOLERANCE || newCbm > binTargetCbm + upperTol) continue;
+          const newRisky =
+            bin.risky_cbm -
+            (cur.risk_tier === 'HIGH_RISK' ? cur.loaded_cbm : 0) +
+            (cand.item.risk_tier === 'HIGH_RISK' ? cand.cbm : 0);
+          if (enforceRiskCap && newRisky > binRiskCapCbm + 0.25) continue;
+          if (!bestWtUpgrade || wtGain > bestWtUpgrade.wtGain) {
+            bestWtUpgrade = { binIdx: bi, entry: cand, wtGain };
+          }
+        }
+      }
+      if (!bestWtUpgrade) break;
+      const removed = bin.items.splice(bestWtUpgrade.binIdx, 1)[0];
+      bin.cbm = round3(bin.cbm - removed.loaded_cbm);
+      bin.weight_kg = round2(bin.weight_kg - removed.loaded_weight_kg);
+      if (removed.risk_tier === 'HIGH_RISK') {
+        bin.risky_cbm = round3(Math.max(0, bin.risky_cbm - removed.loaded_cbm));
+      }
+      const existingRem = remaining.get(removed.receipt_id);
+      if (existingRem) {
+        existingRem.cartons += removed.loaded_cartons;
+        existingRem.cbm = round3(existingRem.cbm + removed.loaded_cbm);
+        existingRem.weight_kg = round2(existingRem.weight_kg + removed.loaded_weight_kg);
+      } else {
+        remaining.set(removed.receipt_id, {
+          item: removed,
+          cartons: removed.loaded_cartons,
+          cbm: removed.loaded_cbm,
+          weight_kg: removed.loaded_weight_kg,
+        });
+      }
+      assignToBin(bin, bestWtUpgrade.entry, bestWtUpgrade.entry.cartons, bestWtUpgrade.entry.cbm, bestWtUpgrade.entry.weight_kg, false);
     }
   };
 

@@ -8,6 +8,8 @@ import { parseReceiptDate, getEtaBucket, formatGlobalDate } from '@/lib/dateUtil
 import { computeContainerStatus } from '@/lib/containerStatus';
 import { evaluateItemCustomsRisk, FORTY_FT_SPECS } from '@/lib/customsRulesEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
+import { formatBoeClearanceRecord } from '@/lib/boeClearanceAgent';
+import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -466,9 +468,13 @@ export async function GET(req: NextRequest) {
       });
       const computedStatus = statusResult.status;
 
+      const boeDetails = formatBoeClearanceRecord(c);
+
       return {
         container: c.container,
+        codingContainer: encodeSundayKiteContainer(c.container),
         containerNumber: c.containerNumber || '—',
+        boeDetails,
         blNumber: c.blNumber || '—',
         shippingLine: c.shippingLine || 'MSC',
         status: computedStatus,

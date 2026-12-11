@@ -1927,7 +1927,8 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
       // Pass 2: Fine-tuning top-up to hit ~68.0 CBM without violating payload/risk
       for (let pass = 1; pass <= 2; pass++) {
         let progress = true;
-        while (progress && curCbm < targetCbm - 0.15) {
+        const passStopMargin = pass === 2 ? 0.03 : 0.15;
+        while (progress && curCbm < targetCbm - passStopMargin) {
           progress = false;
           const remCbmSpace = maxCbm - curCbm;
           const remPayloadSpace = effectivePayloadCeiling - curPayloadKg;
@@ -2048,10 +2049,20 @@ export async function predictNewLoadingPlans(options: IPredictLoadingPlanOptions
               }
             }
 
-            // Rule B: Container physical CBM & Weight limits
-            const cbmSafetyFactor = 1 + Math.min(0.15, cand.unitDriftScore * 0.15);
-            const weightSafetyFactor = 1 + Math.min(0.15, cand.unitDriftScore * 0.15);
-            const maxQtyByCbm = Math.floor(remCbmSpace / Math.max(0.001, cand.cbmPerCtn * cbmSafetyFactor));
+            // Rule B: Container physical CBM & Weight limits (keep 68.0 CBM target tight without 15% drift under-filling)
+            const cbmSafetyFactor = pass === 2 ? 1.0 : 1 + Math.min(0.02, cand.unitDriftScore * 0.02);
+            const weightSafetyFactor = pass === 2 ? 1.0 : 1 + Math.min(0.03, cand.unitDriftScore * 0.03);
+            const rawCbmSpaceForTarget = pass === 2 ? Math.min(remCbmSpace, Math.max(0, targetCbm + 0.35 - curCbm)) : remCbmSpace;
+            const maxQtyByCbm =
+              pass === 2 && cand.cbmPerCtn > 0
+                ? Math.min(
+                    Math.floor(remCbmSpace / Math.max(0.001, cand.cbmPerCtn)),
+                    Math.max(
+                      Math.floor(rawCbmSpaceForTarget / Math.max(0.001, cand.cbmPerCtn)),
+                      Math.round((targetCbm - curCbm) / Math.max(0.001, cand.cbmPerCtn))
+                    )
+                  )
+                : Math.floor(remCbmSpace / Math.max(0.001, cand.cbmPerCtn * cbmSafetyFactor));
             const maxQtyByWt = Math.floor(remPayloadSpace / Math.max(0.1, cand.wtPerCtn * weightSafetyFactor));
             const fitQty = Math.min(allowedQty, maxQtyByCbm, maxQtyByWt);
 

@@ -46,6 +46,9 @@ import CustomerQueriesManager from '@/components/CustomerQueriesManager';
 import OperationsEtaChatBot from '@/components/OperationsEtaChatBot';
 import PartyProfilePanel from '@/components/PartyProfilePanel';
 import RemarkTagsStrip from '@/components/RemarkTagsStrip';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
+import BoeHoverQuestionBadge from '@/components/BoeHoverQuestionBadge';
+import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 
@@ -905,18 +908,23 @@ export default function OperationsPortalPage() {
         if (!p.includes(portFilter.toLowerCase())) return false;
       }
 
-      // Search Filter
+      // Search Filter (supports Coding Container No, Internal Alias, & Actual Carrier No)
       if (containerSearch.trim()) {
         const q = containerSearch.toLowerCase().trim();
+        const sk = decodeSundayKiteContainer(containerSearch.trim());
+        const codingCode = encodeSundayKiteContainer(c.container || '').toLowerCase();
+        const inCoding = codingCode.includes(q) || Boolean(sk.valid && sk.matchRegex?.test(c.container || ''));
         const inContainer = (c.container || '').toLowerCase().includes(q);
         const inActual = (c.containerNumber || '').toLowerCase().includes(q);
+        const inBoe = (c.boeDetails?.boeNumber || '').toLowerCase().includes(q);
+        const inBl = (c.blNumber || '').toLowerCase().includes(q);
         const inStatus = (c.status || '').toLowerCase().includes(q);
         const inPort = (c.portName || '').toLowerCase().includes(q);
         const inDest = (c.destination || '').toLowerCase().includes(q);
         const inEta = (c.eta || '').toLowerCase().includes(q);
         const inPortDate = (c.portDate || '').toLowerCase().includes(q);
         const inRemark = (c.latestRemark?.remarks || '').toLowerCase().includes(q);
-        if (!inContainer && !inActual && !inStatus && !inPort && !inDest && !inEta && !inPortDate && !inRemark) {
+        if (!inCoding && !inContainer && !inActual && !inBoe && !inBl && !inStatus && !inPort && !inDest && !inEta && !inPortDate && !inRemark) {
           return false;
         }
       }
@@ -983,8 +991,12 @@ export default function OperationsPortalPage() {
   const filteredContainersOptions = useMemo(() => {
     if (!containerDirectorySearch.trim()) return containersOptions;
     const q = containerDirectorySearch.toLowerCase().trim();
+    const sk = decodeSundayKiteContainer(containerDirectorySearch.trim());
     return containersOptions.filter((c) => {
+      const coding = encodeSundayKiteContainer(c.container || '').toLowerCase();
       return (
+        coding.includes(q) ||
+        Boolean(sk.valid && sk.matchRegex?.test(c.container || '')) ||
         (c.container || '').toLowerCase().includes(q) ||
         (c.containerNumber || '').toLowerCase().includes(q) ||
         (c.warehouse || '').toLowerCase().includes(q) ||
@@ -1000,12 +1012,16 @@ export default function OperationsPortalPage() {
   const filteredReceipts = useMemo(() => {
     if (!sheetSearchQuery.trim()) return receipts;
     const q = sheetSearchQuery.toLowerCase().trim();
+    const sk = decodeSundayKiteContainer(sheetSearchQuery.trim());
     return receipts.filter((r) => {
+      const coding = r.container ? encodeSundayKiteContainer(r.container).toLowerCase() : '';
       return (
         (r.receipt || '').toLowerCase().includes(q) ||
         (r.commodity || '').toLowerCase().includes(q) ||
         (r.mainMarka || '').toLowerCase().includes(q) ||
         (r.subMarka || '').toLowerCase().includes(q) ||
+        coding.includes(q) ||
+        Boolean(r.container && sk.valid && sk.matchRegex?.test(r.container)) ||
         (r.container || '').toLowerCase().includes(q) ||
         (r.salesPerson || '').toLowerCase().includes(q) ||
         (r.rate || '').toLowerCase().includes(q) ||
@@ -1502,18 +1518,27 @@ export default function OperationsPortalPage() {
                             />
                             <div>
                               <div className="flex items-center space-x-1.5">
-                                <span className="font-mono font-black text-slate-900 text-sm">
-                                  {c.container}
-                                </span>
+                                <BoeHoverQuestionBadge
+                                  container={c.container}
+                                  containerNumber={c.containerNumber}
+                                  initialBoeDetails={(c as any).boeDetails}
+                                >
+                                  <SundayKiteCodeBadge
+                                    code={encodeSundayKiteContainer(c.container)}
+                                    showPill
+                                    className="text-xs"
+                                  />
+                                </BoeHoverQuestionBadge>
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    navigator.clipboard.writeText(c.container);
-                                    showToast(`Copied ${c.container}!`);
+                                    const coded = encodeSundayKiteContainer(c.container);
+                                    navigator.clipboard.writeText(coded);
+                                    showToast(`Copied ${coded}!`);
                                   }}
                                   className="text-slate-400 hover:text-slate-700 p-0.5"
-                                  title="Copy Container"
+                                  title="Copy Coding Container Number"
                                 >
                                   <Copy className="w-3 h-3" />
                                 </button>
@@ -1974,19 +1999,30 @@ export default function OperationsPortalPage() {
                               </div>
                             </td>
 
-                            {/* 1. CONTAINER NO. (Alias & Actual Carrier Number & Shipping Line) */}
+                            {/* 1. CONTAINER NO. (Coding Container Number, BOE ? Inspector & Actual Carrier Number) */}
                             <td className="py-2.5 px-3 border-r border-slate-200 whitespace-nowrap font-mono">
                               <div className="flex items-center space-x-1.5">
-                                <span className="font-black text-slate-900 text-xs">{c.container}</span>
+                                <BoeHoverQuestionBadge
+                                  container={c.container}
+                                  containerNumber={c.containerNumber}
+                                  initialBoeDetails={(c as any).boeDetails}
+                                >
+                                  <SundayKiteCodeBadge
+                                    code={encodeSundayKiteContainer(c.container)}
+                                    showPill
+                                    className="text-xs"
+                                  />
+                                </BoeHoverQuestionBadge>
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    navigator.clipboard.writeText(c.container);
-                                    showToast(`Copied ${c.container}!`);
+                                    const coded = encodeSundayKiteContainer(c.container);
+                                    navigator.clipboard.writeText(coded);
+                                    showToast(`Copied ${coded}!`);
                                   }}
                                   className="text-slate-400 hover:text-slate-700 p-0.5"
-                                  title="Copy Container Alias"
+                                  title="Copy Coding Container Number"
                                 >
                                   <Copy className="w-3 h-3" />
                                 </button>
@@ -2544,7 +2580,13 @@ export default function OperationsPortalPage() {
                               {row.warehouse}
                             </td>
                             <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-blue-700 whitespace-nowrap">
-                              {row.container || '—'}
+                              {row.container ? (
+                                <BoeHoverQuestionBadge container={row.container} containerNumber={row.containerNumber}>
+                                  <SundayKiteCodeBadge code={encodeSundayKiteContainer(row.container)} showPill className="text-[11px]" />
+                                </BoeHoverQuestionBadge>
+                              ) : (
+                                '—'
+                              )}
                             </td>
                             <td className="py-2 px-3 border-r border-slate-200 font-mono text-slate-600 whitespace-nowrap">
                               {row.loadingDate || '—'}
@@ -2643,6 +2685,7 @@ export default function OperationsPortalPage() {
                   containers={containersOptions}
                   selectedContainers={selectedContainers}
                   onChangeContainers={handleContainersChange}
+                  preferCodingOnly
                 />
               </div>
 
@@ -2809,7 +2852,9 @@ export default function OperationsPortalPage() {
                                 />
                               </td>
                               <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-blue-800 whitespace-nowrap">
-                                {c.container}
+                                <BoeHoverQuestionBadge container={c.container} containerNumber={c.containerNumber}>
+                                  <SundayKiteCodeBadge code={encodeSundayKiteContainer(c.container)} showPill className="text-xs" />
+                                </BoeHoverQuestionBadge>
                               </td>
                               <td className="py-2 px-3 border-r border-slate-200 font-mono text-slate-700 whitespace-nowrap">
                                 {c.containerNumber || '—'}
@@ -2884,12 +2929,12 @@ export default function OperationsPortalPage() {
                           key={cName}
                           className="bg-white text-blue-900 border border-blue-300 px-2 py-0.5 rounded font-mono font-bold text-[11px] shadow-2xs flex items-center space-x-1"
                         >
-                          <span>{cName}</span>
+                          <SundayKiteCodeBadge code={encodeSundayKiteContainer(cName)} className="text-[11px]" />
                           <button
                             type="button"
                             onClick={() => handleSelectContainerRow(cName)}
                             className="hover:text-rose-600 text-slate-400"
-                            title={`Remove ${cName}`}
+                            title={`Remove ${encodeSundayKiteContainer(cName)}`}
                           >
                             <X className="w-3 h-3" />
                           </button>
@@ -3530,8 +3575,13 @@ export default function OperationsPortalPage() {
               <div className="flex items-center space-x-2">
                 <Ship className="w-5 h-5 text-orange-400" />
                 <div>
-                  <h3 className="font-bold text-sm">
-                    Container Status & Remarks History: {remarksModalContainer.container}
+                  <h3 className="font-bold text-sm flex items-center gap-2">
+                    <span>Container Status &amp; Remarks History:</span>
+                    <SundayKiteCodeBadge
+                      code={encodeSundayKiteContainer(remarksModalContainer.container)}
+                      showPill
+                      className="text-xs"
+                    />
                   </h3>
                   <div className="text-[10px] text-slate-400">
                     Carrier No: {remarksModalContainer.containerNumber || '—'} | Status: {remarksModalContainer.status}
@@ -3687,7 +3737,7 @@ export default function OperationsPortalPage() {
                     <span>
                       {drilldownContainer.split(',').length > 1
                         ? `Cargo Sheet: ${drilldownContainer.split(',').length} Containers Selected`
-                        : `Container Cargo Sheet: ${drilldownContainer}`}
+                        : `Container Cargo Sheet: ${encodeSundayKiteContainer(drilldownContainer)}`}
                     </span>
                     <span className="text-[10px] bg-slate-800 text-orange-400 font-mono px-2 py-0.5 rounded">
                       View-Only 🔒
@@ -3799,7 +3849,11 @@ export default function OperationsPortalPage() {
                             </td>
                             {drilldownContainer.split(',').length > 1 && (
                               <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-blue-700 whitespace-nowrap bg-blue-50/40">
-                                {it.container || it.containerNumber || '—'}
+                                {it.container ? (
+                                  <SundayKiteCodeBadge code={encodeSundayKiteContainer(it.container)} showPill className="text-[11px]" />
+                                ) : (
+                                  it.containerNumber || '—'
+                                )}
                               </td>
                             )}
                             <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-slate-900 whitespace-nowrap">

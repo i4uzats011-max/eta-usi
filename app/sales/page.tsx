@@ -47,6 +47,8 @@ import SalesHeadAlertsAndHoldPanel from '@/components/SalesHeadAlertsAndHoldPane
 import CustomerQueriesManager from '@/components/CustomerQueriesManager';
 import PartyProfilePanel from '@/components/PartyProfilePanel';
 import RemarkTagsStrip from '@/components/RemarkTagsStrip';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
+import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 
@@ -827,16 +829,20 @@ export default function SalesPortalPage() {
     XLSX.writeFile(wb, `Sales_Cargo_Report_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
-  // Filtered rows by search query
+  // Filtered rows by search query (supports Coding Container No, Internal Alias, & Carrier No)
   const filteredReceipts = useMemo(() => {
     if (!searchQuery.trim()) return receipts;
     const q = searchQuery.toLowerCase().trim();
+    const sk = decodeSundayKiteContainer(searchQuery.trim());
     return receipts.filter((r) => {
+      const coding = r.container ? encodeSundayKiteContainer(r.container).toLowerCase() : '';
       return (
         (r.receipt || '').toLowerCase().includes(q) ||
         (r.commodity || '').toLowerCase().includes(q) ||
         (r.mainMarka || '').toLowerCase().includes(q) ||
         (r.subMarka || '').toLowerCase().includes(q) ||
+        coding.includes(q) ||
+        Boolean(r.container && sk.valid && sk.matchRegex?.test(r.container)) ||
         (r.container || '').toLowerCase().includes(q) ||
         (r.containerNumber || '').toLowerCase().includes(q) ||
         (r.salesPerson || '').toLowerCase().includes(q) ||
@@ -846,12 +852,16 @@ export default function SalesPortalPage() {
     });
   }, [receipts, searchQuery]);
 
-  // Filtered containers for Directory Table
+  // Filtered containers for Directory Table (supports Coding Container No)
   const filteredContainers = useMemo(() => {
     if (!containerSearch.trim()) return containers;
     const q = containerSearch.toLowerCase().trim();
+    const sk = decodeSundayKiteContainer(containerSearch.trim());
     return containers.filter((c) => {
+      const coding = encodeSundayKiteContainer(c.container || '').toLowerCase();
       return (
+        coding.includes(q) ||
+        Boolean(sk.valid && sk.matchRegex?.test(c.container || '')) ||
         (c.container || '').toLowerCase().includes(q) ||
         (c.containerNumber || '').toLowerCase().includes(q) ||
         (c.eta || '').toLowerCase().includes(q) ||
@@ -1406,6 +1416,7 @@ export default function SalesPortalPage() {
                         containers={containers}
                         selectedContainers={selectedContainers}
                         onChangeContainers={handleContainersChange}
+                        preferCodingOnly
                       />
                     </div>
                   </>
@@ -1821,9 +1832,11 @@ export default function SalesPortalPage() {
                                 className="rounded text-emerald-600 focus:ring-emerald-500 h-4 w-4 cursor-pointer"
                               />
                               <div>
-                                <span className="font-mono font-black text-emerald-800 text-sm">
-                                  {c.container}
-                                </span>
+                                <SundayKiteCodeBadge
+                                  code={encodeSundayKiteContainer(c.container)}
+                                  showPill
+                                  className="text-xs"
+                                />
                                 {c.containerNumber && c.containerNumber !== '—' && (
                                   <div className="text-[10px] text-slate-500 font-mono">
                                     Carrier: <span className="font-bold text-slate-700">{c.containerNumber}</span>
@@ -1928,7 +1941,11 @@ export default function SalesPortalPage() {
                                 />
                               </td>
                               <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-emerald-800 whitespace-nowrap">
-                                {c.container}
+                                <SundayKiteCodeBadge
+                                  code={encodeSundayKiteContainer(c.container)}
+                                  showPill
+                                  className="text-xs"
+                                />
                               </td>
                               <td className="py-2 px-3 border-r border-slate-200 font-mono text-slate-700 whitespace-nowrap">
                                 {c.containerNumber || '—'}
@@ -2286,8 +2303,10 @@ export default function SalesPortalPage() {
                         {/* Logistics Details (Container, Loading Date, ETA) */}
                         <div className="flex flex-wrap items-center gap-2 text-[11px] bg-slate-100/70 p-2 rounded-xl text-slate-700">
                           {row.container ? (
-                            <span className="font-mono font-bold text-blue-800">
-                              📦 {row.container} {row.containerNumber ? `(${row.containerNumber})` : ''}
+                            <span className="inline-flex items-center gap-1 font-mono font-bold text-blue-800">
+                              <span>📦</span>
+                              <SundayKiteCodeBadge code={encodeSundayKiteContainer(row.container)} showPill className="text-[11px]" />
+                              {row.containerNumber ? <span>({row.containerNumber})</span> : null}
                             </span>
                           ) : (
                             <span className="text-slate-400 italic">Not Loaded</span>
@@ -2739,7 +2758,11 @@ export default function SalesPortalPage() {
                             <td className="py-2 px-3 border-r border-slate-200 whitespace-nowrap">
                               {row.container ? (
                                 <span className="inline-flex items-center space-x-1 font-mono font-bold text-blue-700">
-                                  <span>{row.container}</span>
+                                  <SundayKiteCodeBadge
+                                    code={encodeSundayKiteContainer(row.container)}
+                                    showPill
+                                    className="text-[11px]"
+                                  />
                                   {row.containerNumber && (
                                     <span className="text-[10px] text-slate-400 font-normal">
                                       ({row.containerNumber})
@@ -3601,7 +3624,7 @@ export default function SalesPortalPage() {
                   </div>
                   <p className="text-[11px] text-slate-700">
                     {activeFlagInfo.row.aiClearanceDetails?.splitNote ||
-                      `Container: ${activeFlagInfo.row.container || 'Not Loaded yet'} • Receipt Date: ${activeFlagInfo.row.date || 'N/A'} • Loading Date: ${activeFlagInfo.row.loadingDate || 'Pending'}`}
+                      `Container: ${activeFlagInfo.row.container ? encodeSundayKiteContainer(activeFlagInfo.row.container) : 'Not Loaded yet'} • Receipt Date: ${activeFlagInfo.row.date || 'N/A'} • Loading Date: ${activeFlagInfo.row.loadingDate || 'Pending'}`}
                   </p>
                 </div>
               )}
@@ -3864,7 +3887,11 @@ export default function SalesPortalPage() {
                               <tr key={i} className="hover:bg-slate-50">
                                 <td className="py-1.5 px-2.5 font-mono text-slate-600 whitespace-nowrap">{q.date || '—'}</td>
                                 <td className="py-1.5 px-2.5 font-mono text-slate-700 whitespace-nowrap">
-                                  <span className="font-bold">{q.container}</span>
+                                  <SundayKiteCodeBadge
+                                    code={encodeSundayKiteContainer(q.container || '')}
+                                    showPill
+                                    className="text-[10px]"
+                                  />
                                   <span className="text-slate-400 ml-1">#{q.receipt}</span>
                                 </td>
                                 <td className="py-1.5 px-2.5 font-semibold">

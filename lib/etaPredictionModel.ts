@@ -8,6 +8,8 @@ import {
   addFilingBufferDays,
   calculateContainerEtaDates,
   calculateRailTransitInfo,
+  computeMlPostRailOutBufferEta,
+  detectActualRailOutDate,
   isRailOutDestination,
   parseFlexibleDate,
   parseReceiptDate,
@@ -1412,12 +1414,14 @@ export function predictProperEta(
   const pairwiseIntervals = computeDynamicTimestampPermutations(containerDoc, histStats, earliestReceiptYmd);
   const pairwiseDeviationScore = computePairwiseDeviationScore(pairwiseIntervals);
 
-  let railOutRemarkYmd = '';
-  for (const r of remarks) {
-    const rd = toYmdFlexible(r?.date);
-    if (rd && /RAIL/i.test(String(r?.remarks || ''))) {
-      railOutRemarkYmd = rd;
-      break;
+  let railOutRemarkYmd = detectActualRailOutDate(remarks, ldbData, containerDoc.railOutDate);
+  if (!railOutRemarkYmd) {
+    for (const r of remarks) {
+      const rd = toYmdFlexible(r?.date);
+      if (rd && /RAIL/i.test(String(r?.remarks || ''))) {
+        railOutRemarkYmd = rd;
+        break;
+      }
     }
   }
   const actualPortToRail = confirmedPortDate && railOutRemarkYmd ? diffDaysYmd(railOutRemarkYmd, confirmedPortDate) : null;
@@ -1654,18 +1658,46 @@ export function predictProperEta(
       );
 
   // Explicit Internal Precision ML ETA (P50) vs Customer-Facing Stable ETA (P75-P80, Sunday/Holiday safe)
+  // Post-Rail-Out 4..7 Day Holiday-Aware ML Buffer: anchored directly from the day AFTER Rail-Out when recorded!
   const effectiveAnchorPort = estimatedPortDate || (mlPredictedPortDate !== 'Pending' ? mlPredictedPortDate : '');
   const anchorDryForFormula = storedDestDate || (baseDestDate !== 'Pending' ? baseDestDate : '');
+  const postRailOutAnchor = isRail
+    ? (railOutRemarkYmd || anchorDryForFormula || (mlPredictedPortDate !== 'Pending' ? calculateContainerEtaDates(mlPredictedPortDate, isRail, undefined, shippedTo, remarks, ldbData).destinationDate : ''))
+    : '';
+  const mlPostRailResult =
+    isRail && postRailOutAnchor && postRailOutAnchor !== 'Pending'
+      ? computeMlPostRailOutBufferEta({
+          anchorDate: postRailOutAnchor,
+          learnedBaseDays: mlEstimatedBufferDays,
+          newsDelayDays: effectiveNewsAdj,
+          entryCount: entryCountPred,
+          uniqueItemCount: uniqueItemCountPred,
+          isHighRiskCargo: isHighRiskItem || cargoTypePred === 'battery' || cargoTypePred === 'copy',
+        })
+      : null;
+  if (mlPostRailResult) {
+    modelFactors.push(
+      `Post-Rail-Out 4–7d Holiday ML Buffer (anchor ${postRailOutAnchor}): +${mlPostRailResult.bufferDays}d (${mlPostRailResult.reason}) -> ${mlPostRailResult.eta}`
+    );
+  }
   const myEta = isRail
-    ? (anchorDryForFormula ? addFilingBufferDays(anchorDryForFormula, 6) : baseEta)
+    ? (mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
+        ? mlPostRailResult.eta
+        : anchorDryForFormula
+        ? addFilingBufferDays(anchorDryForFormula, 6)
+        : baseEta)
     : (effectiveAnchorPort ? addFilingBufferDays(effectiveAnchorPort, 15) : baseEta);
   const mlEtaFromAnchor = isRail
-    ? (anchorDryForFormula ? addFilingBufferDays(anchorDryForFormula, mlEstimatedBufferDays) : 'Pending')
+    ? (mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
+        ? mlPostRailResult.eta
+        : anchorDryForFormula
+        ? addFilingBufferDays(anchorDryForFormula, mlEstimatedBufferDays)
+        : 'Pending')
     : (effectiveAnchorPort ? addFilingBufferDays(effectiveAnchorPort, mlEstimatedBufferDays) : 'Pending');
 
   const mlPredDestFromOcean =
     mlPredictedPortDate && mlPredictedPortDate !== 'Pending'
-      ? calculateContainerEtaDates(mlPredictedPortDate, isRail, undefined, shippedTo, remarks, ldbData).destinationDate
+      ? calculateContainerEtaDates(mlPredictedPortDate, isRail, undefined, shippedTo, remarks, ldbData, railOutRemarkYmd || undefined).destinationDate
       : baseDestDate;
   const modelPredictedEta =
     mlEtaFromAnchor !== 'Pending'
@@ -1674,9 +1706,16 @@ export function predictProperEta(
       ? addFilingBufferDays(isRail ? mlPredDestFromOcean : mlPredictedPortDate, mlEstimatedBufferDays)
       : 'Pending';
   const internalEta = modelPredictedEta;
-  const rawCustomerAnchor = isRail ? (anchorDryForFormula || mlPredDestFromOcean) : (effectiveAnchorPort || mlPredictedPortDate);
+  const rawCustomerAnchor = isRail ? (railOutRemarkYmd || anchorDryForFormula || mlPredDestFromOcean) : (effectiveAnchorPort || mlPredictedPortDate);
   const customerStableEta =
-    rawCustomerAnchor && rawCustomerAnchor !== 'Pending'
+    isRail && mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
+      ? skipHolidayOrSunday(
+          addFilingBufferDays(
+            rawCustomerAnchor,
+            Math.max(4, Math.min(7, Math.max(mlPostRailResult.bufferDays, mlCustomerBufferDays)))
+          )
+        )
+      : rawCustomerAnchor && rawCustomerAnchor !== 'Pending'
       ? skipHolidayOrSunday(addFilingBufferDays(rawCustomerAnchor, mlCustomerBufferDays))
       : modelPredictedEta;
 

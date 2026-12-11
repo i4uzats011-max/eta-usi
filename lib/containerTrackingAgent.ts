@@ -13,6 +13,8 @@ import {
   isRailOutDestination as isRailOutDestinationUtil,
   calculateRailTransitInfo,
   calculateContainerEtaDates,
+  computeMlPostRailOutBufferEta,
+  detectActualRailOutDate,
   parseReceiptDate,
 } from '@/lib/dateUtils';
 import { computeContainerStatus, getTodayIstYmd } from '@/lib/containerStatus';
@@ -537,47 +539,62 @@ function computeReconciledMilestoneDates(params: {
   const isRailOutRequired = isRailOutDestinationUtil(destinationStr, remarks, ldbData);
   const railInfo = calculateRailTransitInfo(destinationStr, remarks, ldbData);
 
-  const clearanceBufferDays = isRailOutRequired ? 6 : 15;
-  let railTransitBufferDays = isRailOutRequired ? railInfo.railTransitDays : 0;
-  let totalBufferDays = railTransitBufferDays + clearanceBufferDays;
-
   const actualDryPortDate = isRailOutRequired ? detectActualDryPortDate(remarks, ldbData, seaPortName, existingDestDate) : '';
+  const actualRailOutDate = isRailOutRequired ? detectActualRailOutDate(remarks, ldbData) : '';
   const estimated = calculateContainerEtaDates(
     resolvedPortDate,
     isRailOutRequired,
     actualDryPortDate || undefined,
     destinationStr,
     remarks,
-    ldbData
+    ldbData,
+    actualRailOutDate || undefined
   );
 
   let suggestedDestDate = estimated.destinationDate;
   let suggestedEta = estimated.eta;
+  const postRailAnchor = actualRailOutDate || actualDryPortDate || estimated.railOutDate || (suggestedDestDate !== 'Pending' ? suggestedDestDate : '');
+  const mlPostRail = isRailOutRequired && postRailAnchor
+    ? computeMlPostRailOutBufferEta({ anchorDate: postRailAnchor })
+    : null;
+  const clearanceBufferDays = isRailOutRequired ? (mlPostRail?.bufferDays ?? estimated.postRailBufferDays ?? 5) : 15;
+  if (isRailOutRequired && mlPostRail && mlPostRail.eta !== 'Pending') {
+    suggestedEta = actualRailOutDate
+      ? mlPostRail.eta
+      : (suggestedDestDate !== 'Pending' && mlPostRail.eta < addFilingBufferDays(suggestedDestDate, 4)
+          ? computeMlPostRailOutBufferEta({ anchorDate: suggestedDestDate }).eta
+          : mlPostRail.eta);
+  }
+  let railTransitBufferDays = isRailOutRequired ? railInfo.railTransitDays : 0;
+  let totalBufferDays = railTransitBufferDays + clearanceBufferDays;
   let reconciliationNote = '';
 
   const parsedPortDate = new Date(resolvedPortDate);
   if (isRailOutRequired && !isNaN(parsedPortDate.getTime())) {
-    if (actualDryPortDate) {
+    if (actualRailOutDate || actualDryPortDate) {
+      const anchorUsed = actualRailOutDate || actualDryPortDate;
       const estDryOnly = addFilingBufferDays(resolvedPortDate.slice(0, 10), railInfo.railTransitDays);
       const estMs = new Date(estDryOnly).getTime();
-      const actMs = new Date(actualDryPortDate).getTime();
+      const actMs = new Date(anchorUsed).getTime();
       const shiftDays = Math.round((actMs - estMs) / 86400000);
       railTransitBufferDays = Math.max(1, Math.round((actMs - parsedPortDate.getTime()) / 86400000));
       totalBufferDays = railTransitBufferDays + clearanceBufferDays;
       const shiftLabel = shiftDays === 0 ? 'on schedule' : shiftDays > 0 ? `${shiftDays}d later than est.` : `${Math.abs(shiftDays)}d earlier than est.`;
-      reconciliationNote = `Railout/Derail at Dry Port ${actualDryPortDate} (${shiftLabel}); ETA = Dry Port + 4–7d (target +${clearanceBufferDays}d) -> ${suggestedEta}.`;
+      reconciliationNote = `Rail-Out ${anchorUsed} (${shiftLabel}); ML Post-Rail-Out +${clearanceBufferDays}d [4–7d holiday-aware: ${mlPostRail?.reason || 'standard'}] -> ${suggestedEta}.`;
     } else {
       // Mid-route estimation convergence: if estimated Dry Port arrival or ETA is already past while container is still in transit
       const todayStr = now.toISOString().slice(0, 10);
       if (suggestedDestDate !== 'Pending' && suggestedDestDate < todayStr) {
         const minLiveDryDate = addFilingBufferDays(todayStr, 2);
         suggestedDestDate = minLiveDryDate;
-        suggestedEta = addFilingBufferDays(minLiveDryDate, clearanceBufferDays);
-        railTransitBufferDays = Math.max(railInfo.railTransitDays, Math.round((new Date(minLiveDryDate).getTime() - parsedPortDate.getTime()) / 86400000));
-        totalBufferDays = railTransitBufferDays + clearanceBufferDays;
-        reconciliationNote = `In-transit schedule drift adjusted: Dry Port moved to ${suggestedDestDate}, ETA = Dry Port + 4–7d (target +${clearanceBufferDays}d) -> ${suggestedEta}.`;
+        const liveMlPost = computeMlPostRailOutBufferEta({ anchorDate: minLiveDryDate });
+        suggestedEta = liveMlPost.eta;
+        railTransitBufferDays = Math.max(railInfo.railTransitDays, Math.round((new Date(minLiveDryDate).getTime()) - parsedPortDate.getTime()) / 86400000);
+        railTransitBufferDays = Math.round(railTransitBufferDays);
+        totalBufferDays = railTransitBufferDays + liveMlPost.bufferDays;
+        reconciliationNote = `In-transit schedule drift adjusted: Rail-Out/ICD anchor ${suggestedDestDate} + ${liveMlPost.bufferDays}d ML holiday buffer -> ${suggestedEta}.`;
       } else {
-        reconciliationNote = `Distance-based (${railInfo.distanceKm} km @ ${railInfo.avgKmPerDay} km/d = ${railInfo.railTransitDays}d rail + 4–7d Dry Port clearance).`;
+        reconciliationNote = `Distance-based (${railInfo.distanceKm} km @ ${railInfo.avgKmPerDay} km/d = ${railInfo.railTransitDays}d rail; Post-Rail-Out +${clearanceBufferDays}d ML holiday buffer [4–7d]).`;
       }
     }
   } else if (!isRailOutRequired && resolvedPortDate && resolvedPortDate !== 'Pending') {

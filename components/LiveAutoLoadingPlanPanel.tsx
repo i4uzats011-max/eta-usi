@@ -311,13 +311,13 @@ export interface LiveAutoLoadingPlanPanelProps {
 }
 
 const DEFAULT_RULERS: MlRulerParameters = {
-  spaceWeightRatioPct: 40,
+  spaceWeightRatioPct: 50,
   fifoSpeedPriorityPct: 70,
   riskCapPct: 20,
   fastCustomerPct: 35,
   spaceUtilizationPct: 100,
-  weightUtilizationPct: 60,
-  targetDensityKgPerCbm: 253,
+  weightUtilizationPct: 98,
+  targetDensityKgPerCbm: 411,
 };
 
 function sanitizeSheetName(name: string, used: Set<string>): string {
@@ -438,6 +438,7 @@ export default function LiveAutoLoadingPlanPanel({
   >({});
   const [compulsoryReceiptPick, setCompulsoryReceiptPick] = useState<string>('');
   const [showGlobalDefaults, setShowGlobalDefaults] = useState<boolean>(false);
+  const [simple68Mode, setSimple68Mode] = useState<boolean>(true);
 
   // UI state
   const [loading, setLoading] = useState(true);
@@ -2024,11 +2025,77 @@ export default function LiveAutoLoadingPlanPanel({
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="text-xl font-semibold tracking-tight text-slate-900">Container Loading Plan</h2>
+              <h2 className="text-xl font-semibold tracking-tight text-slate-900">68 CBM Container Loading List</h2>
+              <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSimple68Mode(true);
+                    setShowGlobalDefaults(false);
+                    setShowReceiptOverrides(false);
+                    setShowChinaExceptions(false);
+                  }}
+                  className={`rounded-lg px-2.5 py-1 font-bold transition cursor-pointer ${
+                    simple68Mode ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Simple 68 CBM View
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSimple68Mode(false)}
+                  className={`rounded-lg px-2.5 py-1 font-bold transition cursor-pointer ${
+                    !simple68Mode ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Advanced Controls
+                </button>
+              </div>
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-200">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                {chinaSyncedOnly ? 'Live China-Synced Balance' : 'All Warehouse Balance'}
+                Standard: {targetCbm.toFixed(0)} CBM + Max {(maxWeightKg / 1000).toFixed(0)}T Weight
               </span>
+              <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px]">
+                <span className="font-semibold text-slate-500 px-1">Risk Split:</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlySafeContainers(false);
+                    setSafeContainersCount(0);
+                    setRulers((r) => ({ ...r, riskCapPct: 20 }));
+                  }}
+                  className={`rounded-md px-2 py-0.5 font-bold cursor-pointer ${
+                    !onlySafeContainers && rulers.riskCapPct === 20 ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-white'
+                  }`}
+                >
+                  Balanced 20%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlySafeContainers(false);
+                    setSafeContainersCount(0);
+                    setRulers((r) => ({ ...r, riskCapPct: 12 }));
+                  }}
+                  className={`rounded-md px-2 py-0.5 font-bold cursor-pointer ${
+                    !onlySafeContainers && rulers.riskCapPct === 12 ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-white'
+                  }`}
+                >
+                  Low 12%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlySafeContainers(true);
+                    setSafeContainersCount(0);
+                  }}
+                  className={`rounded-md px-2 py-0.5 font-bold cursor-pointer ${
+                    onlySafeContainers ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:bg-white'
+                  }`}
+                >
+                  100% Safe (0% Copy/BIS)
+                </button>
+              </div>
               {activeFrozenList.length > 0 && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700 ring-1 ring-inset ring-amber-200">
                   <Lock className="h-3 w-3" />
@@ -2502,7 +2569,66 @@ export default function LiveAutoLoadingPlanPanel({
         </div>
         )}
 
-        {/* Row C: Clean Single Action Bar (Compulsory Load/Exclude, Unverified Stock Exceptions, Base Defaults, Reset, Re-Optimize) */}
+        {/* Visual 68 CBM Fill Gauge Cards in Simple 68 CBM View */}
+        {plan && plan.containers.length > 0 && (
+          <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2 lg:grid-cols-3">
+            {plan.containers.map((c, idx) => {
+              const fillPct = Math.min(104, Math.round((c.total_cbm / Math.max(1, c.target_cbm)) * 1000) / 10);
+              const isOptimal = c.total_cbm >= c.target_cbm - 0.5 && c.total_cbm <= c.target_cbm + 0.5;
+              const isOver = c.total_cbm > c.target_cbm + 0.5;
+              return (
+                <button
+                  key={`gauge-${c.container_no}`}
+                  type="button"
+                  onClick={() => setActiveContainerIdx(idx)}
+                  className={`rounded-xl border p-3 text-left transition cursor-pointer ${
+                    activeContainerIdx === idx
+                      ? 'border-indigo-600 bg-indigo-50/40 ring-1 ring-indigo-600/20'
+                      : isOptimal
+                        ? 'border-emerald-300 bg-emerald-50/40 hover:bg-emerald-50'
+                        : isOver
+                          ? 'border-rose-300 bg-rose-50/40 hover:bg-rose-50'
+                          : 'border-amber-300 bg-amber-50/40 hover:bg-amber-50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-extrabold text-slate-900">
+                      {c.container_no} <span className="text-[11px] font-medium text-slate-500">({c.warehouse})</span>
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
+                        isOptimal
+                          ? 'bg-emerald-600 text-white'
+                          : isOver
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-amber-500 text-white'
+                      }`}
+                    >
+                      {c.total_cbm.toFixed(2)} / {c.target_cbm} m³ ({fillPct}%)
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        isOptimal ? 'bg-emerald-500' : isOver ? 'bg-rose-500' : 'bg-amber-500'
+                      }`}
+                      style={{ width: `${Math.min(100, fillPct)}%` }}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-600">
+                    <span>{c.total_cartons} CTN · {(c.total_weight_kg / 1000).toFixed(2)} MT · {c.item_count} lots</span>
+                    <span className="font-semibold text-emerald-700">
+                      {isOptimal ? '✓ 68 CBM Optimal' : isOver ? 'Trim Excess' : `${(c.target_cbm - c.total_cbm).toFixed(2)} m³ left`}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Row C: Clean Single Action Bar (hidden in Simple 68 CBM Mode unless user switches to Advanced Controls) */}
+        {!simple68Mode && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -2585,6 +2711,7 @@ export default function LiveAutoLoadingPlanPanel({
             Apply Parameters
           </button>
         </div>
+        )}
 
         {/* Always-Visible Active Compulsory Load / Exclude Chips (even when picker is collapsed) */}
         {(includeReceipts.length > 0 ||
