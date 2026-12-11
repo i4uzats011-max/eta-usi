@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface ILoadingPlanModelState extends Document {
   modelKey: string;
@@ -196,5 +198,8 @@ const LoadingPlanModelStateSchema = new Schema<ILoadingPlanModelState>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.LoadingPlanModelState) { LoadingPlanModelStateSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.LoadingPlanModelState); }
 export default mongoose.models.LoadingPlanModelState ||
   mongoose.model<ILoadingPlanModelState>('LoadingPlanModelState', LoadingPlanModelStateSchema);

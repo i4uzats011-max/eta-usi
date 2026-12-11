@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IShippingLine extends Document {
   name: string;             // Carrier identifier / code (e.g. 'MSC', 'MAERSK', 'COSCO', 'WAN_HAI')
@@ -77,4 +79,7 @@ const ShippingLineSchema = new Schema<IShippingLine>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.ShippingLine) { ShippingLineSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ShippingLine); }
 export default mongoose.models.ShippingLine || mongoose.model<IShippingLine>('ShippingLine', ShippingLineSchema);

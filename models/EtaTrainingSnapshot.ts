@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface INewsSnapshotItem {
   title: string;
@@ -208,5 +210,8 @@ const EtaTrainingSnapshotSchema = new Schema<IEtaTrainingSnapshot>(
 
 EtaTrainingSnapshotSchema.index({ container: 1, snapshotDate: 1 }, { unique: true });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.EtaTrainingSnapshot) { EtaTrainingSnapshotSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.EtaTrainingSnapshot); }
 export default mongoose.models.EtaTrainingSnapshot ||
   mongoose.model<IEtaTrainingSnapshot>('EtaTrainingSnapshot', EtaTrainingSnapshotSchema);

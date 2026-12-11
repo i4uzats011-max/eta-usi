@@ -8,7 +8,15 @@ using recency time-decay weights, origin/vessel/lane congestion features, and pa
 import json
 import math
 import os
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+try:
+    from ml_customs.crypto_utils import decrypt_deep
+except Exception:
+    decrypt_deep = lambda x: x  # type: ignore
 import numpy as np
 import pandas as pd
 from pymongo import MongoClient
@@ -356,8 +364,7 @@ def main():
             {"etaErrorDays": 1},
         )
     )
-    delivered = list(
-        db["containers"].find(
+    delivered = [decrypt_deep(d) for d in db["containers"].find(
             {"isDelivered": True},
             {
                 "container": 1,
@@ -377,20 +384,15 @@ def main():
                 "deliveryDate": 1,
                 "remarks": 1,
             },
-        )
-    )
-    shipments = list(
-        db["shipments"].find(
+        )]
+    shipments = [decrypt_deep(d) for d in db["shipments"].find(
             {"date": {"$exists": True, "$ne": ""}},
             {"container": 1, "receipt": 1, "date": 1, "commodity": 1, "english": 1, "weight": 1, "volume": 1, "type": 1, "packaging": 1, "isLabblerGoods": 1},
-        )
-    )
-    wh_receipts = list(
-        db["warehousereceipts"].find(
+        )]
+    wh_receipts = [decrypt_deep(d) for d in db["warehousereceipts"].find(
             {},
             {"receipt": 1, "commodity": 1, "english": 1, "weight": 1, "volume": 1, "packaging": 1, "isLabblerGoods": 1},
-        )
-    )
+        )]
     wh_by_receipt = {str(w.get("receipt") or "").strip().upper(): w for w in wh_receipts if w.get("receipt")}
     news_docs = list(db["tradenews"].find({}, {"title": 1}).sort("publishedAt", -1).limit(15))
     print(f"Loaded {len(delivered)} delivered containers, {len(shipments)} shipments, {snapshots_count} snapshots.", flush=True)

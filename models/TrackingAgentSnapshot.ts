@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface ITrackingAgentSnapshot extends Document {
   snapshotKey: string;
@@ -44,6 +46,9 @@ const TrackingAgentSnapshotSchema = new Schema<ITrackingAgentSnapshot>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.TrackingAgentSnapshot) { TrackingAgentSnapshotSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.TrackingAgentSnapshot); }
 const TrackingAgentSnapshot: Model<ITrackingAgentSnapshot> =
   mongoose.models.TrackingAgentSnapshot ||
   mongoose.model<ITrackingAgentSnapshot>('TrackingAgentSnapshot', TrackingAgentSnapshotSchema);

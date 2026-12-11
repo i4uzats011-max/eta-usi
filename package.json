@@ -20,7 +20,11 @@
     "telegram:bot": "node --env-file=.env scripts/telegram-bot-runner.js",
     "cap": "cap",
     "cap:sync": "cap sync android",
-    "test:exception-report": "node --test --experimental-strip-types tests/exceptionReport.test.ts"
+    "test:exception-report": "node --test --experimental-strip-types tests/exceptionReport.test.ts",
+    "db:init-key": "node scripts/init-encryption-key.js",
+    "db:encrypt:dry": "node scripts/encrypt-existing-db.js --dry-run",
+    "db:encrypt:live": "node scripts/encrypt-existing-db.js --execute",
+    "db:decrypt-tool": "node scripts/decrypt-tool.js"
   },
   "dependencies": {
     "@capacitor/android": "^8.6.2",

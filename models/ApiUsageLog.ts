@@ -1,4 +1,6 @@
 import mongoose, { Schema } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IApiUsageLog {
   _id?: any;
@@ -41,5 +43,8 @@ const ApiUsageLogSchema = new Schema(
 // Index for telemetry aggregation queries
 ApiUsageLogSchema.index({ apiName: 1, createdAt: -1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.ApiUsageLog) { ApiUsageLogSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ApiUsageLog); }
 export default mongoose.models.ApiUsageLog ||
   mongoose.model('ApiUsageLog', ApiUsageLogSchema);

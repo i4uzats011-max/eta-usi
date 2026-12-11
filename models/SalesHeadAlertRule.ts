@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export type SalesHeadAlertRuleType = 'ITEM_CATEGORY' | 'MARKA_RISK';
 export type SalesHeadAlertSeverity = 'RESTRICTED' | 'HIGH_RISK' | 'WATCH';
@@ -43,5 +45,8 @@ const SalesHeadAlertRuleSchema = new Schema<ISalesHeadAlertRule>(
   { timestamps: true }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.SalesHeadAlertRule) { SalesHeadAlertRuleSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.SalesHeadAlertRule); }
 export default mongoose.models.SalesHeadAlertRule ||
   mongoose.model<ISalesHeadAlertRule>('SalesHeadAlertRule', SalesHeadAlertRuleSchema);

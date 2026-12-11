@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IWebPushSubscription extends Document {
   token: string;              // Public tracking link token (e.g. trk_982ab1)
@@ -27,6 +29,9 @@ const WebPushSubscriptionSchema = new Schema<IWebPushSubscription>(
   { timestamps: true }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.WebPushSubscription) { WebPushSubscriptionSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.WebPushSubscription); }
 const WebPushSubscription: Model<IWebPushSubscription> =
   mongoose.models.WebPushSubscription ||
   mongoose.model<IWebPushSubscription>('WebPushSubscription', WebPushSubscriptionSchema);

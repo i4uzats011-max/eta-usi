@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { LoadingRiskTier, LoadingZone } from '@/models/DraftLoadingPlan';
 
 export type FrozenPlanSource = 'DIRECT_FREEZE' | 'UPLOADED_EXCEL';
@@ -74,5 +76,8 @@ const FrozenLoadingPlanSchema = new Schema<IFrozenLoadingPlan>(
 
 FrozenLoadingPlanSchema.index({ status: 1, frozen_at: -1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.FrozenLoadingPlan) { FrozenLoadingPlanSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.FrozenLoadingPlan); }
 export default mongoose.models.FrozenLoadingPlan ||
   mongoose.model<IFrozenLoadingPlan>('FrozenLoadingPlan', FrozenLoadingPlanSchema);

@@ -13,7 +13,16 @@ import json
 import math
 import os
 import re
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+try:
+    from ml_customs.crypto_utils import decrypt_deep, encrypt_json
+except Exception:
+    decrypt_deep = lambda x: x  # type: ignore
+    encrypt_json = lambda x: x  # type: ignore
 
 import joblib
 import numpy as np
@@ -257,8 +266,7 @@ def main():
     client = MongoClient(mongo_uri, serverSelectionTimeoutMS=15000)
     db = client["cargo_tracker_v2"]
 
-    containers = list(
-        db["containers"].find(
+    containers = [decrypt_deep(d) for d in db["containers"].find(
             {},
             {
                 "container": 1,
@@ -271,10 +279,8 @@ def main():
                 "totalQuantity": 1,
                 "createdAt": 1,
             },
-        )
-    )
-    shipments = list(
-        db["shipments"].find(
+        )]
+    shipments = [decrypt_deep(d) for d in db["shipments"].find(
             {},
             {
                 "container": 1,
@@ -302,10 +308,8 @@ def main():
                 "hasMismatch": 1,
                 "salesDiscrepancy": 1,
             },
-        )
-    )
-    receipts = list(
-        db["warehousereceipts"].find(
+        )]
+    receipts = [decrypt_deep(d) for d in db["warehousereceipts"].find(
             {"quantity": {"$gt": 0}},
             {
                 "_id": 1,
@@ -335,15 +339,12 @@ def main():
                 "hasMismatch": 1,
                 "salesDiscrepancy": 1,
             },
-        )
-    )
-    exception_logs = list(db["inventoryexceptionlogs"].find({}, {"receipt": 1, "status": 1, "sku": 1, "party": 1, "warehouse": 1, "exceptionType": 1}))
-    confirmed_preds = list(
-        db["loadingplanpredictions"].find(
+        )]
+    exception_logs = [decrypt_deep(d) for d in db["inventoryexceptionlogs"].find({}, {"receipt": 1, "status": 1, "sku": 1, "party": 1, "warehouse": 1, "exceptionType": 1})]
+    confirmed_preds = [decrypt_deep(d) for d in db["loadingplanpredictions"].find(
             {"feedbackMatch": {"$ne": None}},
             {"warehouseGroup": 1, "items": 1, "feedbackMatch": 1, "predictedTotals": 1},
-        )
-    )
+        )]
     news_docs = list(db["tradenews"].find({}, {"title": 1, "description": 1, "category": 1, "publishedAt": 1, "regulatoryRiskWeight": 1}))
     rel_news_re = re.compile(r"\b(customs|cbic|icegate|bis|qco|gacc|1039|container|freight|shipping|vessel|port|vgm|imdg|blank sailing|maersk|cma cgm|cosco|oocl|msc|hmm|nhava sheva|mundra|ningbo|guangzhou|nansha|yiwu|lithium|tariff|import|export|maritime|cargo|red sea)\b", re.I)
     valid_news = [n for n in news_docs if rel_news_re.search(f"{n.get('title') or ''} {n.get('description') or ''}")]
@@ -2171,8 +2172,8 @@ def main():
         "summary": model_summary,
     }, joblib_path)
 
-    # Persist into MongoDB LoadingPlanModelState while preserving online feedbackCalibration
-    existing_state = db["loadingplanmodelstates"].find_one({"modelKey": "primary_loading_plan_model"})
+    # Persist into MongoDB LoadingPlanModelState while preserving online feedbackCalibration (E2EE encrypted)
+    existing_state = decrypt_deep(db["loadingplanmodelstates"].find_one({"modelKey": "primary_loading_plan_model"}))
     feedback_cal = (existing_state or {}).get("feedbackCalibration") or {
         "itemLoadBias": {},
         "itemSplitRatioOverride": {},
@@ -2184,13 +2185,20 @@ def main():
         "recentMatchLogs": [],
     }
 
+    encrypted_model_payload = {**model_summary, "feedbackCalibration": feedback_cal}
+    for _enc_k in (
+        "metrics", "anomalyDetection", "rlPolicy", "nlpModel", "clusteringModel",
+        "gnnModel", "tfModelWeights", "learnedConstraints", "featureWeights", "feedbackCalibration"
+    ):
+        if _enc_k in encrypted_model_payload and encrypted_model_payload[_enc_k] is not None:
+            encrypted_model_payload[_enc_k] = encrypt_json(encrypted_model_payload[_enc_k])
+
     db["loadingplanmodelstates"].update_one(
         {"modelKey": "primary_loading_plan_model"},
         {
             "$set": {
-                **model_summary,
+                **encrypted_model_payload,
                 "trainedAt": datetime.now(timezone.utc),
-                "feedbackCalibration": feedback_cal,
                 "updatedAt": datetime.now(timezone.utc),
             },
             "$setOnInsert": {"createdAt": datetime.now(timezone.utc)},

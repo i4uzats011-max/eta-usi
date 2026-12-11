@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IWarehouse extends Document {
   name: string;
@@ -49,4 +51,7 @@ const WarehouseSchema = new Schema<IWarehouse>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.Warehouse) { WarehouseSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Warehouse); }
 export default mongoose.models.Warehouse || mongoose.model<IWarehouse>('Warehouse', WarehouseSchema);

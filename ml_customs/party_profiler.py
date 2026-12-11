@@ -116,30 +116,33 @@ def compute_and_sync_party_profiles(sync_mongo: bool = True) -> Dict[str, Any]:
     if db is None:
         return {"ok": False, "error": "MongoDB unavailable"}
 
+    from ml_customs.crypto_utils import decrypt_deep, encrypt_doc_fields, encrypt_json, encrypt_string
+
     containers_map: Dict[str, Dict[str, Any]] = {}
     for c in db["containers"].find({}, {"container": 1, "isDelivered": 1, "status": 1, "loadingDate": 1}):
+        c = decrypt_deep(c)
         k = str(c.get("container") or "").upper().strip()
         if k:
             containers_map[k] = c
 
-    sh_docs = list(db["shipments"].find({}, {
+    sh_docs = [decrypt_deep(d) for d in db["shipments"].find({}, {
         "_id": 1, "receipt": 1, "container": 1, "warehouse": 1, "date": 1, "loadingDate": 1,
         "mainMarka": 1, "subMarka": 1, "party": 1, "partyPhone": 1, "phone": 1,
         "english": 1, "commodity": 1, "quantity": 1, "status": 1, "isDelivered": 1,
-    }))
-    wh_docs = list(db["warehousereceipts"].find({}, {
+    })]
+    wh_docs = [decrypt_deep(d) for d in db["warehousereceipts"].find({}, {
         "_id": 1, "receipt": 1, "warehouse": 1, "date": 1,
         "mainMarka": 1, "subMarka": 1, "party": 1, "partyPhone": 1, "phone": 1,
         "english": 1, "commodity": 1, "quantity": 1, "loadedQuantity": 1, "remainingQuantity": 1,
         "status": 1, "stockstatus": 1, "isDelivered": 1,
-    }))
-    bill_docs = list(db["bills"].find({}, {
+    })]
+    bill_docs = [decrypt_deep(d) for d in db["bills"].find({}, {
         "billNumber": 1, "receipt": 1, "mainMarka": 1, "customerName": 1, "consigneeName": 1, "phone": 1,
-    }).limit(2500))
-    wa_docs = list(db["whatsappqavectors"].find({}, {
+    }).limit(2500)]
+    wa_docs = [decrypt_deep(d) for d in db["whatsappqavectors"].find({}, {
         "chatKey": 1, "senderName": 1, "phoneNumber": 1, "questionText": 1, "matchedReceipt": 1,
         "extractedMarkas": 1, "extractedReceipts": 1, "extractedContainers": 1, "createdAt": 1,
-    }).sort("createdAt", -1).limit(3000))
+    }).sort("createdAt", -1).limit(3000)]
 
     wa_by_phone: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     wa_by_marka: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -520,10 +523,16 @@ def compute_and_sync_party_profiles(sync_mongo: bool = True) -> Dict[str, Any]:
             **details,
         })
 
+        enc_tag_text = encrypt_string(tag_text)
+        enc_details = encrypt_json(details)
+        enc_profile_doc = encrypt_doc_fields(
+            {"partyProfileId": party_id, "partyProfileTag": tag_text, **details},
+            skip_keys={"_id", "partyProfileId"},
+        )
         prof_ops.append(
             UpdateOne(
                 {"partyProfileId": party_id},
-                {"$set": {"partyProfileId": party_id, "partyProfileTag": tag_text, **details}},
+                {"$set": enc_profile_doc},
                 upsert=True,
             )
         )
@@ -532,9 +541,9 @@ def compute_and_sync_party_profiles(sync_mongo: bool = True) -> Dict[str, Any]:
             if r["receipt"]:
                 tags_by_receipt[r["receipt"]] = {"partyProfileTag": tag_text, "partyProfileDetails": details}
             if r["src_kind"] == "shipment":
-                sh_ops.append(UpdateOne({"_id": r["_id"]}, {"$set": {"partyProfileTag": tag_text, "partyProfileDetails": details}}))
+                sh_ops.append(UpdateOne({"_id": r["_id"]}, {"$set": {"partyProfileTag": enc_tag_text, "partyProfileDetails": enc_details}}))
             else:
-                wh_ops.append(UpdateOne({"_id": r["_id"]}, {"$set": {"partyProfileTag": tag_text, "partyProfileDetails": details}}))
+                wh_ops.append(UpdateOne({"_id": r["_id"]}, {"$set": {"partyProfileTag": enc_tag_text, "partyProfileDetails": enc_details}}))
 
     # Persist to MongoDB & JSON cache
     for i in range(0, len(prof_ops), 500):

@@ -1,5 +1,6 @@
 import { Redis } from '@upstash/redis';
 import { parseReceiptDate } from '@/lib/dateUtils';
+import { encryptJson, decryptValue, isEncryptionEnabled } from '@/lib/cryptoEngine';
 
 // ==========================================
 // UPSTASH FREE PLAN OPTIMIZED CACHING ENGINE
@@ -167,9 +168,12 @@ export async function getCache<T = any>(key: string): Promise<T | null> {
   const redis = getRedisClient();
   if (!redis) return null;
 
-  // 2. Query Upstash Redis L2 (Exclusively for Container Track Status)
+  // 2. Query Upstash Redis L2 (Exclusively for Container Track Status, E2EE encrypted)
   try {
-    const data = await redis.get<T>(key);
+    const rawData = await redis.get<any>(key);
+    const data = (rawData !== null && rawData !== undefined && isEncryptionEnabled()
+      ? decryptValue(rawData)
+      : rawData) as T | null;
     if (data !== null && data !== undefined) {
       const d: any = data;
       const targetObj = d?.trackByContainer || d?.data?.trackByContainer || d;
@@ -241,9 +245,10 @@ export async function setCache(
   const redis = getRedisClient();
   if (!redis) return true;
 
-  // 2. Store in Upstash Redis L2 with dynamic TTL (ETA + 7 days)
+  // 2. Store in Upstash Redis L2 with dynamic TTL (ETA + 7 days, E2EE encrypted)
   try {
-    await redis.set(key, value, { ex: effectiveTTL });
+    const payloadToStore = isEncryptionEnabled() ? encryptJson(value) : value;
+    await redis.set(key, payloadToStore, { ex: effectiveTTL });
     return true;
   } catch (err: any) {
     const msg = String(err?.message || err);

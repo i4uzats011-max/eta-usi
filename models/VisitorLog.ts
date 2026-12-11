@@ -1,4 +1,6 @@
 import mongoose, { Schema, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IVisitorLog {
   _id?: any;
@@ -107,6 +109,9 @@ VisitorLogSchema.index({ visitorId: 1, createdAt: -1 });
 VisitorLogSchema.index({ isMobile: 1, createdAt: -1 });
 VisitorLogSchema.index({ country: 1, city: 1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.VisitorLog) { VisitorLogSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.VisitorLog); }
 const VisitorLog: Model<IVisitorLog> =
   mongoose.models.VisitorLog || mongoose.model<IVisitorLog>('VisitorLog', VisitorLogSchema);
 

@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IReceiptEntry {
   id: string;
@@ -82,6 +84,9 @@ const ReceiptTrackingSchema = new Schema<IReceiptTracking>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.ReceiptTracking) { ReceiptTrackingSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ReceiptTracking); }
 const ReceiptTracking: Model<IReceiptTracking> =
   mongoose.models.ReceiptTracking ||
   mongoose.model<IReceiptTracking>('ReceiptTracking', ReceiptTrackingSchema);

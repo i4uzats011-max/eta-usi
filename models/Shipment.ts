@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IGoodsRateItem {
   _id?: any;
@@ -336,4 +338,7 @@ ShipmentSchema.index({ createdAt: -1 });
 ShipmentSchema.index({ mainMarka: 1 });
 ShipmentSchema.index({ subMarka: 1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.Shipment) { ShipmentSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Shipment); }
 export default mongoose.models.Shipment || mongoose.model<IShipment>('Shipment', ShipmentSchema);

@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface ITrackingQuery extends Document {
   token: string;
@@ -33,6 +35,9 @@ const TrackingQuerySchema = new Schema<ITrackingQuery>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.TrackingQuery) { TrackingQuerySchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.TrackingQuery); }
 const TrackingQuery: Model<ITrackingQuery> =
   mongoose.models.TrackingQuery ||
   mongoose.model<ITrackingQuery>('TrackingQuery', TrackingQuerySchema);

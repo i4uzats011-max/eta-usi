@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IReceiptItem {
   _id?: any;
@@ -406,4 +408,7 @@ WarehouseReceiptSchema.pre('save', function (next) {
   next();
 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.WarehouseReceipt) { WarehouseReceiptSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.WarehouseReceipt); }
 export default mongoose.models.WarehouseReceipt || mongoose.model<IWarehouseReceipt>('WarehouseReceipt', WarehouseReceiptSchema);

@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export type LoadingRiskTier = 'SAFE' | 'MODERATE' | 'HIGH_RISK';
 export type LoadingZone = 'FRONT_SAFE' | 'MID_MODERATE' | 'DOOR_RISKY';
@@ -214,5 +216,8 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
   { timestamps: true, strict: false }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.DraftLoadingPlan) { DraftLoadingPlanSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.DraftLoadingPlan); }
 export default mongoose.models.DraftLoadingPlan ||
   mongoose.model<IDraftLoadingPlan>('DraftLoadingPlan', DraftLoadingPlanSchema);

@@ -59,3 +59,7 @@ venv/
 
 # artifacts
 artifacts/
+
+# Private E2EE Master Key Backup Files (NEVER PUSH TO GITHUB)
+*.key.json
+PRIVATE_MASTER_KEY*

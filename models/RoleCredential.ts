@@ -1,4 +1,6 @@
 import mongoose, { Schema, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { UserRole } from '@/lib/auth';
 
 export interface IRoleCredential {
@@ -38,6 +40,9 @@ const RoleCredentialSchema: Schema = new Schema<IRoleCredential>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.RoleCredential) { RoleCredentialSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.RoleCredential); }
 const RoleCredential: Model<IRoleCredential> =
   mongoose.models.RoleCredential ||
   mongoose.model<IRoleCredential>('RoleCredential', RoleCredentialSchema);

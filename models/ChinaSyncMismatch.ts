@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export type MismatchType =
   | 'QUANTITY_MISMATCH'
@@ -110,5 +112,8 @@ ChinaSyncMismatchSchema.index(
   { name: 'uniq_active_mismatch' }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.ChinaSyncMismatch) { ChinaSyncMismatchSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ChinaSyncMismatch); }
 export default mongoose.models.ChinaSyncMismatch ||
   mongoose.model<IChinaSyncMismatch>('ChinaSyncMismatch', ChinaSyncMismatchSchema);

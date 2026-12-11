@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export type ClearanceTemplateFormatId =
   | 'STANDARD_3SHEET_PL_CI'
@@ -63,5 +65,8 @@ const ClearanceTemplateSchema = new Schema<IClearanceTemplate>(
   { timestamps: true }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.ClearanceTemplate) { ClearanceTemplateSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ClearanceTemplate); }
 export default mongoose.models.ClearanceTemplate ||
   mongoose.model<IClearanceTemplate>('ClearanceTemplate', ClearanceTemplateSchema);

@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional
 
 from pymongo import MongoClient, UpdateOne
 
+from ml_customs.crypto_utils import encrypt_doc_fields, encrypt_json, encrypt_string
+
 
 def _load_env_vars() -> Dict[str, str]:
     env_vars: Dict[str, str] = {}
@@ -61,19 +63,19 @@ def sync_vectors_to_mongodb(
         ship_col = db["customs_ml_shipments"]
         vec_col = db["customs_ml_vectors"]
 
-        # 1. Upsert shipments
+        # 1. Upsert shipments (E2EE encrypted sensitive fields)
         if ship_rows:
             ops = []
             for idx, sr in enumerate(ship_rows):
-                doc = dict(sr)
-                doc["vector"] = ship_vecs[idx].tolist() if idx < len(ship_vecs) else []
-                doc["vectorDim"] = len(doc["vector"])
+                doc = encrypt_doc_fields(dict(sr))
+                doc["vector"] = encrypt_json(ship_vecs[idx].tolist() if idx < len(ship_vecs) else [])
+                doc["vectorDim"] = len(ship_vecs[idx]) if idx < len(ship_vecs) else 0
                 doc["syncedAt"] = now
                 ops.append(UpdateOne({"shipment_id": sr["shipment_id"]}, {"$set": doc}, upsert=True))
             if ops:
                 ship_col.bulk_write(ops, ordered=False)
 
-        # 2. Upsert item vectors (BOE + Loading) in batches
+        # 2. Upsert item vectors (BOE + Loading) in batches (E2EE encrypted)
         vec_ops = []
         for idx, r in enumerate(boe_rows):
             key = f"boe:{r['shipment_id']}:{r['sno']}:{idx}"
@@ -85,17 +87,17 @@ def sync_vectors_to_mongodb(
                             "vectorKey": key,
                             "recordType": "boe_item",
                             "shipment_id": r["shipment_id"],
-                            "item_name": r["item_name"],
-                            "hsn_code": r["hsn_code"],
+                            "item_name": encrypt_string(str(r["item_name"] or "")),
+                            "hsn_code": encrypt_string(str(r["hsn_code"] or "")),
                             "uqc": r["uqc"],
                             "unit_price_usd": r["unit_price_usd"],
                             "bcd_rate": r["bcd_rate"],
                             "sws_rate": r["sws_rate"],
                             "igst_rate": r["igst_rate"],
                             "has_bis_tag": r["has_bis_tag"],
-                            "bis_r_number": r["bis_r_number"],
+                            "bis_r_number": encrypt_string(str(r["bis_r_number"] or "")),
                             "uplift_factor": r["uplift_factor"],
-                            "vector": boe_vecs[idx].tolist() if idx < len(boe_vecs) else [],
+                            "vector": encrypt_json(boe_vecs[idx].tolist() if idx < len(boe_vecs) else []),
                             "vectorDim": vector_dim,
                             "syncedAt": now,
                         }
@@ -113,7 +115,7 @@ def sync_vectors_to_mongodb(
                             "vectorKey": key,
                             "recordType": "loading_item",
                             "shipment_id": r["shipment_id"],
-                            "item_name": r["item_name"],
+                            "item_name": encrypt_string(str(r["item_name"] or "")),
                             "warehouse": r.get("warehouse", ""),
                             "ctn": r["ctn"],
                             "cbm": r["cbm"],
@@ -124,7 +126,7 @@ def sync_vectors_to_mongodb(
                             "gw_per_ctn": r["gw_per_ctn"],
                             "tare_per_ctn": r["tare_per_ctn"],
                             "clearance_rate": r["clearance_rate"],
-                            "vector": load_vecs[idx].tolist() if idx < len(load_vecs) else [],
+                            "vector": encrypt_json(load_vecs[idx].tolist() if idx < len(load_vecs) else []),
                             "vectorDim": vector_dim,
                             "syncedAt": now,
                         }
@@ -155,10 +157,10 @@ def sync_vectors_to_mongodb(
                             "$set": {
                                 "vectorKey": ukey,
                                 "source_group": ur.get("source_group", ""),
-                                "file_name": ur.get("file_name", ""),
+                                "file_name": encrypt_string(str(ur.get("file_name", "") or "")),
                                 "container_hint": ur.get("container_hint", ""),
-                                "summary_text": (ur.get("summary_text") or "")[:2000],
-                                "vector": unstruct_vecs[idx].tolist() if unstruct_vecs is not None and idx < len(unstruct_vecs) else [],
+                                "summary_text": encrypt_string((ur.get("summary_text") or "")[:2000]),
+                                "vector": encrypt_json(unstruct_vecs[idx].tolist() if unstruct_vecs is not None and idx < len(unstruct_vecs) else []),
                                 "vectorDim": vector_dim,
                                 "syncedAt": now,
                             }
@@ -197,7 +199,7 @@ def save_model_state_to_mongodb(summary: Dict[str, Any]) -> Dict[str, Any]:
         col = db["customs_ml_models"]
         col.update_one(
             {"modelKey": "customs_loading_packing_risk_duty_v1"},
-            {"$set": {**summary, "modelKey": "customs_loading_packing_risk_duty_v1", "updatedAt": datetime.now(timezone.utc).isoformat()}},
+            {"$set": {**encrypt_doc_fields(summary), "modelKey": "customs_loading_packing_risk_duty_v1", "updatedAt": datetime.now(timezone.utc).isoformat()}},
             upsert=True,
         )
         return {"mongo_saved": True}

@@ -21,6 +21,11 @@ from typing import Any, Dict, Optional
 from pymongo import ASCENDING, MongoClient
 
 from schemas import SheetExtraction
+try:
+    from ml_customs.crypto_utils import encrypt_string, encrypt_json
+except Exception:
+    encrypt_string = lambda x: x  # type: ignore
+    encrypt_json = lambda x: x  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +121,9 @@ class MongoSheetRepository:
             "sheet_name": sheet_name,
             "content_hash": content_hash,
             "processed_at": datetime.now(timezone.utc).isoformat(),
-            "extracted_data": extraction_dump,
-            "raw_markdown_snapshot": raw_markdown_snapshot,
-            "image_paths": safe_image_paths,
+            "extracted_data": encrypt_json(extraction_dump),
+            "raw_markdown_snapshot": encrypt_string(raw_markdown_snapshot),
+            "image_paths": [encrypt_string(p) for p in safe_image_paths],
         }
 
         result = self.collection.update_one(

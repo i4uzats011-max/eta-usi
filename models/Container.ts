@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { computeContainerStatus, hasActualContainerNumber } from '@/lib/containerStatus';
 
 export interface IContainerRemark {
@@ -221,4 +223,7 @@ ContainerSchema.pre(['findOneAndUpdate', 'updateOne'], function (next) {
   next();
 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.Container) { ContainerSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Container); }
 export default mongoose.models.Container || mongoose.model<IContainer>('Container', ContainerSchema);

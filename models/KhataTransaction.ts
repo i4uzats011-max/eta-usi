@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export type TransactionType = 'LEN_DEN' | 'EXPENSE' | 'INCOME';
 export type TransactionSubType = 'GAVE' | 'GOT' | 'EXPENSE' | 'INCOME';
@@ -92,5 +94,8 @@ const KhataTransactionSchema = new Schema<IKhataTransaction>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.KhataTransaction) { KhataTransactionSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.KhataTransaction); }
 export default mongoose.models.KhataTransaction ||
   mongoose.model<IKhataTransaction>('KhataTransaction', KhataTransactionSchema);

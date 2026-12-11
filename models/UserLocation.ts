@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface ILocationBreadcrumb {
   latitude: number;
@@ -66,6 +68,9 @@ const UserLocationSchema = new Schema<IUserLocation>(
 UserLocationSchema.index({ lastSeenAt: -1 });
 UserLocationSchema.index({ username: 1, lastSeenAt: -1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.UserLocation) { UserLocationSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.UserLocation); }
 const UserLocation: Model<IUserLocation> =
   mongoose.models.UserLocation || mongoose.model<IUserLocation>('UserLocation', UserLocationSchema);
 

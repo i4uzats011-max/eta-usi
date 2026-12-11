@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IEwayCredential extends Document {
   label: string;                // Profile identifier e.g. "Primary Seller", "Afsana Logistics"
@@ -31,6 +33,9 @@ const EwayCredentialSchema = new Schema<IEwayCredential>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.EwayCredential) { EwayCredentialSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.EwayCredential); }
 const EwayCredential: mongoose.Model<IEwayCredential> =
   (mongoose.models && mongoose.models.EwayCredential) ||
   mongoose.model<IEwayCredential>('EwayCredential', EwayCredentialSchema);

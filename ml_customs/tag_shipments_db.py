@@ -262,22 +262,25 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
     live_wh: List[Dict[str, Any]] = []
     party_counts: Dict[str, int] = {}
 
+    from ml_customs.crypto_utils import decrypt_deep, encrypt_json, encrypt_string
+
     if db is not None:
         for c in db["containers"].find({}, {"container": 1, "containerNumber": 1, "isDelivered": 1, "status": 1, "shippingLine": 1, "shippedTo": 1, "totalVolume": 1, "totalWeight": 1}):
+            c = decrypt_deep(c)
             k1 = _canon_container(c.get("container", ""))
             if k1:
                 mongo_containers[k1] = c
             k2 = str(c.get("containerNumber") or "").upper().strip()
             if k2:
                 mongo_containers[k2] = c
-        live_shipments = list(db["shipments"].find({}, {
+        live_shipments = [decrypt_deep(d) for d in db["shipments"].find({}, {
             "_id": 1, "receipt": 1, "container": 1, "containerNumber": 1, "english": 1, "commodity": 1,
             "party": 1, "quantity": 1, "weight": 1, "volume": 1, "salesRate": 1, "isDelivered": 1, "status": 1
-        }))
-        live_wh = list(db["warehousereceipts"].find({}, {
+        })]
+        live_wh = [decrypt_deep(d) for d in db["warehousereceipts"].find({}, {
             "_id": 1, "receipt": 1, "english": 1, "commodity": 1, "party": 1, "quantity": 1,
             "weight": 1, "volume": 1, "salesRate": 1, "status": 1
-        }))
+        })]
         for doc in live_shipments + live_wh:
             pt = str(doc.get("party") or "").strip().upper()
             if pt:
@@ -629,15 +632,17 @@ def compute_and_sync_cost_tags(exchange_rate: float = 95.9, sync_mongo: bool = T
             tags_by_item[txt.upper()] = {"costTag": tag_str, "costTagDetails": details}
 
             if db is not None:
+                enc_tag_str = encrypt_string(tag_str)
+                enc_details = encrypt_json(details)
                 if src_kind == "shipment":
-                    sh_ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"costTag": tag_str, "costTagDetails": details}}))
+                    sh_ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"costTag": enc_tag_str, "costTagDetails": enc_details}}))
                 else:
-                    wh_ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"costTag": tag_str, "costTagDetails": details}}))
+                    wh_ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"costTag": enc_tag_str, "costTagDetails": enc_details}}))
                 if rec_no:
                     tag_ops.append(
                         UpdateOne(
                             {"receipt": rec_no, "sourceKind": src_kind},
-                            {"$set": {"receipt": rec_no, "sourceKind": src_kind, "itemName": txt, "container": cnt_key, "costTag": tag_str, "costTagDetails": details}},
+                            {"$set": {"receipt": rec_no, "sourceKind": src_kind, "itemName": encrypt_string(txt), "container": cnt_key, "costTag": enc_tag_str, "costTagDetails": enc_details}},
                             upsert=True,
                         )
                     )

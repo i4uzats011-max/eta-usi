@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IItemHsn extends Document {
   itemName: string;          // Normalized product/commodity name
@@ -31,4 +33,7 @@ const ItemHsnSchema = new Schema<IItemHsn>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.ItemHsn) { ItemHsnSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ItemHsn); }
 export default mongoose.models.ItemHsn || mongoose.model<IItemHsn>('ItemHsn', ItemHsnSchema);

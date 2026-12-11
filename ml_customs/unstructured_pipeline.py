@@ -575,7 +575,10 @@ def save_to_mongodb(
         if db is None:
             return {"saved": False, "reason": "MONGO_URI not configured", "localAudit": str(LOCAL_AUDIT_PATH)}
         try:
-            # 1. Clean structured collection (`clearancevectordocs` — matches Mongoose ClearanceVectorDoc)
+            from ml_customs.crypto_utils import encrypt_doc_fields, encrypt_json, encrypt_string
+
+            enc_web_items = [encrypt_doc_fields(dict(it)) if isinstance(it, dict) else it for it in web_items]
+            # 1. Clean structured collection (`clearancevectordocs` — matches Mongoose ClearanceVectorDoc, E2EE encrypted)
             db["clearancevectordocs"].update_one(
                 {"containerNo": clean_container},
                 {
@@ -583,7 +586,7 @@ def save_to_mongodb(
                         "containerNo": clean_container,
                         "status": "Draft",
                         "isDelivered": False,
-                        "header": {
+                        "header": encrypt_json({
                             "invoiceNo": shipment_meta.get("invoice_no", ""),
                             "invoiceDate": shipment_meta.get("date", ""),
                             "blNo": shipment_meta.get("bl_no", ""),
@@ -591,9 +594,9 @@ def save_to_mongodb(
                             "exporterText": shipment_meta.get("exporter", ""),
                             "consigneeText": shipment_meta.get("consignee", ""),
                             "portOfDischarge": shipment_meta.get("port", ""),
-                        },
-                        "items": web_items,
-                        "vectorData": vector_payload,
+                        }),
+                        "items": enc_web_items,
+                        "vectorData": encrypt_json(vector_payload),
                         "updatedBy": "usi_clm_pipeline",
                         "updatedAt": now,
                     },
@@ -602,7 +605,7 @@ def save_to_mongodb(
                 },
                 upsert=True,
             )
-            # 2. Vector store mirror (`customs_ml_vectors`)
+            # 2. Vector store mirror (`customs_ml_vectors`, E2EE encrypted)
             db["customs_ml_vectors"].update_one(
                 {"recordType": "clearance_container_vector", "containerNo": clean_container},
                 {
@@ -610,17 +613,17 @@ def save_to_mongodb(
                         "recordType": "clearance_container_vector",
                         "containerNo": clean_container,
                         "itemCount": len(web_items),
-                        "semanticText": vector_payload["semanticText"],
-                        "tokenWeights": vector_payload["tokenWeights"],
-                        "featureVector": vector_payload["featureVector"],
-                        "totals": audit_record["totals"],
+                        "semanticText": encrypt_string(str(vector_payload.get("semanticText") or "")),
+                        "tokenWeights": encrypt_json(vector_payload.get("tokenWeights")),
+                        "featureVector": encrypt_json(vector_payload.get("featureVector")),
+                        "totals": encrypt_json(audit_record.get("totals")),
                         "updatedAt": now,
                     }
                 },
                 upsert=True,
             )
-            # 3. Raw audit trail (`clearance_ingestion_audits`)
-            db["clearance_ingestion_audits"].insert_one({**audit_record, "ingestedAt": now})
+            # 3. Raw audit trail (`clearance_ingestion_audits`, E2EE encrypted)
+            db["clearance_ingestion_audits"].insert_one({**encrypt_doc_fields(audit_record), "ingestedAt": now})
             return {
                 "saved": True,
                 "containerNo": clean_container,

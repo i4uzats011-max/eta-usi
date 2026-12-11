@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IUploadHistory extends Document {
   uploadId: string;               // Unique batch identifier e.g. 'UPL-17180...'
@@ -66,4 +68,7 @@ const UploadHistorySchema = new Schema<IUploadHistory>(
 UploadHistorySchema.index({ uploadedAt: -1 });
 UploadHistorySchema.index({ warehouse: 1, uploadType: 1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.UploadHistory) { UploadHistorySchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.UploadHistory); }
 export default mongoose.models.UploadHistory || mongoose.model<IUploadHistory>('UploadHistory', UploadHistorySchema);

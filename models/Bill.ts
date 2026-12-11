@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IBillItem {
   itemNo?: number;
@@ -317,6 +319,9 @@ BillSchema.index({ subMarka: 1, isDispatched: 1 });
 BillSchema.index({ container: 1, isDispatched: 1 });
 // Policy: Never auto-delete bills (TTL index removed so all bills remain archived safely)
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.Bill) { BillSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Bill); }
 const Bill: mongoose.Model<IBill> =
   (mongoose.models && mongoose.models.Bill) ||
   mongoose.model<IBill>('Bill', BillSchema);

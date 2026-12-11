@@ -1,4 +1,6 @@
 import mongoose, { Schema, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { UserRole } from '@/lib/auth';
 
 export interface IUser {
@@ -147,6 +149,9 @@ const UserSchema: Schema = new Schema<IUser>(
 UserSchema.index({ role: 1, isActive: 1 });
 UserSchema.index({ role: 1, adminAccessGranted: 1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.User) { UserSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.User); }
 const User: Model<IUser> = mongoose.models.User || mongoose.model<IUser>('User', UserSchema);
 
 export default User;

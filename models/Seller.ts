@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface ISeller extends Document {
   name: string;              // Legal / Trade Company Name
@@ -54,6 +56,9 @@ const SellerSchema = new Schema<ISeller>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.Seller) { SellerSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Seller); }
 const Seller: mongoose.Model<ISeller> =
   (mongoose.models && mongoose.models.Seller) ||
   mongoose.model<ISeller>('Seller', SellerSchema);

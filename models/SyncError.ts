@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface ISyncError extends Document {
   container: string;            // Public container alias (e.g. 'USI-01')
@@ -27,4 +29,7 @@ const SyncErrorSchema = new Schema<ISyncError>(
 SyncErrorSchema.index({ shippingLine: 1, createdAt: -1 });
 SyncErrorSchema.index({ createdAt: -1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.SyncError) { SyncErrorSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.SyncError); }
 export default mongoose.models.SyncError || mongoose.model<ISyncError>('SyncError', SyncErrorSchema);

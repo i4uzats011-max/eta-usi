@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IKhataContact extends Document {
   name: string;
@@ -29,5 +31,8 @@ const KhataContactSchema = new Schema<IKhataContact>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.KhataContact) { KhataContactSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.KhataContact); }
 export default mongoose.models.KhataContact ||
   mongoose.model<IKhataContact>('KhataContact', KhataContactSchema);

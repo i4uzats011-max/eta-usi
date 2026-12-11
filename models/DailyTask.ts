@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export type TaskPriority = 'LOW' | 'MEDIUM' | 'HIGH';
 export type TaskSource = 'MANUAL' | 'TRANSACTION' | 'COMPLIANCE';
@@ -63,5 +65,8 @@ const DailyTaskSchema = new Schema<IDailyTask>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.DailyTask) { DailyTaskSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.DailyTask); }
 export default mongoose.models.DailyTask ||
   mongoose.model<IDailyTask>('DailyTask', DailyTaskSchema);

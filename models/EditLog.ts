@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export type AuditAction = 'CREATE' | 'UPDATE' | 'DELETE';
 
@@ -41,6 +43,9 @@ const EditLogSchema = new Schema<IEditLog>(
   }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.EditLog) { EditLogSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.EditLog); }
 const EditLog: Model<IEditLog> =
   mongoose.models.EditLog || mongoose.model<IEditLog>('EditLog', EditLogSchema);
 

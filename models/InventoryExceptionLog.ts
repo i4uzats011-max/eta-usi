@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IInventoryExceptionLog extends Document {
   recordKey: string;
@@ -47,5 +49,8 @@ const InventoryExceptionLogSchema = new Schema<IInventoryExceptionLog>(
   { timestamps: true }
 );
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.InventoryExceptionLog) { InventoryExceptionLogSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.InventoryExceptionLog); }
 export default (mongoose.models.InventoryExceptionLog as mongoose.Model<IInventoryExceptionLog>) ||
   mongoose.model<IInventoryExceptionLog>('InventoryExceptionLog', InventoryExceptionLogSchema);

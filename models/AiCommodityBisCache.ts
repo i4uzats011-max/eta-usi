@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IAiCommodityBisCache extends Document {
   commodityKey: string; // Uppercase normalized commodity/english name
@@ -43,5 +45,8 @@ AiCommodityBisCacheSchema.index({ bisRequired: 1, bisEffectiveYm: 1 });
 AiCommodityBisCacheSchema.index({ legalRequirementCategory: 1 });
 AiCommodityBisCacheSchema.index({ verifiedAt: -1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.AiCommodityBisCache) { AiCommodityBisCacheSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.AiCommodityBisCache); }
 export default mongoose.models.AiCommodityBisCache ||
   mongoose.model<IAiCommodityBisCache>('AiCommodityBisCache', AiCommodityBisCacheSchema);

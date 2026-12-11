@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
+import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface ISalesMessage extends Document {
   receiptNo?: string;           // Optional link to specific Receipt No (e.g. '260528007')
@@ -62,6 +64,9 @@ const SalesMessageSchema = new Schema<ISalesMessage>(
 SalesMessageSchema.index({ receiptNo: 1, createdAt: 1 });
 SalesMessageSchema.index({ recipientUsername: 1, createdAt: 1 });
 
+
+// End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
+if (MODEL_ENCRYPTION_CONFIG.SalesMessage) { SalesMessageSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.SalesMessage); }
 const SalesMessage: Model<ISalesMessage> =
   mongoose.models.SalesMessage ||
   mongoose.model<ISalesMessage>('SalesMessage', SalesMessageSchema);
