@@ -632,10 +632,10 @@ export function calculateRailTransitInfo(
  * based on user logistics rules:
  * 1. Sea Port Final Destination (rail out NOT required) =>
  *    destinationDate = portDate, eta = portDate + 15 days.
- * 2. Rail Out Destination (Sea Port to Dry Port / ICD for final destination) =>
+ * 2. Rail Out -> Derail -> Dry Port / ICD Destination =>
  *    railTransitDays = ceil(distanceKm / 250 km/day) (Indian Railways freight average).
  *    Reaching Final Dry Port / ICD (destinationDate) = portDate + railTransitDays (or explicitDryPortDate if provided).
- *    Customer Delivery ETA (eta) = Dry Port Date + 10 days.
+ *    Customer Delivery ETA (eta) = Dry Port Date + 4 to 7 days (baseline +6 days).
  */
 export function calculateContainerEtaDates(
   portDate: string,
@@ -656,7 +656,7 @@ export function calculateContainerEtaDates(
 
   if (!portDate || portDate === 'Pending' || portDate === 'N/A' || portDate === '—') {
     if (isRailOut && cleanExplicitDry) {
-      const eta = addFilingBufferDays(cleanExplicitDry, 10);
+      const eta = addFilingBufferDays(cleanExplicitDry, 6);
       return {
         destinationDate: cleanExplicitDry,
         eta,
@@ -669,7 +669,7 @@ export function calculateContainerEtaDates(
   const cleanPort = portDate.slice(0, 10);
   if (isRailOut) {
     const destDate = cleanExplicitDry || addFilingBufferDays(cleanPort, railInfo.railTransitDays);
-    const eta = addFilingBufferDays(destDate, 10);
+    const eta = addFilingBufferDays(destDate, 6);
     return {
       destinationDate: destDate,
       eta,

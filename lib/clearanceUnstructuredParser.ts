@@ -1117,8 +1117,29 @@ function parseRowsMatrixToRawItems(
     const nw = nwExplicit > 0 ? Math.round(nwExplicit * 100) / 100 : 0;
 
     let cbm = numVal(colMap.cbm !== undefined ? row[colMap.cbm] : 0, 0);
-    if (perCtnCbmCol >= 0 && colMap.cbm === perCtnCbmCol && ctn > 1 && cbm > 0 && cbm < 0.35) {
+    if (perCtnCbmCol >= 0 && colMap.cbm === perCtnCbmCol && ctn > 1 && cbm > 0 && cbm < 0.6) {
       cbm = Math.round(cbm * ctn * 1000) / 1000;
+    }
+    // Guard against dimension/weight column mis-mapped as CBM (no single item row > 68 m³!)
+    if (cbm > 68) {
+      cbm = 0;
+    }
+    // If CBM is missing, compute exact CBM from L×W×H (cm) dimension cell if present on the row
+    if (cbm <= 0) {
+      for (let dc = 0; dc < Math.min(row.length, 20); dc++) {
+        const cellStr = String(row[dc] ?? '').trim();
+        const dm = cellStr.match(/^(\d+(?:\.\d+)?)\s*[*xX×]\s*(\d+(?:\.\d+)?)\s*[*xX×]\s*(\d+(?:\.\d+)?)(?:\s*cm)?$/i);
+        if (dm) {
+          const l = parseFloat(dm[1]);
+          const w = parseFloat(dm[2]);
+          const h = parseFloat(dm[3]);
+          if (l > 0 && l <= 400 && w > 0 && w <= 400 && h > 0 && h <= 400) {
+            const perCtnVol = (l * w * h) / 1_000_000;
+            cbm = Math.round(perCtnVol * Math.max(1, ctn) * 1000) / 1000;
+            break;
+          }
+        }
+      }
     }
 
     let unitPriceUsd = numVal(colMap.unitPriceUsd !== undefined ? row[colMap.unitPriceUsd] : 0, 0);
@@ -1476,6 +1497,95 @@ function findMasterGuidedDescriptionInSheet(
   return '';
 }
 
+/**
+ * Exact Packing List CBM Conservation Engine (0.001 m³ precision, zero rounding drift):
+ * Ensures per-carton CBM, missing-row CBM, merged-cell inflated CBM, and tiny rounding drifts
+ * reconcile cleanly so Sum(row.cbm) === targetCbm exactly.
+ */
+function reconcileExactCbmForDetailRows(detailRows: Partial<ParsedClearanceItem>[], targetCbm: number): void {
+  if (!Array.isArray(detailRows) || detailRows.length === 0 || !(targetCbm > 0)) return;
+  const r3 = (n: number) => Math.round(n * 1000) / 1000;
+  const target = r3(targetCbm);
+
+  let sumCbm = r3(detailRows.reduce((s, d) => s + Math.max(0, Number(d.cbm || 0)), 0));
+
+  // 1. Auto-detect per-carton CBM (when sum(cbm * ctn) closely matches targetCbm)
+  if (sumCbm > 0 && sumCbm < target * 0.7) {
+    const multipliedSum = r3(
+      detailRows.reduce((s, d) => s + Math.max(0, Number(d.cbm || 0)) * Math.max(1, Number(d.ctn || 0)), 0)
+    );
+    if (multipliedSum > 0 && Math.abs(multipliedSum - target) / target <= 0.15) {
+      detailRows.forEach((d) => {
+        if (Number(d.cbm || 0) > 0 && Number(d.ctn || 0) > 1) {
+          d.cbm = r3(Number(d.cbm) * Number(d.ctn));
+        }
+      });
+      sumCbm = multipliedSum;
+    }
+  }
+
+  const missingRows = detailRows.filter((d) => Number(d.ctn || 0) > 0 && Number(d.cbm || 0) <= 0);
+  const needsFullRealloc = sumCbm <= 0 || sumCbm > target * 1.25 || (missingRows.length > 0 && sumCbm >= target);
+
+  if (needsFullRealloc) {
+    // Distribute exact targetCbm across all rows by CTN share (last active row absorbs 0.001 rounding remainder)
+    const totalCtn = detailRows.reduce((s, d) => s + Math.max(0, Number(d.ctn || 0)), 0);
+    let lastActiveIdx = detailRows.length - 1;
+    for (let i = detailRows.length - 1; i >= 0; i--) {
+      if (Number(detailRows[i].ctn || 0) > 0) {
+        lastActiveIdx = i;
+        break;
+      }
+    }
+    let rem = target;
+    detailRows.forEach((d, idx) => {
+      const c = Math.max(0, Number(d.ctn || 0));
+      if (totalCtn > 0 && c === 0) {
+        d.cbm = 0;
+        return;
+      }
+      if (idx === lastActiveIdx) {
+        d.cbm = Math.max(0, r3(rem));
+        rem = 0;
+      } else {
+        const share = totalCtn > 0 ? c / totalCtn : 1 / detailRows.length;
+        const alloc = r3(target * share);
+        d.cbm = alloc;
+        rem = r3(rem - alloc);
+      }
+    });
+    return;
+  }
+
+  if (missingRows.length > 0 && sumCbm < target) {
+    // Keep existing valid rows and distribute remaining (target - sumCbm) across missing rows by CTN share
+    const missingTotalCtn = missingRows.reduce((s, d) => s + Math.max(0, Number(d.ctn || 0)), 0);
+    let rem = r3(target - sumCbm);
+    missingRows.forEach((d, idx) => {
+      if (idx === missingRows.length - 1) {
+        d.cbm = Math.max(0, r3(rem));
+        rem = 0;
+      } else {
+        const share = missingTotalCtn > 0 ? Math.max(0, Number(d.ctn || 0)) / missingTotalCtn : 1 / missingRows.length;
+        const alloc = r3((target - sumCbm) * share);
+        d.cbm = alloc;
+        rem = r3(rem - alloc);
+      }
+    });
+    return;
+  }
+
+  // Exact rounding-drift closure when within +/- 0.15 m³
+  const drift = r3(target - sumCbm);
+  if (Math.abs(drift) > 0 && Math.abs(drift) <= 0.15) {
+    let bestIdx = 0;
+    for (let i = 1; i < detailRows.length; i++) {
+      if (Number(detailRows[i].cbm || 0) > Number(detailRows[bestIdx].cbm || 0)) bestIdx = i;
+    }
+    detailRows[bestIdx].cbm = Math.max(0, r3(Number(detailRows[bestIdx].cbm || 0) + drift));
+  }
+}
+
 function resolveDetailDescriptionWithMaster(
   d: Partial<ParsedClearanceItem>,
   mRef: ParsedSheetExtraction['masterRows'][number],
@@ -1688,13 +1798,13 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
             d.grossWtKg = Math.round(mRef.grossWtKg * share * 100) / 100;
             d.netWtKg = Math.round(d.grossWtKg * 0.92 * 100) / 100;
           }
-          if (detailTotalCbm <= 0 && mRef.cbm > 0) {
-            d.cbm = Math.round(mRef.cbm * share * 1000) / 1000;
-          }
           resolveDetailDescriptionWithMaster(d, mRef, sheetRows, ext.detailRowIndices[dIdx]);
         }
         rawItems.push(d);
       });
+      if (mRef && mRef.cbm > 0) {
+        reconcileExactCbmForDetailRows(ext.detailRows, mRef.cbm);
+      }
     }
 
     wbMasters.forEach((m, idx) => {
@@ -1885,13 +1995,13 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
               d.grossWtKg = Math.round(mRef.grossWtKg * share * 100) / 100;
               d.netWtKg = Math.round(d.grossWtKg * 0.92 * 100) / 100;
             }
-            if (detailTotalCbm <= 0 && mRef.cbm > 0) {
-              d.cbm = Math.round(mRef.cbm * share * 1000) / 1000;
-            }
             resolveDetailDescriptionWithMaster(d, mRef, sheetRows, ext.detailRowIndices[dIdx]);
           }
           rawItems.push(d);
         });
+        if (mRef && mRef.cbm > 0) {
+          reconcileExactCbmForDetailRows(ext.detailRows, mRef.cbm);
+        }
       }
 
       // Preserve any Master Summary rows whose Marka detail sheet was missing/empty (zero cargo lost)

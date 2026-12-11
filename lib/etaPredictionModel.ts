@@ -199,7 +199,7 @@ export function createEmptyHistoricalStats(): IHistoricalCarrierStats {
     globalAvgPortToDryPortDays: 5,
     globalAvgDryPortToDeliveryDays: 10,
     globalAvgSeaClearanceBufferDays: 15,
-    globalAvgDryClearanceBufferDays: 10,
+    globalAvgDryClearanceBufferDays: 6,
     globalAvgReceiptToDeliveryDays: 44,
     globalStageStats: {
       receiptToLoad: emptyBucket(7),
@@ -1094,7 +1094,7 @@ export async function buildHistoricalCarrierStats(options?: {
   const p2dStats = summarizeValues(portToDryAll, 5);
   const d2delStats = summarizeValues(dryToDelAll, 10);
   const seaBufStats = summarizeValues(seaClearanceBufferAll, 15);
-  const dryBufStats = summarizeValues(dryClearanceBufferAll, 10);
+  const dryBufStats = summarizeValues(dryClearanceBufferAll, 6);
   const r2dStats = summarizeValues(receiptToDelAll, 44);
 
   // Closed-loop residual learning from delivered EtaTrainingSnapshots (etaErrorDays)
@@ -1383,7 +1383,7 @@ export function predictProperEta(
   const ldbData = options?.ldbStatusType ? { statusType: options.ldbStatusType, orgName: options.ldbOrgName } : undefined;
   const isRail = isRailOutDestination(shippedTo, remarks, ldbData);
   const railInfo = calculateRailTransitInfo(shippedTo, remarks, ldbData);
-  const clearanceDays = isRail ? 10 : 15;
+  const clearanceDays = isRail ? 6 : 15;
   const railTransitDays = isRail ? railInfo.railTransitDays : 0;
 
   const carrier = normalizeCarrierName(containerDoc.shippingLine);
@@ -1622,34 +1622,42 @@ export function predictProperEta(
     );
   }
   const mlEstimatedBufferDays = Math.max(
-    isRail ? 3 : 5,
-    Math.min(isRail ? 25 : 30, mlLearnedBaseBuffer + effectiveNewsAdj)
+    isRail ? 4 : 5,
+    Math.min(isRail ? 7 : 30, mlLearnedBaseBuffer + effectiveNewsAdj)
   );
   const mlBufferRangeMinDays = ensBufferPred
-    ? Math.max(isRail ? 2 : 4, Math.round(ensBufferPred.p10Days + effectiveNewsAdj))
-    : Math.max(isRail ? 2 : 4, mlEstimatedBufferDays - 3);
+    ? Math.max(isRail ? 4 : 4, Math.min(isRail ? 7 : 30, Math.round(ensBufferPred.p10Days + effectiveNewsAdj)))
+    : Math.max(isRail ? 4 : 4, mlEstimatedBufferDays - (isRail ? 1 : 3));
   const mlBufferRangeMaxDays = ensBufferPred
-    ? Math.min(isRail ? 30 : 35, Math.round(ensBufferPred.p90Days + effectiveNewsAdj))
-    : Math.min(isRail ? 30 : 35, mlEstimatedBufferDays + 4);
+    ? Math.max(isRail ? 4 : 4, Math.min(isRail ? 7 : 35, Math.round(ensBufferPred.p90Days + effectiveNewsAdj)))
+    : Math.min(isRail ? 7 : 35, mlEstimatedBufferDays + (isRail ? 1 : 4));
 
   // Risk-Priced All-Events Customer Stability Buffer (~P75 quantile + item/entry/holiday/weather cushion)
-  // Designed so customer-facing ETA rarely needs to change once committed.
+  // For Rail-Out -> Derail -> Dry Port, strictly enforce Dry Port Date + 4 to 7 days!
   const entryComplexityExtra = entryCountPred >= 10 || uniqueItemCountPred >= 5 ? 1 : 0;
   const cargoTypeExtra = cargoTypePred === 'battery' || cargoTypePred === 'copy' ? 1 : 0;
   const quantileSpreadExtra = Math.max(1, Math.round((mlBufferRangeMaxDays - mlEstimatedBufferDays) * 0.6));
-  const mlCustomerBufferDays = Math.max(
-    mlEstimatedBufferDays + 1,
-    Math.min(
-      isRail ? 28 : 34,
-      mlEstimatedBufferDays + quantileSpreadExtra + entryComplexityExtra + cargoTypeExtra + (holidayRiskDays > 0 ? 1 : 0)
-    )
-  );
+  const mlCustomerBufferDays = isRail
+    ? Math.max(
+        4,
+        Math.min(
+          7,
+          mlEstimatedBufferDays + (entryComplexityExtra || cargoTypeExtra || holidayRiskDays > 0 ? 1 : 0)
+        )
+      )
+    : Math.max(
+        mlEstimatedBufferDays + 1,
+        Math.min(
+          34,
+          mlEstimatedBufferDays + quantileSpreadExtra + entryComplexityExtra + cargoTypeExtra + (holidayRiskDays > 0 ? 1 : 0)
+        )
+      );
 
   // Explicit Internal Precision ML ETA (P50) vs Customer-Facing Stable ETA (P75-P80, Sunday/Holiday safe)
   const effectiveAnchorPort = estimatedPortDate || (mlPredictedPortDate !== 'Pending' ? mlPredictedPortDate : '');
   const anchorDryForFormula = storedDestDate || (baseDestDate !== 'Pending' ? baseDestDate : '');
   const myEta = isRail
-    ? (anchorDryForFormula ? addFilingBufferDays(anchorDryForFormula, 10) : baseEta)
+    ? (anchorDryForFormula ? addFilingBufferDays(anchorDryForFormula, 6) : baseEta)
     : (effectiveAnchorPort ? addFilingBufferDays(effectiveAnchorPort, 15) : baseEta);
   const mlEtaFromAnchor = isRail
     ? (anchorDryForFormula ? addFilingBufferDays(anchorDryForFormula, mlEstimatedBufferDays) : 'Pending')

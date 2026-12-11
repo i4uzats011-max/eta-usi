@@ -2063,6 +2063,46 @@ export default function ClearanceExcelSpreadsheet({
           onChangeItems(nextItems);
         };
 
+        const handleMatchAllReceiptsExactCbm = () => {
+          if (isDelivered) return;
+          const r3 = (n: number) => Math.round(n * 1000) / 1000;
+          const nextItems = [...items];
+          for (const g of groups) {
+            const targetCbmVal = g.expectedCbm > 0 ? r3(g.expectedCbm) : g.hasWh && g.whRecCbm > 0 ? r3(g.whRecCbm) : 0;
+            if (targetCbmVal <= 0 || g.rowIdxs.length === 0) continue;
+            const totalGroupCtn = g.rowIdxs.reduce((s, idx) => s + Math.max(0, Number(nextItems[idx]?.ctn || 0)), 0);
+            let lastActivePos = g.rowIdxs.length - 1;
+            for (let p = g.rowIdxs.length - 1; p >= 0; p--) {
+              if (Number(nextItems[g.rowIdxs[p]]?.ctn || 0) > 0) {
+                lastActivePos = p;
+                break;
+              }
+            }
+            let remCbm = targetCbmVal;
+            g.rowIdxs.forEach((rowIdx, pos) => {
+              const r = { ...nextItems[rowIdx] };
+              const c = Math.max(0, Number(r.ctn || 0));
+              if (totalGroupCtn > 0 && c === 0) {
+                r.cbm = 0;
+              } else if (pos === lastActivePos) {
+                r.cbm = Math.max(0, r3(remCbm));
+                remCbm = 0;
+              } else {
+                const share = totalGroupCtn > 0 ? c / totalGroupCtn : 1 / g.rowIdxs.length;
+                const alloc = r3(targetCbmVal * share);
+                r.cbm = alloc;
+                remCbm = r3(remCbm - alloc);
+              }
+              r.plVsLoadingCbmDiff = 0;
+              r.hasPlVsLoadingMismatch = Boolean(
+                Math.abs(Number(r.plVsLoadingCtnDiff || 0)) > 0 || Math.abs(Number(r.plVsLoadingWtDiff || 0)) > 5
+              );
+              nextItems[rowIdx] = r;
+            });
+          }
+          onChangeItems(nextItems);
+        };
+
         return (
           <div
             className="fixed inset-0 z-[72] flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
@@ -2124,9 +2164,21 @@ export default function ClearanceExcelSpreadsheet({
                     Exact Match ✓ ({matchedGroups.length})
                   </span>
                 </div>
-                <div className="text-[11px] font-semibold text-slate-600 tabular-nums">
-                  Total PL: <strong>{totalCtns} CTN</strong> · <strong>{totalCbm.toFixed(2)} m³</strong> ·{' '}
-                  <strong>{Math.round(totalGross)} kg</strong>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-slate-600 tabular-nums">
+                  {!isDelivered && (
+                    <button
+                      type="button"
+                      onClick={handleMatchAllReceiptsExactCbm}
+                      title="Reconcile every Receipt's Packing List CBM to exact Loading / WH CBM (0.000 m³ rounding drift)"
+                      className="rounded-lg bg-emerald-700 px-2.5 py-1 text-[10px] font-extrabold text-white shadow-xs hover:bg-emerald-800"
+                    >
+                      ✓ Match All Exact CBM
+                    </button>
+                  )}
+                  <span>
+                    Total PL: <strong>{totalCtns} CTN</strong> · <strong>{totalCbm.toFixed(3)} m³</strong> ·{' '}
+                    <strong>{Math.round(totalGross)} kg</strong>
+                  </span>
                 </div>
               </div>
 

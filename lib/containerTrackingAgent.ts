@@ -176,7 +176,8 @@ function selectPrecisionMlEta(params: {
     existingCustomerEta,
     customerStableEtaFromModel,
   } = params;
-  const humanBaselineBufferDays = isRail ? 10 : 15;
+  const humanBaselineBufferDays = isRail ? 6 : 15;
+  const effectiveMlBufferDays = isRail ? Math.max(4, Math.min(7, mlEstimatedBufferDays)) : mlEstimatedBufferDays;
   const anchor = isRail ? dryPortDate : seaPortDate;
   if (!anchor || !/^\d{4}-\d{2}-\d{2}$/.test(anchor)) {
     return {
@@ -190,15 +191,16 @@ function selectPrecisionMlEta(params: {
       etaComparisonDiffDays: 0,
       humanBaselineBufferDays,
       myClearanceBufferDays: humanBaselineBufferDays,
-      mlEstimatedBufferDays,
+      mlEstimatedBufferDays: effectiveMlBufferDays,
       chosenClearanceDays: humanBaselineBufferDays,
     };
   }
   const humanBaselineEta = addDaysYmd(anchor, humanBaselineBufferDays);
-  const internalEta = addDaysYmd(anchor, mlEstimatedBufferDays);
-  const targetCustomerBuffer = mlCustomerBufferDays ?? Math.max(mlEstimatedBufferDays, humanBaselineBufferDays);
+  const internalEta = addDaysYmd(anchor, effectiveMlBufferDays);
+  const rawCustomerBuffer = mlCustomerBufferDays ?? Math.max(effectiveMlBufferDays, humanBaselineBufferDays);
+  const targetCustomerBuffer = isRail ? Math.max(4, Math.min(7, rawCustomerBuffer)) : rawCustomerBuffer;
   const candidateCustomerEta =
-    customerStableEtaFromModel && customerStableEtaFromModel !== 'Pending'
+    !isRail && customerStableEtaFromModel && customerStableEtaFromModel !== 'Pending'
       ? customerStableEtaFromModel
       : addDaysYmd(anchor, targetCustomerBuffer);
 
@@ -535,7 +537,7 @@ function computeReconciledMilestoneDates(params: {
   const isRailOutRequired = isRailOutDestinationUtil(destinationStr, remarks, ldbData);
   const railInfo = calculateRailTransitInfo(destinationStr, remarks, ldbData);
 
-  const clearanceBufferDays = isRailOutRequired ? 10 : 15;
+  const clearanceBufferDays = isRailOutRequired ? 6 : 15;
   let railTransitBufferDays = isRailOutRequired ? railInfo.railTransitDays : 0;
   let totalBufferDays = railTransitBufferDays + clearanceBufferDays;
 
@@ -563,7 +565,7 @@ function computeReconciledMilestoneDates(params: {
       railTransitBufferDays = Math.max(1, Math.round((actMs - parsedPortDate.getTime()) / 86400000));
       totalBufferDays = railTransitBufferDays + clearanceBufferDays;
       const shiftLabel = shiftDays === 0 ? 'on schedule' : shiftDays > 0 ? `${shiftDays}d later than est.` : `${Math.abs(shiftDays)}d earlier than est.`;
-      reconciliationNote = `Anchored to actual Dry Port arrival ${actualDryPortDate} (${shiftLabel}); ETA recalibrated +10d -> ${suggestedEta}.`;
+      reconciliationNote = `Railout/Derail at Dry Port ${actualDryPortDate} (${shiftLabel}); ETA = Dry Port + 4–7d (target +${clearanceBufferDays}d) -> ${suggestedEta}.`;
     } else {
       // Mid-route estimation convergence: if estimated Dry Port arrival or ETA is already past while container is still in transit
       const todayStr = now.toISOString().slice(0, 10);
@@ -573,9 +575,9 @@ function computeReconciledMilestoneDates(params: {
         suggestedEta = addFilingBufferDays(minLiveDryDate, clearanceBufferDays);
         railTransitBufferDays = Math.max(railInfo.railTransitDays, Math.round((new Date(minLiveDryDate).getTime() - parsedPortDate.getTime()) / 86400000));
         totalBufferDays = railTransitBufferDays + clearanceBufferDays;
-        reconciliationNote = `In-transit schedule drift adjusted: Dry Port moved to ${suggestedDestDate}, ETA recalibrated +10d -> ${suggestedEta}.`;
+        reconciliationNote = `In-transit schedule drift adjusted: Dry Port moved to ${suggestedDestDate}, ETA = Dry Port + 4–7d (target +${clearanceBufferDays}d) -> ${suggestedEta}.`;
       } else {
-        reconciliationNote = `Distance-based (${railInfo.distanceKm} km @ ${railInfo.avgKmPerDay} km/d = ${railInfo.railTransitDays}d rail + 10d ICD clearance).`;
+        reconciliationNote = `Distance-based (${railInfo.distanceKm} km @ ${railInfo.avgKmPerDay} km/d = ${railInfo.railTransitDays}d rail + 4–7d Dry Port clearance).`;
       }
     }
   } else if (!isRailOutRequired && resolvedPortDate && resolvedPortDate !== 'Pending') {
