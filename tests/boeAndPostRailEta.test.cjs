@@ -35,11 +35,18 @@ test('BOE Tracker, Midnight Cron, Operation Head Click Modal & 68 CBM Optimizer 
   assert.ok(opsPage.includes('preferCodingOnly'), 'Operations page must pass preferCodingOnly');
   assert.ok(salesPage.includes('preferCodingOnly'), 'Sales page must pass preferCodingOnly');
 
-  // 6. Verify 68 CBM + 28T weight maximization, Copy ML & Restricted blocking, and Nightly 12 AM ML Tagging Agent
+  // 6. Verify 68 CBM + 28T weight maximization, 3 Split Modes, Copy ML & Restricted blocking, and Nightly 12 AM ML Tagging Agent
   const optimizer = fs.readFileSync(path.join(root, 'lib', 'loadingOptimizer.ts'), 'utf8');
   assert.ok(optimizer.includes('Pass 1C: Weight-Maximizing 28-Ton Upgrade Swap Pass'), 'Missing 28T weight upgrade swap pass');
+  assert.ok(optimizer.includes('Pass 2B: Aggressive Carton-Cut 68 CBM = 28T Weight Maximizer'), 'Missing Aggressive 68 CBM = 28T carton-cut optimizer');
+  assert.ok(optimizer.includes('Pass 1B-2: In NO_SPLIT mode'), 'Missing NO_SPLIT 1-for-2 whole-lot closer');
   assert.ok(optimizer.includes('[RESTRICTED CARGO]'), 'Missing Restricted cargo marking');
   assert.ok(optimizer.includes('[COPY GOODS'), 'Missing Copy ML marking');
+
+  const livePanel = fs.readFileSync(path.join(root, 'components', 'LiveAutoLoadingPlanPanel.tsx'), 'utf8');
+  assert.ok(livePanel.includes('1. No Split'), 'Missing No Split option card');
+  assert.ok(livePanel.includes('2. Exceptionally Split'), 'Missing Exceptionally Split option card');
+  assert.ok(livePanel.includes('3. Normal / Optimize (68m³ = 28T)'), 'Missing Normal / Optimize 68m³ = 28T option card');
 
   const remarkEngine = fs.readFileSync(path.join(root, 'lib', 'salesClearanceRemarkEngine.ts'), 'utf8');
   assert.ok(remarkEngine.includes('runNightlyCustomsMlTaggingAgent'), 'Missing runNightlyCustomsMlTaggingAgent');

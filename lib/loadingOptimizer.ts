@@ -721,15 +721,23 @@ export function solveContainerLoadingPlan(params: {
   const totalRiskyPoolCbm = activePool.filter((x) => x.risk_tier === 'HIGH_RISK').reduce((s, x) => s + x.cbm, 0);
   const estimatedContainers = Math.max(1, Math.ceil(totalPoolCbm / targetCbm));
 
-  // Systematic Weight Maximization up to 28,000 kg (28 MT) inside 68.0 CBM:
-  // Push target container density up toward 28T/68m³ (~411.76 kg/m³) when heavy stock is available,
-  // while guarding weight headroom so the container always hits full 68.0 CBM before hitting 28,000 kg.
+  // Mode-Aware 68 CBM = 28,000 kg Weight Scaling:
+  // - ALLOW_SPLIT ("Normal / Optimize"): aggressively targets full 28,000 kg / 68.0 CBM (~411.76 kg/m³)
+  // - EXCEPTION_ONLY ("Exceptionally Split"): moderate density target (keeps lots whole, splits max 1-2 only if needed)
+  // - NO_SPLIT ("No Split"): 0 splits, packs whole lots tightly to ~68 CBM and upgrades weight via whole-lot swaps
   const poolAvgDensity = totalPoolCbm > 0 ? totalPoolWeightKg / totalPoolCbm : IDEAL_DENSITY_KG_PER_CBM;
-  const maxAchievableDensity = Math.min(IDEAL_DENSITY_KG_PER_CBM, Math.max(poolAvgDensity * 1.32, 398));
+  const modeDensityTarget =
+    splitMode === 'ALLOW_SPLIT'
+      ? IDEAL_DENSITY_KG_PER_CBM
+      : splitMode === 'EXCEPTION_ONLY'
+      ? Math.min(IDEAL_DENSITY_KG_PER_CBM, Math.max(poolAvgDensity * 1.22, 365))
+      : Math.min(IDEAL_DENSITY_KG_PER_CBM, Math.max(poolAvgDensity * 1.30, 390));
   const effectiveTargetDensity =
     params.target_density_kg_per_cbm && params.target_density_kg_per_cbm >= 80 && params.target_density_kg_per_cbm <= 480
-      ? Math.max(params.target_density_kg_per_cbm, maxAchievableDensity * 0.85)
-      : maxAchievableDensity;
+      ? splitMode === 'ALLOW_SPLIT'
+        ? Math.max(params.target_density_kg_per_cbm, IDEAL_DENSITY_KG_PER_CBM * 0.96)
+        : params.target_density_kg_per_cbm * 0.55 + modeDensityTarget * 0.45
+      : modeDensityTarget;
   const targetWeightPerContainerKg = Math.min(maxWeightKg * 0.99, round2(effectiveTargetDensity * targetCbm));
 
   // Systematic Risk Distribution Cap (honors user Risk Cap ruler when provided):
@@ -1096,12 +1104,64 @@ export function solveContainerLoadingPlan(params: {
         }
       }
 
-      // Pass 2: Exception-Only Split Policy (Precision Closer for Exact 68.00 CBM!)
+      // Pass 1B-2: In NO_SPLIT mode, also try 1-for-2 Whole-Lot Swap Closer so containers hit ~68.0 CBM without ANY split!
+      if (splitMode === 'NO_SPLIT' && strictTargetCbm && cbmLeft > 0.35 && bin.items.length > 0 && pool.length >= 2) {
+        const curErr = Math.abs(binTargetCbm - bin.cbm);
+        let bestPairSwap: { binIdx: number; e1: typeof pool[0]; e2: typeof pool[0]; newErr: number } | null = null;
+        const smallPool = pool.filter((p) => p.cbm <= 18).slice(0, 28);
+        for (let bi = 0; bi < bin.items.length; bi++) {
+          const curItem = bin.items[bi];
+          if (curItem.mandatory_included || curItem.is_partial_split) continue;
+          for (let i = 0; i < smallPool.length; i++) {
+            const p1 = smallPool[i];
+            if (binStrictSafe && (p1.item.risk_tier === 'HIGH_RISK' || p1.item.bis_required)) continue;
+            for (let j = i + 1; j < smallPool.length; j++) {
+              const p2 = smallPool[j];
+              if (binStrictSafe && (p2.item.risk_tier === 'HIGH_RISK' || p2.item.bis_required)) continue;
+              const newCbm = bin.cbm - curItem.loaded_cbm + p1.cbm + p2.cbm;
+              const newWt = bin.weight_kg - curItem.loaded_weight_kg + p1.weight_kg + p2.weight_kg;
+              if (newCbm > binTargetCbm + upperTol || newWt > binMaxWeightKg) continue;
+              const newRisky =
+                bin.risky_cbm -
+                (curItem.risk_tier === 'HIGH_RISK' ? curItem.loaded_cbm : 0) +
+                (p1.item.risk_tier === 'HIGH_RISK' ? p1.cbm : 0) +
+                (p2.item.risk_tier === 'HIGH_RISK' ? p2.cbm : 0);
+              if (enforceRiskCap && newRisky > binRiskCapCbm + 0.25) continue;
+              const newErr = Math.abs(binTargetCbm - newCbm);
+              if (newErr < curErr - 0.08 && (!bestPairSwap || newErr < bestPairSwap.newErr)) {
+                bestPairSwap = { binIdx: bi, e1: p1, e2: p2, newErr };
+              }
+            }
+          }
+        }
+        if (bestPairSwap) {
+          const removed = bin.items.splice(bestPairSwap.binIdx, 1)[0];
+          bin.cbm = round3(bin.cbm - removed.loaded_cbm);
+          bin.weight_kg = round2(bin.weight_kg - removed.loaded_weight_kg);
+          if (removed.risk_tier === 'HIGH_RISK') {
+            bin.risky_cbm = round3(Math.max(0, bin.risky_cbm - removed.loaded_cbm));
+          }
+          remaining.set(removed.receipt_id, {
+            item: removed,
+            cartons: removed.loaded_cartons,
+            cbm: removed.loaded_cbm,
+            weight_kg: removed.loaded_weight_kg,
+          });
+          assignToBin(bin, bestPairSwap.e1, bestPairSwap.e1.cartons, bestPairSwap.e1.cbm, bestPairSwap.e1.weight_kg, false);
+          assignToBin(bin, bestPairSwap.e2, bestPairSwap.e2.cartons, bestPairSwap.e2.cbm, bestPairSwap.e2.weight_kg, false);
+          continue;
+        }
+      }
+
+      // Pass 2: Split Policy:
+      // - NO_SPLIT: 0 splits allowed
+      // - EXCEPTION_ONLY: Moderate — split ONLY if needed (max 2 splits when container still below 67.6 CBM)
+      // - ALLOW_SPLIT ("Normal / Optimize"): Aggressive — unlimited splits to hit exact 68.00 CBM & 28.00 Tons
       if (splitMode === 'NO_SPLIT') {
         break;
       }
-      const minGapForExceptionSplit = strictTargetCbm ? 0.02 : 1.5;
-      const maxExceptionSplits = strictTargetCbm ? (cbmLeft > 0.25 ? 5 : 3) : 1;
+      const minGapForExceptionSplit = splitMode === 'ALLOW_SPLIT' ? 0.02 : (strictTargetCbm ? 0.35 : 1.5);
+      const maxExceptionSplits = splitMode === 'EXCEPTION_ONLY' ? (strictTargetCbm ? 2 : 1) : 999;
       if (splitMode === 'EXCEPTION_ONLY' && (bin.exception_splits >= maxExceptionSplits || cbmLeft < minGapForExceptionSplit)) {
         break;
       }
@@ -1162,8 +1222,9 @@ export function solveContainerLoadingPlan(params: {
     }
 
     // Pass 1C: Weight-Maximizing 28-Ton Upgrade Swap Pass (keeps exact ~68.0 CBM while packing maximum weight up to 28,000 kg!)
+    const minWtGainThreshold = splitMode === 'EXCEPTION_ONLY' ? 350 : 120;
     let wtSwapGuard = 0;
-    while (bin.cbm >= binTargetCbm - CBM_TOLERANCE && bin.weight_kg < binMaxWeightKg - 350 && remaining.size > 0 && wtSwapGuard < 25) {
+    while (bin.cbm >= binTargetCbm - CBM_TOLERANCE && bin.weight_kg < binMaxWeightKg - 250 && remaining.size > 0 && wtSwapGuard < 25) {
       wtSwapGuard++;
       const pool = Array.from(remaining.values());
       let bestWtUpgrade: { binIdx: number; entry: typeof pool[0]; wtGain: number } | null = null;
@@ -1174,7 +1235,7 @@ export function solveContainerLoadingPlan(params: {
           if (cand.item.cargo_type === 'restricted') continue;
           if (binStrictSafe && (cand.item.risk_tier === 'HIGH_RISK' || cand.item.bis_required)) continue;
           const wtGain = cand.weight_kg - cur.loaded_weight_kg;
-          if (wtGain < 150) continue;
+          if (wtGain < minWtGainThreshold) continue;
           const newWt = bin.weight_kg + wtGain;
           const newCbm = bin.cbm - cur.loaded_cbm + cand.cbm;
           if (newWt > binMaxWeightKg || newCbm < binTargetCbm - CBM_TOLERANCE || newCbm > binTargetCbm + upperTol) continue;
@@ -1209,6 +1270,122 @@ export function solveContainerLoadingPlan(params: {
         });
       }
       assignToBin(bin, bestWtUpgrade.entry, bestWtUpgrade.entry.cartons, bestWtUpgrade.entry.cbm, bestWtUpgrade.entry.weight_kg, false);
+    }
+
+    // Pass 2B: Aggressive Carton-Cut 68 CBM = 28T Weight Maximizer (ONLY in ALLOW_SPLIT "Normal / Optimize" mode!)
+    // Slices light cartons out of the container and replaces that exact CBM with dense heavy cartons from warehouse stock
+    // to aggressively achieve BOTH 68.00 CBM AND up to 28,000 kg (28 Tons)!
+    if (splitMode === 'ALLOW_SPLIT') {
+      let cutGuard = 0;
+      while (bin.cbm >= binTargetCbm - CBM_TOLERANCE && bin.weight_kg < binMaxWeightKg - 150 && remaining.size > 0 && cutGuard < 20) {
+        cutGuard++;
+        // Find lightest-density non-mandatory item inside the bin with >= 2 cartons
+        let lightIdx = -1;
+        let lightDensity = Infinity;
+        for (let bi = 0; bi < bin.items.length; bi++) {
+          const it = bin.items[bi];
+          if (it.mandatory_included || it.loaded_cartons < 2 || it.loaded_cbm <= 0.2) continue;
+          const d = it.loaded_weight_kg / it.loaded_cbm;
+          if (d < lightDensity) {
+            lightDensity = d;
+            lightIdx = bi;
+          }
+        }
+        if (lightIdx < 0) break;
+        const lightItem = bin.items[lightIdx];
+        const lightCbmPerCtn = lightItem.loaded_cbm / lightItem.loaded_cartons;
+        const lightWtPerCtn = lightItem.loaded_weight_kg / lightItem.loaded_cartons;
+
+        // Find heaviest-density eligible item in remaining stock
+        let heavyEntry: { item: OptimizerReceiptInput; cartons: number; cbm: number; weight_kg: number } | null = null;
+        let heavyDensity = lightDensity + 45;
+        for (const cand of Array.from(remaining.values())) {
+          if (cand.cartons < 1 || cand.cbm <= 0 || cand.item.cargo_type === 'restricted') continue;
+          if (cand.item.receipt_id === lightItem.receipt_id) continue;
+          if (binStrictSafe && (cand.item.risk_tier === 'HIGH_RISK' || cand.item.bis_required)) continue;
+          if (enforceRiskCap && cand.item.risk_tier === 'HIGH_RISK' && bin.risky_cbm >= binRiskCapCbm - 0.15) continue;
+          const d = cand.weight_kg / cand.cbm;
+          if (d > heavyDensity) {
+            heavyDensity = d;
+            heavyEntry = cand;
+          }
+        }
+        if (!heavyEntry) break;
+
+        const heavyCbmPerCtn = heavyEntry.cbm / heavyEntry.cartons;
+        const heavyWtPerCtn = heavyEntry.weight_kg / heavyEntry.cartons;
+        const netWtGainPerCbm = heavyDensity - lightDensity;
+        if (netWtGainPerCbm <= 30 || heavyCbmPerCtn <= 0 || lightCbmPerCtn <= 0) break;
+
+        const wtHeadroom = binMaxWeightKg - bin.weight_kg;
+        let maxSwapCbm = Math.min(
+          lightItem.loaded_cbm - lightCbmPerCtn,
+          heavyEntry.cbm,
+          wtHeadroom / netWtGainPerCbm
+        );
+        if (enforceRiskCap && heavyEntry.item.risk_tier === 'HIGH_RISK' && lightItem.risk_tier !== 'HIGH_RISK') {
+          maxSwapCbm = Math.min(maxSwapCbm, Math.max(0, binRiskCapCbm - bin.risky_cbm));
+        }
+        const addHeavyCtns = Math.min(heavyEntry.cartons, Math.max(1, Math.floor(maxSwapCbm / heavyCbmPerCtn)));
+        const addHeavyCbm = addHeavyCtns * heavyCbmPerCtn;
+        const trimLightCtns = Math.min(
+          lightItem.loaded_cartons - 1,
+          Math.max(1, Math.round((bin.cbm + addHeavyCbm - binTargetCbm) / lightCbmPerCtn))
+        );
+        if (addHeavyCtns < 1 || trimLightCtns < 1) break;
+
+        const trimLightCbm = round3(trimLightCtns * lightCbmPerCtn);
+        const trimLightWt = round2(trimLightCtns * lightWtPerCtn);
+        const finalHeavyCbm = round3(addHeavyCtns * heavyCbmPerCtn);
+        const finalHeavyWt = round2(addHeavyCtns * heavyWtPerCtn);
+        const nextBinCbm = round3(bin.cbm - trimLightCbm + finalHeavyCbm);
+        const nextBinWt = round2(bin.weight_kg - trimLightWt + finalHeavyWt);
+
+        if (
+          nextBinWt <= bin.weight_kg + 50 ||
+          nextBinWt > binMaxWeightKg ||
+          nextBinCbm < binTargetCbm - CBM_TOLERANCE ||
+          nextBinCbm > binTargetCbm + upperTol
+        ) {
+          break;
+        }
+
+        // Trim cartons from lightItem and return them cleanly to remaining warehouse stock
+        lightItem.loaded_cartons -= trimLightCtns;
+        lightItem.loaded_cbm = round3(Math.max(0.01, lightItem.loaded_cbm - trimLightCbm));
+        lightItem.loaded_weight_kg = round2(Math.max(0.1, lightItem.loaded_weight_kg - trimLightWt));
+        lightItem.is_partial_split = true;
+        lightItem.split_reason = 'Optimize Split: Trimmed light cartons to maximize 68 CBM = 28T payload';
+        bin.cbm = round3(bin.cbm - trimLightCbm);
+        bin.weight_kg = round2(bin.weight_kg - trimLightWt);
+        if (lightItem.risk_tier === 'HIGH_RISK') {
+          bin.risky_cbm = round3(Math.max(0, bin.risky_cbm - trimLightCbm));
+        }
+
+        const existingLightRem = remaining.get(lightItem.receipt_id);
+        if (existingLightRem) {
+          existingLightRem.cartons += trimLightCtns;
+          existingLightRem.cbm = round3(existingLightRem.cbm + trimLightCbm);
+          existingLightRem.weight_kg = round2(existingLightRem.weight_kg + trimLightWt);
+        } else {
+          remaining.set(lightItem.receipt_id, {
+            item: lightItem,
+            cartons: trimLightCtns,
+            cbm: trimLightCbm,
+            weight_kg: trimLightWt,
+          });
+        }
+
+        assignToBin(
+          bin,
+          heavyEntry,
+          addHeavyCtns,
+          finalHeavyCbm,
+          finalHeavyWt,
+          addHeavyCtns < heavyEntry.cartons,
+          'Optimize Split: Dense cargo sliced in for 68 CBM = 28T target'
+        );
+      }
     }
   };
 

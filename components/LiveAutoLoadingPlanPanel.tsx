@@ -2276,6 +2276,66 @@ export default function LiveAutoLoadingPlanPanel({
 
       {/* 3. CLEAN PARAMETER & STOCK CONTROL BAR */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-4">
+        {/* Row A0: 3-Mode Split & 68 CBM = 28T Optimization Selector (Always Visible!) */}
+        <div className="grid grid-cols-1 gap-2 border-b border-slate-100 pb-3.5 sm:grid-cols-3">
+          {(
+            [
+              {
+                mode: 'NO_SPLIT' as const,
+                title: '1. No Split',
+                badge: '0 Splits',
+                desc: 'Never split receipts • Packs whole lots to 68 CBM & up to 28T (no half-empty container)',
+              },
+              {
+                mode: 'EXCEPTION_ONLY' as const,
+                title: '2. Exceptionally Split',
+                badge: 'Moderate',
+                desc: 'Splits ONLY if needed (max 1–2 lots) • Moderate 68 CBM & 28T balance',
+              },
+              {
+                mode: 'ALLOW_SPLIT' as const,
+                title: '3. Normal / Optimize (68m³ = 28T)',
+                badge: 'Aggressive Cut & Fit',
+                desc: 'Splits freely across lots to aggressively hit exact 68.0 CBM & max 28 Ton weight',
+              },
+            ] as const
+          ).map((opt) => {
+            const active = splitMode === opt.mode;
+            return (
+              <button
+                key={opt.mode}
+                type="button"
+                disabled={generating || readOnly}
+                onClick={() => {
+                  setSplitMode(opt.mode);
+                  if (!readOnly) {
+                    handleGeneratePlan({ split: opt.mode });
+                  }
+                }}
+                className={`rounded-xl border p-3 text-left transition cursor-pointer disabled:opacity-60 ${
+                  active
+                    ? 'border-indigo-600 bg-indigo-50/70 ring-2 ring-indigo-600/20 shadow-xs'
+                    : 'border-slate-200 bg-slate-50/50 hover:border-indigo-300 hover:bg-white'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-xs font-extrabold ${active ? 'text-indigo-950' : 'text-slate-900'}`}>
+                    {opt.title}
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      active ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {opt.badge}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] leading-snug text-slate-600">{opt.desc}</p>
+              </button>
+            );
+          })}
+        </div>
+
         {/* Row A: Warehouse Pills + Stock Freshness Scope */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -2512,9 +2572,9 @@ export default function LiveAutoLoadingPlanPanel({
               onChange={(e) => setSplitMode(e.target.value as any)}
               className="mt-1 h-7 w-full rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none"
             >
-              <option value="EXCEPTION_ONLY">Exception Split Only</option>
-              <option value="NO_SPLIT">Never Split Lots</option>
-              <option value="ALLOW_SPLIT">Allow Smart Split</option>
+              <option value="NO_SPLIT">1. No Split (Whole Lots Only)</option>
+              <option value="EXCEPTION_ONLY">2. Exceptionally Split (Moderate)</option>
+              <option value="ALLOW_SPLIT">3. Normal / Optimize (Aggressive 68m³ = 28T)</option>
             </select>
           </div>
 
