@@ -437,6 +437,7 @@ export default function LiveAutoLoadingPlanPanel({
     >
   >({});
   const [compulsoryReceiptPick, setCompulsoryReceiptPick] = useState<string>('');
+  const [showGlobalDefaults, setShowGlobalDefaults] = useState<boolean>(false);
 
   // UI state
   const [loading, setLoading] = useState(true);
@@ -2282,7 +2283,8 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
         </div>
 
-        {/* Row B: Directly Adjustable Parameters (CBM, Weight, Recent Goods, Priority, Containers, Split, Safe Mode, Risk Cap) */}
+        {/* Row B: Collapsed by default — Base Global Defaults (per-container controls inside each selected container are PRIMARY!) */}
+        {showGlobalDefaults && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
           {/* Target CBM */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
@@ -2495,8 +2497,9 @@ export default function LiveAutoLoadingPlanPanel({
             />
           </div>
         </div>
+        )}
 
-        {/* Row C: Compulsory Load / Exclude Bar + ML Rulers + Apply / Reset */}
+        {/* Row C: Clean Single Action Bar (Compulsory Load/Exclude, Unverified Stock Exceptions, Base Defaults, Reset, Re-Optimize) */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -2530,15 +2533,32 @@ export default function LiveAutoLoadingPlanPanel({
             <button
               type="button"
               onClick={() => setShowChinaExceptions((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
                 showChinaExceptions
                   ? 'border-amber-400 bg-amber-50 text-amber-900'
-                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  : unverifiedReceipts.length > 0
+                    ? 'border-amber-300 bg-amber-50/70 text-amber-900 hover:bg-amber-100/70'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
               }`}
             >
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
-              Unverified Stock ({unverifiedReceipts.length})
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+              Exceptions / Unverified Stock ({unverifiedReceipts.length})
               {showChinaExceptions ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowGlobalDefaults((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                showGlobalDefaults
+                  ? 'border-slate-800 bg-slate-800 text-white'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+              title="Base defaults for newly generated containers (select any container below to tune individually)"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Base Defaults ({targetCbm}m³ · {(maxWeightKg / 1000).toFixed(1)}T)
+              {showGlobalDefaults ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
             </button>
 
             <button
