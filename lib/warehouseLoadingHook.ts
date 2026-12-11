@@ -48,7 +48,7 @@ export function ensureBackgroundChinaSyncAndAudit(triggerSource = 'auto_backgrou
       // 3. Recompute live optimal Loading Plan & China-vs-DB Exception Audit and store both ready in DraftLoadingPlan
       const existing: any = await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' })
         .select(
-          'include_receipts exclude_receipts include_markas exclude_markas warehouse_filter mix_warehouses split_mode target_cbm max_weight_kg strict_target_cbm goods_order_mode recent_days_only china_synced_only include_rnf_receipts'
+          'include_receipts exclude_receipts include_markas exclude_markas container_overrides warehouse_filter mix_warehouses split_mode target_cbm max_weight_kg strict_target_cbm only_safe_containers safe_containers_count goods_order_mode recent_days_only china_synced_only include_rnf_receipts'
         )
         .lean()
         .catch(() => null);
@@ -58,12 +58,15 @@ export function ensureBackgroundChinaSyncAndAudit(triggerSource = 'auto_backgrou
         exclude_receipts: Array.isArray(existing?.exclude_receipts) ? existing.exclude_receipts : [],
         include_markas: Array.isArray(existing?.include_markas) ? existing.include_markas : [],
         exclude_markas: Array.isArray(existing?.exclude_markas) ? existing.exclude_markas : [],
+        container_overrides: Array.isArray(existing?.container_overrides) ? existing.container_overrides : [],
         warehouse_filter: Array.isArray(existing?.warehouse_filter) ? existing.warehouse_filter : [],
         mix_warehouses: Boolean(existing?.mix_warehouses),
         split_mode: existing?.split_mode || 'EXCEPTION_ONLY',
         target_cbm: Number(existing?.target_cbm) > 0 ? Number(existing.target_cbm) : undefined,
         max_weight_kg: Number(existing?.max_weight_kg) > 0 ? Number(existing.max_weight_kg) : undefined,
         strict_target_cbm: existing?.strict_target_cbm !== false,
+        only_safe_containers: Boolean(existing?.only_safe_containers),
+        safe_containers_count: Number(existing?.safe_containers_count || 0),
         goods_order_mode: existing?.goods_order_mode || 'LIFO_RECENT',
         recent_days_only: Number(existing?.recent_days_only || 0),
         china_synced_only: existing?.china_synced_only !== false,
@@ -103,7 +106,7 @@ export function triggerLiveLoadingPlanRecalculation(
     try {
       const existing: any = await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' })
         .select(
-          'include_receipts exclude_receipts include_markas exclude_markas warehouse_filter mix_warehouses split_mode target_cbm max_weight_kg strict_target_cbm goods_order_mode recent_days_only china_synced_only include_rnf_receipts'
+          'include_receipts exclude_receipts include_markas exclude_markas container_overrides warehouse_filter mix_warehouses split_mode target_cbm max_weight_kg strict_target_cbm only_safe_containers safe_containers_count goods_order_mode recent_days_only china_synced_only include_rnf_receipts'
         )
         .lean()
         .catch(() => null);
@@ -113,12 +116,15 @@ export function triggerLiveLoadingPlanRecalculation(
         exclude_receipts: Array.isArray(existing?.exclude_receipts) ? existing.exclude_receipts : [],
         include_markas: Array.isArray(existing?.include_markas) ? existing.include_markas : [],
         exclude_markas: Array.isArray(existing?.exclude_markas) ? existing.exclude_markas : [],
+        container_overrides: Array.isArray(existing?.container_overrides) ? existing.container_overrides : [],
         warehouse_filter: Array.isArray(existing?.warehouse_filter) ? existing.warehouse_filter : [],
         mix_warehouses: Boolean(existing?.mix_warehouses),
         split_mode: existing?.split_mode || 'EXCEPTION_ONLY',
         target_cbm: Number(existing?.target_cbm) > 0 ? Number(existing.target_cbm) : undefined,
         max_weight_kg: Number(existing?.max_weight_kg) > 0 ? Number(existing.max_weight_kg) : undefined,
         strict_target_cbm: existing?.strict_target_cbm !== false,
+        only_safe_containers: Boolean(existing?.only_safe_containers),
+        safe_containers_count: Number(existing?.safe_containers_count || 0),
         goods_order_mode: existing?.goods_order_mode || 'LIFO_RECENT',
         recent_days_only: Number(existing?.recent_days_only || 0),
         china_synced_only: existing?.china_synced_only !== false,

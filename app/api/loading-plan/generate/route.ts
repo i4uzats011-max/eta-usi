@@ -155,27 +155,7 @@ export async function GET(req: NextRequest) {
       ? await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' }).lean()
       : null;
 
-    // Recompute if missing, legacy cached draft, OR older than 10 minutes so verified warehouse balance & goods-level risk are ALWAYS fresh!
-    const planAgeMs = plan?.computed_at ? Date.now() - new Date(plan.computed_at).getTime() : Infinity;
-    if (!plan || !plan.stock_diagnostics || planAgeMs > 10 * 60_000) {
-      plan = await generateLiveContainerLoadingPlan({
-        china_synced_only: plan?.china_synced_only !== false,
-        include_rnf_receipts: Boolean(plan?.include_rnf_receipts),
-        goods_order_mode: plan?.goods_order_mode || 'LIFO_RECENT',
-        strict_target_cbm: plan?.strict_target_cbm !== false,
-        target_cbm: Number(plan?.target_cbm) > 0 ? Number(plan.target_cbm) : undefined,
-        max_weight_kg: Number(plan?.max_weight_kg) > 0 ? Number(plan.max_weight_kg) : undefined,
-        include_receipts: Array.isArray(plan?.include_receipts) ? plan.include_receipts : [],
-        exclude_receipts: Array.isArray(plan?.exclude_receipts) ? plan.exclude_receipts : [],
-        include_markas: Array.isArray(plan?.include_markas) ? plan.include_markas : [],
-        exclude_markas: Array.isArray(plan?.exclude_markas) ? plan.exclude_markas : [],
-        warehouse_filter: Array.isArray(plan?.warehouse_filter) ? plan.warehouse_filter : [],
-        container_overrides: Array.isArray(plan?.container_overrides) ? plan.container_overrides : [],
-        trigger_source: forceRefresh ? 'manual_refresh' : 'auto_verified_balance_and_risk_audit',
-        persist_draft: true,
-      });
-    }
-
+    // Fetch live verified stock + active Frozen Loading Plans FIRST so we can detect ANY new stock arrival or change immediately!
     const [stock, frozenPlans, chinaAudit] = await Promise.all([
       fetchTrueAvailableWarehouseInventory({
         include_receipts: Array.isArray(plan?.include_receipts) ? plan.include_receipts : [],
@@ -186,6 +166,52 @@ export async function GET(req: NextRequest) {
       listFrozenPlans(),
       buildChinaVsDbExceptions(),
     ]);
+
+    // Detect if new stock arrived, receipts changed, or frozen plans changed since `plan` was computed.
+    // Whenever stock changes, ALL unfrozen loading plans + Balance / Incomplete Plan auto-update,
+    // while Stage-2 Frozen Loading Plans (IN_PROCESS_CHINA) remain completely locked/untouched!
+    const planAgeMs = plan?.computed_at ? Date.now() - new Date(plan.computed_at).getTime() : Infinity;
+    const prevDiag = plan?.stock_diagnostics;
+    const stockChanged =
+      !prevDiag ||
+      (stock.diagnostics.available_receipts || 0) !== (prevDiag.available_receipts || 0) ||
+      Math.abs((stock.diagnostics.available_cbm || 0) - (prevDiag.available_cbm || 0)) > 0.05 ||
+      (stock.diagnostics.frozen_plans_active || 0) !== (prevDiag.frozen_plans_active || 0) ||
+      Math.abs((stock.diagnostics.frozen_cbm_locked || 0) - (prevDiag.frozen_cbm_locked || 0)) > 0.05;
+    const isManualArrangement = plan?.trigger_source === 'manual_shift_swap_reorder';
+    const shouldRecompute =
+      forceRefresh ||
+      !plan ||
+      stockChanged ||
+      (!isManualArrangement && planAgeMs > 10 * 60_000);
+
+    if (shouldRecompute) {
+      plan = await generateLiveContainerLoadingPlan({
+        china_synced_only: plan?.china_synced_only !== false,
+        include_rnf_receipts: Boolean(plan?.include_rnf_receipts),
+        goods_order_mode: plan?.goods_order_mode || 'LIFO_RECENT',
+        strict_target_cbm: plan?.strict_target_cbm !== false,
+        mix_warehouses: Boolean(plan?.mix_warehouses),
+        split_mode: plan?.split_mode || 'EXCEPTION_ONLY',
+        only_safe_containers: Boolean(plan?.only_safe_containers),
+        safe_containers_count: Number(plan?.safe_containers_count || 0),
+        recent_days_only: Number(plan?.recent_days_only || 0),
+        target_cbm: Number(plan?.target_cbm) > 0 ? Number(plan.target_cbm) : undefined,
+        max_weight_kg: Number(plan?.max_weight_kg) > 0 ? Number(plan.max_weight_kg) : undefined,
+        include_receipts: Array.isArray(plan?.include_receipts) ? plan.include_receipts : [],
+        exclude_receipts: Array.isArray(plan?.exclude_receipts) ? plan.exclude_receipts : [],
+        include_markas: Array.isArray(plan?.include_markas) ? plan.include_markas : [],
+        exclude_markas: Array.isArray(plan?.exclude_markas) ? plan.exclude_markas : [],
+        warehouse_filter: Array.isArray(plan?.warehouse_filter) ? plan.warehouse_filter : [],
+        container_overrides: Array.isArray(plan?.container_overrides) ? plan.container_overrides : [],
+        trigger_source: forceRefresh
+          ? 'manual_refresh'
+          : stockChanged
+            ? 'auto_stock_arrival_update_except_frozen'
+            : 'auto_verified_balance_and_risk_audit',
+        persist_draft: true,
+      });
+    }
 
     // Zero-click background maintenance: if China WH sync is stale, silently trigger full background sync + audit + plan refresh!
     if (chinaAudit?.is_stale) {

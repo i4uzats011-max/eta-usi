@@ -880,7 +880,7 @@ export function solveContainerLoadingPlan(params: {
   const fillSingleBin = (bin: WorkingBin, enforceRiskCap: boolean) => {
     let guard = 0;
     const stopGap = strictTargetCbm ? 0.02 : 0.15;
-    const upperTol = strictTargetCbm ? 0.15 : CBM_TOLERANCE;
+    const upperTol = strictTargetCbm && enforceRiskCap ? 0.15 : CBM_TOLERANCE;
     const { binTargetCbm, binMaxWeightKg, binStrictSafe, binRiskCapCbm, binTargetWtKg, humanSuggestion } = getBinParams(bin);
     while (remaining.size > 0 && bin.cbm < binTargetCbm - stopGap && guard < 400) {
       guard++;
@@ -1153,12 +1153,47 @@ export function solveContainerLoadingPlan(params: {
       if (nextBin.cbm < nextBp.binTargetCbm - CBM_TOLERANCE && !nextBp.hasOverride) {
         fillSingleBin(nextBin, false);
       }
+      // If the risk-cap-first pass greedily locked a heavy low-CBM lot and failed to reach 68 CBM
+      // even though remaining stock >= 68 CBM (e.g., 74 CBM balance), rollback and pack cleanly from scratch
+      // without risk-cap distortion so we never dump a 68+ CBM pool into Balance!
+      const minKeepCbm = strictTargetCbm ? targetCbm - CBM_TOLERANCE : 20.0;
+      const initialHitWt = nextBin.weight_kg >= maxWeightKg * 0.94;
+      const initialHasMandatory = nextBin.items.some((it) => it.mandatory_included);
+      if (
+        nextBin.cbm < minKeepCbm &&
+        !initialHitWt &&
+        !initialHasMandatory &&
+        !nextBp.hasOverride &&
+        !nextBp.binStrictSafe &&
+        (remCbm >= minKeepCbm || remWt >= maxWeightKg * 0.94)
+      ) {
+        for (const it of nextBin.items) {
+          const existingRem = remaining.get(it.receipt_id);
+          if (existingRem) {
+            existingRem.cartons += it.loaded_cartons;
+            existingRem.cbm = round3(existingRem.cbm + it.loaded_cbm);
+            existingRem.weight_kg = round2(existingRem.weight_kg + it.loaded_weight_kg);
+          } else {
+            remaining.set(it.receipt_id, {
+              item: it,
+              cartons: it.loaded_cartons,
+              cbm: it.loaded_cbm,
+              weight_kg: it.loaded_weight_kg,
+            });
+          }
+        }
+        nextBin.items = [];
+        nextBin.cbm = 0;
+        nextBin.weight_kg = 0;
+        nextBin.risky_cbm = 0;
+        nextBin.exception_splits = 0;
+        fillSingleBin(nextBin, false);
+      }
       if (nextBin.items.length === 0 || nextBin.cbm <= before + 0.001) {
         bins.pop();
         break;
       }
       const hasMandatory = nextBin.items.some((it) => it.mandatory_included);
-      const minKeepCbm = strictTargetCbm ? targetCbm - CBM_TOLERANCE : 20.0;
       const hitWeightLimit = nextBin.weight_kg >= maxWeightKg * 0.94;
       if (nextBin.cbm < minKeepCbm && !hitWeightLimit && !hasMandatory) {
         bins.pop();

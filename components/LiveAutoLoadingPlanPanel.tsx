@@ -548,7 +548,10 @@ export default function LiveAutoLoadingPlanPanel({
     setSelectedRowKeys([]);
     setActiveContainerIdx((prev) => {
       const len = p?.containers?.length || 0;
-      if (prev === -1 || prev === -2) return prev;
+      const hasBal = (p?.unassigned_warehouse_goods?.length || 0) > 0;
+      if (len === 0 && hasBal) return -2;
+      if (prev === -2) return hasBal ? -2 : -1;
+      if (prev === -1) return -1;
       if (len === 0) return -1;
       return Math.min(prev, len - 1);
     });
@@ -3365,7 +3368,7 @@ export default function LiveAutoLoadingPlanPanel({
       )}
 
       {/* 5. CONTAINER TABS & FOCUSED MANIFEST WORKSPACE */}
-      {!plan || plan.containers.length === 0 ? (
+      {!plan || (plan.containers.length === 0 && (plan.unassigned_warehouse_goods?.length || 0) === 0) ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-12 text-center">
           <Package className="mx-auto mb-3 h-8 w-8 text-slate-300" />
           <p className="text-sm font-semibold text-slate-700">No containers generated for the current filter.</p>
@@ -3377,35 +3380,37 @@ export default function LiveAutoLoadingPlanPanel({
         <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           {/* Sleek Container Tabs: ALL PLANS + Individual Containers (Drag-Drop Targets!) */}
           <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-4 py-2.5">
-            <button
-              type="button"
-              onClick={() => setActiveContainerIdx(-1)}
-              className={`shrink-0 rounded-xl border px-3.5 py-2 text-left transition ${
-                isAllView
-                  ? 'border-slate-900 bg-slate-900 text-white shadow-sm'
-                  : 'border-slate-200 bg-white hover:border-slate-300'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <span className={`text-xs font-bold ${isAllView ? 'text-white' : 'text-slate-900'}`}>
-                  All Plans ({plan.containers.length})
-                </span>
-                <span
-                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                    isAllView ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-700'
-                  }`}
-                >
-                  {plan.summary.total_assigned_cbm.toFixed(1)} m³
-                </span>
-              </div>
-              <div className={`mt-1 flex items-center gap-1.5 text-[10px] ${isAllView ? 'text-slate-300' : 'text-slate-500'}`}>
-                <span>{(plan.summary.total_assigned_weight_kg / 1000).toFixed(1)}T</span>
-                <span>·</span>
-                <span>{plan.summary.total_assigned_cartons} CTN</span>
-                <span>·</span>
-                <span>Unified View</span>
-              </div>
-            </button>
+            {plan.containers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveContainerIdx(-1)}
+                className={`shrink-0 rounded-xl border px-3.5 py-2 text-left transition ${
+                  isAllView
+                    ? 'border-slate-900 bg-slate-900 text-white shadow-sm'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className={`text-xs font-bold ${isAllView ? 'text-white' : 'text-slate-900'}`}>
+                    All Plans ({plan.containers.length})
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      isAllView ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-700'
+                    }`}
+                  >
+                    {plan.summary.total_assigned_cbm.toFixed(1)} m³
+                  </span>
+                </div>
+                <div className={`mt-1 flex items-center gap-1.5 text-[10px] ${isAllView ? 'text-slate-300' : 'text-slate-500'}`}>
+                  <span>{(plan.summary.total_assigned_weight_kg / 1000).toFixed(1)}T</span>
+                  <span>·</span>
+                  <span>{plan.summary.total_assigned_cartons} CTN</span>
+                  <span>·</span>
+                  <span>Unified View</span>
+                </div>
+              </button>
+            )}
 
             {plan.containers.map((c, idx) => {
               const active = idx === activeContainerIdx;
@@ -3475,7 +3480,7 @@ export default function LiveAutoLoadingPlanPanel({
               );
             })}
 
-            {/* Top-Level Remaining Warehouse Balance / Partial Plan Container Tab */}
+            {/* Top-Level Remaining Warehouse Balance / Incomplete Loading Plan Tab */}
             {(plan.unassigned_warehouse_goods?.length || 0) > 0 && (() => {
               const balActive = activeContainerIdx === -2;
               const balList = plan.unassigned_warehouse_goods || [];
@@ -3484,6 +3489,8 @@ export default function LiveAutoLoadingPlanPanel({
               const balCtn = balList.reduce((s, u) => s + Number(u.remaining_cartons || 0), 0);
               const balRiskCbm = balList.filter((u) => u.risk_tier === 'HIGH_RISK').reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
               const balRiskPct = balCbm > 0 ? Math.round((balRiskCbm / balCbm) * 100) : 0;
+              const balNeedCbm = Math.max(0, targetCbm - balCbm);
+              const balPct = Math.round((balCbm / Math.max(1, targetCbm)) * 100);
               return (
                 <button
                   type="button"
@@ -3496,10 +3503,10 @@ export default function LiveAutoLoadingPlanPanel({
                 >
                   <div className="flex items-center gap-2">
                     <span className={`text-xs font-bold ${balActive ? 'text-amber-900' : 'text-amber-800'}`}>
-                      Balance / Partial Plan
+                      Incomplete Plan (Balance)
                     </span>
                     <span className="rounded bg-amber-200/80 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-                      {balCbm.toFixed(1)} m³
+                      {balCbm.toFixed(1)} / {targetCbm} m³ ({balPct}%)
                     </span>
                     {balRiskPct > 0 && (
                       <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-semibold text-rose-700">
@@ -3512,14 +3519,16 @@ export default function LiveAutoLoadingPlanPanel({
                     <span>·</span>
                     <span>{balCtn} CTN</span>
                     <span>·</span>
-                    <span>{balList.length} lots (Need {Math.max(0, targetCbm - balCbm).toFixed(1)} m³)</span>
+                    <span>
+                      {balList.length} lots · {balNeedCbm > 0 ? `Need ${balNeedCbm.toFixed(1)} m³` : `Auto-pack ready`}
+                    </span>
                   </div>
                 </button>
               );
             })()}
           </div>
 
-          {/* Top-Level Balance / Partial Plan Container View (when user clicks the Balance / Partial Plan tab!) */}
+          {/* Top-Level Incomplete Loading Plan (Balance) View */}
           {activeContainerIdx === -2 && (plan.unassigned_warehouse_goods?.length || 0) > 0 && (() => {
             const balList = plan.unassigned_warehouse_goods || [];
             const balCbm = balList.reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
@@ -3532,28 +3541,46 @@ export default function LiveAutoLoadingPlanPanel({
             const modPct = balCbm > 0 ? Math.round((balModCbm / balCbm) * 100) : 0;
             const riskPct = balCbm > 0 ? Math.round((balRiskCbm / balCbm) * 100) : 0;
             const needMoreCbm = Math.max(0, targetCbm - balCbm);
+            const fillPct = Math.min(100, Math.round((balCbm / Math.max(1, targetCbm)) * 100));
             return (
               <div className="border-b border-slate-200 bg-amber-50/20 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-base font-bold text-amber-950">
-                        Balance / Partial Container Plan ({balList.length} Verified Lots)
+                        Incomplete Loading Plan — Balance ({balList.length} Verified Lots)
                       </h3>
+                      <span className="rounded-md bg-amber-500 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                        INCOMPLETE PLAN
+                      </span>
                       <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-900">
                         {balCbm.toFixed(2)} / {targetCbm} m³ ({Math.round((balCbm / Math.max(1, targetCbm)) * 100)}%)
                       </span>
                       <span className="text-xs font-semibold text-slate-700">
                         {Math.round(balWt).toLocaleString()} kg · {balCtn.toLocaleString()} CTN
                       </span>
-                      {needMoreCbm > 0 && (
+                      {needMoreCbm > 0 ? (
                         <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
-                          Need {needMoreCbm.toFixed(2)} m³ more to complete {targetCbm} m³
+                          Need {needMoreCbm.toFixed(2)} m³ more to auto-complete {targetCbm} m³
+                        </span>
+                      ) : (
+                        <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                          Enough stock for {targetCbm} m³ container — click Refresh or Convert
                         </span>
                       )}
+                      <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                        <Lock className="h-3 w-3 text-slate-500" />
+                        Auto-updates on new stock (Frozen plans locked)
+                      </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
-                      <div className="flex h-2 w-56 overflow-hidden rounded-full bg-slate-200">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-semibold text-amber-900">Fill {fillPct}%</span>
+                        <div className="h-2 w-40 overflow-hidden rounded-full bg-amber-200/70">
+                          <div style={{ width: `${fillPct}%` }} className="h-full bg-amber-500 transition-all" />
+                        </div>
+                      </div>
+                      <div className="flex h-2 w-44 overflow-hidden rounded-full bg-slate-200">
                         <div style={{ width: `${safePct}%` }} className="bg-emerald-500" />
                         <div style={{ width: `${modPct}%` }} className="bg-amber-400" />
                         <div style={{ width: `${riskPct}%` }} className="bg-rose-500" />

@@ -12,6 +12,7 @@ import {
   translateMark,
 } from '@/lib/translate';
 import { deleteSingleWarehouseReceipt, indexSingleWarehouseReceipt } from '@/lib/typesense';
+import { triggerLiveLoadingPlanRecalculation } from '@/lib/warehouseLoadingHook';
 
 export const dynamic = 'force-dynamic';
 
@@ -271,6 +272,9 @@ export async function POST(req: NextRequest) {
         description: `Bulk edited ${matchingReceipts.length} warehouse receipts (${Object.keys(updates).join(', ')})`,
         details: { count: matchingReceipts.length, updates },
       });
+
+      // Trigger auto-recalculation of unfrozen loading plans (frozen plans remain locked)
+      triggerLiveLoadingPlanRecalculation('warehouse_receipts_bulk_edit');
 
       return NextResponse.json({
         success: true,
