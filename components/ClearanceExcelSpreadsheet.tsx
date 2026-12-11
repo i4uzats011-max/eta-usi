@@ -1873,7 +1873,7 @@ export default function ClearanceExcelSpreadsheet({
           onClick={() => setMismatchInspect(null)}
         >
           <div
-            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-rose-300 bg-white p-5 text-slate-900 shadow-2xl space-y-3.5"
+            className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl border border-rose-300 bg-white p-5 text-slate-900 shadow-2xl space-y-3.5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2.5">
@@ -1900,109 +1900,298 @@ export default function ClearanceExcelSpreadsheet({
               </button>
             </div>
 
-            {/* Stage-Wise Warehouse Lifecycle Breakdown (Stage 1 -> Stage 2 -> Stage 3 -> Stage 4) */}
+            {/* Stage-Wise Chain-by-Chain Stock Reconciliation (Warehouse Received → Containers Loaded → Available → This Packing List) */}
             <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-900">
-                  Stage-Wise Stock Reconciliation (Warehouse → Containers → Available → Packing List)
+                  Chain-by-Chain Stock Reconciliation (WH Received → Containers → Available → Packing List)
                 </span>
                 {mismatchHistoryLoading && (
                   <span className="text-[10px] font-semibold text-indigo-600 animate-pulse">Loading live DB ledger...</span>
                 )}
               </div>
 
-              {mismatchHistory ? (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
-                    <div className="rounded-lg border border-slate-200 bg-white p-2">
-                      <div className="text-[9px] font-bold uppercase text-slate-500">1. Total Received in WH</div>
-                      <div className="mt-0.5 text-sm font-black text-slate-900">{mismatchHistory.db?.received?.ctn ?? 0} CTN</div>
-                      <div className="text-[10px] text-slate-500">
-                        {Number(mismatchHistory.db?.received?.cbm || 0).toFixed(2)} m³ · {Math.round(Number(mismatchHistory.db?.received?.kg || 0))} kg
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-2">
-                      <div className="text-[9px] font-bold uppercase text-blue-700">2. Loaded in Containers</div>
-                      <div className="mt-0.5 text-sm font-black text-blue-900">{mismatchHistory.db?.loaded?.ctn ?? 0} CTN</div>
-                      <div className="text-[10px] text-blue-700">
-                        {Number(mismatchHistory.db?.loaded?.cbm || 0).toFixed(2)} m³ · {(mismatchHistory.containers || []).length} cntr(s)
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-2">
-                      <div className="text-[9px] font-bold uppercase text-emerald-700">3. Available to Load</div>
-                      <div className="mt-0.5 text-sm font-black text-emerald-900">{mismatchHistory.db?.balance?.ctn ?? 0} CTN</div>
-                      <div className="text-[10px] text-emerald-700">
-                        {Number(mismatchHistory.db?.balance?.cbm || 0).toFixed(2)} m³ · {Math.round(Number(mismatchHistory.db?.balance?.kg || 0))} kg
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-rose-300 bg-rose-50/70 p-2">
-                      <div className="text-[9px] font-bold uppercase text-rose-700">4. This Packing List</div>
-                      <div className="mt-0.5 text-sm font-black text-rose-900">
-                        {mismatchInspect.item.loadingListCtn !== undefined
-                          ? Math.round(Number(mismatchInspect.item.loadingListCtn) + Number(mismatchInspect.item.plVsLoadingCtnDiff || 0))
-                          : mismatchInspect.item.ctn}{' '}
-                        CTN
-                      </div>
-                      <div className="text-[10px] text-rose-700">
-                        {mismatchInspect.item.loadingListCbm !== undefined
-                          ? (Number(mismatchInspect.item.loadingListCbm) + Number(mismatchInspect.item.plVsLoadingCbmDiff || 0)).toFixed(2)
-                          : Number(mismatchInspect.item.cbm || 0).toFixed(2)}{' '}
-                        m³
-                      </div>
-                    </div>
-                  </div>
+              {mismatchHistory ? (() => {
+                const dbRec = mismatchHistory.db_totals?.received || mismatchHistory.db?.received || { ctn: 0, cbm: 0, kg: 0 };
+                const dbLoaded =
+                  mismatchHistory.db_totals?.loaded_in_containers || mismatchHistory.db?.loaded || { ctn: 0, cbm: 0, kg: 0 };
+                const dbBal =
+                  mismatchHistory.db_totals?.balance_in_db || mismatchHistory.db?.balance || { ctn: 0, cbm: 0, kg: 0 };
+                const containersList: any[] = Array.isArray(mismatchHistory.container_history)
+                  ? mismatchHistory.container_history
+                  : Array.isArray(mismatchHistory.containers)
+                    ? mismatchHistory.containers
+                    : [];
+                const frozenLocks: any[] = Array.isArray(mismatchHistory.frozen_locks) ? mismatchHistory.frozen_locks : [];
+                const chinaTotals = mismatchHistory.china_totals || mismatchHistory.china || null;
+                const recSummary = mismatchHistory.receipt_summary || null;
 
-                  {/* Container-by-Container Loading Breakdown */}
-                  <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
-                    <div className="bg-slate-50 px-2.5 py-1.5 text-[10px] font-bold uppercase text-slate-600 border-b border-slate-200">
-                      Container-Wise Loading History ({(mismatchHistory.containers || []).length} container record(s))
-                    </div>
-                    {(mismatchHistory.containers || []).length === 0 ? (
-                      <div className="px-3 py-2 text-[11px] text-slate-500">
-                        No earlier container shipments recorded in DB for Receipt #{mismatchInspect.item.receipt} — full received stock is still in warehouse.
+                const plCtn =
+                  mismatchInspect.item.loadingListCtn !== undefined
+                    ? Math.round(Number(mismatchInspect.item.loadingListCtn) + Number(mismatchInspect.item.plVsLoadingCtnDiff || 0))
+                    : Math.round(Number(mismatchInspect.item.ctn || 0));
+                const plCbm =
+                  mismatchInspect.item.loadingListCbm !== undefined
+                    ? Number(mismatchInspect.item.loadingListCbm) + Number(mismatchInspect.item.plVsLoadingCbmDiff || 0)
+                    : Number(mismatchInspect.item.cbm || 0);
+                const plKg =
+                  mismatchInspect.item.loadingListWtKg !== undefined
+                    ? Number(mismatchInspect.item.loadingListWtKg) + Number(mismatchInspect.item.plVsLoadingWtDiff || 0)
+                    : Number(mismatchInspect.item.grossWtKg || 0);
+
+                // Match Total Received in WH vs (Earlier Containers Loaded + This Packing List)
+                // If current container is already in container_history, avoid double counting it in "Earlier Loaded"
+                const curContainerUpper = String(containerNo || '').trim().toUpperCase();
+                const currentAlreadyInHistory =
+                  Boolean(curContainerUpper) &&
+                  containersList.some((c) => String(c.container || '').trim().toUpperCase() === curContainerUpper);
+                const earlierContainers = currentAlreadyInHistory
+                  ? containersList.filter((c) => String(c.container || '').trim().toUpperCase() !== curContainerUpper)
+                  : containersList;
+                const earlierLoadedCtn = earlierContainers.reduce((s, c) => s + Number(c.cartons ?? c.ctn ?? 0), 0);
+                const earlierLoadedCbm = earlierContainers.reduce((s, c) => s + Number(c.cbm ?? 0), 0);
+                const earlierLoadedKg = earlierContainers.reduce((s, c) => s + Number(c.weight_kg ?? c.kg ?? 0), 0);
+
+                const totalAfterThisPlCtn = earlierLoadedCtn + plCtn;
+                const totalAfterThisPlCbm = earlierLoadedCbm + plCbm;
+                const totalAfterThisPlKg = earlierLoadedKg + plKg;
+
+                const remAfterPlCtn = Number(dbRec.ctn || 0) - totalAfterThisPlCtn;
+                const remAfterPlCbm = Number(dbRec.cbm || 0) - totalAfterThisPlCbm;
+                const remAfterPlKg = Number(dbRec.kg || 0) - totalAfterThisPlKg;
+
+                const plVsWhDiffCtn = plCtn - Number(dbRec.ctn || 0);
+                const plVsWhDiffCbm = plCbm - Number(dbRec.cbm || 0);
+                const plVsWhDiffKg = plKg - Number(dbRec.kg || 0);
+
+                // Build chronological chain with running remaining balance
+                const chronoContainers = [...containersList].reverse();
+                let runCtn = Number(dbRec.ctn || 0);
+                let runCbm = Number(dbRec.cbm || 0);
+                let runKg = Number(dbRec.kg || 0);
+                const chainRows = chronoContainers.map((c) => {
+                  const ctn = Number(c.cartons ?? c.ctn ?? 0);
+                  const cbm = Number(c.cbm ?? 0);
+                  const kg = Number(c.weight_kg ?? c.kg ?? 0);
+                  runCtn -= ctn;
+                  runCbm -= cbm;
+                  runKg -= kg;
+                  return {
+                    ...c,
+                    _ctn: ctn,
+                    _cbm: cbm,
+                    _kg: kg,
+                    _remCtn: runCtn,
+                    _remCbm: runCbm,
+                    _remKg: runKg,
+                    _isCurrent: Boolean(curContainerUpper) && String(c.container || '').trim().toUpperCase() === curContainerUpper,
+                  };
+                });
+
+                return (
+                  <>
+                    {recSummary && (
+                      <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
+                        <span className="rounded bg-white px-2 py-0.5 font-bold text-slate-800 border border-slate-200">
+                          WH: {recSummary.warehouse || '-'}
+                        </span>
+                        {recSummary.date && (
+                          <span className="rounded bg-white px-2 py-0.5 border border-slate-200">
+                            Received Date: <strong className="text-slate-800">{recSummary.date}</strong>
+                          </span>
+                        )}
+                        {recSummary.status && (
+                          <span className="rounded bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-800">
+                            DB Status: {recSummary.status}
+                          </span>
+                        )}
+                        {recSummary.china_status && (
+                          <span className="rounded bg-sky-100 px-2 py-0.5 font-semibold text-sky-800">
+                            China: {recSummary.china_status}
+                          </span>
+                        )}
                       </div>
-                    ) : (
+                    )}
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
+                      <div className="rounded-lg border border-slate-200 bg-white p-2">
+                        <div className="text-[9px] font-bold uppercase text-slate-500">1. Total Received in WH</div>
+                        <div className="mt-0.5 text-sm font-black text-slate-900">{dbRec.ctn ?? 0} CTN</div>
+                        <div className="text-[10px] text-slate-500">
+                          {Number(dbRec.cbm || 0).toFixed(2)} m³ · {Math.round(Number(dbRec.kg || 0))} kg
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-2">
+                        <div className="text-[9px] font-bold uppercase text-blue-700">2. Loaded in Containers</div>
+                        <div className="mt-0.5 text-sm font-black text-blue-900">{dbLoaded.ctn ?? 0} CTN</div>
+                        <div className="text-[10px] text-blue-700">
+                          {Number(dbLoaded.cbm || 0).toFixed(2)} m³ · {containersList.length} cntr(s)
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-2">
+                        <div className="text-[9px] font-bold uppercase text-emerald-700">3. Available in WH</div>
+                        <div className="mt-0.5 text-sm font-black text-emerald-900">{dbBal.ctn ?? 0} CTN</div>
+                        <div className="text-[10px] text-emerald-700">
+                          {Number(dbBal.cbm || 0).toFixed(2)} m³ · {Math.round(Number(dbBal.kg || 0))} kg
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-rose-300 bg-rose-50/70 p-2">
+                        <div className="text-[9px] font-bold uppercase text-rose-700">4. This Packing List</div>
+                        <div className="mt-0.5 text-sm font-black text-rose-900">{plCtn} CTN</div>
+                        <div className="text-[10px] text-rose-700">
+                          {plCbm.toFixed(2)} m³ · {Math.round(plKg)} kg
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Chain-by-Chain Stock Movement Ledger (WH Receipt -> Each Container -> Frozen -> This PL -> Final Balance) */}
+                    <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-2.5 py-1.5 text-[10px] font-bold uppercase text-slate-700 border-b border-slate-200">
+                        <span>Chain-by-Chain Stock Goods Load ({containersList.length} container record(s))</span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[9px] font-extrabold ${
+                            remAfterPlCtn < 0
+                              ? 'bg-rose-100 text-rose-800'
+                              : remAfterPlCtn === 0
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {remAfterPlCtn < 0
+                            ? `OVER-LOADED BY ${Math.abs(remAfterPlCtn)} CTN vs WH RECEIVED`
+                            : remAfterPlCtn === 0
+                              ? 'EXACT MATCH WITH WH RECEIVED ✓'
+                              : `${remAfterPlCtn} CTN REMAINING IN WH AFTER THIS PL`}
+                        </span>
+                      </div>
                       <table className="w-full text-[11px] tabular-nums">
                         <thead className="bg-slate-50/60 text-[9px] font-bold uppercase text-slate-500 border-b border-slate-100">
                           <tr>
-                            <th className="px-2.5 py-1 text-left">Container</th>
+                            <th className="px-2.5 py-1 text-left">Stage / Container</th>
                             <th className="px-2.5 py-1 text-left">Date / Status</th>
                             <th className="px-2.5 py-1 text-right">CTN</th>
                             <th className="px-2.5 py-1 text-right">CBM</th>
                             <th className="px-2.5 py-1 text-right">Weight (kg)</th>
+                            <th className="px-2.5 py-1 text-right">Running Bal.</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {(mismatchHistory.containers || []).map((c: any, ci: number) => (
-                            <tr key={ci}>
-                              <td className="px-2.5 py-1 font-bold text-indigo-800">{c.container || '-'}</td>
-                              <td className="px-2.5 py-1 text-slate-500">
-                                {c.loadingDate || '-'} {c.status ? `· ${c.status}` : ''}
+                          {/* Step 1: Opening Warehouse Receipt */}
+                          <tr className="bg-slate-50/70 font-semibold">
+                            <td className="px-2.5 py-1.5 text-slate-900">1. WH Received ({recSummary?.warehouse || 'China WH'})</td>
+                            <td className="px-2.5 py-1.5 text-slate-500">{recSummary?.date || '-'} · Opening Stock</td>
+                            <td className="px-2.5 py-1.5 text-right text-emerald-700">+{dbRec.ctn ?? 0}</td>
+                            <td className="px-2.5 py-1.5 text-right text-emerald-700">+{Number(dbRec.cbm || 0).toFixed(2)}</td>
+                            <td className="px-2.5 py-1.5 text-right text-emerald-700">+{Math.round(Number(dbRec.kg || 0))}</td>
+                            <td className="px-2.5 py-1.5 text-right font-bold text-slate-900">
+                              {dbRec.ctn ?? 0} CTN · {Number(dbRec.cbm || 0).toFixed(2)} m³
+                            </td>
+                          </tr>
+
+                          {/* Step 2: Every Container Shipment in Chain */}
+                          {chainRows.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="px-2.5 py-1.5 text-slate-500 italic">
+                                2. No earlier container shipments recorded in DB for Receipt #{mismatchInspect.item.receipt} — full received stock is in warehouse.
                               </td>
-                              <td className="px-2.5 py-1 text-right font-semibold">{c.ctn}</td>
-                              <td className="px-2.5 py-1 text-right">{Number(c.cbm || 0).toFixed(2)}</td>
-                              <td className="px-2.5 py-1 text-right">{Math.round(Number(c.kg || 0))}</td>
+                            </tr>
+                          ) : (
+                            chainRows.map((c, ci) => (
+                              <tr key={ci} className={c._isCurrent ? 'bg-indigo-50/50' : ''}>
+                                <td className="px-2.5 py-1.5 font-bold text-indigo-800">
+                                  2.{ci + 1} {c.container || '-'}
+                                  {c.container_number ? <span className="ml-1 font-normal text-slate-500">({c.container_number})</span> : null}
+                                  {c._isCurrent && (
+                                    <span className="ml-1 rounded bg-indigo-600 px-1 py-0.5 text-[8px] font-bold text-white">CURRENT</span>
+                                  )}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-slate-500">
+                                  {c.loading_date || c.loadingDate || '-'} {c.status ? `· ${c.status}` : ''}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-right font-semibold text-blue-800">-{c._ctn}</td>
+                                <td className="px-2.5 py-1.5 text-right text-blue-800">-{c._cbm.toFixed(2)}</td>
+                                <td className="px-2.5 py-1.5 text-right text-blue-800">-{Math.round(c._kg)}</td>
+                                <td className="px-2.5 py-1.5 text-right font-semibold text-slate-700">
+                                  {c._remCtn} CTN · {c._remCbm.toFixed(2)} m³
+                                </td>
+                              </tr>
+                            ))
+                          )}
+
+                          {/* Optional: Active Frozen Plans */}
+                          {frozenLocks.map((fl, fi) => (
+                            <tr key={`frz-${fi}`} className="bg-amber-50/50">
+                              <td className="px-2.5 py-1.5 font-bold text-amber-900">
+                                Frozen Plan: {fl.plan_name || fl.freeze_id}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-amber-700">IN PROCESS (LOCKED)</td>
+                              <td className="px-2.5 py-1.5 text-right font-semibold text-amber-900">-{fl.cartons}</td>
+                              <td className="px-2.5 py-1.5 text-right text-amber-900">-{Number(fl.cbm || 0).toFixed(2)}</td>
+                              <td className="px-2.5 py-1.5 text-right text-amber-900">-{Math.round(Number(fl.weight_kg || 0))}</td>
+                              <td className="px-2.5 py-1.5 text-right text-amber-800">Locked</td>
                             </tr>
                           ))}
+
+                          {/* Step 3: This Packing List */}
+                          <tr className="bg-rose-50/60 font-semibold">
+                            <td className="px-2.5 py-1.5 text-rose-900">
+                              3. This Packing List ({containerNo || 'Current PL'})
+                            </td>
+                            <td className="px-2.5 py-1.5 text-rose-700">
+                              {currentAlreadyInHistory ? 'Comparing against WH − Earlier Containers' : 'Current Draft / Uploaded PL'}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right text-rose-800">-{plCtn}</td>
+                            <td className="px-2.5 py-1.5 text-right text-rose-800">-{plCbm.toFixed(2)}</td>
+                            <td className="px-2.5 py-1.5 text-right text-rose-800">-{Math.round(plKg)}</td>
+                            <td
+                              className={`px-2.5 py-1.5 text-right font-extrabold ${
+                                remAfterPlCtn < 0 ? 'text-rose-700' : remAfterPlCtn === 0 ? 'text-emerald-700' : 'text-amber-800'
+                              }`}
+                            >
+                              {remAfterPlCtn} CTN · {remAfterPlCbm.toFixed(2)} m³
+                            </td>
+                          </tr>
+
+                          {/* Step 4: Direct Total Received in WH vs Packing List Match */}
+                          <tr className="bg-indigo-50/70 font-bold border-t-2 border-indigo-200">
+                            <td className="px-2.5 py-1.5 text-indigo-950">4. Net Match (WH Received − Earlier − This PL)</td>
+                            <td className="px-2.5 py-1.5 text-indigo-700">
+                              Direct PL vs WH Diff: {plVsWhDiffCtn > 0 ? `+${plVsWhDiffCtn}` : plVsWhDiffCtn} CTN ·{' '}
+                              {plVsWhDiffCbm > 0 ? `+${plVsWhDiffCbm.toFixed(2)}` : plVsWhDiffCbm.toFixed(2)} m³ ·{' '}
+                              {plVsWhDiffKg > 0 ? `+${Math.round(plVsWhDiffKg)}` : Math.round(plVsWhDiffKg)} kg
+                            </td>
+                            <td className={`px-2.5 py-1.5 text-right ${remAfterPlCtn < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                              {remAfterPlCtn} CTN
+                            </td>
+                            <td className={`px-2.5 py-1.5 text-right ${remAfterPlCbm < -0.1 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                              {remAfterPlCbm.toFixed(2)} m³
+                            </td>
+                            <td className={`px-2.5 py-1.5 text-right ${remAfterPlKg < -5 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                              {Math.round(remAfterPlKg)} kg
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right text-indigo-950">
+                              {totalAfterThisPlCtn}/{dbRec.ctn ?? 0} loaded
+                            </td>
+                          </tr>
                         </tbody>
                       </table>
-                    )}
-                  </div>
-
-                  {/* China Warehouse Sync Comparison */}
-                  {mismatchHistory.china && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-1.5 text-[11px] text-sky-950">
-                      <span className="font-bold text-sky-800">China WH Sync:</span>
-                      <span>
-                        Total <strong>{mismatchHistory.china.total?.ctn ?? '—'}</strong> · Delivered{' '}
-                        <strong>{mismatchHistory.china.delivered?.ctn ?? '—'}</strong> · Balance{' '}
-                        <strong>{mismatchHistory.china.balance?.ctn ?? '—'} CTN</strong> (
-                        {Number(mismatchHistory.china.balance?.cbm || 0).toFixed(2)} m³)
-                      </span>
                     </div>
-                  )}
-                </>
-              ) : !mismatchHistoryLoading ? (
+
+                    {/* China Warehouse Sync Comparison */}
+                    {chinaTotals && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-1.5 text-[11px] text-sky-950">
+                        <span className="font-bold text-sky-800">China WH Sync:</span>
+                        <span>
+                          Received <strong>{chinaTotals.received?.ctn ?? chinaTotals.total?.ctn ?? '—'}</strong> · Delivered{' '}
+                          <strong>{chinaTotals.delivered?.ctn ?? '—'}</strong> · Balance{' '}
+                          <strong>{chinaTotals.balance?.ctn ?? '—'} CTN</strong> (
+                          {Number(chinaTotals.balance?.cbm || 0).toFixed(2)} m³ · {Math.round(Number(chinaTotals.balance?.kg || 0))} kg)
+                        </span>
+                      </div>
+                    )}
+                  </>
+                );
+              })() : !mismatchHistoryLoading ? (
                 <div className="text-[11px] text-slate-600">
                   Live DB receipt ledger not linked for &quot;{mismatchInspect.item.receipt || 'N/A'}&quot; — showing workbook Loading List vs Packing List reconciliation below.
                 </div>
@@ -2084,6 +2273,341 @@ export default function ClearanceExcelSpreadsheet({
                 </tbody>
               </table>
             </div>
+
+            {/* Under-Table: All Packing List Rows linked to this Receipt (Line-by-Line Editable Breakdown) */}
+            {(() => {
+              const targetRec = String(mismatchInspect.item.receipt || '').split(',')[0].trim().toUpperCase();
+              const relatedRows = items
+                .map((row, idx) => ({ row, idx }))
+                .filter(({ row, idx }) => {
+                  if (!targetRec || targetRec === '-') return idx === mismatchInspect.rowIdx;
+                  const rowRecs = String(row.receipt || '')
+                    .split(',')
+                    .map((s) => s.trim().toUpperCase())
+                    .filter(Boolean);
+                  return rowRecs.includes(targetRec);
+                });
+
+              const sumCtn = relatedRows.reduce((s, { row }) => s + Number(row.ctn || 0), 0);
+              const sumQty = relatedRows.reduce((s, { row }) => s + Number(row.qty || 0), 0);
+              const sumCbm = relatedRows.reduce((s, { row }) => s + Number(row.cbm || 0), 0);
+              const sumGross = relatedRows.reduce((s, { row }) => s + Number(row.grossWtKg || 0), 0);
+              const sumNet = relatedRows.reduce((s, { row }) => s + Number(row.netWtKg || 0), 0);
+              const missingCbmRows = relatedRows.filter(({ row }) => Number(row.ctn || 0) > 0 && Number(row.cbm || 0) <= 0).length;
+              const missingWtRows = relatedRows.filter(({ row }) => Number(row.ctn || 0) > 0 && Number(row.grossWtKg || 0) <= 0).length;
+
+              const syncGroupDiffsAndCommit = (nextItems: any[]) => {
+                const matchedIdxs: number[] = [];
+                nextItems.forEach((row, idx) => {
+                  if (!targetRec || targetRec === '-') {
+                    if (idx === mismatchInspect.rowIdx) matchedIdxs.push(idx);
+                    return;
+                  }
+                  const rowRecs = String(row.receipt || '')
+                    .split(',')
+                    .map((s) => s.trim().toUpperCase())
+                    .filter(Boolean);
+                  if (rowRecs.includes(targetRec)) matchedIdxs.push(idx);
+                });
+                const gCtn = matchedIdxs.reduce((s, i) => s + Number(nextItems[i]?.ctn || 0), 0);
+                const gCbm = matchedIdxs.reduce((s, i) => s + Number(nextItems[i]?.cbm || 0), 0);
+                const gWt = matchedIdxs.reduce((s, i) => s + Number(nextItems[i]?.grossWtKg || 0), 0);
+                const refCtn = mismatchInspect.item.loadingListCtn;
+                const refCbm = mismatchInspect.item.loadingListCbm;
+                const refWt = mismatchInspect.item.loadingListWtKg;
+                for (const i of matchedIdxs) {
+                  const r = { ...nextItems[i] };
+                  if (refCtn !== undefined) r.plVsLoadingCtnDiff = Math.round(gCtn - Number(refCtn));
+                  if (refCbm !== undefined) r.plVsLoadingCbmDiff = Math.round((gCbm - Number(refCbm)) * 100) / 100;
+                  if (refWt !== undefined) r.plVsLoadingWtDiff = Math.round((gWt - Number(refWt)) * 100) / 100;
+                  r.hasPlVsLoadingMismatch = Boolean(
+                    (refCtn !== undefined && Math.abs(Number(r.plVsLoadingCtnDiff || 0)) > 0) ||
+                      (refCbm !== undefined && Math.abs(Number(r.plVsLoadingCbmDiff || 0)) > 0.1) ||
+                      (refWt !== undefined && Math.abs(Number(r.plVsLoadingWtDiff || 0)) > 5)
+                  );
+                  nextItems[i] = r;
+                }
+                onChangeItems(nextItems);
+                const refreshed = nextItems[mismatchInspect.rowIdx] || nextItems[matchedIdxs[0]];
+                if (refreshed) {
+                  setMismatchInspect((prev) => (prev ? { ...prev, item: refreshed } : null));
+                }
+              };
+
+              const handleLineEdit = (rowIdx: number, field: 'description' | 'ctn' | 'qty' | 'cbm' | 'grossWtKg' | 'netWtKg', rawValue: string) => {
+                if (isDelivered) return;
+                const nextItems = [...items];
+                const cur = { ...nextItems[rowIdx] };
+                if (field === 'description') {
+                  cur.description = rawValue;
+                } else {
+                  const num = Number(rawValue);
+                  cur[field] = Number.isFinite(num) && num >= 0 ? num : 0;
+                  if (field === 'grossWtKg' && (!cur.netWtKg || Number(cur.netWtKg) === 0)) {
+                    cur.netWtKg = Math.round(cur.grossWtKg * 0.92 * 100) / 100;
+                  }
+                }
+                nextItems[rowIdx] = cur;
+                syncGroupDiffsAndCommit(nextItems);
+              };
+
+              const handleAddLineForReceipt = () => {
+                if (isDelivered) return;
+                const insertAfter = relatedRows.length > 0 ? relatedRows[relatedRows.length - 1].idx : mismatchInspect.rowIdx;
+                const base = mismatchInspect.item;
+                const newRow = {
+                  ...base,
+                  description: '',
+                  originalDescription: base.originalDescription || '',
+                  ctn: 0,
+                  qty: 0,
+                  qtyPerCtn: 0,
+                  cbm: 0,
+                  grossWtKg: 0,
+                  netWtKg: 0,
+                  imageDataUrl: '',
+                  imageDataUrls: [],
+                };
+                const nextItems = [...items];
+                nextItems.splice(insertAfter + 1, 0, newRow);
+                syncGroupDiffsAndCommit(nextItems);
+              };
+
+              const handleAutoDistributeCbmWt = () => {
+                if (isDelivered || relatedRows.length === 0) return;
+                const targetCbmTotal =
+                  mismatchInspect.item.loadingListCbm !== undefined && Number(mismatchInspect.item.loadingListCbm) > 0
+                    ? Number(mismatchInspect.item.loadingListCbm)
+                    : Number(mismatchHistory?.db_totals?.received?.cbm || 0);
+                const targetWtTotal =
+                  mismatchInspect.item.loadingListWtKg !== undefined && Number(mismatchInspect.item.loadingListWtKg) > 0
+                    ? Number(mismatchInspect.item.loadingListWtKg)
+                    : Number(mismatchHistory?.db_totals?.received?.kg || 0);
+                if (targetCbmTotal <= 0 && targetWtTotal <= 0) return;
+
+                const nextItems = [...items];
+                const denomCtn = sumCtn > 0 ? sumCtn : relatedRows.length;
+                let remCbm = targetCbmTotal;
+                let remWt = targetWtTotal;
+                relatedRows.forEach(({ idx }, pos) => {
+                  const r = { ...nextItems[idx] };
+                  const isLast = pos === relatedRows.length - 1;
+                  const share = sumCtn > 0 ? Number(r.ctn || 0) / denomCtn : 1 / relatedRows.length;
+                  if (targetCbmTotal > 0) {
+                    const allocCbm = isLast ? Math.max(0, Math.round(remCbm * 1000) / 1000) : Math.round(targetCbmTotal * share * 1000) / 1000;
+                    r.cbm = allocCbm;
+                    remCbm -= allocCbm;
+                  }
+                  if (targetWtTotal > 0) {
+                    const allocWt = isLast ? Math.max(0, Math.round(remWt * 100) / 100) : Math.round(targetWtTotal * share * 100) / 100;
+                    r.grossWtKg = allocWt;
+                    r.netWtKg = Math.round(allocWt * 0.92 * 100) / 100;
+                    remWt -= allocWt;
+                  }
+                  nextItems[idx] = r;
+                });
+                syncGroupDiffsAndCommit(nextItems);
+              };
+
+              return (
+                <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-100 px-3 py-2 border-b border-slate-200">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-700">
+                        Packing List Line Entries — Receipt #{mismatchInspect.item.receipt || 'N/A'} ({relatedRows.length}{' '}
+                        {relatedRows.length === 1 ? 'line' : 'lines'})
+                      </span>
+                      {missingCbmRows > 0 && (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-bold text-rose-700">
+                          {missingCbmRows} line(s) missing CBM
+                        </span>
+                      )}
+                      {missingWtRows > 0 && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">
+                          {missingWtRows} line(s) missing Weight
+                        </span>
+                      )}
+                    </div>
+                    {!isDelivered && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(Number(mismatchInspect.item.loadingListCbm || 0) > 0 || Number(mismatchInspect.item.loadingListWtKg || 0) > 0) && (
+                          <button
+                            type="button"
+                            onClick={handleAutoDistributeCbmWt}
+                            title="Proportionally split Loading / WH CBM & Weight across all lines by CTN share"
+                            className="rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
+                          >
+                            Auto-Split CBM &amp; Wt by CTN
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleAddLineForReceipt}
+                          className="rounded-md bg-indigo-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-indigo-700"
+                        >
+                          + Add Line
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="max-h-64 overflow-y-auto">
+                    <table className="w-full text-[11px] tabular-nums">
+                      <thead className="sticky top-0 z-10 bg-slate-50 text-[9px] font-bold uppercase text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="px-2 py-1.5 text-left w-16">Row #</th>
+                          <th className="px-2 py-1.5 text-left">Mark</th>
+                          <th className="px-2 py-1.5 text-left">Item Description / Model</th>
+                          <th className="px-2 py-1.5 text-right w-16">CTN</th>
+                          <th className="px-2 py-1.5 text-right w-20">PCS</th>
+                          <th className="px-2 py-1.5 text-right w-20">CBM</th>
+                          <th className="px-2 py-1.5 text-right w-20">Gross (kg)</th>
+                          <th className="px-2 py-1.5 text-right w-20">Net (kg)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {relatedRows.map(({ row, idx }) => {
+                          const isCurrentRow = idx === mismatchInspect.rowIdx;
+                          const cbmZero = Number(row.ctn || 0) > 0 && Number(row.cbm || 0) <= 0;
+                          const wtZero = Number(row.ctn || 0) > 0 && Number(row.grossWtKg || 0) <= 0;
+                          return (
+                            <tr
+                              key={idx}
+                              className={isCurrentRow ? 'bg-indigo-50/70 font-semibold' : 'hover:bg-slate-50'}
+                            >
+                              <td className="px-2 py-1.5 align-middle whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveCell({ row: idx, col: 0 });
+                                    setSelAnchor({ row: idx, col: 0 });
+                                    setMismatchInspect(null);
+                                  }}
+                                  className="font-mono font-bold text-indigo-700 hover:underline"
+                                >
+                                  #{idx + 1}
+                                </button>
+                                {isCurrentRow && (
+                                  <span className="ml-1 rounded bg-indigo-600 px-1 py-0.5 text-[8px] font-bold text-white">
+                                    HERE
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2 py-1.5 align-middle text-slate-700 whitespace-normal break-words max-w-[90px]">
+                                {row.mark || '-'}
+                              </td>
+                              <td className="px-2 py-1.5 align-middle text-slate-900 min-w-[180px]">
+                                {!isDelivered ? (
+                                  <input
+                                    type="text"
+                                    value={row.description || ''}
+                                    placeholder="Item / Model..."
+                                    onChange={(e) => handleLineEdit(idx, 'description', e.target.value)}
+                                    className="w-full rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                  />
+                                ) : (
+                                  <span className="whitespace-normal break-words [overflow-wrap:anywhere] leading-snug">
+                                    {row.description || row.originalDescription || '-'}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2 py-1.5 align-middle text-right">
+                                {!isDelivered ? (
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={row.ctn ?? 0}
+                                    onChange={(e) => handleLineEdit(idx, 'ctn', e.target.value)}
+                                    className="w-14 rounded border border-slate-200 bg-white px-1 py-0.5 text-right text-[11px] font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                  />
+                                ) : (
+                                  <span className="font-semibold text-slate-900">{Number(row.ctn || 0)}</span>
+                                )}
+                              </td>
+                              <td className="px-2 py-1.5 align-middle text-right">
+                                {!isDelivered ? (
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={row.qty ?? 0}
+                                    onChange={(e) => handleLineEdit(idx, 'qty', e.target.value)}
+                                    className="w-16 rounded border border-slate-200 bg-white px-1 py-0.5 text-right text-[11px] text-slate-700 focus:border-indigo-500 focus:outline-none"
+                                  />
+                                ) : (
+                                  <span className="text-slate-600">{Number(row.qty || 0).toLocaleString()}</span>
+                                )}
+                              </td>
+                              <td className={`px-2 py-1.5 align-middle text-right ${cbmZero ? 'bg-rose-50' : ''}`}>
+                                {!isDelivered ? (
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="0.001"
+                                    value={row.cbm ?? 0}
+                                    onChange={(e) => handleLineEdit(idx, 'cbm', e.target.value)}
+                                    className={`w-16 rounded border px-1 py-0.5 text-right text-[11px] focus:border-indigo-500 focus:outline-none ${
+                                      cbmZero ? 'border-rose-300 bg-white font-bold text-rose-700' : 'border-slate-200 bg-white text-slate-800'
+                                    }`}
+                                  />
+                                ) : (
+                                  <span className={cbmZero ? 'font-bold text-rose-700' : 'text-slate-800'}>
+                                    {Number(row.cbm || 0).toFixed(3)}
+                                  </span>
+                                )}
+                              </td>
+                              <td className={`px-2 py-1.5 align-middle text-right ${wtZero ? 'bg-amber-50' : ''}`}>
+                                {!isDelivered ? (
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="0.1"
+                                    value={row.grossWtKg ?? 0}
+                                    onChange={(e) => handleLineEdit(idx, 'grossWtKg', e.target.value)}
+                                    className={`w-16 rounded border px-1 py-0.5 text-right text-[11px] focus:border-indigo-500 focus:outline-none ${
+                                      wtZero ? 'border-amber-300 bg-white font-bold text-amber-800' : 'border-slate-200 bg-white text-slate-800'
+                                    }`}
+                                  />
+                                ) : (
+                                  <span className={wtZero ? 'font-bold text-amber-800' : 'text-slate-800'}>
+                                    {Math.round(Number(row.grossWtKg || 0))}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2 py-1.5 align-middle text-right">
+                                {!isDelivered ? (
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="0.1"
+                                    value={row.netWtKg ?? 0}
+                                    onChange={(e) => handleLineEdit(idx, 'netWtKg', e.target.value)}
+                                    className="w-16 rounded border border-slate-200 bg-white px-1 py-0.5 text-right text-[11px] text-slate-600 focus:border-indigo-500 focus:outline-none"
+                                  />
+                                ) : (
+                                  <span className="text-slate-600">{Math.round(Number(row.netWtKg || 0))}</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot className="sticky bottom-0 bg-slate-100 font-bold text-slate-900 border-t-2 border-slate-300">
+                        <tr>
+                          <td colSpan={3} className="px-2 py-1.5 text-left uppercase text-[10px]">
+                            Total ({relatedRows.length} {relatedRows.length === 1 ? 'line' : 'lines'})
+                          </td>
+                          <td className="px-2 py-1.5 text-right">{sumCtn}</td>
+                          <td className="px-2 py-1.5 text-right">{sumQty.toLocaleString()}</td>
+                          <td className="px-2 py-1.5 text-right">{sumCbm.toFixed(3)}</td>
+                          <td className="px-2 py-1.5 text-right">{Math.round(sumGross)}</td>
+                          <td className="px-2 py-1.5 text-right">{Math.round(sumNet)}</td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
               <span>This row alone: {mismatchInspect.item.ctn} CTN · {Number(mismatchInspect.item.cbm || 0).toFixed(2)} m³ · {Math.round(Number(mismatchInspect.item.grossWtKg || 0))} kg</span>
