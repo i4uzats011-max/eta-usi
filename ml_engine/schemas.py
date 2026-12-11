@@ -162,9 +162,15 @@ class PackingListItemSchema(BaseModel):
     total_cbm: float = Field(default=0.0, ge=0.0)
     loaded_cbm_alloc: float = Field(default=0.0, ge=0.0)
     cbm_source: str = ""
+    cbm_calc_formula: str = ""
     load_match_status: str = ""
+    is_pallet: bool = False
+    shared_package_group: str = ""
+    wh_cn_name: str = ""
     saved_image_path: str = ""
     image_embed_path: str = ""
+    web_image_path: str = ""
+    all_image_paths: list[str] = Field(default_factory=list)
     ai_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     remarks: list[str] = Field(default_factory=list)
 
@@ -199,7 +205,9 @@ class SheetReconciliationSchema(BaseModel):
     sheet_name: str
     marka: str = ""
     receipt_no: str = ""
+    wh_cn_name: str = ""
     match_status: str
+    has_mismatch: bool = False
     item_rows: int = Field(default=0, ge=0)
     images_linked: int = Field(default=0, ge=0)
     lp_ctn: float = Field(default=0.0, ge=0.0)
@@ -213,6 +221,8 @@ class SheetReconciliationSchema(BaseModel):
     allocated_wt: float = Field(default=0.0, ge=0.0)
     cbm_delta: float = 0.0
     ctn_delta: float = 0.0
+    wt_delta: float = 0.0
+    matched_lp_rows: list[int] = Field(default_factory=list)
 
 
 class ContainerPackInvDocument(BaseModel):

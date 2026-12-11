@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Download, Plus, Trash2, X } from 'lucide-react';
+import { Download, Plus, Save, Trash2, X } from 'lucide-react';
+import { compressUploadedImageFile } from '@/lib/clientExcelUnpacker';
 
 export function getItemImagesList(item: any): string[] {
   const list: string[] = [];
@@ -46,18 +47,22 @@ interface ItemImageModalProps {
   item: any;
   rowIdx: number;
   isDelivered?: boolean;
+  saving?: boolean;
   onClose: () => void;
   onReplaceImage?: (dataUrl: string) => void;
   onUpdateImages?: (dataUrls: string[]) => void;
+  onSaveDraft?: () => void;
 }
 
 export default function ItemImageModal({
   item,
   rowIdx,
   isDelivered = false,
+  saving = false,
   onClose,
   onReplaceImage,
   onUpdateImages,
+  onSaveDraft,
 }: ItemImageModalProps) {
   const images = getItemImagesList(item);
   const [activeIdx, setActiveIdx] = useState(0);
@@ -70,15 +75,7 @@ export default function ItemImageModal({
     if (!files || files.length === 0) return;
     const readers = Array.from(files)
       .slice(0, 10)
-      .map(
-        (f) =>
-          new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = () => resolve('');
-            reader.readAsDataURL(f);
-          })
-      );
+      .map((f) => compressUploadedImageFile(f, 360, 0.8));
     Promise.all(readers).then((added) => {
       const next = [...images];
       for (const u of added) {
@@ -210,6 +207,17 @@ export default function ItemImageModal({
             )}
           </div>
           <div className="flex items-center gap-2">
+            {!isDelivered && onSaveDraft && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={onSaveDraft}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {saving ? 'Saving...' : 'Save Images'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => downloadSingleImageUrl(activeSrc, item, rowIdx, safeIdx)}

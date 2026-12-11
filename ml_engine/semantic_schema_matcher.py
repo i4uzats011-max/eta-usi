@@ -242,11 +242,11 @@ class SemanticSchemaMatcher:
         if any(k in sl for k in ("ctn no", "ctn.no", "cartoon no", "箱号", "mark+ctn")) or sl == "cnt":
             return "mark_ctn"
 
-        # Cartons (CTN) — includes 'packing quantity', 'cnts', 'carton'
+        # Cartons (CTN) — includes 'packing quantity', 'cnts', 'carton', 'box qty'
         if any(k in sl for k in (
-            "件数", "箱数", "总箱数", "number of boxes", "total box",
+            "件数", "箱数", "总箱数", "number of boxes", "total box", "box qty",
             "packing quantity", "total carton", "total ctn", "ctn", "ctns", "cnts", "carton",
-        )) or sl in ("number", "bag", "bags"):
+        )) or sl in ("number", "bag", "bags", "boxes", "box"):
             return "ctn"
 
         if any(k in sl for k in ("数量", "quantity", "q'ty", "qty", "数 量")):

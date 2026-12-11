@@ -183,6 +183,39 @@ CN_PHRASE_LEXICON = [
     ("气门嘴", "TYRE VALVE"),
     ("香炉", "INCENSE BURNER"),
     ("混合金属眼镜", "METAL OPTICAL GLASSES FRAME"),
+    ("女士手提包", "LADIES HAND BAG"),
+    ("女士包", "LADIES HAND BAG"),
+    ("女包", "LADIES HAND BAG"),
+    ("包包", "HAND BAG"),
+    ("背包", "BACKPACK BAG"),
+    ("手提包", "HAND BAG"),
+    ("LED发光二极管", "SMD LED DIODE"),
+    ("发光二极管", "SMD LED DIODE"),
+    ("摄像机连接线", "CAMERA CONNECTING CABLE"),
+    ("包装机配件", "PACKAGING MACHINE SPARE PARTS"),
+    ("树脂镜片", "OPTICAL RESIN LENS"),
+    ("猫砂垫", "CAT LITTER MAT"),
+    ("转向机", "CAR STEERING RACK ASSEMBLY"),
+    ("转向器", "CAR STEERING RACK ASSEMBLY"),
+    ("减震器", "AUTOMOTIVE SHOCK ABSORBER"),
+    ("铝型材", "ALUMINUM PROFILE"),
+    ("型材", "ALUMINUM PROFILE"),
+    ("眼镜", "OPTICAL SPECTACLE FRAMES"),
+    ("五金", "METAL HARDWARE ACCESSORIES"),
+    ("茶壶配件", "TEAPOT ACCESSORIES"),
+    ("硬盘盒", "EXTERNAL HARD DRIVE ENCLOSURE"),
+    ("电容器", "ELECTRICAL CAPACITOR"),
+    ("LED模组", "LED LIGHTING MODULE"),
+    ("防水电源", "WATERPROOF LED POWER SUPPLY"),
+    ("开关电源", "SWITCHING POWER SUPPLY"),
+    ("蜂窝灯", "HONEYCOMB LED GARAGE LIGHT"),
+    ("隔音垫", "AUTOMOTIVE SOUNDPROOFING MAT"),
+    ("硅胶套管", "SILICONE SLEEVE TUBE"),
+    ("接线端子", "ELECTRICAL TERMINAL BLOCK"),
+    ("套筒", "SOCKET WRENCH SLEEVE"),
+    ("防水帽", "WATERPROOF RUBBER CAP"),
+    ("撞钉", "METAL SNAP RIVET"),
+    ("拔叉螺丝", "SHIFT FORK SCREW"),
     ("纹身", "TATTOO EQUIPMENT"),
     # Modifiers / materials / colors / shapes for compositional fallback
     ("不锈钢", "STAINLESS STEEL"),
@@ -256,7 +289,16 @@ CN_TO_HSN_RULES = [
     (("家具", "沙发", "柜", "桌", "椅", "床", "TABLE", "SOFA", "CABINET", "BED", "CHAIR"), ("94036090", "PCS")),
     (("羊毛衫", "T恤", "SWEATER", "T-SHIRT"), ("61091000", "PCS")),
     (("滤清器", "FILTER"), ("84212300", "PCS")),
-    (("转向器", "STEERING"), ("87089400", "PCS")),
+    (("转向器", "转向机", "STEERING"), ("87089400", "PCS")),
+    (("减震器", "SHOCK ABSORBER"), ("87088000", "PCS")),
+    (("女包", "女士包", "手提包", "包包", "HAND BAG", "LADY BAG"), ("42022290", "PCS")),
+    (("背包", "BACKPACK"), ("42029200", "PCS")),
+    (("发光二极管", "SMD LED", "LED DIODE"), ("85414100", "KGS")),
+    (("眼镜", "光学塑料架", "SPECTACLE", "GLASSES FRAME"), ("90031900", "PCS")),
+    (("树脂镜片", "RESIN LENS"), ("90015000", "PCS")),
+    (("包装机", "PACKAGING MACHINE"), ("84224000", "PCS")),
+    (("电容器", "CAPACITOR"), ("85322990", "PCS")),
+    (("铝型材", "FRAME PROFILE", "GOLA PROFILE"), ("76042990", "KGS")),
     (("玻璃升降器", "WINDOW REGULATOR"), ("87082990", "PCS")),
     (("刀片", "塑柄刀", "SCALPEL", "BLADE"), ("90189099", "PCS")),
     (("气门嘴", "TYRE VALVE"), ("84818090", "PCS")),
@@ -349,6 +391,15 @@ def translate_chinese_item_nlp(cn_text: str, raw_en: str = "") -> tuple[str, str
 
 _OLLAMA_PROBED = False
 _OLLAMA_AUTO_MODEL = ""
+_FAILED_PROVIDERS: set[str] = set()
+
+
+def _is_placeholder_key(val: str | None) -> bool:
+    s = (val or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    return low.startswith("your_") or low in ("none", "null", "changeme") or bool(re.fullmatch(r"\*+", s))
 
 
 def _detect_ollama_model() -> str:
@@ -465,37 +516,41 @@ def _call_ollama_instructor(prompt: str, response_model):
 
 
 def get_active_llm_providers() -> list[str]:
-    """Return configured/available LLM backends in priority order."""
+    """Return configured/available LLM backends in priority order (excluding circuit-broken providers)."""
+    if os.environ.get("DISABLE_EXTERNAL_LLM", "").strip() in ("1", "true", "yes"):
+        return []
     active = []
-    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+    gem = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not _is_placeholder_key(gem) and "gemini" not in _FAILED_PROVIDERS:
         active.append("gemini")
-    if os.environ.get("NVIDIA_API_KEY") or os.environ.get("NVAPI_KEY"):
+    nv = os.environ.get("NVIDIA_API_KEY") or os.environ.get("NVAPI_KEY")
+    if not _is_placeholder_key(nv) and "nvidia_nim" not in _FAILED_PROVIDERS:
         active.append("nvidia_nim")
-    if os.environ.get("GROQ_API_KEY"):
+    grq = os.environ.get("GROQ_API_KEY")
+    if not _is_placeholder_key(grq) and "groq" not in _FAILED_PROVIDERS:
         active.append("groq")
-    if os.environ.get("XAI_API_KEY") or os.environ.get("GROK_API_KEY"):
+    xai = os.environ.get("XAI_API_KEY") or os.environ.get("GROK_API_KEY")
+    if not _is_placeholder_key(xai) and "xai_grok" not in _FAILED_PROVIDERS:
         active.append("xai_grok")
-    if os.environ.get("OPENAI_API_KEY"):
+    oai = os.environ.get("OPENAI_API_KEY")
+    if not _is_placeholder_key(oai) and "openai" not in _FAILED_PROVIDERS:
         active.append("openai")
-    if _detect_ollama_model():
+    if "ollama" not in _FAILED_PROVIDERS and _detect_ollama_model():
         active.append(f"ollama:{_detect_ollama_model()}")
     return active
 
 
 def _call_external_llm_json(prompt: str, response_model=None) -> dict | None:
     """
-    Multi-provider LLM transformation hook (all validated via Pydantic / Instructor):
-      1. Gemini API (`GEMINI_API_KEY` / `GOOGLE_API_KEY`)
-      2. NVIDIA NIM API (`NVIDIA_API_KEY` / `NVAPI_KEY`)
-      3. Groq API (`GROQ_API_KEY`)
-      4. xAI Grok API (`XAI_API_KEY` / `GROK_API_KEY`)
-      5. OpenAI-compatible API (`OPENAI_API_KEY`)
-      6. Local Ollama (`OLLAMA_MODEL` / auto-detected) via `instructor` + `ollama`
-    Returns parsed JSON dict or None if no external/local LLM is active.
+    Multi-provider LLM transformation hook with fast circuit-breaking on 401/403/404/429/timeout
+    so dead or rate-limited API keys never stall batch workbook processing.
     """
+    if os.environ.get("DISABLE_EXTERNAL_LLM", "").strip() in ("1", "true", "yes"):
+        return None
+
     # 1. Gemini API
     gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if gemini_key:
+    if not _is_placeholder_key(gemini_key) and "gemini" not in _FAILED_PROVIDERS:
         model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
         body = json.dumps({
@@ -504,7 +559,7 @@ def _call_external_llm_json(prompt: str, response_model=None) -> dict | None:
         }).encode("utf-8")
         try:
             req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             txt = data["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(txt)
@@ -512,85 +567,94 @@ def _call_external_llm_json(prompt: str, response_model=None) -> dict | None:
                 return response_model.model_validate(parsed).model_dump()
             return parsed
         except Exception:
-            pass
+            _FAILED_PROVIDERS.add("gemini")
 
     # 2. NVIDIA NIM API
     nvidia_key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("NVAPI_KEY")
-    if nvidia_key:
+    if not _is_placeholder_key(nvidia_key) and "nvidia_nim" not in _FAILED_PROVIDERS:
         res = _call_openai_compat_instructor(
             base_url=os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
             api_key=nvidia_key,
             model=os.environ.get("NVIDIA_MODEL", "meta/llama-3.1-70b-instruct"),
             prompt=prompt,
             response_model=response_model,
+            timeout=8.0,
         )
         if res is not None:
             return res
+        _FAILED_PROVIDERS.add("nvidia_nim")
 
     # 3. Groq API
     groq_key = os.environ.get("GROQ_API_KEY")
-    if groq_key:
+    if not _is_placeholder_key(groq_key) and "groq" not in _FAILED_PROVIDERS:
         res = _call_openai_compat_instructor(
             base_url=os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
             api_key=groq_key,
             model=os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
             prompt=prompt,
             response_model=response_model,
+            timeout=8.0,
         )
         if res is not None:
             return res
+        _FAILED_PROVIDERS.add("groq")
 
     # 4. xAI Grok API
     grok_key = os.environ.get("XAI_API_KEY") or os.environ.get("GROK_API_KEY")
-    if grok_key:
+    if not _is_placeholder_key(grok_key) and "xai_grok" not in _FAILED_PROVIDERS:
         res = _call_openai_compat_instructor(
             base_url=os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1"),
             api_key=grok_key,
             model=os.environ.get("GROK_MODEL", "grok-3-mini"),
             prompt=prompt,
             response_model=response_model,
+            timeout=8.0,
         )
         if res is not None:
             return res
+        _FAILED_PROVIDERS.add("xai_grok")
 
     # 5. OpenAI API
     openai_key = os.environ.get("OPENAI_API_KEY")
-    if openai_key:
+    if not _is_placeholder_key(openai_key) and "openai" not in _FAILED_PROVIDERS:
         res = _call_openai_compat_instructor(
             base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
             api_key=openai_key,
             model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
             prompt=prompt,
             response_model=response_model,
+            timeout=8.0,
         )
         if res is not None:
             return res
+        _FAILED_PROVIDERS.add("openai")
 
     # 6. Local Ollama via instructor + pydantic
-    if response_model is not None:
-        inst_res = _call_ollama_instructor(prompt, response_model)
-        if inst_res is not None:
-            return inst_res.model_dump()
+    if "ollama" not in _FAILED_PROVIDERS:
+        if response_model is not None:
+            inst_res = _call_ollama_instructor(prompt, response_model)
+            if inst_res is not None:
+                return inst_res.model_dump()
 
-    ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-    ollama_model = _detect_ollama_model()
-    if ollama_model:
-        body = json.dumps({
-            "model": ollama_model,
-            "prompt": prompt,
-            "format": "json",
-            "stream": False,
-        }).encode("utf-8")
-        try:
-            req = urllib.request.Request(f"{ollama_host}/api/generate", data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            parsed = json.loads(data["response"])
-            if response_model is not None:
-                return response_model.model_validate(parsed).model_dump()
-            return parsed
-        except Exception:
-            pass
+        ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        ollama_model = _detect_ollama_model()
+        if ollama_model:
+            body = json.dumps({
+                "model": ollama_model,
+                "prompt": prompt,
+                "format": "json",
+                "stream": False,
+            }).encode("utf-8")
+            try:
+                req = urllib.request.Request(f"{ollama_host}/api/generate", data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                parsed = json.loads(data["response"])
+                if response_model is not None:
+                    return response_model.model_validate(parsed).model_dump()
+                return parsed
+            except Exception:
+                _FAILED_PROVIDERS.add("ollama")
 
     return None
 

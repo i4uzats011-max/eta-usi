@@ -10,11 +10,13 @@ from collections import defaultdict
 import numpy as np
 from PIL import Image as PILImage
 
-from .config import EXTRACTED_IMAGES_DIR
+from .config import BASE_DIR, EXTRACTED_IMAGES_DIR
 
 
 DISPIMG_RE = re.compile(r'DISPIMG\(\s*"([^"]+)"', re.IGNORECASE)
+BARE_ID_RE = re.compile(r"\b(ID_[A-Za-z0-9_]{12,})\b")
 CELL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$")
+WEB_PRODUCT_IMAGES_DIR = os.path.join(BASE_DIR, "ml_customs", "data", "product_images")
 
 
 def _col_letters_to_idx(letters: str) -> int:
@@ -188,35 +190,80 @@ def _extract_anchor_images_for_sheet(z: zipfile.ZipFile, sheet_xml_path: str) ->
     return results
 
 
-def _extract_dispimg_cells_for_sheet(z: zipfile.ZipFile, sheet_xml_path: str, id_to_media: dict[str, str]) -> list[dict]:
-    """Scan worksheet XML for DISPIMG("ID_...", 1) formulas and map to media paths."""
+def _load_shared_strings(z: zipfile.ZipFile) -> list[str]:
+    if "xl/sharedStrings.xml" not in z.namelist():
+        return []
+    sst = []
+    try:
+        root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+        for elem in root:
+            if elem.tag.split("}")[-1] == "si":
+                parts = [t.text for t in elem.iter() if t.tag.split("}")[-1] == "t" and t.text]
+                sst.append("".join(parts))
+    except Exception:
+        return []
+    return sst
+
+
+def _extract_dispimg_cells_for_sheet(
+    z: zipfile.ZipFile,
+    sheet_xml_path: str,
+    id_to_media: dict[str, str],
+    shared_strings: list[str] | None = None,
+) -> list[dict]:
+    """Scan worksheet XML for DISPIMG("ID_...", 1) in both <f> formulas and cached <v>/<is> strings."""
     if not id_to_media or sheet_xml_path not in z.namelist():
         return []
+    sst = shared_strings or []
     results = []
     with z.open(sheet_xml_path) as f:
-        for event, elem in ET.iterparse(f, events=("end",)):
+        for _event, elem in ET.iterparse(f, events=("end",)):
             if elem.tag.split("}")[-1] == "c":
                 ref = elem.attrib.get("r", "")
-                formula_text = None
+                cell_type = elem.attrib.get("t", "")
+                texts = []
                 for ch in elem:
-                    if ch.tag.split("}")[-1] == "f" and ch.text:
-                        formula_text = ch.text
-                        break
-                if formula_text:
-                    m = DISPIMG_RE.search(formula_text)
-                    if m:
+                    ctag = ch.tag.split("}")[-1]
+                    if ctag == "f" and ch.text:
+                        texts.append(ch.text)
+                    elif ctag == "v" and ch.text:
+                        if cell_type == "s":
+                            try:
+                                s_idx = int(ch.text)
+                                if 0 <= s_idx < len(sst):
+                                    texts.append(sst[s_idx])
+                            except ValueError:
+                                pass
+                        else:
+                            texts.append(ch.text)
+                    elif ctag == "is":
+                        inline_txt = "".join(t.text for t in ch.iter() if t.tag.split("}")[-1] == "t" and t.text)
+                        if inline_txt:
+                            texts.append(inline_txt)
+
+                img_id = None
+                for txt in texts:
+                    m = DISPIMG_RE.search(txt)
+                    if m and m.group(1) in id_to_media:
                         img_id = m.group(1)
-                        media_path = id_to_media.get(img_id)
-                        row, col = _parse_cell_ref(ref)
-                        if media_path and row is not None:
-                            results.append({
-                                "row": row,
-                                "to_row": row,
-                                "col": col or 1,
-                                "media_path": media_path,
-                                "source_type": "dispimg",
-                                "dispimg_id": img_id,
-                            })
+                        break
+                    m2 = BARE_ID_RE.search(txt)
+                    if m2 and m2.group(1) in id_to_media:
+                        img_id = m2.group(1)
+                        break
+
+                if img_id:
+                    media_path = id_to_media.get(img_id)
+                    row, col = _parse_cell_ref(ref)
+                    if media_path and row is not None:
+                        results.append({
+                            "row": row,
+                            "to_row": row,
+                            "col": col or 1,
+                            "media_path": media_path,
+                            "source_type": "dispimg",
+                            "dispimg_id": img_id,
+                        })
                 elem.clear()
     return results
 
@@ -249,14 +296,19 @@ def extract_workbook_images(xlsx_path: str, output_dir: str | None = None, plan_
     with zipfile.ZipFile(xlsx_path, "r") as z:
         zip_names = set(z.namelist())
         id_to_media = _load_dispimg_media_map(z)
+        shared_strings = _load_shared_strings(z) if id_to_media else []
         sheet_parts = _get_sheet_part_map(z)
 
+        web_plan_dir = os.path.join(WEB_PRODUCT_IMAGES_DIR, slug)
+        os.makedirs(web_plan_dir, exist_ok=True)
+
         for sheet_name, sheet_xml_path in sheet_parts:
-            sheet_dir = os.path.join(target_root, _safe_slug(sheet_name, max_len=40))
+            sheet_slug = _safe_slug(sheet_name, max_len=40)
+            sheet_dir = os.path.join(target_root, sheet_slug)
             os.makedirs(sheet_dir, exist_ok=True)
 
             raw_items = []
-            raw_items.extend(_extract_dispimg_cells_for_sheet(z, sheet_xml_path, id_to_media))
+            raw_items.extend(_extract_dispimg_cells_for_sheet(z, sheet_xml_path, id_to_media, shared_strings))
             raw_items.extend(_extract_anchor_images_for_sheet(z, sheet_xml_path))
 
             seen_cell_media = set()
@@ -279,8 +331,9 @@ def extract_workbook_images(xlsx_path: str, output_dir: str | None = None, plan_
                     with open(save_path, "wb") as out_f:
                         out_f.write(raw_bytes)
 
-                # Ensure an openpyxl-compatible PNG/JPEG path for re-embedding
+                # Ensure an openpyxl-compatible PNG/JPEG path for re-embedding + compressed web JPEG thumbnail
                 embed_path = save_path
+                web_rel_path = ""
                 width, height = None, None
                 embeddable = ext in (".png", ".jpg", ".jpeg")
                 if ext not in (".wmf", ".emf"):
@@ -293,6 +346,14 @@ def extract_workbook_images(xlsx_path: str, output_dir: str | None = None, plan_
                                     pim.convert("RGBA").save(png_path, format="PNG")
                                 embed_path = png_path
                                 embeddable = True
+                            # Save compact <=280px JPEG thumbnail for fast Next.js UI & Cloudinary/payload loading
+                            web_fname = f"{sheet_slug}_r{item['row']}_c{item['col']}_{sha[:8]}.jpg"
+                            web_full = os.path.join(web_plan_dir, web_fname)
+                            if not os.path.exists(web_full):
+                                thumb = pim.convert("RGB")
+                                thumb.thumbnail((280, 280))
+                                thumb.save(web_full, format="JPEG", quality=80, optimize=True)
+                            web_rel_path = os.path.relpath(web_full, BASE_DIR).replace("\\", "/")
                     except Exception:
                         embeddable = False
 
@@ -309,6 +370,7 @@ def extract_workbook_images(xlsx_path: str, output_dir: str | None = None, plan_
                     "media_path": media_path,
                     "saved_path": save_path,
                     "embed_path": embed_path if embeddable else None,
+                    "web_rel_path": web_rel_path,
                     "embeddable": embeddable,
                     "ext": ext,
                     "width": width,

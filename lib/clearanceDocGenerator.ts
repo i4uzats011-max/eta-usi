@@ -30,13 +30,33 @@ export interface IClearanceLineItem {
   cargoType?: string;
   splitLabel?: string;
   hsnCode?: string;
-  uqc: string; // PCS | KGS | DOZ
+  uqc: string; // PCS | SET | PAIR | KGS | DOZ
   ctn: number;
   qtyPerCtn?: number;
   qty: number;
   netWtKg: number;
   grossWtKg: number;
   cbm: number;
+  lCm?: number;
+  wCm?: number;
+  hCm?: number;
+  unitCbm?: number;
+  cbmCalcFormula?: string;
+  sourceSheetName?: string;
+  plGroupKey?: string;
+  packageType?: string;
+  sharedPackageGroup?: string;
+  partyPlCtn?: number;
+  partyPlCbm?: number;
+  partyPlWtKg?: number;
+  partyPlQty?: number;
+  loadingListCtn?: number;
+  loadingListCbm?: number;
+  loadingListWtKg?: number;
+  plVsLoadingCtnDiff?: number;
+  plVsLoadingCbmDiff?: number;
+  plVsLoadingWtDiff?: number;
+  hasPlVsLoadingMismatch?: boolean;
   unitPriceUsd: number;
   bisRNumber?: string;
   imageDataUrl?: string;
@@ -446,11 +466,22 @@ export function clubPackingListItems(items: IClearanceLineItem[], preserveExplic
     const descKey = prodDisplay.replace(/\s+/g, ' ').toUpperCase();
     const hsnKey = String(it.hsnCode || '').trim().toUpperCase();
     const uqcNorm = String(it.uqc || 'PCS').trim().toUpperCase();
-    const uqcKey = uqcNorm === 'KGS' ? 'KGS' : uqcNorm === 'DOZ' ? 'DOZ' : 'PCS';
+    const uqcKey =
+      uqcNorm === 'KGS'
+        ? 'KGS'
+        : uqcNorm === 'DOZ'
+          ? 'DOZ'
+          : uqcNorm === 'SET'
+            ? 'SET'
+            : uqcNorm === 'PAIR' || uqcNorm === 'PRS'
+              ? 'PAIR'
+              : 'PCS';
     const isManualSplit = preserveExplicitSplits && Boolean(String(it.splitLabel || '').trim());
+    // Scope clubbing within the same Receipt/Sheet group when distinct receipts exist so per-receipt stock audit stays 100% accurate
+    const recScope = String(it.receipt || it.plGroupKey || '').trim().toUpperCase();
     const grpKey = isManualSplit
       ? `SPLIT_${i}_${markKey}||${descKey}`
-      : `${markKey}||${descKey}||${hsnKey}||${uqcKey}`;
+      : `${recScope}||${markKey}||${descKey}||${hsnKey}||${uqcKey}`;
 
     const receiptStr = String(it.receipt || '').trim();
     const prev = grouped.get(grpKey);
@@ -527,6 +558,12 @@ export function clubPackingListItems(items: IClearanceLineItem[], preserveExplic
       }
       if (!prev.useFor && it.useFor) {
         prev.useFor = it.useFor;
+      }
+      if (it.cbmCalcFormula && String(it.cbmCalcFormula).trim()) {
+        const curF = String(prev.cbmCalcFormula || '').trim();
+        const addF = String(it.cbmCalcFormula).trim();
+        if (!curF) prev.cbmCalcFormula = addF;
+        else if (!curF.includes(addF) && curF.length < 180) prev.cbmCalcFormula = `${curF}; ${addF}`;
       }
       if (it.humanRemarks && String(it.humanRemarks).trim()) {
         const curH = String(prev.humanRemarks || '').trim();
@@ -769,13 +806,22 @@ export function adjustItemsToTargetUsd(
 }
 
 export function getClearanceBillingMetrics(it: IClearanceLineItem) {
-  const unitNorm = String(it.uqc || 'PCS').toUpperCase();
-  const uqc = unitNorm === 'KGS' ? 'KGS' : unitNorm === 'DOZ' ? 'DOZ' : 'PCS';
+  const unitNorm = String(it.uqc || 'PCS').trim().toUpperCase();
+  const uqc =
+    unitNorm === 'KGS'
+      ? 'KGS'
+      : unitNorm === 'DOZ'
+        ? 'DOZ'
+        : unitNorm === 'SET'
+          ? 'SET'
+          : unitNorm === 'PAIR' || unitNorm === 'PRS'
+            ? 'PAIR'
+            : 'PCS';
   const rawQty = Number(it.qty || 0);
   const totalPcs =
     uqc === 'DOZ' && Number(it.qtyPerCtn || 0) === 12 && rawQty < 12 * Number(it.ctn || 1)
       ? Math.round(rawQty * 12)
-      : Math.max(1, Math.round(rawQty || Number(it.ctn || 1) * Number(it.qtyPerCtn || 1)));
+      : Math.max(1, Math.round(rawQty || Math.max(1, Number(it.ctn || 1)) * Math.max(1, Number(it.qtyPerCtn || 1))));
   const netWt = Number(it.netWtKg || 0);
   const billQty =
     uqc === 'KGS'
@@ -864,6 +910,36 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
     let plTotPcs = 0;
     const wbImageIdCache = new Map<string, number>();
 
+    // Pre-resolve any remote HTTPS (Cloudinary) product image URLs to data URLs so ExcelJS can embed them!
+    const resolvedRemoteImgCache = new Map<string, string>();
+    if (isImgMode) {
+      const remoteUrls = new Set<string>();
+      for (const it of items) {
+        const imgs = Array.isArray(it.imageDataUrls) && it.imageDataUrls.length > 0
+          ? it.imageDataUrls
+          : it.imageDataUrl
+            ? [it.imageDataUrl]
+            : [];
+        for (const u of imgs.slice(0, 3)) {
+          if (/^https?:\/\//i.test(String(u || ''))) remoteUrls.add(String(u));
+        }
+      }
+      await Promise.all(
+        Array.from(remoteUrls).map(async (remoteUrl) => {
+          try {
+            const resp = await fetch(remoteUrl);
+            if (!resp.ok) return;
+            const ct = (resp.headers.get('content-type') || 'image/jpeg').toLowerCase();
+            const ext = ct.includes('png') ? 'png' : 'jpeg';
+            const buf = Buffer.from(await resp.arrayBuffer());
+            resolvedRemoteImgCache.set(remoteUrl, `data:image/${ext};base64,${buf.toString('base64')}`);
+          } catch {
+            // ignore unreachable remote image
+          }
+        }),
+      );
+    }
+
     items.forEach((it, idx) => {
       const r = wsPl.getRow(15 + idx);
       const { uqc, totalPcs, billQty } = getClearanceBillingMetrics(it);
@@ -874,12 +950,20 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
         : it.description;
       const remarkText = buildDefaultCustomsRemark(it);
       const customVals = customCols.map((c) => it.customCols?.[c.key] ?? '');
+      const rowImgs =
+        Array.isArray(it.imageDataUrls) && it.imageDataUrls.length > 0
+          ? it.imageDataUrls.filter(Boolean)
+          : it.imageDataUrl
+            ? [it.imageDataUrl]
+            : [];
+      const ctnDisplay =
+        it.packageType === 'PLT' && Number(it.ctn || 0) > 0 ? `${it.ctn} PLT` : it.ctn;
       if (isImgMode) {
         const flags = `Mag:${it.magnetic || 'NO'} | BT:${it.bluetooth || 'NO'} | Batt:${it.battery || 'NO'} | Logo:${it.logo || 'NO BRAND'}`;
         r.values = [
           idx + 1,
           it.mark,
-          it.imageDataUrl ? '' : '[No Image]',
+          rowImgs.length > 0 ? '' : '[No Image]',
           prodDisplay,
           it.chineseName || '',
           it.material || '',
@@ -889,7 +973,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
           it.hsnCode || '',
           uqc,
           it.netWtKg,
-          it.ctn,
+          ctnDisplay,
           billQty,
           totalPcs,
           it.grossWtKg,
@@ -897,29 +981,31 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
           remarkText,
           ...customVals,
         ];
-        r.height = 52;
-        if (it.imageDataUrl) {
-          const m = String(it.imageDataUrl).match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i);
-          if (m) {
-            try {
-              let imgId = wbImageIdCache.get(it.imageDataUrl);
-              if (imgId === undefined) {
-                const imgBuf = Buffer.from(m[2], 'base64');
-                imgId = wb.addImage({
-                  buffer: imgBuf as any,
-                  extension: m[1].toLowerCase() === 'png' ? 'png' : 'jpeg',
-                });
-                wbImageIdCache.set(it.imageDataUrl, imgId);
-              }
-              wsPl.addImage(imgId, {
-                tl: { col: 2.1, row: 14 + idx + 0.1 },
-                ext: { width: 64, height: 46 },
+        r.height = 54;
+        // Embed up to 3 item-wise product thumbnails side-by-side in the PRODUCT IMAGE cell!
+        rowImgs.slice(0, 3).forEach((rawImgUrl, subIdx) => {
+          const imgUrl = resolvedRemoteImgCache.get(String(rawImgUrl)) || String(rawImgUrl);
+          const m = imgUrl.match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i);
+          if (!m) return;
+          try {
+            let imgId = wbImageIdCache.get(imgUrl);
+            if (imgId === undefined) {
+              const imgBuf = Buffer.from(m[2], 'base64');
+              imgId = wb.addImage({
+                buffer: imgBuf as any,
+                extension: m[1].toLowerCase() === 'png' ? 'png' : 'jpeg',
               });
-            } catch {
-              // ignore corrupt image payload
+              wbImageIdCache.set(imgUrl, imgId);
             }
+            const thumbW = rowImgs.length > 1 ? 42 : 64;
+            wsPl.addImage(imgId, {
+              tl: { col: 2.05 + subIdx * 0.31, row: 14 + idx + 0.08 },
+              ext: { width: thumbW, height: 46 },
+            });
+          } catch {
+            // ignore corrupt image payload
           }
-        }
+        });
       } else {
         r.values = [
           idx + 1,
@@ -927,7 +1013,7 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
           prodDisplay,
           uqc,
           Number(Number(it.netWtKg || 0).toFixed(2)),
-          it.ctn,
+          ctnDisplay,
           billQty,
           totalPcs,
           remarkText,
@@ -936,6 +1022,31 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
       }
       applyRowCellStyles(r, plColKeys, it.cellStyles);
     });
+
+    // Merge TOTAL CTN / 1 PLT cells vertically across consecutive items sharing the same outer package (e.g. HAR-PRAN AK 1 PLT, GM 1 PLT, DIP007 1 CTN)
+    const ctnColIdx = isImgMode ? 13 : 6;
+    let mergeStart = -1;
+    let mergeGroup = '';
+    for (let i = 0; i <= items.length; i++) {
+      const grp = i < items.length ? String(items[i].sharedPackageGroup || '').trim() : '';
+      if (grp && grp === mergeGroup) {
+        continue;
+      }
+      if (mergeGroup && mergeStart >= 0 && i - 1 > mergeStart) {
+        try {
+          const topRow = 15 + mergeStart;
+          const botRow = 15 + i - 1;
+          const topVal = wsPl.getCell(topRow, ctnColIdx).value;
+          wsPl.mergeCells(topRow, ctnColIdx, botRow, ctnColIdx);
+          wsPl.getCell(topRow, ctnColIdx).value = topVal;
+          wsPl.getCell(topRow, ctnColIdx).alignment = { horizontal: 'center', vertical: 'middle' };
+        } catch {
+          // non-fatal merge
+        }
+      }
+      mergeStart = grp ? i : -1;
+      mergeGroup = grp;
+    }
     const plTot = wsPl.getRow(15 + items.length);
     plTot.values = isImgMode
       ? ['', '', '', 'TOTAL', '', '', '', '', '', '', '', Number(totNet.toFixed(2)), totCtns, Number(plTotBillQty.toFixed(2)), plTotPcs, Number(totGw.toFixed(2)), Number(totCbm.toFixed(3)), '', ...customCols.map(() => '')]
@@ -1073,21 +1184,105 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
   }
 
   if (input.includeReceiptMappingSheet !== false) {
+    const wsAudit = wb.addWorksheet('RECEIPT_MARKA_STOCK_AUDIT');
+    wsAudit.getRow(1).values = [
+      'RECEIPT NO',
+      'MARKA',
+      'SOURCE PL SHEET',
+      'LINKED ITEMS',
+      'WH / LOADED CTN',
+      'PARTY PL CTN',
+      'DIFF CTN',
+      'WH / LOADED WT (KG)',
+      'PARTY PL WT (KG)',
+      'DIFF WT (KG)',
+      'WH / LOADED CBM',
+      'PARTY PL CBM',
+      'DIFF CBM',
+      'AUDIT STATUS',
+      'LINKED ITEMS & CBM CALCULATION BREAKDOWN',
+    ];
+    wsAudit.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    wsAudit.getRow(1).eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    });
+
+    const auditGroups = new Map<string, IClearanceLineItem[]>();
+    for (const it of items) {
+      const gKey =
+        it.plGroupKey ||
+        `${String(it.receipt || '').split(',')[0].trim()}::${String(it.mark || '').trim()}::${String(it.sourceSheetName || '')}`;
+      if (!auditGroups.has(gKey)) auditGroups.set(gKey, []);
+      auditGroups.get(gKey)!.push(it);
+    }
+
+    let ar = 2;
+    for (const grpItems of auditGroups.values()) {
+      const f = grpItems[0];
+      const loadedCtn = f.loadingListCtn ?? grpItems.reduce((s, x) => s + Number(x.ctn || 0), 0);
+      const loadedWt = f.loadingListWtKg ?? grpItems.reduce((s, x) => s + Number(x.grossWtKg || 0), 0);
+      const loadedCbm = f.loadingListCbm ?? grpItems.reduce((s, x) => s + Number(x.cbm || 0), 0);
+      const plCtn = f.partyPlCtn ?? (f.loadingListCtn !== undefined ? loadedCtn + Number(f.plVsLoadingCtnDiff || 0) : loadedCtn);
+      const plWt = f.partyPlWtKg ?? (f.loadingListWtKg !== undefined ? loadedWt + Number(f.plVsLoadingWtDiff || 0) : loadedWt);
+      const plCbm = f.partyPlCbm ?? (f.loadingListCbm !== undefined ? loadedCbm + Number(f.plVsLoadingCbmDiff || 0) : loadedCbm);
+      const diffCtn = Math.round(plCtn - loadedCtn);
+      const diffWt = Number((plWt - loadedWt).toFixed(2));
+      const diffCbm = Number((plCbm - loadedCbm).toFixed(3));
+      const isMismatch = Boolean(f.hasPlVsLoadingMismatch || Math.abs(diffCtn) > 0 || Math.abs(diffCbm) > 0.12 || Math.abs(diffWt) > 6);
+      const breakdown = grpItems
+        .map(
+          (x, i) =>
+            `${i + 1}) ${x.description}: ${x.ctn} ${x.packageType || 'CTN'}, ${x.qty} ${x.uqc}, ${Number(x.grossWtKg || 0).toFixed(1)}kg, ${Number(x.cbm || 0).toFixed(3)}m³${x.cbmCalcFormula ? ` [${x.cbmCalcFormula}]` : ''}`
+        )
+        .join(' | ');
+      const row = wsAudit.getRow(ar++);
+      row.values = [
+        f.receipt || '-',
+        f.mark || '-',
+        f.sourceSheetName || '-',
+        grpItems.length,
+        loadedCtn,
+        plCtn,
+        diffCtn,
+        Number(loadedWt.toFixed(2)),
+        Number(plWt.toFixed(2)),
+        diffWt,
+        Number(loadedCbm.toFixed(3)),
+        Number(plCbm.toFixed(3)),
+        diffCbm,
+        isMismatch ? 'MISMATCH ⚠' : 'MATCH ✓',
+        breakdown,
+      ];
+      row.eachCell((cell) => {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: isMismatch ? 'FFFEE2E2' : 'FFDCFCE7' },
+        };
+      });
+    }
+    wsAudit.columns.forEach((c) => {
+      c.width = 16;
+    });
+    wsAudit.getColumn(3).width = 22;
+    wsAudit.getColumn(15).width = 68;
+
     const wsMap = wb.addWorksheet('RECEIPT_ORIGINAL_MAPPING');
     wsMap.getRow(1).values = [
       'S.NO',
       'RECEIPT NO',
       'MARKA',
+      'SOURCE SHEET',
       'ORIGINAL RECEIPT NAME (LOCKED)',
       'CUSTOMS DECLARED NAME (PL / CI)',
-      'SPLIT TAG',
       'HSN CODE',
       'UQC',
       'CTN',
-      'QTY',
+      'QTY (TOTAL PCS)',
       'NET WT (KG)',
       'GROSS WT (KG)',
       'CBM',
+      'CBM CALCULATION (L×W×H)',
       'RATE ($ USD)',
     ];
     wsMap.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
@@ -1099,9 +1294,9 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
         idx + 1,
         it.receipt || '',
         it.mark,
+        it.sourceSheetName || '',
         it.originalDescription || it.description,
         it.description,
-        it.splitLabel || 'Full Item',
         it.hsnCode || '',
         it.uqc,
         it.ctn,
@@ -1109,12 +1304,16 @@ export async function generateClearanceWorkbookBuffer(input: IClearanceDocInput)
         it.netWtKg,
         it.grossWtKg,
         it.cbm,
+        it.cbmCalcFormula || '',
         it.unitPriceUsd,
       ];
     });
-    wsMap.columns.forEach((c) => { c.width = 16; });
-    wsMap.getColumn(4).width = 34;
-    wsMap.getColumn(5).width = 34;
+    wsMap.columns.forEach((c) => {
+      c.width = 16;
+    });
+    wsMap.getColumn(5).width = 32;
+    wsMap.getColumn(6).width = 34;
+    wsMap.getColumn(14).width = 36;
   }
 
   const arr = await wb.xlsx.writeBuffer();

@@ -157,16 +157,40 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
     }
 
     // Aggregate Packing List totals per receipt (1 Receipt -> 1 Packing List, possibly across many rows)
-    const plTotalsByKey = new Map<string, { rows: number; ctn: number; qty: number; cbm: number; wt: number }>();
+    const plTotalsByKey = new Map<
+      string,
+      {
+        rows: number;
+        ctn: number;
+        qty: number;
+        cbm: number;
+        wt: number;
+        partyPlCtn: number;
+        partyPlCbm: number;
+        partyPlWt: number;
+      }
+    >();
     for (const it of items) {
       const k = normKey(it?.receipt);
       if (!k) continue;
-      const cur = plTotalsByKey.get(k) || { rows: 0, ctn: 0, qty: 0, cbm: 0, wt: 0 };
+      const cur = plTotalsByKey.get(k) || {
+        rows: 0,
+        ctn: 0,
+        qty: 0,
+        cbm: 0,
+        wt: 0,
+        partyPlCtn: 0,
+        partyPlCbm: 0,
+        partyPlWt: 0,
+      };
       cur.rows += 1;
       cur.ctn += Math.max(0, Number(it.ctn || 0));
       cur.qty += Math.max(0, Number(it.qty || 0));
       cur.cbm += Math.max(0, Number(it.cbm || 0));
       cur.wt += Math.max(0, Number(it.grossWtKg || 0));
+      if (Number(it.partyPlCtn || 0) > 0) cur.partyPlCtn = Math.max(cur.partyPlCtn, Number(it.partyPlCtn));
+      if (Number(it.partyPlCbm || 0) > 0) cur.partyPlCbm = Math.max(cur.partyPlCbm, Number(it.partyPlCbm));
+      if (Number(it.partyPlWtKg || 0) > 0) cur.partyPlWt = Math.max(cur.partyPlWt, Number(it.partyPlWtKg));
       plTotalsByKey.set(k, cur);
     }
 
@@ -180,7 +204,20 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       const prev = otherLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
       const thisCont = thisContainerLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
       const hist = loadHistoryByKey.get(k) || [];
-      const pl = plTotalsByKey.get(k) || { rows: 1, ctn: 0, qty: 0, cbm: 0, wt: 0 };
+      const pl = plTotalsByKey.get(k) || {
+        rows: 1,
+        ctn: 0,
+        qty: 0,
+        cbm: 0,
+        wt: 0,
+        partyPlCtn: 0,
+        partyPlCbm: 0,
+        partyPlWt: 0,
+      };
+
+      const rawPartyPlCtn = pl.partyPlCtn > 0 ? Math.round(pl.partyPlCtn) : Math.round(pl.ctn);
+      const rawPartyPlCbm = pl.partyPlCbm > 0 ? Math.round(pl.partyPlCbm * 1000) / 1000 : Math.round(pl.cbm * 1000) / 1000;
+      const rawPartyPlWt = pl.partyPlWt > 0 ? Math.round(pl.partyPlWt * 100) / 100 : Math.round(pl.wt * 100) / 100;
 
       // Check 1: Total Received in WH == Loaded in All Containers (this + other) + Available Balance in WH
       const totalLoadedAllCtn = Math.round(prev.ctn + thisCont.ctn);
@@ -189,12 +226,12 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       const availForThisCbm = Math.max(0, Math.round((recCbm - prev.cbm) * 100) / 100);
       const availForThisWt = Math.max(0, Math.round((recWt - prev.wt) * 100) / 100);
 
-      // Check 2: Loaded in THIS Container (if synced) OR Available to Load vs Packing List Total
+      // Check 2: Loaded in THIS Container (if synced) OR Available to Load vs Raw Party Packing List Total
       const expectedCtn = thisCont.ctn > 0 ? Math.round(thisCont.ctn) : availForThisCtn;
       const expectedCbm = thisCont.cbm > 0 ? Math.round(thisCont.cbm * 100) / 100 : availForThisCbm;
       const expectedWt = thisCont.wt > 0 ? Math.round(thisCont.wt * 100) / 100 : availForThisWt;
 
-      // Check 3: Multi-Load Cumulative Conservation (Earlier Loads + This PL vs WH Received)
+      // Check 3: Multi-Load Cumulative Conservation (Earlier Loads + This Container PL vs WH Received)
       const cumulativeCtn = Math.round(prev.ctn + pl.ctn);
       const cumulativeCbm = Math.round((prev.cbm + pl.cbm) * 1000) / 1000;
       const cumulativeWt = Math.round((prev.wt + pl.wt) * 100) / 100;
@@ -202,12 +239,17 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       const remAfterPlCbm = Math.round((recCbm - cumulativeCbm) * 1000) / 1000;
       const remAfterPlWt = Math.round((recWt - cumulativeWt) * 100) / 100;
 
-      const ctnDiff = Math.round(pl.ctn - expectedCtn);
-      const cbmDiff = Math.round((pl.cbm - expectedCbm) * 100) / 100;
-      const wtDiff = Math.round((pl.wt - expectedWt) * 100) / 100;
+      // Compare BOTH raw supplier Party PL vs This Container Load AND raw supplier Party PL vs Total WH Entry
+      const ctnDiff = Math.round(rawPartyPlCtn - expectedCtn);
+      const cbmDiff = Math.round((rawPartyPlCbm - expectedCbm) * 100) / 100;
+      const wtDiff = Math.round((rawPartyPlWt - expectedWt) * 100) / 100;
+      const whVsPartyPlCtnDiff = Math.round(rawPartyPlCtn - recCtn);
+      const whVsPartyPlCbmDiff = Math.round((rawPartyPlCbm - recCbm) * 100) / 100;
+      const whVsPartyPlWtDiff = Math.round((rawPartyPlWt - recWt) * 100) / 100;
+
       const whOverloaded = whBalanceCtn < 0 || remAfterPlCtn < 0 || pl.ctn > availForThisCtn;
       const isFullReceiptPlForPartialLoad =
-        prev.ctn > 0 && recCtn > 0 && Math.abs(pl.ctn - recCtn) <= 1 && pl.ctn > expectedCtn;
+        recCtn > 0 && Math.abs(rawPartyPlCtn - recCtn) <= 1 && rawPartyPlCtn > expectedCtn;
       const hasMismatch =
         whOverloaded ||
         isFullReceiptPlForPartialLoad ||
@@ -264,6 +306,13 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
         warehouseReceivedCtn: recCtn,
         warehouseReceivedCbm: recCbm,
         warehouseReceivedWtKg: recWt,
+        warehouseEntryCommodity: String(wh.english || wh.commodity || '').trim(),
+        partyPlCtn: rawPartyPlCtn,
+        partyPlCbm: rawPartyPlCbm,
+        partyPlWtKg: rawPartyPlWt,
+        whVsPartyPlCtnDiff,
+        whVsPartyPlCbmDiff,
+        whVsPartyPlWtDiff,
         otherLoadedCtn: Math.round(prev.ctn),
         otherLoadedCbm: Math.round(prev.cbm * 1000) / 1000,
         otherLoadedWtKg: Math.round(prev.wt * 100) / 100,
@@ -311,6 +360,25 @@ interface TrainedPlanPayloadEntry {
   shipperText: string;
   consigneeText: string;
   items: any[];
+}
+
+function readLocalProductImageDataUrl(imgPathRaw: any): string {
+  const relOrAbs = String(imgPathRaw || '').trim();
+  if (!relOrAbs) return '';
+  if (relOrAbs.startsWith('data:image/')) return relOrAbs;
+  try {
+    const cand = path.isAbsolute(relOrAbs)
+      ? relOrAbs
+      : path.join(process.cwd(), 'ml_customs', 'data', 'product_images', path.basename(relOrAbs));
+    if (!fs.existsSync(cand)) return '';
+    const stat = fs.statSync(cand);
+    if (!stat.isFile() || stat.size < 180 || stat.size > 1_200_000) return '';
+    const ext = path.extname(cand).toLowerCase();
+    const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    return `data:${mime};base64,${fs.readFileSync(cand).toString('base64')}`;
+  } catch {
+    return '';
+  }
 }
 
 function loadTrainedPlanPayloads(): TrainedPlanPayloadEntry[] {
@@ -602,20 +670,38 @@ export async function GET(req: NextRequest) {
       if (hasSavedVectorItems) {
         items = existingVecDoc.items;
       } else if (matchedTrained && (matchedTrained.items.length >= dbGeneratedItems.length || dbGeneratedItems.length === 0)) {
-        items = matchedTrained.items.map((it: any, idx: number) => ({
-          ...it,
-          sno: idx + 1,
-          hsnCode: it.hsnCode || '99999999',
-          uqc: it.uqc === 'KGS' || it.uqc === 'DOZ' ? it.uqc : 'PCS',
-          qtyPerCtn: Number(it.qtyPerCtn || 1),
-          qty: Number(it.qty || it.ctn || 1),
-          ctn: Number(it.ctn || 1),
-          netWtKg: Number(it.netWtKg || 0),
-          grossWtKg: Number(it.grossWtKg || 0),
-          cbm: Number(it.cbm || 0),
-          unitPriceUsd: Number(it.unitPriceUsd || 1),
-          bisRNumber: it.bisRNumber || '',
-        }));
+        items = matchedTrained.items.map((it: any, idx: number) => {
+          const uRaw = String(it.uqc || 'PCS').toUpperCase();
+          const uClean = ['KGS', 'DOZ', 'SET', 'PAIR'].includes(uRaw) ? uRaw : uRaw === 'PRS' ? 'PAIR' : 'PCS';
+          const imgList: string[] = [];
+          if (Array.isArray(it.imageDataUrls)) {
+            for (const u of it.imageDataUrls) if (u && !imgList.includes(u)) imgList.push(u);
+          }
+          if (Array.isArray(it.imagePaths)) {
+            for (const p of it.imagePaths) {
+              const dUrl = readLocalProductImageDataUrl(p);
+              if (dUrl && !imgList.includes(dUrl)) imgList.push(dUrl);
+            }
+          }
+          const singleImg = it.imageDataUrl || readLocalProductImageDataUrl(it.imagePath);
+          if (singleImg && !imgList.includes(singleImg)) imgList.unshift(singleImg);
+          return {
+            ...it,
+            sno: idx + 1,
+            hsnCode: it.hsnCode || '',
+            uqc: uClean,
+            qtyPerCtn: Number(it.qtyPerCtn || 1),
+            qty: Number(it.qty ?? it.ctn ?? 1),
+            ctn: Number(it.ctn ?? 1),
+            netWtKg: Number(it.netWtKg || 0),
+            grossWtKg: Number(it.grossWtKg || 0),
+            cbm: Number(it.cbm || 0),
+            unitPriceUsd: Number(it.unitPriceUsd || 0.85),
+            bisRNumber: it.bisRNumber || '',
+            imageDataUrl: imgList[0] || '',
+            imageDataUrls: imgList.length > 0 ? imgList : undefined,
+          };
+        });
         trainedHeaderPatch = {
           exporterText: matchedTrained.shipperText || '',
           consigneeText: matchedTrained.consigneeText || '',
@@ -1070,7 +1156,11 @@ export async function POST(req: NextRequest) {
             suggestedSubItems: expImg.rule?.subItems || it.suggestedSubItems || [],
             description: nextDesc,
             hsnCode: nextHsn,
-            uqc: it.uqc === 'KGS' || it.uqc === 'DOZ' ? it.uqc : (mlSug?.uqc === 'KGS' || mlSug?.uqc === 'DOZ' ? mlSug.uqc : 'PCS'),
+            uqc: ['KGS', 'DOZ', 'SET', 'PAIR'].includes(String(it.uqc || '').toUpperCase())
+              ? String(it.uqc).toUpperCase()
+              : ['KGS', 'DOZ', 'SET', 'PAIR'].includes(String(mlSug?.uqc || '').toUpperCase())
+                ? String(mlSug?.uqc).toUpperCase()
+                : 'PCS',
             material: it.material || expImg.rule?.typicalMaterial || '',
             modelNo: it.modelNo || expImg.rule?.subItems?.[0]?.modelNo || '',
             useFor: it.useFor || expImg.rule?.typicalUseFor || '',

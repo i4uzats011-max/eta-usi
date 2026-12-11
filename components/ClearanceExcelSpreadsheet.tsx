@@ -31,6 +31,7 @@ import {
   mergeSimilarPackingListItems,
 } from '@/lib/clearanceDocGenerator';
 import ItemImageModal, { downloadItemImageDataUrl, getItemImagesList } from '@/components/ItemImageModal';
+import { compressUploadedImageFile } from '@/lib/clientExcelUnpacker';
 
 export interface SpreadsheetCustomCol {
   key: string;
@@ -215,6 +216,90 @@ export default function ClearanceExcelSpreadsheet({
     }
   }, [activeCell.row, activeCell.col]);
 
+  // Build Receipt <-> Marka <-> Source Packing List Sheet bunches so multi-item packing lists visually group & reconcile together
+  const plBunchByFirstRow = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        key: string;
+        receipt: string;
+        mark: string;
+        sourceSheet: string;
+        whCommodity: string;
+        firstRowIdx: number;
+        rowIdxs: number[];
+        loadedCtn: number;
+        loadedWt: number;
+        loadedCbm: number;
+        sumCtn: number;
+        sumQty: number;
+        sumWt: number;
+        sumCbm: number;
+        partyPlCtn: number;
+        partyPlWt: number;
+        partyPlCbm: number;
+        diffCtn: number;
+        diffWt: number;
+        diffCbm: number;
+        hasMismatch: boolean;
+      }
+    >();
+    items.forEach((it, idx) => {
+      const rec = String(it?.receipt || '').split(',')[0].trim();
+      const sheet = String(it?.sourceSheetName || '').trim();
+      const mark = String(it?.mark || '').trim();
+      const gKey =
+        String(it?.plGroupKey || '').trim() ||
+        (rec ? `REC::${rec.toUpperCase()}` : sheet ? `SH::${sheet.toUpperCase()}` : `ROW::${idx}`);
+      const existing = groups.get(gKey);
+      if (!existing) {
+        groups.set(gKey, {
+          key: gKey,
+          receipt: rec,
+          mark,
+          sourceSheet: sheet,
+          whCommodity: String(it?.warehouseEntryCommodity || it?.originalDescription || '').trim(),
+          firstRowIdx: idx,
+          rowIdxs: [idx],
+          loadedCtn: Number(it?.loadingListCtn ?? it?.warehouseReceivedCtn ?? 0),
+          loadedWt: Number(it?.loadingListWtKg ?? it?.warehouseReceivedWtKg ?? 0),
+          loadedCbm: Number(it?.loadingListCbm ?? it?.warehouseReceivedCbm ?? 0),
+          sumCtn: Number(it?.ctn || 0),
+          sumQty: Number(it?.qty || 0),
+          sumWt: Number(it?.grossWtKg || 0),
+          sumCbm: Number(it?.cbm || 0),
+          partyPlCtn: Number(it?.partyPlCtn || 0),
+          partyPlWt: Number(it?.partyPlWtKg || 0),
+          partyPlCbm: Number(it?.partyPlCbm || 0),
+          diffCtn: Number(it?.plVsLoadingCtnDiff || 0),
+          diffWt: Number(it?.plVsLoadingWtDiff || 0),
+          diffCbm: Number(it?.plVsLoadingCbmDiff || 0),
+          hasMismatch: Boolean(it?.hasPlVsLoadingMismatch),
+        });
+      } else {
+        existing.rowIdxs.push(idx);
+        existing.sumCtn += Number(it?.ctn || 0);
+        existing.sumQty += Number(it?.qty || 0);
+        existing.sumWt += Number(it?.grossWtKg || 0);
+        existing.sumCbm += Number(it?.cbm || 0);
+        if (Number(it?.partyPlCtn || 0) > existing.partyPlCtn) existing.partyPlCtn = Number(it.partyPlCtn);
+        if (Number(it?.partyPlWtKg || 0) > existing.partyPlWt) existing.partyPlWt = Number(it.partyPlWtKg);
+        if (Number(it?.partyPlCbm || 0) > existing.partyPlCbm) existing.partyPlCbm = Number(it.partyPlCbm);
+        if (it?.hasPlVsLoadingMismatch) existing.hasMismatch = true;
+      }
+    });
+    const byRow = new Map<number, NonNullable<ReturnType<typeof groups.get>>>();
+    for (const g of groups.values()) {
+      if (g.partyPlCtn <= 0) g.partyPlCtn = g.loadedCtn > 0 ? g.loadedCtn + g.diffCtn : g.sumCtn;
+      if (g.partyPlWt <= 0) g.partyPlWt = g.loadedWt > 0 ? g.loadedWt + g.diffWt : g.sumWt;
+      if (g.partyPlCbm <= 0) g.partyPlCbm = g.loadedCbm > 0 ? g.loadedCbm + g.diffCbm : g.sumCbm;
+      if (g.rowIdxs.length > 1 || g.hasMismatch || g.receipt || g.sourceSheet) {
+        byRow.set(g.firstRowIdx, g);
+      }
+    }
+    return byRow;
+  }, [items]);
+
   // Summarize Packing List vs Loading List (Master Receipt) CTN / CBM / Weight mismatches
   const plVsLoadingMismatches = useMemo(() => {
     const seen = new Set<string>();
@@ -252,7 +337,7 @@ export default function ClearanceExcelSpreadsheet({
             { key: 'originalDescription', label: 'ORIG RECEIPT (CHINESE)', widthPx: 165, type: 'readonly' },
             { key: 'description', label: 'PRODUCT NAME (CUSTOMS)', widthPx: 260, type: 'text' },
             { key: 'hsnCode', label: 'HSN CODE', widthPx: 105, type: 'text' },
-            { key: 'uqc', label: 'UNIT', widthPx: 74, type: 'select', options: ['PCS', 'KGS', 'DOZ'] },
+            { key: 'uqc', label: 'UNIT', widthPx: 76, type: 'select', options: ['PCS', 'SET', 'PAIR', 'KGS', 'DOZ'] },
             { key: 'ctn', label: 'TOTAL CTN', widthPx: 82, type: 'number' },
             { key: 'qty', label: 'TOTAL PCS', widthPx: 92, type: 'number' },
             { key: 'billQty', label: 'BILLING QTY', widthPx: 96, type: 'readonly' },
@@ -272,7 +357,7 @@ export default function ClearanceExcelSpreadsheet({
             { key: 'modelNo', label: 'MODEL NO', widthPx: 110, type: 'text' },
             { key: 'useFor', label: 'USE FOR', widthPx: 140, type: 'text' },
             { key: 'hsnCode', label: 'HSN CODE', widthPx: 100, type: 'text' },
-            { key: 'uqc', label: 'UNIT', widthPx: 74, type: 'select', options: ['PCS', 'KGS', 'DOZ'] },
+            { key: 'uqc', label: 'UNIT', widthPx: 76, type: 'select', options: ['PCS', 'SET', 'PAIR', 'KGS', 'DOZ'] },
             { key: 'ctn', label: 'TOTAL CTN', widthPx: 82, type: 'number' },
             { key: 'qtyPerCtn', label: 'QTY/CTN', widthPx: 80, type: 'number' },
             { key: 'billQty', label: 'BILLING QTY', widthPx: 96, type: 'readonly' },
@@ -280,6 +365,7 @@ export default function ClearanceExcelSpreadsheet({
             { key: 'netWtKg', label: 'NET WT (KG)', widthPx: 96, type: 'number' },
             { key: 'grossWtKg', label: 'GROSS WT (KG)', widthPx: 105, type: 'number' },
             { key: 'cbm', label: 'CBM', widthPx: 80, type: 'number' },
+            { key: 'cbmCalcFormula', label: 'CBM CALC (L×W×H)', widthPx: 185, type: 'text' },
             { key: 'cargoType', label: 'TYPE', widthPx: 90, type: 'select', options: ['NORMAL', 'SENSITIVE', 'BIS', 'BATTERY'] },
             { key: 'systemRemarks', label: 'SYSTEM REMARKS (DISCREPANCY & IMPACT)', widthPx: 290, type: 'text' },
             { key: 'humanRemarks', label: 'HUMAN REMARKS (REASON & IMPACT)', widthPx: 290, type: 'text' },
@@ -371,6 +457,9 @@ export default function ClearanceExcelSpreadsheet({
       } else if (col.type === 'number') {
         const num = Number(rawVal);
         target[col.key] = Number.isFinite(num) ? num : 0;
+      } else if (col.key === 'imageDataUrl') {
+        target.imageDataUrl = rawVal;
+        target.imageDataUrls = rawVal ? [rawVal, ...((target.imageDataUrls || []).filter((u: string) => u && u !== rawVal))] : [];
       } else {
         target[col.key] = col.key === 'mark' || col.key === 'cargoType' ? rawVal.toUpperCase() : rawVal;
       }
@@ -1463,15 +1552,85 @@ export default function ClearanceExcelSpreadsheet({
                 </td>
               </tr>
             ) : (
-              items.map((it, rIdx) => (
-                <tr key={rIdx} className="border-b border-slate-200 hover:bg-blue-50/40 odd:bg-white even:bg-slate-50/40">
+              items.map((it, rIdx) => {
+                const bunch = plBunchByFirstRow.get(rIdx);
+                const rowHasMismatch = Boolean(it?.hasPlVsLoadingMismatch);
+                return (
+                <React.Fragment key={rIdx}>
+                  {bunch && (bunch.rowIdxs.length > 1 || bunch.hasMismatch) && (
+                    <tr className={bunch.hasMismatch ? 'bg-rose-50/90 border-t-2 border-rose-300' : 'bg-indigo-50/80 border-t-2 border-indigo-200'}>
+                      <td
+                        colSpan={baseColumns.length + 1}
+                        className="px-3 py-1.5 text-[11px] text-slate-800"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`rounded px-2 py-0.5 text-[10px] font-extrabold uppercase text-white ${bunch.hasMismatch ? 'bg-rose-600' : 'bg-indigo-700'}`}>
+                              {bunch.rowIdxs.length > 1 ? `📦 ${bunch.rowIdxs.length} Items Bunch` : '📦 Packing List'}
+                            </span>
+                            {bunch.receipt && (
+                              <span className="rounded bg-white px-2 py-0.5 font-mono font-bold text-slate-900 border border-slate-300">
+                                Receipt #{bunch.receipt}
+                              </span>
+                            )}
+                            {bunch.mark && (
+                              <span className="rounded bg-white px-2 py-0.5 font-bold text-indigo-900 border border-indigo-200">
+                                Marka: {bunch.mark}
+                              </span>
+                            )}
+                            {bunch.sourceSheet && bunch.sourceSheet !== 'MASTER_SUMMARY' && (
+                              <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-700 border border-slate-200">
+                                Sheet: {bunch.sourceSheet}
+                              </span>
+                            )}
+                            {bunch.whCommodity && (
+                              <span className="text-[10px] text-slate-600">
+                                WH Entry: <strong className="text-slate-900">{bunch.whCommodity}</strong>
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+                            <span className="rounded bg-white px-2 py-0.5 border border-slate-200 text-slate-800">
+                              Party PL: <strong>{Math.round(bunch.partyPlCtn)} CTN</strong> · <strong>{bunch.partyPlCbm.toFixed(2)} m³</strong> · <strong>{Math.round(bunch.partyPlWt)} kg</strong>
+                            </span>
+                            {bunch.loadedCtn > 0 && (
+                              <span className="rounded bg-white px-2 py-0.5 border border-blue-200 text-blue-900">
+                                WH / Loaded: <strong>{Math.round(bunch.loadedCtn)} CTN</strong> · <strong>{bunch.loadedCbm.toFixed(2)} m³</strong> · <strong>{Math.round(bunch.loadedWt)} kg</strong>
+                              </span>
+                            )}
+                            <span className={`rounded px-2 py-0.5 font-extrabold ${bunch.hasMismatch ? 'bg-rose-600 text-white' : 'bg-emerald-100 text-emerald-800 border border-emerald-300'}`}>
+                              {bunch.hasMismatch
+                                ? `MISMATCH (${bunch.diffCtn !== 0 ? `${bunch.diffCtn > 0 ? '+' : ''}${bunch.diffCtn} CTN ` : ''}${Math.abs(bunch.diffCbm) > 0.1 ? `${bunch.diffCbm > 0 ? '+' : ''}${bunch.diffCbm.toFixed(2)} m³` : ''})`
+                                : 'MATCH ✓'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setMismatchInspect({
+                                  rowIdx: rIdx,
+                                  field: Math.abs(bunch.diffCtn) > 0 ? 'ctn' : Math.abs(bunch.diffCbm) > 0.1 ? 'cbm' : 'grossWtKg',
+                                  item: it,
+                                })
+                              }
+                              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-sans font-bold text-white shadow-xs ${
+                                bunch.hasMismatch ? 'bg-rose-700 hover:bg-rose-800' : 'bg-indigo-600 hover:bg-indigo-700'
+                              }`}
+                            >
+                              ? PL Summary &amp; Audit
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                <tr className="border-b border-slate-200 hover:bg-blue-50/40 odd:bg-white even:bg-slate-50/40">
                   <td
                     onClick={() => {
                       setActiveCell({ row: rIdx, col: 0 });
                       setSelAnchor({ row: rIdx, col: baseColumns.length - 1 });
                       gridRef.current?.focus();
                     }}
-                    title="Tick checkbox to select rows for Merge Selected, or click row # to select full row"
+                    title="Tick checkbox to select rows for Merge Selected, click ? for full Packing List Summary & Warehouse Audit"
                     className={`sticky left-0 z-10 border-r border-slate-300 px-1.5 py-1 text-center font-mono text-[11px] cursor-pointer ${
                       checkedRows.includes(rIdx)
                         ? 'bg-violet-100 text-violet-900 font-bold'
@@ -1496,6 +1655,27 @@ export default function ClearanceExcelSpreadsheet({
                         />
                       )}
                       <span>{rIdx + 1}</span>
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setMismatchInspect({
+                            rowIdx: rIdx,
+                            field: Math.abs(Number(it?.plVsLoadingCtnDiff || 0)) > 0
+                              ? 'ctn'
+                              : Math.abs(Number(it?.plVsLoadingCbmDiff || 0)) > 0.1
+                                ? 'cbm'
+                                : 'grossWtKg',
+                            item: it,
+                          });
+                        }}
+                        title="Click ? to view complete Packing List Summary, CBM L×W×H calculation, item photos & Warehouse Receipt Audit"
+                        className={`shrink-0 inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-black text-white shadow-xs ${
+                          rowHasMismatch ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                        }`}
+                      >
+                        ?
+                      </button>
                     </div>
                   </td>
                   {baseColumns.map((col, cIdx) => {
@@ -1603,14 +1783,13 @@ export default function ClearanceExcelSpreadsheet({
                                   type="file"
                                   accept="image/png,image/jpeg,image/webp"
                                   className="hidden"
-                                  onChange={(e) => {
+                                  onChange={async (e) => {
                                     const f = e.target.files?.[0];
                                     if (!f) return;
-                                    const reader = new FileReader();
-                                    reader.onload = () => {
-                                      applyCellUpdate(rIdx, col, String(reader.result || ''), true);
-                                    };
-                                    reader.readAsDataURL(f);
+                                    const compressed = await compressUploadedImageFile(f, 360, 0.8);
+                                    if (compressed) {
+                                      handleUpdateRowImages(rIdx, [compressed]);
+                                    }
                                   }}
                                 />
                               </label>
@@ -1738,7 +1917,9 @@ export default function ClearanceExcelSpreadsheet({
                     );
                   })}
                 </tr>
-              ))
+                </React.Fragment>
+              );
+              })
             )}
           </tbody>
         </table>
@@ -1868,10 +2049,11 @@ export default function ClearanceExcelSpreadsheet({
           item={items[previewImageIdx]}
           rowIdx={previewImageIdx}
           isDelivered={isDelivered}
+          saving={saving}
+          onSaveDraft={onSaveDraft}
           onClose={() => setPreviewImageIdx(null)}
           onReplaceImage={(dataUrl) => {
-            const col = baseColumns.find((c) => c.key === 'imageDataUrl');
-            if (col) applyCellUpdate(previewImageIdx, col, dataUrl, true);
+            handleUpdateRowImages(previewImageIdx, dataUrl ? [dataUrl] : []);
           }}
           onUpdateImages={(urls) => handleUpdateRowImages(previewImageIdx, urls)}
         />
@@ -2385,26 +2567,59 @@ export default function ClearanceExcelSpreadsheet({
           >
             <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2.5">
               <div>
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-rose-100 px-2.5 py-0.5 text-[10px] font-extrabold uppercase text-rose-800">
-                  ⚠ Highlighted Discrepancy · Row #{mismatchInspect.rowIdx + 1}
+                <div
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
+                    mismatchInspect.item.hasPlVsLoadingMismatch
+                      ? 'bg-rose-100 text-rose-800'
+                      : 'bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  {mismatchInspect.item.hasPlVsLoadingMismatch
+                    ? `⚠ Packing List vs Warehouse Discrepancy · Row #${mismatchInspect.rowIdx + 1}`
+                    : `✓ Verified Packing List Summary & Warehouse Audit · Row #${mismatchInspect.rowIdx + 1}`}
                 </div>
                 <h4 className="mt-1 text-sm font-black text-slate-900">
                   {mismatchInspect.item.mark || 'ITEM'} — {mismatchInspect.item.description}
                 </h4>
-                <div className="text-[11px] text-slate-500">
-                  Receipt: <strong className="text-slate-800">{mismatchInspect.item.receipt || 'N/A'}</strong> · Flagged Column:{' '}
-                  <strong className="text-rose-700 uppercase">
-                    {mismatchInspect.field === 'ctn' ? 'TOTAL CTN' : mismatchInspect.field === 'cbm' ? 'CBM' : 'GROSS WEIGHT (KG)'}
-                  </strong>
+                <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2 mt-0.5">
+                  <span>
+                    Receipt: <strong className="text-slate-800">{mismatchInspect.item.receipt || 'N/A'}</strong>
+                  </span>
+                  {mismatchInspect.item.sourceSheetName && (
+                    <span>
+                      · PL Sheet: <strong className="text-indigo-800">{mismatchInspect.item.sourceSheetName}</strong>
+                    </span>
+                  )}
+                  {(mismatchInspect.item.warehouseEntryCommodity || mismatchInspect.item.originalDescription) && (
+                    <span>
+                      · WH Entry:{' '}
+                      <strong className="text-slate-800">
+                        {mismatchInspect.item.warehouseEntryCommodity || mismatchInspect.item.originalDescription}
+                      </strong>
+                    </span>
+                  )}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setMismatchInspect(null)}
-                className="rounded-lg bg-slate-100 p-1.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                {!isDelivered && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={onSaveDraft}
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {saving ? 'Saving...' : 'Save PL & Images'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setMismatchInspect(null)}
+                  className="rounded-lg bg-slate-100 p-1.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             {/* Stage-Wise Chain-by-Chain Stock Reconciliation (Warehouse Received → Containers Loaded → Available → This Packing List) */}
@@ -2786,18 +3001,26 @@ export default function ClearanceExcelSpreadsheet({
               </table>
             </div>
 
-            {/* Under-Table: All Packing List Rows linked to this Receipt (Line-by-Line Editable Breakdown) */}
+            {/* Under-Table: All Packing List Rows linked to this Receipt / Marka Sheet (Line-by-Line Editable Breakdown + Photos + L×W×H CBM Calc) */}
             {(() => {
+              const targetGroupKey = String(mismatchInspect.item.plGroupKey || '').trim();
               const targetRec = String(mismatchInspect.item.receipt || '').split(',')[0].trim().toUpperCase();
+              const targetSheet = String(mismatchInspect.item.sourceSheetName || '').trim().toUpperCase();
               const relatedRows = items
                 .map((row, idx) => ({ row, idx }))
                 .filter(({ row, idx }) => {
-                  if (!targetRec || targetRec === '-') return idx === mismatchInspect.rowIdx;
-                  const rowRecs = String(row.receipt || '')
-                    .split(',')
-                    .map((s) => s.trim().toUpperCase())
-                    .filter(Boolean);
-                  return rowRecs.includes(targetRec);
+                  if (targetGroupKey && String(row.plGroupKey || '').trim() === targetGroupKey) return true;
+                  if (targetRec && targetRec !== '-') {
+                    const rowRecs = String(row.receipt || '')
+                      .split(',')
+                      .map((s) => s.trim().toUpperCase())
+                      .filter(Boolean);
+                    return rowRecs.includes(targetRec);
+                  }
+                  if (targetSheet && targetSheet !== 'MASTER_SUMMARY') {
+                    return String(row.sourceSheetName || '').trim().toUpperCase() === targetSheet;
+                  }
+                  return idx === mismatchInspect.rowIdx;
                 });
 
               const sumCtn = relatedRows.reduce((s, { row }) => s + Number(row.ctn || 0), 0);
@@ -3076,11 +3299,12 @@ export default function ClearanceExcelSpreadsheet({
                     <table className="w-full text-[11px] tabular-nums">
                       <thead className="sticky top-0 z-10 bg-slate-50 text-[9px] font-bold uppercase text-slate-500 border-b border-slate-200">
                         <tr>
-                          <th className="px-2 py-1.5 text-left w-16">Row #</th>
-                          <th className="px-2 py-1.5 text-left">Mark</th>
-                          <th className="px-2 py-1.5 text-left">Item Description / Model</th>
+                          <th className="px-2 py-1.5 text-left w-14">Row #</th>
+                          <th className="px-2 py-1.5 text-center w-14">Photo</th>
+                          <th className="px-2 py-1.5 text-left">Item Description &amp; L×W×H CBM Calc</th>
+                          <th className="px-2 py-1.5 text-center w-14">Unit</th>
                           <th className="px-2 py-1.5 text-right w-16">CTN</th>
-                          <th className="px-2 py-1.5 text-right w-20">PCS</th>
+                          <th className="px-2 py-1.5 text-right w-20">Total Qty</th>
                           <th className="px-2 py-1.5 text-right w-20">CBM</th>
                           <th className="px-2 py-1.5 text-right w-20">Gross (kg)</th>
                           <th className="px-2 py-1.5 text-right w-20">Net (kg)</th>
@@ -3092,6 +3316,7 @@ export default function ClearanceExcelSpreadsheet({
                           const isCurrentRow = idx === mismatchInspect.rowIdx;
                           const cbmZero = Number(row.ctn || 0) > 0 && Number(row.cbm || 0) <= 0;
                           const wtZero = Number(row.ctn || 0) > 0 && Number(row.grossWtKg || 0) <= 0;
+                          const rowImgs = getItemImagesList(row);
                           return (
                             <tr
                               key={idx}
@@ -3115,10 +3340,44 @@ export default function ClearanceExcelSpreadsheet({
                                   </span>
                                 )}
                               </td>
-                              <td className="px-2 py-1.5 align-middle text-slate-700 whitespace-normal break-words max-w-[90px]">
-                                {row.mark || '-'}
+                              <td className="px-2 py-1.5 align-middle text-center">
+                                {rowImgs.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewImageIdx(idx)}
+                                    title="View / add item photos"
+                                    className="relative inline-block rounded border border-slate-300 overflow-hidden hover:border-indigo-500"
+                                  >
+                                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                                    <img src={rowImgs[0]} alt={row.description || 'Item'} className="h-8 w-8 object-cover" />
+                                    {rowImgs.length > 1 && (
+                                      <span className="absolute -right-0.5 -top-0.5 bg-indigo-600 text-white text-[8px] font-bold px-0.5 rounded-bl">
+                                        +{rowImgs.length - 1}
+                                      </span>
+                                    )}
+                                  </button>
+                                ) : !isDelivered ? (
+                                  <label className="cursor-pointer inline-block rounded border border-dashed border-indigo-300 bg-indigo-50 px-1.5 py-1 text-[9px] font-bold text-indigo-700 hover:bg-indigo-100">
+                                    +Img
+                                    <input
+                                      type="file"
+                                      accept="image/png,image/jpeg,image/webp"
+                                      className="hidden"
+                                      onChange={async (ev) => {
+                                        const f = ev.target.files?.[0];
+                                        if (!f) return;
+                                        const compressed = await compressUploadedImageFile(f, 360, 0.8);
+                                        if (compressed) {
+                                          handleUpdateRowImages(idx, [compressed]);
+                                        }
+                                      }}
+                                    />
+                                  </label>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
                               </td>
-                              <td className="px-2 py-1.5 align-middle text-slate-900 min-w-[180px]">
+                              <td className="px-2 py-1.5 align-middle text-slate-900 min-w-[200px]">
                                 {!isDelivered ? (
                                   <input
                                     type="text"
@@ -3131,6 +3390,19 @@ export default function ClearanceExcelSpreadsheet({
                                   <span className="whitespace-normal break-words [overflow-wrap:anywhere] leading-snug">
                                     {row.description || row.originalDescription || '-'}
                                   </span>
+                                )}
+                                {row.cbmCalcFormula && (
+                                  <div className="mt-0.5 font-mono text-[9px] text-teal-700">
+                                    📐 {row.cbmCalcFormula}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-2 py-1.5 align-middle text-center font-mono font-bold text-slate-700">
+                                {row.uqc || 'PCS'}
+                                {row.uqc === 'DOZ' && Number(row.qty || 0) > 0 && (
+                                  <div className="text-[8px] font-normal text-indigo-600">
+                                    ({(Number(row.qty) / 12).toFixed(1)} DOZ)
+                                  </div>
                                 )}
                               </td>
                               <td className="px-2 py-1.5 align-middle text-right">
@@ -3227,7 +3499,7 @@ export default function ClearanceExcelSpreadsheet({
                       </tbody>
                       <tfoot className="sticky bottom-0 bg-slate-100 font-bold text-slate-900 border-t-2 border-slate-300">
                         <tr>
-                          <td colSpan={3} className="px-2 py-1.5 text-left uppercase text-[10px]">
+                          <td colSpan={4} className="px-2 py-1.5 text-left uppercase text-[10px]">
                             Total ({relatedRows.length} {relatedRows.length === 1 ? 'line' : 'lines'})
                           </td>
                           <td className="px-2 py-1.5 text-right">{Math.round(sumCtn * 100) / 100}</td>
