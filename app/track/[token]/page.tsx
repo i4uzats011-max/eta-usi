@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams } from 'next/navigation';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
 import {
   Package,
   Clock,
@@ -2697,7 +2698,7 @@ export default function PublicReceiptTrackingPage() {
                           <div className="flex items-center justify-between">
                             <span className="text-slate-500 font-semibold">Container:</span>
                             <span className="font-mono font-bold text-slate-800">
-                              {r.containerNo}
+                              <SundayKiteCodeBadge code={r.containerNo} />
                             </span>
                           </div>
                         ) : null}
@@ -3143,8 +3144,8 @@ export default function PublicReceiptTrackingPage() {
                       {/* 3. Container No. - if not available in DB, only show - */}
                       <td className="py-3.5 px-4 whitespace-nowrap font-mono font-bold text-slate-700">
                         {r.containerNo && r.containerNo.trim() && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending') && !r.containerNo.toLowerCase().includes('warehouse') && !r.containerNo.toLowerCase().includes('not loaded') ? (
-                          <span className="bg-slate-100 px-2 py-0.5 rounded text-slate-800 border border-slate-200">
-                            {r.containerNo}
+                          <span className="bg-slate-50 px-2 py-0.5 rounded border border-slate-200 inline-flex items-center">
+                            <SundayKiteCodeBadge code={r.containerNo} />
                           </span>
                         ) : (
                           <span className="text-slate-400 font-normal">-</span>
