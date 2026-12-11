@@ -28,6 +28,9 @@ import {
 import { translateToEnglish } from '@/lib/translate';
 import CargoMasterTable from '@/components/CargoMasterTable';
 import LoaderHub from '@/components/LoaderHub';
+import ContainerCodeConverterBar, { ContainerDisplayMode } from '@/components/ContainerCodeConverterBar';
+import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
+import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import ShippingLineManager from '@/components/ShippingLineManager';
 import PartyArrivalNotifications from '@/components/PartyArrivalNotifications';
 import ChangePasswordModal from '@/components/ChangePasswordModal';
@@ -669,6 +672,7 @@ export default function InternalEmployeeViewPage() {
   const [showSubMark, setShowSubMark] = useState(false);
   const [showReceiptNo, setShowReceiptNo] = useState(true);
   const [showContainer, setShowContainer] = useState(true);
+  const [containerDisplayMode, setContainerDisplayMode] = useState<ContainerDisplayMode>('both');
   const [showActualContainer, setShowActualContainer] = useState(false);
   const [showShippingLine, setShowShippingLine] = useState(false);
   const [showCommodity, setShowCommodity] = useState(true);
@@ -2917,7 +2921,12 @@ export default function InternalEmployeeViewPage() {
               )}
             </div>
 
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center space-x-2 flex-wrap gap-1.5">
+              <ContainerCodeConverterBar
+                mode={containerDisplayMode}
+                onModeChange={setContainerDisplayMode}
+                compact
+              />
               <button
                 type="button"
                 onClick={() => openGenerateLinkModal()}
@@ -3466,12 +3475,26 @@ export default function InternalEmployeeViewPage() {
                           </td>
                         )}
 
-                        {/* 5. Container Alias */}
+                        {/* 5. Container Alias (Actual | Coding | Both) */}
                         {showContainer && (
                           <td className="py-2.5 px-4 whitespace-nowrap">
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 text-slate-800 border border-slate-200">
-                              {item.container}
-                            </span>
+                            {(() => {
+                              const rawC = String(item.container || '').trim();
+                              const coded = rawC ? encodeSundayKiteContainer(rawC) : '';
+                              const hasCode = Boolean(coded && coded !== rawC);
+                              return (
+                                <div className="inline-flex items-center gap-1.5">
+                                  {(containerDisplayMode === 'actual' || containerDisplayMode === 'both' || !hasCode) && (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 text-slate-800 border border-slate-200">
+                                      {item.container}
+                                    </span>
+                                  )}
+                                  {hasCode && (containerDisplayMode === 'coding' || containerDisplayMode === 'both') && (
+                                    <SundayKiteCodeBadge code={coded} showPill className="text-[11px]" />
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                         )}
 
