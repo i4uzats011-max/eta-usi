@@ -1141,12 +1141,66 @@ export default function ClearanceDashboardPage() {
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-slate-400">Container #:</span>
+                  <span className="text-slate-400 font-semibold">Verified Container #:</span>
+                  <select
+                    value={
+                      recentContainers.some((c) => String(c.container || '').toUpperCase() === containerNo.toUpperCase()) ||
+                      savedVectorDocs.some((vd: any) => String(vd.containerNo || '').toUpperCase() === containerNo.toUpperCase()) ||
+                      trainedPlanContainers.some((tc: any) => `USI-${tc.shortCode}`.toUpperCase() === containerNo.toUpperCase())
+                        ? containerNo.toUpperCase()
+                        : '__CUSTOM__'
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val && val !== '__CUSTOM__') {
+                        setContainerNo(val.toUpperCase());
+                      }
+                    }}
+                    className="max-w-[240px] bg-slate-950 border border-cyan-600/60 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
+                    title="Pick an exact verified Container # from Loading List / Live DB"
+                  >
+                    <option value="__CUSTOM__">✎ Custom / Type Below ({containerNo || 'New'})</option>
+                    {recentContainers.map((c) => {
+                      const cVal = String(c.container || '').toUpperCase();
+                      return (
+                        <option key={`step2a_db_${cVal}`} value={cVal}>
+                          📦 {cVal}{c.containerNumber ? ` · ${c.containerNumber}` : ''} ({c.shipmentCount || 0} items)
+                        </option>
+                      );
+                    })}
+                    {savedVectorDocs
+                      .filter((vd: any) => !recentContainers.some((c) => String(c.container || '').toUpperCase() === String(vd.containerNo || '').toUpperCase()))
+                      .map((vd: any) => {
+                        const vVal = String(vd.containerNo || '').toUpperCase();
+                        return (
+                          <option key={`step2a_vec_${vVal}`} value={vVal}>
+                            ★ {vVal} ({vd.vectorData?.totalCtn || 0} CTN)
+                          </option>
+                        );
+                      })}
+                    {trainedPlanContainers
+                      .filter((tc: any) => {
+                        const tVal = `USI-${tc.shortCode}`.toUpperCase();
+                        return (
+                          !recentContainers.some((c) => String(c.container || '').toUpperCase() === tVal) &&
+                          !savedVectorDocs.some((vd: any) => String(vd.containerNo || '').toUpperCase() === tVal)
+                        );
+                      })
+                      .map((tc: any) => {
+                        const tVal = `USI-${tc.shortCode}`.toUpperCase();
+                        return (
+                          <option key={`step2a_trn_${tc.stem}`} value={tVal}>
+                            🤖 {tVal} ({tc.totalCtn} CTN)
+                          </option>
+                        );
+                      })}
+                  </select>
                   <input
                     value={containerNo}
-                    onChange={(e) => setContainerNo(e.target.value.toUpperCase())}
-                    placeholder="e.g. CMAU7817342 / USI-350"
-                    className="w-44 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
+                    onChange={(e) => setContainerNo(e.target.value.toUpperCase().replace(/^USSI[\s\-_]*/i, 'USI-'))}
+                    placeholder="e.g. USI-364 / BEAU6150833"
+                    className="w-40 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
+                    title="Canonical Container # (auto-normalizes USSI-364 → USI-364)"
                   />
                   <select
                     value={docRole}
@@ -1178,7 +1232,20 @@ export default function ClearanceDashboardPage() {
                     disabled={isContainerDelivered}
                     accept=".xlsx,.xlsm,.xls,.xlsb,.csv,.pdf,.txt,.json,.png,.jpg,.jpeg,.webp"
                     className="hidden"
-                    onChange={(e) => setUnstructuredFiles(Array.from(e.target.files || []))}
+                    onChange={(e) => {
+                      const picked = Array.from(e.target.files || []);
+                      setUnstructuredFiles(picked);
+                      // Auto-detect canonical Container # from filename (e.g. RS-21-usi-364-988ctns -> USI-364)
+                      const firstName = picked[0]?.name || '';
+                      const usiM = firstName.match(/(?:U+S+I|GZ)[\s\-_]*(\d{2,4})/i);
+                      if (usiM) {
+                        const num = usiM[1];
+                        const exactDb = recentContainers.find((c) =>
+                          new RegExp(`(?:^|[^0-9])(?:U+S+I[\\s\\-_]*)?${num}(?:$|[^0-9])`, 'i').test(String(c.container || ''))
+                        );
+                        setContainerNo(exactDb ? String(exactDb.container).toUpperCase() : `USI-${num}`);
+                      }
+                    }}
                   />
                 </label>
 

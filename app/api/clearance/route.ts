@@ -23,25 +23,76 @@ import {
   resolveRowCostTag,
 } from '@/lib/costTagLookup';
 import { parseMetricNumber } from '@/lib/metricUtils';
-import { parseAndEnrichUnstructuredClearanceInputs } from '@/lib/clearanceUnstructuredParser';
+import {
+  applyChinaIndiaCustomsAuditLayers,
+  parseAndEnrichUnstructuredClearanceInputs,
+} from '@/lib/clearanceUnstructuredParser';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 /**
- * Receipt-Wise Warehouse History vs Loading vs Packing List Analytics:
+ * Canonicalizes container naming variations (e.g. "USI-364", "USSI-364", "USI 364", "364", "RS-21-usi-364-988ctns-BEAU 6150833")
+ * so DB lookup, WarehouseReceipt reconciliation, and Vector Draft saving never mismatch due to prefix typos.
+ */
+function extractCanonicalContainerKeys(raw: string): {
+  rawUpper: string;
+  compact: string;
+  usiNum: string;
+  isoCode: string;
+  canonicalLabel: string;
+} {
+  const rawUpper = String(raw || '').trim().toUpperCase();
+  const compact = rawUpper.replace(/[^A-Z0-9]/g, '');
+  const usiMatch = rawUpper.match(/(?:U+S+I|GZ)[\s\-_]*(\d{2,4})\b/i) || (/^\d{2,4}$/.test(rawUpper) ? [rawUpper, rawUpper] : null);
+  const usiNum = usiMatch ? usiMatch[1] : '';
+  const isoMatch = rawUpper.match(/\b([A-Z]{4})\s*(\d{7})\b/);
+  const isoCode = isoMatch ? `${isoMatch[1]}${isoMatch[2]}` : '';
+  const canonicalLabel = usiNum ? `USI-${usiNum}` : isoCode || rawUpper;
+  return { rawUpper, compact, usiNum, isoCode, canonicalLabel };
+}
+
+function sameCanonicalContainer(a: string, b: string): boolean {
+  const ka = extractCanonicalContainerKeys(a);
+  const kb = extractCanonicalContainerKeys(b);
+  if (!ka.compact || !kb.compact) return false;
+  if (ka.compact === kb.compact) return true;
+  if (ka.usiNum && kb.usiNum && ka.usiNum === kb.usiNum) return true;
+  if (ka.isoCode && kb.isoCode && ka.isoCode === kb.isoCode) return true;
+  return false;
+}
+
+function buildContainerMongoFilter(containerNo: string) {
+  const k = extractCanonicalContainerKeys(containerNo);
+  const orClauses: any[] = [];
+  if (k.rawUpper) {
+    const escaped = k.rawUpper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exactRe = new RegExp(`^${escaped}$`, 'i');
+    orClauses.push({ container: exactRe }, { containerNumber: exactRe });
+  }
+  if (k.usiNum) {
+    const usiRe = new RegExp(`(?:^|[^0-9])(?:U+S+I[\\s\\-_]*)?${k.usiNum}(?:$|[^0-9])`, 'i');
+    orClauses.push({ container: usiRe }, { containerNumber: usiRe });
+  }
+  if (k.isoCode) {
+    const isoRe = new RegExp(`${k.isoCode.slice(0, 4)}\\s*${k.isoCode.slice(4)}`, 'i');
+    orClauses.push({ container: isoRe }, { containerNumber: isoRe });
+  }
+  return orClauses.length > 0 ? { $or: orClauses } : { container: containerNo };
+}
+
+/**
+ * LAYER 5 — Receipt-Wise Warehouse History vs Loading vs Packing List Analytics & DB Name Back-Reference:
  * For every receipt in the uploaded Packing List, checks:
- *   1. Total Received in Warehouse (WarehouseReceipt)
- *   2. Already Loaded in OTHER Containers (Shipment history)
+ *   1. Total Received in Warehouse (WarehouseReceipt) + back-references missing item names from DB
+ *   2. Already Loaded in OTHER Containers (Shipment history — using canonical container matching!)
  *   3. True Available Balance in Warehouse (Received - Already Loaded in Other Containers)
  *   4. Packing List CTN / CBM / Gross Weight vs Available Balance
- * Flags any over-loading or CTN/CBM/Weight mismatch cleanly on every item!
  */
 async function reconcilePackingListWithWarehouseHistory(items: any[], currentContainerNo: string) {
   if (!Array.isArray(items) || items.length === 0) return items;
   const normKey = (v: any) => String(v || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-  const curContNorm = normKey(currentContainerNo);
 
   const receiptNos = Array.from(
     new Set(items.map((it) => String(it?.receipt || '').trim()).filter((r) => r.length >= 4))
@@ -67,16 +118,17 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
     }
 
     const otherLoadedByKey = new Map<string, { ctn: number; cbm: number; wt: number }>();
+    const thisContainerLoadedByKey = new Map<string, { ctn: number; cbm: number; wt: number }>();
     for (const s of shipDocs as any[]) {
       const k = normKey(s.receipt);
       if (!k) continue;
-      // Exclude shipments already recorded for THIS container so re-uploading the same container doesn't self-subtract!
-      if (curContNorm && normKey(s.container) === curContNorm) continue;
-      const cur = otherLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+      const isThisContainer = Boolean(currentContainerNo && sameCanonicalContainer(s.container, currentContainerNo));
+      const targetMap = isThisContainer ? thisContainerLoadedByKey : otherLoadedByKey;
+      const cur = targetMap.get(k) || { ctn: 0, cbm: 0, wt: 0 };
       cur.ctn += Math.max(0, Number(s.quantity || 0));
       cur.cbm += Math.max(0, parseMetricNumber(s.volume));
       cur.wt += Math.max(0, parseMetricNumber(s.weight));
-      otherLoadedByKey.set(k, cur);
+      targetMap.set(k, cur);
     }
 
     // Aggregate Packing List totals per receipt
@@ -99,28 +151,59 @@ async function reconcilePackingListWithWarehouseHistory(items: any[], currentCon
       const recCbm = Math.max(0, parseMetricNumber(wh.volume));
       const recWt = Math.max(0, parseMetricNumber(wh.weight));
       const prev = otherLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
-      const availCtn = Math.max(0, Math.round(recCtn - prev.ctn));
-      const availCbm = Math.max(0, Math.round((recCbm - prev.cbm) * 100) / 100);
-      const availWt = Math.max(0, Math.round((recWt - prev.wt) * 100) / 100);
+      const thisCont = thisContainerLoadedByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
+
+      // Check 1: Total Received in WH == Loaded in All Containers (this + other) + Available Balance in WH
+      const totalLoadedAllCtn = Math.round(prev.ctn + thisCont.ctn);
+      const whBalanceCtn = Math.round(recCtn - totalLoadedAllCtn);
+      const availForThisCtn = Math.max(0, Math.round(recCtn - prev.ctn));
+      const availForThisCbm = Math.max(0, Math.round((recCbm - prev.cbm) * 100) / 100);
+      const availForThisWt = Math.max(0, Math.round((recWt - prev.wt) * 100) / 100);
+
+      // Check 2: Loaded in THIS Container (if synced) OR Available to Load vs Packing List Total
+      const expectedCtn = thisCont.ctn > 0 ? Math.round(thisCont.ctn) : availForThisCtn;
+      const expectedCbm = thisCont.cbm > 0 ? Math.round(thisCont.cbm * 100) / 100 : availForThisCbm;
+      const expectedWt = thisCont.wt > 0 ? Math.round(thisCont.wt * 100) / 100 : availForThisWt;
 
       const pl = plTotalsByKey.get(k) || { ctn: 0, cbm: 0, wt: 0 };
-      const ctnDiff = Math.round(pl.ctn - availCtn);
-      const cbmDiff = Math.round((pl.cbm - availCbm) * 100) / 100;
-      const wtDiff = Math.round((pl.wt - availWt) * 100) / 100;
+      const ctnDiff = Math.round(pl.ctn - expectedCtn);
+      const cbmDiff = Math.round((pl.cbm - expectedCbm) * 100) / 100;
+      const wtDiff = Math.round((pl.wt - expectedWt) * 100) / 100;
+      const whOverloaded = whBalanceCtn < 0 || pl.ctn > availForThisCtn;
       const hasMismatch =
-        Boolean(it.hasPlVsLoadingMismatch) ||
+        whOverloaded ||
         Math.abs(ctnDiff) > 0 ||
-        (availCbm > 0 && Math.abs(cbmDiff) > 0.15) ||
-        (availWt > 0 && Math.abs(wtDiff) > 10);
+        (expectedCbm > 0 && Math.abs(cbmDiff) > 0.15) ||
+        (expectedWt > 0 && Math.abs(wtDiff) > 10);
+
+      // Layer 5 DB WarehouseReceipt Item Name Back-Reference when packing list name is missing/generic
+      let nextDesc = String(it.description || '').trim();
+      const isWeakDesc = !nextDesc || /^GENERAL MERCHANDISE$/i.test(nextDesc) || /^ITEM REF/i.test(nextDesc);
+      if (isWeakDesc) {
+        const dbEng = String(wh.english || '').trim();
+        if (dbEng && /[A-Za-z]{3,}/.test(dbEng) && !/[\u4e00-\u9fff]/.test(dbEng)) {
+          nextDesc = dbEng;
+        }
+      }
 
       return {
         ...it,
-        loadingListCtn: it.loadingListCtn ?? availCtn,
-        loadingListCbm: it.loadingListCbm ?? availCbm,
-        loadingListWtKg: it.loadingListWtKg ?? availWt,
-        plVsLoadingCtnDiff: it.plVsLoadingCtnDiff ?? ctnDiff,
-        plVsLoadingCbmDiff: it.plVsLoadingCbmDiff ?? cbmDiff,
-        plVsLoadingWtDiff: it.plVsLoadingWtDiff ?? wtDiff,
+        description: nextDesc || it.description,
+        warehouseReceivedCtn: recCtn,
+        warehouseReceivedCbm: recCbm,
+        warehouseReceivedWtKg: recWt,
+        otherLoadedCtn: Math.round(prev.ctn),
+        thisContainerLoadedCtn: Math.round(thisCont.ctn),
+        warehouseBalanceCtn: whBalanceCtn,
+        availableToLoadCtn: availForThisCtn,
+        availableToLoadCbm: availForThisCbm,
+        availableToLoadWtKg: availForThisWt,
+        loadingListCtn: expectedCtn,
+        loadingListCbm: expectedCbm,
+        loadingListWtKg: expectedWt,
+        plVsLoadingCtnDiff: ctnDiff,
+        plVsLoadingCbmDiff: cbmDiff,
+        plVsLoadingWtDiff: wtDiff,
         hasPlVsLoadingMismatch: hasMismatch,
       };
     });
@@ -192,9 +275,7 @@ function matchTrainedPlanPayload(query: string, list: TrainedPlanPayloadEntry[])
 async function checkContainerDelivered(containerNo: string) {
   const clean = String(containerNo || '').trim();
   if (!clean) return { containerDoc: null as any, isDelivered: false };
-  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`^${escaped}$`, 'i');
-  const cDoc = (await Container.findOne({ $or: [{ container: regex }, { containerNumber: regex }] })
+  const cDoc = (await Container.findOne(buildContainerMongoFilter(clean))
     .select('container containerNumber blNumber shippingLine vesselName loadingDate shippedFrom shippedTo eta isDelivered status deliveryDate')
     .lean()) as any;
   const isDelivered = Boolean(
@@ -324,6 +405,27 @@ async function mirrorClearanceVectorToMlCollection(
   }
 }
 
+async function findClearanceVectorDocCanonical(containerNo: string) {
+  const k = extractCanonicalContainerKeys(containerNo);
+  const orClauses: any[] = [];
+  if (k.rawUpper) {
+    const escaped = k.rawUpper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    orClauses.push({ containerNo: new RegExp(`^${escaped}$`, 'i') });
+  }
+  if (k.usiNum) {
+    orClauses.push({
+      containerNo: new RegExp(`(?:^|[^0-9])(?:U+S+I[\\s\\-_]*)?${k.usiNum}(?:$|[^0-9])`, 'i'),
+    });
+  }
+  if (k.isoCode) {
+    orClauses.push({
+      containerNo: new RegExp(`${k.isoCode.slice(0, 4)}\\s*${k.isoCode.slice(4)}`, 'i'),
+    });
+  }
+  if (orClauses.length === 0) return null;
+  return (await ClearanceVectorDoc.findOne({ $or: orClauses }).sort({ updatedAt: -1 }).lean()) as any;
+}
+
 export async function GET(req: NextRequest) {
   if (!isClearanceUserAuthenticated(req)) {
     return NextResponse.json({ error: 'Unauthorized. Clearance User access required.' }, { status: 401 });
@@ -336,13 +438,10 @@ export async function GET(req: NextRequest) {
     const receiptSearch = searchParams.get('search')?.trim();
 
     if (containerParam) {
-      const cleanC = containerParam.toUpperCase();
-      const escaped = containerParam.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`^${escaped}$`, 'i');
       const [{ containerDoc: cDoc, isDelivered }, existingVecDoc, shList] = await Promise.all([
         checkContainerDelivered(containerParam),
-        ClearanceVectorDoc.findOne({ containerNo: cleanC }).lean() as Promise<any>,
-        Shipment.find({ $or: [{ container: regex }, { containerNumber: regex }] })
+        findClearanceVectorDocCanonical(containerParam),
+        Shipment.find(buildContainerMongoFilter(containerParam))
           .select('receipt mainMarka subMarka english chinese commodity quantity weight volume clearanceRiskPct bisRequired costTag costTagDetails partyProfileTag partyProfileDetails aiClearanceDetails')
           .sort({ receipt: 1 })
           .lean() as Promise<any[]>,
@@ -435,11 +534,14 @@ export async function GET(req: NextRequest) {
         };
       }
 
-      const clubbedItems = clubPackingListItems(items, true);
+      let clubbedItems = clubPackingListItems(items, true);
+      if (clubbedItems.length > 0) {
+        clubbedItems = await reconcilePackingListWithWarehouseHistory(clubbedItems, containerParam);
+      }
 
       return NextResponse.json({
         success: true,
-        container: cDoc || { container: matchedTrained?.shortCode ? `USI-${matchedTrained.shortCode}` : containerParam },
+        container: cDoc || { container: existingVecDoc?.containerNo || (matchedTrained?.shortCode ? `USI-${matchedTrained.shortCode}` : containerParam) },
         isDelivered,
         vectorDoc: existingVecDoc || null,
         trainedPlanMatch: trainedHeaderPatch,
@@ -609,6 +711,7 @@ export async function POST(req: NextRequest) {
         });
         if (Array.isArray(parsedRes.items) && parsedRes.items.length > 0) {
           parsedRes.items = await reconcilePackingListWithWarehouseHistory(parsedRes.items, containerNoInput);
+          parsedRes.clearanceAudit = applyChinaIndiaCustomsAuditLayers(parsedRes.items);
         }
 
         const regexBis = Array.from(
@@ -689,7 +792,9 @@ export async function POST(req: NextRequest) {
     const action = body?.action;
 
     if (action === 'process_unstructured_client_sheets') {
-      const containerNoInput = String(body.containerNo || '').trim().toUpperCase();
+      const rawContainerInput = String(body.containerNo || '').trim().toUpperCase();
+      const existingCanonDoc = rawContainerInput ? await findClearanceVectorDocCanonical(rawContainerInput) : null;
+      const containerNoInput = existingCanonDoc?.containerNo || extractCanonicalContainerKeys(rawContainerInput).canonicalLabel || rawContainerInput;
       const docRole = String(body.docRole || 'CHINA_EXCEL_PL');
       const bisInput = String(body.bisNumbers || '');
       const supplementalNotes = String(body.supplementalNotes || '');
@@ -718,6 +823,7 @@ export async function POST(req: NextRequest) {
       });
       if (Array.isArray(parsedRes.items) && parsedRes.items.length > 0) {
         parsedRes.items = await reconcilePackingListWithWarehouseHistory(parsedRes.items, containerNoInput);
+        parsedRes.clearanceAudit = applyChinaIndiaCustomsAuditLayers(parsedRes.items);
       }
 
       const regexBis = Array.from(
