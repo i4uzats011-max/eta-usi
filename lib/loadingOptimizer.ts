@@ -113,12 +113,23 @@ export interface PinnedContainerAssignment {
   loaded_cartons?: number;
 }
 
+export interface ContainerPlanOverride {
+  container_no?: string;
+  warehouse?: string;
+  container_slot: number; // 1-based slot inside its warehouse (e.g. 1 for C1, 2 for C2)
+  target_cbm?: number;
+  max_weight_kg?: number;
+  min_safe_pct?: number; // 50..100 (100 = 100% safe, 80 = max 20% risky CBM)
+  human_suggestion?: string;
+}
+
 export interface LoadingOptimizerOptions {
   include_receipts?: string[];
   exclude_receipts?: string[];
   include_markas?: string[];
   exclude_markas?: string[];
   pinned_assignments?: PinnedContainerAssignment[];
+  container_overrides?: ContainerPlanOverride[];
   warehouse_filter?: string[];
   mix_warehouses?: boolean; // Default false: strictly warehouse-wise containers
   split_mode?: SplitPreferenceMode; // Default 'EXCEPTION_ONLY': keep goods whole, split ONLY as exception
@@ -179,6 +190,7 @@ export interface LoadingPlanResult {
   exclude_receipts: string[];
   include_markas: string[];
   exclude_markas: string[];
+  container_overrides?: ContainerPlanOverride[];
   warehouse_filter: string[];
   mix_warehouses: boolean;
   split_mode: SplitPreferenceMode;
@@ -481,6 +493,7 @@ export function solveContainerLoadingPlan(params: {
   include_markas?: string[];
   exclude_markas?: string[];
   pinned_assignments?: PinnedContainerAssignment[];
+  container_overrides?: ContainerPlanOverride[];
   mix_warehouses?: boolean;
   split_mode?: SplitPreferenceMode;
   container_prefix?: string;
@@ -518,10 +531,14 @@ export function solveContainerLoadingPlan(params: {
         const whPins = (params.pinned_assignments || []).filter(
           (p) => !p.warehouse || String(p.warehouse).trim().toUpperCase() === whKey
         );
+        const whOverrides = (params.container_overrides || []).filter(
+          (o) => !o.warehouse || String(o.warehouse).trim().toUpperCase() === whKey
+        );
         const sub = solveContainerLoadingPlan({
           ...params,
           inventory: byWh.get(whKey) || [],
           pinned_assignments: whPins,
+          container_overrides: whOverrides,
           mix_warehouses: true, // single warehouse slice
           container_prefix: whKey,
         });
@@ -800,19 +817,76 @@ export function solveContainerLoadingPlan(params: {
   }
 
   // Step 4: Fill Containers via CBM-First -> Weight-Balanced Knapsack with Systematic Risk Cap
-  // Supports dedicated Fully Safe Containers (index <= safeContainersCount OR onlySafeContainers = true -> 0% High-Risk & 0% BIS!)
+  // Supports dedicated Fully Safe Containers AND per-container PRIMARY overrides (target_cbm, max_weight_kg, min_safe_pct, human_suggestion)
   const isSafeOnlyBin = (bin: WorkingBin) => onlySafeContainers || (safeContainersCount > 0 && bin.index <= safeContainersCount);
+  const overridesBySlot = new Map<number, ContainerPlanOverride>();
+  for (const ov of params.container_overrides || []) {
+    if (ov && Number(ov.container_slot) >= 1) {
+      overridesBySlot.set(Math.floor(Number(ov.container_slot)), ov);
+    }
+  }
+  const getBinParams = (bin: WorkingBin) => {
+    const ov = overridesBySlot.get(bin.index);
+    const binTargetCbm =
+      ov?.target_cbm !== undefined && Number.isFinite(ov.target_cbm) && ov.target_cbm >= 20 && ov.target_cbm <= 78
+        ? round2(ov.target_cbm)
+        : targetCbm;
+    const binMaxWeightKg =
+      ov?.max_weight_kg !== undefined && Number.isFinite(ov.max_weight_kg) && ov.max_weight_kg >= 5000 && ov.max_weight_kg <= 32000
+        ? Math.round(ov.max_weight_kg)
+        : maxWeightKg;
+    const hasCustomSafe = ov?.min_safe_pct !== undefined && Number.isFinite(ov.min_safe_pct);
+    const minSafePct = hasCustomSafe ? Math.max(0, Math.min(100, Number(ov!.min_safe_pct))) : undefined;
+    const binStrictSafe = isSafeOnlyBin(bin) || (minSafePct !== undefined && minSafePct >= 99);
+    const binRiskCapCbm =
+      minSafePct !== undefined
+        ? round3((binTargetCbm * Math.max(0, 100 - minSafePct)) / 100)
+        : perContainerRiskCapCbm;
+    const binTargetWtKg = Math.min(binMaxWeightKg * 0.96, round2(effectiveTargetDensity * binTargetCbm));
+    const humanSuggestion = String(ov?.human_suggestion || '').trim();
+    return { binTargetCbm, binMaxWeightKg, binStrictSafe, binRiskCapCbm, binTargetWtKg, humanSuggestion, hasOverride: Boolean(ov) };
+  };
+
+  const scoreHumanSuggestion = (item: OptimizerReceiptInput, suggestion: string): number => {
+    if (!suggestion) return 0;
+    const s = suggestion.toUpperCase();
+    const itemBlob = `${item.receipt} ${item.main_marka} ${item.party} ${item.english} ${item.commodity} ${item.cargo_type || ''}`.toUpperCase();
+    let bonus = 0;
+    // Handle explicit "AVOID X" / "NO X" negative hints
+    const avoidMatches = Array.from(s.matchAll(/(?:AVOID|NO|SKIP|EXCLUDE)\s+([A-Z0-9\-]{2,20})/g)).map((m) => m[1]);
+    for (const tok of avoidMatches) {
+      if (tok === 'HEAVY' && item.cbm > 0 && item.weight_kg / item.cbm > 350) bonus -= 3.5;
+      else if (tok === 'RISK' || tok === 'RISKY' || tok === 'COPY') {
+        if (item.risk_tier === 'HIGH_RISK') bonus -= 5.0;
+      } else if (itemBlob.includes(tok)) {
+        bonus -= 5.5;
+      }
+    }
+    // Handle positive preference keywords & Marka/Receipt/Item tokens
+    if (/\bLIGHT\b|\bVOLUM/.test(s) && item.cbm > 0 && item.weight_kg / item.cbm < 240) bonus += 2.2;
+    if (/\bHEAVY\b/.test(s) && !/AVOID\s+HEAVY|NO\s+HEAVY/.test(s) && item.cbm > 0 && item.weight_kg / item.cbm > 320) bonus += 2.2;
+    if (/\bSAFE\b/.test(s) && item.risk_tier === 'SAFE') bonus += 2.0;
+    const STOP = new Set(['PREFER', 'PRIORITY', 'PRIORITIZE', 'LOAD', 'KEEP', 'USE', 'ONLY', 'MORE', 'LESS', 'MARKA', 'RECEIPT', 'CARGO', 'GOODS', 'ITEM', 'ITEMS', 'AVOID', 'SKIP', 'EXCLUDE', 'HEAVY', 'LIGHT', 'SAFE', 'RISK', 'RISKY', 'WITH', 'AND', 'THE', 'FOR']);
+    const posTokens = s
+      .replace(/(?:AVOID|NO|SKIP|EXCLUDE)\s+[A-Z0-9\-]{2,20}/g, ' ')
+      .split(/[^A-Z0-9\-]+/)
+      .filter((t) => t.length >= 2 && !STOP.has(t));
+    for (const tok of posTokens) {
+      if (itemBlob.includes(tok)) bonus += 4.0;
+    }
+    return bonus;
+  };
 
   const fillSingleBin = (bin: WorkingBin, enforceRiskCap: boolean) => {
     let guard = 0;
     const stopGap = strictTargetCbm ? 0.02 : 0.15;
     const upperTol = strictTargetCbm ? 0.15 : CBM_TOLERANCE;
-    const strictSafeBin = isSafeOnlyBin(bin);
-    while (remaining.size > 0 && bin.cbm < targetCbm - stopGap && guard < 400) {
+    const { binTargetCbm, binMaxWeightKg, binStrictSafe, binRiskCapCbm, binTargetWtKg, humanSuggestion } = getBinParams(bin);
+    while (remaining.size > 0 && bin.cbm < binTargetCbm - stopGap && guard < 400) {
       guard++;
-      const cbmLeft = targetCbm - bin.cbm;
-      const cbmHardCap = targetCbm + upperTol - bin.cbm;
-      const wtLeft = maxWeightKg - bin.weight_kg;
+      const cbmLeft = binTargetCbm - bin.cbm;
+      const cbmHardCap = binTargetCbm + upperTol - bin.cbm;
+      const wtLeft = binMaxWeightKg - bin.weight_kg;
       if (cbmLeft <= stopGap || wtLeft <= 20) break;
 
       const desiredDensity =
@@ -821,28 +895,28 @@ export function solveContainerLoadingPlan(params: {
               50,
               Math.min(
                 wtLeft / cbmLeft,
-                Math.max(100, (targetWeightPerContainerKg - bin.weight_kg) / cbmLeft)
+                Math.max(100, (binTargetWtKg - bin.weight_kg) / cbmLeft)
               )
             )
           : poolAvgDensity;
       const pool = Array.from(remaining.values());
 
-      // Pass 1: Whole-receipt best-fit Multi-Dimensional Knapsack scoring (68 CBM mandatory + systematic weight balance)
+      // Pass 1: Whole-receipt best-fit Multi-Dimensional Knapsack scoring (binTargetCbm mandatory + systematic weight balance)
       let bestWhole: { entry: typeof pool[0]; score: number } | null = null;
       for (const entry of pool) {
         if (entry.cbm > cbmHardCap || entry.weight_kg > wtLeft) continue;
         const isHighRisk = entry.item.risk_tier === 'HIGH_RISK';
-        if (strictSafeBin && (isHighRisk || entry.item.bis_required)) {
+        if (binStrictSafe && (isHighRisk || entry.item.bis_required)) {
           continue;
         }
-        if (enforceRiskCap && isHighRisk && bin.risky_cbm + entry.cbm > perContainerRiskCapCbm + 0.25) {
+        if (enforceRiskCap && isHighRisk && bin.risky_cbm + entry.cbm > binRiskCapCbm + 0.25) {
           continue;
         }
         const density = entry.cbm > 0 ? entry.weight_kg / entry.cbm : 0;
-        // Primary (MANDATORY): CBM fit toward 68.0 CBM
+        // Primary (MANDATORY): CBM fit toward binTargetCbm
         const cbmUtilizationGain = entry.cbm / Math.max(1, cbmLeft);
         const gapBonus = Math.abs(cbmLeft - entry.cbm) <= CBM_TOLERANCE ? 2.2 : 0;
-        // Secondary (SYSTEMATIC WEIGHT): pull running container density directly toward targetWeightPerContainerKg / 68 CBM
+        // Secondary (SYSTEMATIC WEIGHT): pull running container density directly toward binTargetWtKg / binTargetCbm
         const projectedCbm = bin.cbm + entry.cbm;
         const projectedWt = bin.weight_kg + entry.weight_kg;
         const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
@@ -851,24 +925,24 @@ export function solveContainerLoadingPlan(params: {
         const weightBalanceScore =
           Math.max(0, 1.0 - projectedDensityErr / 350) * 2.2 +
           Math.max(0, 1.0 - stepDensityErr / 450) * 1.2;
-        // Guard against packing too heavy too early (leave weight headroom so container still hits 68 CBM)
-        const remainingWtAfter = maxWeightKg - projectedWt;
-        const remainingCbmAfter = Math.max(0, targetCbm - projectedCbm);
+        // Guard against packing too heavy too early (leave weight headroom so container still hits binTargetCbm)
+        const remainingWtAfter = binMaxWeightKg - projectedWt;
+        const remainingCbmAfter = Math.max(0, binTargetCbm - projectedCbm);
         const weightHeadroomPenalty =
           remainingCbmAfter > 1.0 && remainingWtAfter / remainingCbmAfter < 180 ? -3.0 : 0;
-        // Systematic risk distribution: pull high-risk items proportionally into EVERY container
-        const targetRiskForBin = Math.min(perContainerRiskCapCbm, Math.max(0, proportionalRiskShare));
+        // Systematic risk distribution: pull high-risk items proportionally into EVERY container (respecting binRiskCapCbm)
+        const targetRiskForBin = Math.min(binRiskCapCbm, Math.max(0, proportionalRiskShare));
         const riskBonus = isHighRisk
           ? bin.risky_cbm < targetRiskForBin * 0.9
             ? 2.2
-            : bin.risky_cbm < perContainerRiskCapCbm * 0.9
+            : bin.risky_cbm < binRiskCapCbm * 0.9
               ? 0.4
               : -1.5
           : entry.item.risk_tier === 'SAFE'
             ? 0.35
             : 0.25;
 
-        // Learned historical party/marka preference bonus + Recency / FIFO priority mode
+        // Learned historical party/marka preference bonus + Recency / FIFO priority mode + Human Suggestion
         const markaPriorKey = String(entry.item.main_marka || entry.item.party || '').trim().toUpperCase();
         const learnedPartyBonus = (partyPriors[markaPriorKey] || 0) * 0.45 * customerWeightScale;
         const parsedMs =
@@ -890,6 +964,7 @@ export function solveContainerLoadingPlan(params: {
         }
 
         const chinaVerifiedBonus = entry.item.china_verified ? 0.65 : -0.35;
+        const humanBonus = scoreHumanSuggestion(entry.item, humanSuggestion);
 
         const score =
           cbmUtilizationGain * 3.2 * cbmScaleFactor +
@@ -899,7 +974,8 @@ export function solveContainerLoadingPlan(params: {
           riskBonus +
           learnedPartyBonus +
           agePriorityBonus +
-          chinaVerifiedBonus;
+          chinaVerifiedBonus +
+          humanBonus;
         if (!bestWhole || score > bestWhole.score) {
           bestWhole = { entry, score };
         }
@@ -911,24 +987,24 @@ export function solveContainerLoadingPlan(params: {
         continue;
       }
 
-      // Pass 1B: Exact 68.00 CBM 1-for-1 Whole-Lot Swap Closer (no split needed if swapping 1 item hits 68.00 exact!)
+      // Pass 1B: Exact binTargetCbm 1-for-1 Whole-Lot Swap Closer (no split needed if swapping 1 item hits exact target!)
       if (strictTargetCbm && cbmLeft > 0.03 && cbmLeft <= 12.0 && bin.items.length > 0) {
         let bestSwap: { binIdx: number; entry: typeof pool[0]; newErr: number } | null = null;
-        const curErr = Math.abs(targetCbm - bin.cbm);
+        const curErr = Math.abs(binTargetCbm - bin.cbm);
         for (let bi = 0; bi < bin.items.length; bi++) {
           const curItem = bin.items[bi];
           if (curItem.mandatory_included || curItem.is_partial_split) continue;
           for (const cand of pool) {
-            if (strictSafeBin && (cand.item.risk_tier === 'HIGH_RISK' || cand.item.bis_required)) continue;
+            if (binStrictSafe && (cand.item.risk_tier === 'HIGH_RISK' || cand.item.bis_required)) continue;
             const newCbm = bin.cbm - curItem.loaded_cbm + cand.cbm;
             const newWt = bin.weight_kg - curItem.loaded_weight_kg + cand.weight_kg;
-            if (newCbm > targetCbm + upperTol || newWt > maxWeightKg) continue;
+            if (newCbm > binTargetCbm + upperTol || newWt > binMaxWeightKg) continue;
             const newRisky =
               bin.risky_cbm -
               (curItem.risk_tier === 'HIGH_RISK' ? curItem.loaded_cbm : 0) +
               (cand.item.risk_tier === 'HIGH_RISK' ? cand.cbm : 0);
-            if (enforceRiskCap && newRisky > perContainerRiskCapCbm + 0.25) continue;
-            const newErr = Math.abs(targetCbm - newCbm);
+            if (enforceRiskCap && newRisky > binRiskCapCbm + 0.25) continue;
+            const newErr = Math.abs(binTargetCbm - newCbm);
             if (newErr < curErr - 0.03 && (!bestSwap || newErr < bestSwap.newErr)) {
               bestSwap = { binIdx: bi, entry: cand, newErr };
             }
@@ -973,14 +1049,14 @@ export function solveContainerLoadingPlan(params: {
       let bestSplit: { entry: typeof pool[0]; fitCtn: number; fitCbm: number; fitWt: number; score: number; reason: string } | null = null;
       for (const entry of pool) {
         if (entry.cartons <= 1 || entry.cbm <= 0) continue;
-        if (strictSafeBin && (entry.item.risk_tier === 'HIGH_RISK' || entry.item.bis_required)) continue;
+        if (binStrictSafe && (entry.item.risk_tier === 'HIGH_RISK' || entry.item.bis_required)) continue;
         const cbmPerCtn = entry.cbm / entry.cartons;
         const wtPerCtn = entry.weight_kg / entry.cartons;
         const isHighRisk = entry.item.risk_tier === 'HIGH_RISK';
         let maxCbmAllowed = cbmLeft;
-        let reason = `Exception Split: Exact ${targetCbm.toFixed(1)} CBM match`;
+        let reason = `Exception Split: Exact ${binTargetCbm.toFixed(1)} CBM match`;
         if (enforceRiskCap && isHighRisk) {
-          const riskRoom = perContainerRiskCapCbm - bin.risky_cbm;
+          const riskRoom = binRiskCapCbm - bin.risky_cbm;
           if (riskRoom < cbmPerCtn) continue;
           if (riskRoom < maxCbmAllowed) {
             maxCbmAllowed = riskRoom;
@@ -988,7 +1064,7 @@ export function solveContainerLoadingPlan(params: {
           }
         }
         const byWt = wtPerCtn > 0 ? Math.floor(wtLeft / wtPerCtn) : entry.cartons;
-        // Try both floor and rounded carton count to hit exact 68.00 CBM cleanly
+        // Try both floor and rounded carton count to hit exact binTargetCbm cleanly
         const ctnCandidates = Array.from(
           new Set([
             Math.floor(maxCbmAllowed / cbmPerCtn),
@@ -999,9 +1075,9 @@ export function solveContainerLoadingPlan(params: {
         for (const fitCtn of ctnCandidates) {
           const fitCbm = round3(fitCtn * cbmPerCtn);
           const fitWt = round2(fitCtn * wtPerCtn);
-          if (bin.cbm + fitCbm > targetCbm + upperTol || bin.weight_kg + fitWt > maxWeightKg) continue;
+          if (bin.cbm + fitCbm > binTargetCbm + upperTol || bin.weight_kg + fitWt > binMaxWeightKg) continue;
 
-          const residualGap = Math.abs(targetCbm - (bin.cbm + fitCbm));
+          const residualGap = Math.abs(binTargetCbm - (bin.cbm + fitCbm));
           const projectedCbm = bin.cbm + fitCbm;
           const projectedWt = bin.weight_kg + fitWt;
           const projectedDensity = projectedCbm > 0 ? projectedWt / projectedCbm : poolAvgDensity;
@@ -1033,10 +1109,11 @@ export function solveContainerLoadingPlan(params: {
     // Fill any under-utilized existing bin first
     let progressed = false;
     for (const bin of bins) {
-      if (bin.cbm < targetCbm - 0.03 && bin.weight_kg < maxWeightKg - 50) {
+      const bp = getBinParams(bin);
+      if (bin.cbm < bp.binTargetCbm - 0.03 && bin.weight_kg < bp.binMaxWeightKg - 50) {
         const beforeCbm = bin.cbm;
         fillSingleBin(bin, true);
-        if (bin.cbm < targetCbm - 0.05) {
+        if (bin.cbm < bp.binTargetCbm - 0.05 && !bp.hasOverride) {
           fillSingleBin(bin, false);
         }
         if (bin.cbm > beforeCbm + 0.001) progressed = true;
@@ -1123,9 +1200,10 @@ export function solveContainerLoadingPlan(params: {
   if (strictTargetCbm) {
     for (let bi = bins.length - 1; bi >= 0; bi--) {
       const b = bins[bi];
-      const hasMandatory = b.items.some((it) => it.mandatory_included);
-      const hitWeightLimit = b.weight_kg >= maxWeightKg * 0.94;
-      if (b.items.length === 0 || (b.cbm < targetCbm - CBM_TOLERANCE && !hitWeightLimit && !hasMandatory)) {
+      const bp = getBinParams(b);
+      const hasMandatory = b.items.some((it) => it.mandatory_included) || bp.hasOverride;
+      const hitWeightLimit = b.weight_kg >= bp.binMaxWeightKg * 0.94;
+      if (b.items.length === 0 || (b.cbm < bp.binTargetCbm - CBM_TOLERANCE && !hitWeightLimit && !hasMandatory)) {
         bins.splice(bi, 1);
         for (const it of b.items) {
           unassigned.push({
@@ -1197,6 +1275,7 @@ export function solveContainerLoadingPlan(params: {
       let improved = false;
       for (let i = 0; i < bins.length; i++) {
         for (let j = i + 1; j < bins.length; j++) {
+          if (overridesBySlot.has(bins[i].index) || overridesBySlot.has(bins[j].index)) continue;
           const heavyBin = bins[i].weight_kg >= bins[j].weight_kg ? bins[i] : bins[j];
           const lightBin = heavyBin === bins[i] ? bins[j] : bins[i];
           const curDiff = heavyBin.weight_kg - lightBin.weight_kg;
@@ -1377,11 +1456,12 @@ export function solveContainerLoadingPlan(params: {
     const safeCbm = round3(sequence.filter((x) => x.risk_tier === 'SAFE').reduce((s, x) => s + x.loaded_cbm, 0));
     const modCbm = round3(sequence.filter((x) => x.risk_tier === 'MODERATE').reduce((s, x) => s + x.loaded_cbm, 0));
     const highCbm = round3(sequence.filter((x) => x.risk_tier === 'HIGH_RISK').reduce((s, x) => s + x.loaded_cbm, 0));
+    const bp = getBinParams(bin);
     const denom = Math.max(0.001, totalCbm);
     const symmetryStatus =
-      Math.abs(totalCbm - targetCbm) <= CBM_TOLERANCE
+      Math.abs(totalCbm - bp.binTargetCbm) <= CBM_TOLERANCE
         ? 'OPTIMAL_68_CBM'
-        : totalWt >= maxWeightKg * 0.96
+        : totalWt >= bp.binMaxWeightKg * 0.96
           ? 'WEIGHT_BALANCED'
           : 'PARTIAL_REMAINDER';
 
@@ -1391,12 +1471,12 @@ export function solveContainerLoadingPlan(params: {
       warehouse: primaryWh,
       warehouses_included: warehousesIncluded,
       is_mixed_warehouse: isMixed,
-      target_cbm: targetCbm,
-      max_weight_kg: maxWeightKg,
+      target_cbm: bp.binTargetCbm,
+      max_weight_kg: bp.binMaxWeightKg,
       total_cbm: totalCbm,
-      cbm_utilization_pct: round2((totalCbm / targetCbm) * 100),
+      cbm_utilization_pct: round2((totalCbm / bp.binTargetCbm) * 100),
       total_weight_kg: totalWt,
-      weight_utilization_pct: round2((totalWt / maxWeightKg) * 100),
+      weight_utilization_pct: round2((totalWt / bp.binMaxWeightKg) * 100),
       total_cartons: totalCtn,
       item_count: sequence.length,
       risk_ratio_pct: round2((highCbm / denom) * 100),
@@ -2090,6 +2170,7 @@ export async function generateLiveContainerLoadingPlan(
     include_markas: includeMarkas,
     exclude_markas: excludeMarkas,
     pinned_assignments: options.pinned_assignments,
+    container_overrides: options.container_overrides,
     mix_warehouses: mixWarehouses,
     split_mode: splitMode,
     target_cbm: targetCbm,
@@ -2176,6 +2257,7 @@ export async function generateLiveContainerLoadingPlan(
     exclude_receipts: excludeReceipts,
     include_markas: includeMarkas,
     exclude_markas: excludeMarkas,
+    container_overrides: options.container_overrides || [],
     warehouse_filter: warehouseFilter,
     mix_warehouses: mixWarehouses,
     split_mode: splitMode,

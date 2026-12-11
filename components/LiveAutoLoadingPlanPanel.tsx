@@ -267,6 +267,15 @@ interface LivePlanPayload {
   exclude_receipts: string[];
   include_markas?: string[];
   exclude_markas?: string[];
+  container_overrides?: Array<{
+    container_no?: string;
+    warehouse?: string;
+    container_slot: number;
+    target_cbm?: number;
+    max_weight_kg?: number;
+    min_safe_pct?: number;
+    human_suggestion?: string;
+  }>;
   warehouse_filter: string[];
   mix_warehouses?: boolean;
   split_mode?: 'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT';
@@ -413,6 +422,21 @@ export default function LiveAutoLoadingPlanPanel({
   const [includeMarkas, setIncludeMarkas] = useState<string[]>([]);
   const [excludeMarkas, setExcludeMarkas] = useState<string[]>([]);
   const [rulers, setRulers] = useState<MlRulerParameters>(DEFAULT_RULERS);
+  const [containerOverrides, setContainerOverrides] = useState<
+    Record<
+      string,
+      {
+        container_no: string;
+        warehouse: string;
+        container_slot: number;
+        target_cbm: number;
+        max_weight_kg: number;
+        min_safe_pct: number;
+        human_suggestion: string;
+      }
+    >
+  >({});
+  const [compulsoryReceiptPick, setCompulsoryReceiptPick] = useState<string>('');
 
   // UI state
   const [loading, setLoading] = useState(true);
@@ -495,6 +519,30 @@ export default function LiveAutoLoadingPlanPanel({
       if (p.recent_days_only !== undefined) setRecentDaysOnly(Number(p.recent_days_only || 0));
       if (p.china_synced_only !== undefined) setChinaSyncedOnly(Boolean(p.china_synced_only));
       if (p.include_rnf_receipts !== undefined) setIncludeRnfReceipts(Boolean(p.include_rnf_receipts));
+      if (Array.isArray(p.container_overrides)) {
+        const map: Record<string, {
+          container_no: string;
+          warehouse: string;
+          container_slot: number;
+          target_cbm: number;
+          max_weight_kg: number;
+          min_safe_pct: number;
+          human_suggestion: string;
+        }> = {};
+        for (const ov of p.container_overrides) {
+          if (!ov || !ov.container_no) continue;
+          map[ov.container_no] = {
+            container_no: ov.container_no,
+            warehouse: ov.warehouse || '',
+            container_slot: Number(ov.container_slot || 1),
+            target_cbm: Number(ov.target_cbm ?? p.target_cbm ?? 68),
+            max_weight_kg: Number(ov.max_weight_kg ?? p.max_weight_kg ?? 28000),
+            min_safe_pct: Number(ov.min_safe_pct ?? 80),
+            human_suggestion: String(ov.human_suggestion || ''),
+          };
+        }
+        setContainerOverrides(map);
+      }
     }
     setSelectedRowKeys([]);
     setActiveContainerIdx((prev) => {
@@ -774,13 +822,31 @@ export default function LiveAutoLoadingPlanPanel({
       chinaSyncedOnly: boolean;
       includeRnfReceipts: boolean;
       rulers: MlRulerParameters;
+      containerOverrides: Array<{
+        container_no?: string;
+        warehouse?: string;
+        container_slot: number;
+        target_cbm?: number;
+        max_weight_kg?: number;
+        min_safe_pct?: number;
+        human_suggestion?: string;
+      }>;
+      pinnedAssignments: Array<{
+        receipt: string;
+        warehouse?: string;
+        container_slot: number;
+        loaded_cartons?: number;
+      }>;
     }>) => {
       const r = overrides?.rulers ?? rulers;
+      const activeOverridesList = overrides?.containerOverrides ?? Object.values(containerOverrides);
       return {
         include_receipts: overrides?.include ?? includeReceipts,
         exclude_receipts: overrides?.exclude ?? excludeReceipts,
         include_markas: overrides?.includeMarkas ?? includeMarkas,
         exclude_markas: overrides?.excludeMarkas ?? excludeMarkas,
+        pinned_assignments: overrides?.pinnedAssignments,
+        container_overrides: activeOverridesList.length > 0 ? activeOverridesList : undefined,
         warehouse_filter: overrides?.warehouses ?? selectedWarehouses,
         mix_warehouses: overrides?.mix ?? mixWarehouses,
         split_mode: overrides?.split ?? splitMode,
@@ -821,6 +887,7 @@ export default function LiveAutoLoadingPlanPanel({
       recentDaysOnly,
       chinaSyncedOnly,
       includeRnfReceipts,
+      containerOverrides,
     ]
   );
 
@@ -917,6 +984,7 @@ export default function LiveAutoLoadingPlanPanel({
     setContainerCountInput(0);
     setIncludeReceipts([]);
     setExcludeReceipts([]);
+    setContainerOverrides({});
     setIncludeMarkas([]);
     setExcludeMarkas([]);
     setRulers(DEFAULT_RULERS);
@@ -2475,20 +2543,6 @@ export default function LiveAutoLoadingPlanPanel({
 
             <button
               type="button"
-              onClick={() => setShowRulers((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                showRulers
-                  ? 'border-slate-900 bg-slate-900 text-white'
-                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              ML Parameter Rulers
-              {showRulers ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-            </button>
-
-            <button
-              type="button"
               onClick={handleResetDefaults}
               disabled={generating || readOnly}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50"
@@ -3050,42 +3104,6 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
         )}
 
-        {/* Collapsible ML Parameter Rulers */}
-        {showRulers && (
-          <div className="pt-1">
-            <MlParameterRulerScales
-              value={rulers}
-              onChange={(next) => {
-                setRulers(next);
-                setTargetCbm(Math.round(((68 * next.spaceUtilizationPct) / 100) * 10) / 10);
-                setMaxWeightKg(Math.max(5000, Math.round((28000 * next.weightUtilizationPct) / 100 / 100) * 100));
-              }}
-              onApplyCurrentParams={(custom) => {
-                setRulers(custom);
-                const nextCbm = Math.round(((68 * custom.spaceUtilizationPct) / 100) * 10) / 10;
-                const nextWt = Math.max(5000, Math.round((28000 * custom.weightUtilizationPct) / 100 / 100) * 100);
-                setTargetCbm(nextCbm);
-                setMaxWeightKg(nextWt);
-                handleGeneratePlan({ rulers: custom, targetCbm: nextCbm, maxWeightKg: nextWt });
-              }}
-              onApplyBestPlan={(best) => {
-                setRulers(best);
-                const nextCbm = Math.round(((68 * best.spaceUtilizationPct) / 100) * 10) / 10;
-                const nextWt = Math.max(5000, Math.round((28000 * best.weightUtilizationPct) / 100 / 100) * 100);
-                setTargetCbm(nextCbm);
-                setMaxWeightKg(nextWt);
-                handleGeneratePlan({ rulers: best, targetCbm: nextCbm, maxWeightKg: nextWt });
-              }}
-              benchmarks={{
-                containersAnalyzed: plan?.historical_profile?.containers_analyzed || 0,
-                avgCbm: Math.min(72, plan?.historical_profile?.learned_avg_cbm || 68),
-                avgWeightKg: plan?.historical_profile?.learned_avg_weight_kg || 19500,
-                avgRiskPct: plan?.historical_profile?.learned_risky_cbm_pct || 22,
-              }}
-              generating={generating}
-            />
-          </div>
-        )}
       </div>
 
       {/* 4. STAGE-2 IN-PROCESS / FROZEN PLANS SENT TO CHINA */}
@@ -3515,6 +3533,257 @@ export default function LiveAutoLoadingPlanPanel({
                           </span>
                         </div>
                       </div>
+
+                      {/* PRIMARY Selected-Container Tuner: Safe Level %, CBM, Max Weight, Compulsory Receipt & Human Suggestion */}
+                      {!readOnly && (() => {
+                        const slotMatch = String(activeContainer.container_no || '').match(/-C(\d+)$/i);
+                        const whSlot = slotMatch ? parseInt(slotMatch[1], 10) : Math.max(1, activeContainer.container_index || 1);
+                        const curOv = containerOverrides[activeContainer.container_no] || {
+                          container_no: activeContainer.container_no,
+                          warehouse: activeContainer.warehouse,
+                          container_slot: whSlot,
+                          target_cbm: Number(activeContainer.target_cbm || targetCbm || 68),
+                          max_weight_kg: Number(activeContainer.max_weight_kg || maxWeightKg || 28000),
+                          min_safe_pct: Math.max(50, Math.min(100, Math.round(100 - Number(activeContainer.high_risk_cbm_pct || 20)))),
+                          human_suggestion: '',
+                        };
+                        const setCurOv = (patch: Partial<typeof curOv>) => {
+                          setContainerOverrides((prev) => ({
+                            ...prev,
+                            [activeContainer.container_no]: { ...curOv, ...patch },
+                          }));
+                        };
+                        const inThisContainer = new Set((activeContainer.loading_sequence || []).map((x) => x.receipt));
+                        const pickableReceipts = availableReceipts.filter(
+                          (r) =>
+                            !inThisContainer.has(r.receipt) &&
+                            (mixWarehouses || !activeContainer.warehouse || r.warehouse === activeContainer.warehouse)
+                        );
+                        return (
+                          <div className="mt-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40 p-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-indigo-900">
+                                ⚡ Tune {activeContainer.container_no} (Primary Override — Auto-Rebalances Other Plans &amp; Balance)
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {containerOverrides[activeContainer.container_no] && (
+                                  <button
+                                    type="button"
+                                    disabled={generating}
+                                    onClick={() => {
+                                      const next = { ...containerOverrides };
+                                      delete next[activeContainer.container_no];
+                                      setContainerOverrides(next);
+                                      handleGeneratePlan({ containerOverrides: Object.values(next) });
+                                    }}
+                                    className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                                  >
+                                    Reset {activeContainer.container_no}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={generating}
+                                  onClick={() => {
+                                    const nextMap = { ...containerOverrides, [activeContainer.container_no]: curOv };
+                                    setContainerOverrides(nextMap);
+                                    // Preserve ALL OTHER already-tuned/saved containers as fixed baseline pins
+                                    // so editing C2 NEVER alters C1 (only C2 + remaining stock rebalance!)
+                                    const baselinePins: Array<{ receipt: string; warehouse?: string; container_slot: number; loaded_cartons?: number }> = [];
+                                    for (const otherC of plan?.containers || []) {
+                                      if (otherC.container_no === activeContainer.container_no) continue;
+                                      if (!nextMap[otherC.container_no]) continue;
+                                      const oSlotM = String(otherC.container_no || '').match(/-C(\d+)$/i);
+                                      const oSlot = oSlotM ? parseInt(oSlotM[1], 10) : Math.max(1, otherC.container_index || 1);
+                                      for (const it of otherC.loading_sequence || []) {
+                                        baselinePins.push({
+                                          receipt: it.receipt,
+                                          warehouse: otherC.warehouse,
+                                          container_slot: oSlot,
+                                          loaded_cartons: it.loaded_cartons,
+                                        });
+                                      }
+                                    }
+                                    handleGeneratePlan({
+                                      containerOverrides: Object.values(nextMap),
+                                      pinnedAssignments: baselinePins.length > 0 ? baselinePins : undefined,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+                                >
+                                  {generating ? <RefreshCw className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                                  Apply &amp; Rebalance All Plans
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={generating || busyFreezeId === activeContainer.container_no}
+                                  onClick={() => handleDirectFreezeContainer(activeContainer)}
+                                  className="inline-flex items-center gap-1 rounded-md bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white shadow-sm hover:bg-amber-600 disabled:opacity-50"
+                                  title="Freeze & Lock this loading plan so its receipts are removed from remaining stock and never impact other plans"
+                                >
+                                  <Lock className="h-3 w-3" />
+                                  {busyFreezeId === activeContainer.container_no ? 'Freezing...' : 'Freeze Loading Plan'}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-5">
+                              {/* 1. Safe Level Adjuster */}
+                              <div className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5">
+                                <div className="flex items-center justify-between text-[10px] font-semibold text-emerald-800">
+                                  <span>Safe Level</span>
+                                  <span>{curOv.min_safe_pct}% (Risk ≤ {100 - curOv.min_safe_pct}%)</span>
+                                </div>
+                                <div className="mt-1 flex items-center gap-1.5">
+                                  <input
+                                    type="range"
+                                    min={50}
+                                    max={100}
+                                    step={5}
+                                    value={curOv.min_safe_pct}
+                                    onChange={(e) => setCurOv({ min_safe_pct: Number(e.target.value) })}
+                                    className="h-1.5 w-full accent-emerald-600"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setCurOv({ min_safe_pct: 100 })}
+                                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                      curOv.min_safe_pct >= 100
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                    }`}
+                                  >
+                                    100%
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* 2. Target CBM Adjuster */}
+                              <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+                                <div className="flex items-center justify-between text-[10px] font-semibold text-slate-600">
+                                  <span>Target CBM (m³)</span>
+                                  <span className="text-indigo-700">{curOv.target_cbm.toFixed(1)} m³</span>
+                                </div>
+                                <div className="mt-1 flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setCurOv({ target_cbm: Math.max(40, Math.round((curOv.target_cbm - 0.5) * 10) / 10) })}
+                                    className="h-6 w-6 rounded border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    −
+                                  </button>
+                                  <input
+                                    type="number"
+                                    step={0.5}
+                                    min={40}
+                                    max={74}
+                                    value={curOv.target_cbm}
+                                    onChange={(e) => setCurOv({ target_cbm: Math.max(40, Math.min(74, Number(e.target.value) || 68)) })}
+                                    className="h-6 w-full rounded border border-slate-200 px-1.5 text-center text-xs font-semibold text-slate-900"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setCurOv({ target_cbm: Math.min(74, Math.round((curOv.target_cbm + 0.5) * 10) / 10) })}
+                                    className="h-6 w-6 rounded border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    +
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* 3. Max Weight Adjuster */}
+                              <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+                                <div className="flex items-center justify-between text-[10px] font-semibold text-slate-600">
+                                  <span>Max Weight (kg)</span>
+                                  <span className="text-indigo-700">{(curOv.max_weight_kg / 1000).toFixed(1)} MT</span>
+                                </div>
+                                <div className="mt-1 flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setCurOv({ max_weight_kg: Math.max(8000, curOv.max_weight_kg - 500) })}
+                                    className="h-6 w-6 rounded border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    −
+                                  </button>
+                                  <input
+                                    type="number"
+                                    step={500}
+                                    min={8000}
+                                    max={30000}
+                                    value={curOv.max_weight_kg}
+                                    onChange={(e) => setCurOv({ max_weight_kg: Math.max(8000, Math.min(30000, Number(e.target.value) || 28000)) })}
+                                    className="h-6 w-full rounded border border-slate-200 px-1.5 text-center text-xs font-semibold text-slate-900"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setCurOv({ max_weight_kg: Math.min(30000, curOv.max_weight_kg + 500) })}
+                                    className="h-6 w-6 rounded border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    +
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* 4. Compulsory Receipt Picker for THIS Container */}
+                              <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+                                <div className="text-[10px] font-semibold text-slate-600">Compulsory Receipt → {activeContainer.container_no}</div>
+                                <div className="mt-1 flex items-center gap-1">
+                                  <select
+                                    value={compulsoryReceiptPick}
+                                    onChange={(e) => setCompulsoryReceiptPick(e.target.value)}
+                                    className="h-6 w-full rounded border border-slate-200 bg-white px-1 text-[11px] text-slate-800"
+                                  >
+                                    <option value="">Select receipt ({pickableReceipts.length})...</option>
+                                    {pickableReceipts.slice(0, 60).map((r) => (
+                                      <option key={`pin-opt-${r.receipt}`} value={r.receipt}>
+                                        #{r.receipt} · {r.main_marka || r.party} ({r.cbm.toFixed(1)}m³)
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={!compulsoryReceiptPick || generating}
+                                    onClick={() => {
+                                      if (!compulsoryReceiptPick) return;
+                                      const nextInc = Array.from(new Set([...includeReceipts, compulsoryReceiptPick]));
+                                      setIncludeReceipts(nextInc);
+                                      const nextMap = { ...containerOverrides, [activeContainer.container_no]: curOv };
+                                      setContainerOverrides(nextMap);
+                                      handleGeneratePlan({
+                                        include: nextInc,
+                                        containerOverrides: Object.values(nextMap),
+                                        pinnedAssignments: [
+                                          {
+                                            receipt: compulsoryReceiptPick,
+                                            warehouse: activeContainer.warehouse,
+                                            container_slot: whSlot,
+                                          },
+                                        ],
+                                      });
+                                      setCompulsoryReceiptPick('');
+                                    }}
+                                    className="h-6 shrink-0 rounded bg-emerald-600 px-2 text-[10px] font-bold text-white hover:bg-emerald-700 disabled:opacity-40"
+                                  >
+                                    + Pin
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* 5. Human Suggestion / Priority Input */}
+                              <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
+                                <div className="text-[10px] font-semibold text-slate-600">Human Suggestion</div>
+                                <input
+                                  type="text"
+                                  value={curOv.human_suggestion}
+                                  onChange={(e) => setCurOv({ human_suggestion: e.target.value })}
+                                  placeholder="e.g. Prefer HB, avoid heavy..."
+                                  className="mt-1 h-6 w-full rounded border border-slate-200 px-1.5 text-[11px] text-slate-800 placeholder:text-slate-400"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </>
                   ) : null}
                 </div>

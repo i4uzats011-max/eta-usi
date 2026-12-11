@@ -123,6 +123,15 @@ export interface IDraftLoadingPlan extends Document {
   exclude_receipts: string[];
   include_markas?: string[];
   exclude_markas?: string[];
+  container_overrides?: Array<{
+    container_no?: string;
+    warehouse?: string;
+    container_slot: number;
+    target_cbm?: number;
+    max_weight_kg?: number;
+    min_safe_pct?: number;
+    human_suggestion?: string;
+  }>;
   warehouse_filter: string[];
   mix_warehouses: boolean;
   split_mode: SplitPreferenceMode;
@@ -182,6 +191,7 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
     exclude_receipts: { type: [String], default: [] },
     include_markas: { type: [String], default: [] },
     exclude_markas: { type: [String], default: [] },
+    container_overrides: { type: Schema.Types.Mixed, default: [] },
     warehouse_filter: { type: [String], default: [] },
     mix_warehouses: { type: Boolean, default: false },
     split_mode: { type: String, enum: ['EXCEPTION_ONLY', 'NO_SPLIT', 'ALLOW_SPLIT'], default: 'EXCEPTION_ONLY' },

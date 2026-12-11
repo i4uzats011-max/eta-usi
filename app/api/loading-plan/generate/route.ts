@@ -81,12 +81,36 @@ function parseCommonParams(body: any) {
         }))
     : undefined;
 
+  const container_overrides = Array.isArray(body?.container_overrides)
+    ? body.container_overrides
+        .filter((o: any) => o && Number(o.container_slot) >= 1)
+        .map((o: any) => ({
+          container_no: o.container_no ? String(o.container_no).trim() : undefined,
+          warehouse: o.warehouse ? String(o.warehouse).trim() : undefined,
+          container_slot: Math.max(1, Math.floor(Number(o.container_slot))),
+          target_cbm:
+            Number.isFinite(Number(o.target_cbm)) && Number(o.target_cbm) >= 20 && Number(o.target_cbm) <= 78
+              ? Number(o.target_cbm)
+              : undefined,
+          max_weight_kg:
+            Number.isFinite(Number(o.max_weight_kg)) && Number(o.max_weight_kg) >= 5000 && Number(o.max_weight_kg) <= 32000
+              ? Math.round(Number(o.max_weight_kg))
+              : undefined,
+          min_safe_pct:
+            Number.isFinite(Number(o.min_safe_pct)) && Number(o.min_safe_pct) >= 0 && Number(o.min_safe_pct) <= 100
+              ? Number(o.min_safe_pct)
+              : undefined,
+          human_suggestion: o.human_suggestion ? String(o.human_suggestion).trim().slice(0, 200) : undefined,
+        }))
+    : undefined;
+
   return {
     include_receipts,
     exclude_receipts,
     include_markas,
     exclude_markas,
     pinned_assignments,
+    container_overrides,
     warehouse_filter,
     mix_warehouses,
     split_mode: split_mode as 'EXCEPTION_ONLY' | 'NO_SPLIT' | 'ALLOW_SPLIT',
@@ -251,6 +275,12 @@ export async function POST(req: NextRequest) {
         plan_name: String(body?.plan_name || container.container_no || '').trim(),
         notes: String(body?.notes || '').trim(),
       });
+      // Release this finalized container's draft override once frozen out of available stock
+      if (Array.isArray(params.container_overrides)) {
+        params.container_overrides = params.container_overrides.filter(
+          (o) => o.container_no !== container.container_no
+        );
+      }
     } else if (action === 'freeze_all_plans') {
       const containers: IOptimizedContainerManifest[] = Array.isArray(body?.containers) ? body.containers : [];
       if (containers.length === 0) {
