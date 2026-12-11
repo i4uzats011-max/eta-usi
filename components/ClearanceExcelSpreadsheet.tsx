@@ -136,12 +136,40 @@ export default function ClearanceExcelSpreadsheet({
   const [statusNotice, setStatusNotice] = useState('');
   const [previewImageIdx, setPreviewImageIdx] = useState<number | null>(null);
   const [showImageGallery, setShowImageGallery] = useState(false);
+  const [checkedRows, setCheckedRows] = useState<number[]>([]);
   const [mismatchInspect, setMismatchInspect] = useState<{
     rowIdx: number;
     field: 'ctn' | 'cbm' | 'grossWtKg';
     item: any;
   } | null>(null);
+  const [mismatchHistory, setMismatchHistory] = useState<any | null>(null);
+  const [mismatchHistoryLoading, setMismatchHistoryLoading] = useState(false);
   const [localTargetUsd, setLocalTargetUsd] = useState(targetTotalUsd);
+
+  // Fetch live stage-wise Warehouse Receipt history (Received -> Container-wise Loaded -> Available -> China WH)
+  useEffect(() => {
+    const rec = String(mismatchInspect?.item?.receipt || '').split(',')[0].trim();
+    if (!mismatchInspect || !rec || rec === '-' || rec.length < 4) {
+      setMismatchHistory(null);
+      setMismatchHistoryLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setMismatchHistoryLoading(true);
+    setMismatchHistory(null);
+    fetch(`/api/warehouse/receipt-history?receipt=${encodeURIComponent(rec)}`, { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && d?.success) setMismatchHistory(d);
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (!cancelled) setMismatchHistoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mismatchInspect]);
 
   useEffect(() => {
     setLocalTargetUsd(targetTotalUsd);
@@ -166,18 +194,22 @@ export default function ClearanceExcelSpreadsheet({
     const cRect = container.getBoundingClientRect();
     const elRect = cellEl.getBoundingClientRect();
 
-    // Vertical scroll inside spreadsheet container
-    if (elRect.top < cRect.top + stickyTopPx) {
-      container.scrollTop -= cRect.top + stickyTopPx - elRect.top;
-    } else if (elRect.bottom > cRect.bottom - 12) {
-      container.scrollTop += elRect.bottom - (cRect.bottom - 12);
+    // Vertical scroll inside spreadsheet container (explicitly accounts for sticky thead height!)
+    if (container.scrollHeight > container.clientHeight + 2) {
+      if (elRect.top < cRect.top + stickyTopPx) {
+        container.scrollTop = Math.max(0, container.scrollTop - (cRect.top + stickyTopPx - elRect.top));
+      } else if (elRect.bottom > cRect.bottom - 14) {
+        container.scrollTop += elRect.bottom - (cRect.bottom - 14);
+      }
+    } else {
+      cellEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
 
     // Horizontal scroll inside spreadsheet container
     if (elRect.left < cRect.left + stickyLeftPx) {
-      container.scrollLeft -= cRect.left + stickyLeftPx - elRect.left;
-    } else if (elRect.right > cRect.right - 12) {
-      container.scrollLeft += elRect.right - (cRect.right - 12);
+      container.scrollLeft = Math.max(0, container.scrollLeft - (cRect.left + stickyLeftPx - elRect.left));
+    } else if (elRect.right > cRect.right - 14) {
+      container.scrollLeft += elRect.right - (cRect.right - 14);
     }
   }, [activeCell.row, activeCell.col]);
 
@@ -444,24 +476,32 @@ export default function ClearanceExcelSpreadsheet({
 
   const handleMergeSelectedRows = useCallback(() => {
     if (isDelivered || items.length < 2) return;
-    const lo = Math.min(activeCell.row, selAnchor.row);
-    const hi = Math.max(activeCell.row, selAnchor.row);
-    if (hi - lo < 1) {
-      setStatusNotice('Hold Shift and click/arrow-select 2 or more rows, then click Merge Selected.');
+    let indices: number[] = [];
+    if (checkedRows.length >= 2) {
+      indices = Array.from(new Set(checkedRows.filter((r) => r >= 0 && r < items.length))).sort((a, b) => a - b);
+    } else {
+      const lo = Math.min(activeCell.row, selAnchor.row);
+      const hi = Math.max(activeCell.row, selAnchor.row);
+      if (hi - lo >= 1) {
+        for (let r = lo; r <= hi; r++) indices.push(r);
+      }
+    }
+    if (indices.length < 2) {
+      setStatusNotice('Tick 2 or more row checkboxes (or Shift-select rows), then click Merge Selected.');
       return;
     }
-    const indices: number[] = [];
-    for (let r = lo; r <= hi; r++) indices.push(r);
+    const firstRow = indices[0];
     pushUndoSnapshot(items, customColumns);
     const merged = mergeSelectedPackingListRows(items, indices);
     onChangeItems(merged);
-    setActiveCell({ row: lo, col: activeCell.col });
-    setSelAnchor({ row: lo, col: activeCell.col });
+    setCheckedRows([]);
+    setActiveCell({ row: firstRow, col: activeCell.col });
+    setSelAnchor({ row: firstRow, col: activeCell.col });
     setStatusNotice(
-      `Merged ${indices.length} selected rows (#${lo + 1}–#${hi + 1}) into Row #${lo + 1} (all images & branches tracked · Ctrl+Z to undo)`
+      `Merged ${indices.length} selected rows into Row #${firstRow + 1} (all quantities summed, all images & branches tracked · Ctrl+Z to undo)`
     );
     setTimeout(() => gridRef.current?.focus(), 0);
-  }, [isDelivered, items, customColumns, pushUndoSnapshot, onChangeItems, activeCell.row, activeCell.col, selAnchor.row]);
+  }, [isDelivered, items, checkedRows, customColumns, pushUndoSnapshot, onChangeItems, activeCell.row, activeCell.col, selAnchor.row]);
 
   const handleUpdateRowImages = useCallback(
     (rowIdx: number, nextUrls: string[]) => {
@@ -1115,16 +1155,22 @@ export default function ClearanceExcelSpreadsheet({
 
           <button
             type="button"
-            disabled={isDelivered || Math.abs(activeCell.row - selAnchor.row) < 1}
+            disabled={isDelivered || (checkedRows.length < 2 && Math.abs(activeCell.row - selAnchor.row) < 1)}
             onClick={handleMergeSelectedRows}
-            title="Shift+Click or Shift+Arrow to select 2+ rows, then click to merge them into 1 row (keeps all images & branch history)"
-            className="px-2.5 py-0.5 rounded bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white border border-violet-500 inline-flex items-center gap-1 font-semibold"
+            title="Tick 2+ row checkboxes (or Shift-select rows) and click to merge them into 1 row with summed CTN/PCS/Weight/CBM & all images"
+            className={`px-2.5 py-0.5 rounded border inline-flex items-center gap-1 font-semibold disabled:opacity-40 ${
+              checkedRows.length >= 2 || Math.abs(activeCell.row - selAnchor.row) >= 1
+                ? 'bg-violet-600 hover:bg-violet-500 text-white border-violet-500 shadow-xs'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+            }`}
           >
             <Combine className="w-3 h-3" />
             <span>
-              {Math.abs(activeCell.row - selAnchor.row) >= 1
-                ? `Merge Selected (${Math.abs(activeCell.row - selAnchor.row) + 1})`
-                : 'Merge Selected'}
+              {checkedRows.length >= 2
+                ? `Merge Selected (${checkedRows.length})`
+                : Math.abs(activeCell.row - selAnchor.row) >= 1
+                  ? `Merge Selected (${Math.abs(activeCell.row - selAnchor.row) + 1})`
+                  : 'Merge Selected'}
             </span>
           </button>
 
@@ -1346,8 +1392,8 @@ export default function ClearanceExcelSpreadsheet({
             applyTsvPaste(txt);
           }
         }}
-        className={`overflow-auto outline-none flex-1 select-none bg-white ${
-          isFullscreen ? 'max-h-[calc(100vh-195px)]' : 'max-h-[540px]'
+        className={`overflow-auto outline-none flex-1 min-h-0 select-none bg-white ${
+          isFullscreen ? 'h-[calc(100vh-195px)]' : 'h-[60vh] min-h-[400px] max-h-[620px]'
         }`}
       >
         <table className="border-collapse text-xs w-max min-w-full text-slate-900">
@@ -1414,12 +1460,32 @@ export default function ClearanceExcelSpreadsheet({
                       setSelAnchor({ row: rIdx, col: baseColumns.length - 1 });
                       gridRef.current?.focus();
                     }}
-                    title="Click to select full row"
-                    className={`sticky left-0 z-10 border-r border-slate-300 px-2 py-1 text-center font-mono text-[11px] cursor-pointer ${
-                      activeCell.row === rIdx ? 'bg-blue-100 text-blue-900 font-bold' : 'bg-slate-100 text-slate-600'
+                    title="Tick checkbox to select rows for Merge Selected, or click row # to select full row"
+                    className={`sticky left-0 z-10 border-r border-slate-300 px-1.5 py-1 text-center font-mono text-[11px] cursor-pointer ${
+                      checkedRows.includes(rIdx)
+                        ? 'bg-violet-100 text-violet-900 font-bold'
+                        : activeCell.row === rIdx
+                          ? 'bg-blue-100 text-blue-900 font-bold'
+                          : 'bg-slate-100 text-slate-600'
                     }`}
                   >
-                    {rIdx + 1}
+                    <div className="flex items-center justify-center gap-1">
+                      {!isDelivered && (
+                        <input
+                          type="checkbox"
+                          checked={checkedRows.includes(rIdx)}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            setCheckedRows((prev) =>
+                              e.target.checked ? [...prev, rIdx] : prev.filter((x) => x !== rIdx)
+                            );
+                          }}
+                          className="h-3 w-3 accent-violet-600 cursor-pointer"
+                          title="Select row to merge"
+                        />
+                      )}
+                      <span>{rIdx + 1}</span>
+                    </div>
                   </td>
                   {baseColumns.map((col, cIdx) => {
                     const isActive = activeCell.row === rIdx && activeCell.col === cIdx;
@@ -1792,14 +1858,14 @@ export default function ClearanceExcelSpreadsheet({
         />
       )}
 
-      {/* Clickable ? Mismatch Reason & Calculation Modal */}
+      {/* Clickable ? Mismatch Reason & Stage-Wise Warehouse/Container Calculation Modal */}
       {mismatchInspect && (
         <div
           className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
           onClick={() => setMismatchInspect(null)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl border border-rose-300 bg-white p-5 text-slate-900 shadow-2xl space-y-3"
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-rose-300 bg-white p-5 text-slate-900 shadow-2xl space-y-3.5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2.5">
@@ -1811,7 +1877,7 @@ export default function ClearanceExcelSpreadsheet({
                   {mismatchInspect.item.mark || 'ITEM'} — {mismatchInspect.item.description}
                 </h4>
                 <div className="text-[11px] text-slate-500">
-                  Receipt: <strong className="text-slate-700">{mismatchInspect.item.receipt || 'N/A'}</strong> · Flagged Column:{' '}
+                  Receipt: <strong className="text-slate-800">{mismatchInspect.item.receipt || 'N/A'}</strong> · Flagged Column:{' '}
                   <strong className="text-rose-700 uppercase">
                     {mismatchInspect.field === 'ctn' ? 'TOTAL CTN' : mismatchInspect.field === 'cbm' ? 'CBM' : 'GROSS WEIGHT (KG)'}
                   </strong>
@@ -1826,12 +1892,113 @@ export default function ClearanceExcelSpreadsheet({
               </button>
             </div>
 
-            <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-3 text-xs text-rose-950">
-              <div className="font-bold text-rose-800">Why is this cell highlighted?</div>
-              <p className="mt-1 leading-relaxed text-[11px]">
-                The supplier Packing List total for this Receipt/Marka does not match the{' '}
-                <strong>Loading List / Available Warehouse Balance</strong> (Total Received minus cartons already loaded in earlier containers).
-              </p>
+            {/* Stage-Wise Warehouse Lifecycle Breakdown (Stage 1 -> Stage 2 -> Stage 3 -> Stage 4) */}
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-900">
+                  Stage-Wise Stock Reconciliation (Warehouse → Containers → Available → Packing List)
+                </span>
+                {mismatchHistoryLoading && (
+                  <span className="text-[10px] font-semibold text-indigo-600 animate-pulse">Loading live DB ledger...</span>
+                )}
+              </div>
+
+              {mismatchHistory ? (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
+                    <div className="rounded-lg border border-slate-200 bg-white p-2">
+                      <div className="text-[9px] font-bold uppercase text-slate-500">1. Total Received in WH</div>
+                      <div className="mt-0.5 text-sm font-black text-slate-900">{mismatchHistory.db?.received?.ctn ?? 0} CTN</div>
+                      <div className="text-[10px] text-slate-500">
+                        {Number(mismatchHistory.db?.received?.cbm || 0).toFixed(2)} m³ · {Math.round(Number(mismatchHistory.db?.received?.kg || 0))} kg
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-2">
+                      <div className="text-[9px] font-bold uppercase text-blue-700">2. Loaded in Containers</div>
+                      <div className="mt-0.5 text-sm font-black text-blue-900">{mismatchHistory.db?.loaded?.ctn ?? 0} CTN</div>
+                      <div className="text-[10px] text-blue-700">
+                        {Number(mismatchHistory.db?.loaded?.cbm || 0).toFixed(2)} m³ · {(mismatchHistory.containers || []).length} cntr(s)
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-2">
+                      <div className="text-[9px] font-bold uppercase text-emerald-700">3. Available to Load</div>
+                      <div className="mt-0.5 text-sm font-black text-emerald-900">{mismatchHistory.db?.balance?.ctn ?? 0} CTN</div>
+                      <div className="text-[10px] text-emerald-700">
+                        {Number(mismatchHistory.db?.balance?.cbm || 0).toFixed(2)} m³ · {Math.round(Number(mismatchHistory.db?.balance?.kg || 0))} kg
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-rose-300 bg-rose-50/70 p-2">
+                      <div className="text-[9px] font-bold uppercase text-rose-700">4. This Packing List</div>
+                      <div className="mt-0.5 text-sm font-black text-rose-900">
+                        {mismatchInspect.item.loadingListCtn !== undefined
+                          ? Math.round(Number(mismatchInspect.item.loadingListCtn) + Number(mismatchInspect.item.plVsLoadingCtnDiff || 0))
+                          : mismatchInspect.item.ctn}{' '}
+                        CTN
+                      </div>
+                      <div className="text-[10px] text-rose-700">
+                        {mismatchInspect.item.loadingListCbm !== undefined
+                          ? (Number(mismatchInspect.item.loadingListCbm) + Number(mismatchInspect.item.plVsLoadingCbmDiff || 0)).toFixed(2)
+                          : Number(mismatchInspect.item.cbm || 0).toFixed(2)}{' '}
+                        m³
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Container-by-Container Loading Breakdown */}
+                  <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+                    <div className="bg-slate-50 px-2.5 py-1.5 text-[10px] font-bold uppercase text-slate-600 border-b border-slate-200">
+                      Container-Wise Loading History ({(mismatchHistory.containers || []).length} container record(s))
+                    </div>
+                    {(mismatchHistory.containers || []).length === 0 ? (
+                      <div className="px-3 py-2 text-[11px] text-slate-500">
+                        No earlier container shipments recorded in DB for Receipt #{mismatchInspect.item.receipt} — full received stock is still in warehouse.
+                      </div>
+                    ) : (
+                      <table className="w-full text-[11px] tabular-nums">
+                        <thead className="bg-slate-50/60 text-[9px] font-bold uppercase text-slate-500 border-b border-slate-100">
+                          <tr>
+                            <th className="px-2.5 py-1 text-left">Container</th>
+                            <th className="px-2.5 py-1 text-left">Date / Status</th>
+                            <th className="px-2.5 py-1 text-right">CTN</th>
+                            <th className="px-2.5 py-1 text-right">CBM</th>
+                            <th className="px-2.5 py-1 text-right">Weight (kg)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {(mismatchHistory.containers || []).map((c: any, ci: number) => (
+                            <tr key={ci}>
+                              <td className="px-2.5 py-1 font-bold text-indigo-800">{c.container || '-'}</td>
+                              <td className="px-2.5 py-1 text-slate-500">
+                                {c.loadingDate || '-'} {c.status ? `· ${c.status}` : ''}
+                              </td>
+                              <td className="px-2.5 py-1 text-right font-semibold">{c.ctn}</td>
+                              <td className="px-2.5 py-1 text-right">{Number(c.cbm || 0).toFixed(2)}</td>
+                              <td className="px-2.5 py-1 text-right">{Math.round(Number(c.kg || 0))}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+
+                  {/* China Warehouse Sync Comparison */}
+                  {mismatchHistory.china && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-1.5 text-[11px] text-sky-950">
+                      <span className="font-bold text-sky-800">China WH Sync:</span>
+                      <span>
+                        Total <strong>{mismatchHistory.china.total?.ctn ?? '—'}</strong> · Delivered{' '}
+                        <strong>{mismatchHistory.china.delivered?.ctn ?? '—'}</strong> · Balance{' '}
+                        <strong>{mismatchHistory.china.balance?.ctn ?? '—'} CTN</strong> (
+                        {Number(mismatchHistory.china.balance?.cbm || 0).toFixed(2)} m³)
+                      </span>
+                    </div>
+                  )}
+                </>
+              ) : !mismatchHistoryLoading ? (
+                <div className="text-[11px] text-slate-600">
+                  Live DB receipt ledger not linked for &quot;{mismatchInspect.item.receipt || 'N/A'}&quot; — showing workbook Loading List vs Packing List reconciliation below.
+                </div>
+              ) : null}
             </div>
 
             <div className="overflow-hidden rounded-xl border border-slate-200">

@@ -457,6 +457,9 @@ export function clubPackingListItems(items: IClearanceLineItem[], preserveExplic
     if (prev) {
       prev.ctn = Number((Number(prev.ctn || 0) + Number(it.ctn || 0)).toFixed(2));
       prev.qty = Number((Number(prev.qty || 0) + Number(it.qty || 0)).toFixed(2));
+      if (prev.ctn > 0 && prev.qty > 0) {
+        prev.qtyPerCtn = Number((prev.qty / prev.ctn).toFixed(1));
+      }
       prev.netWtKg = Number((Number(prev.netWtKg || 0) + Number(it.netWtKg || 0)).toFixed(2));
       prev.grossWtKg = Number((Number(prev.grossWtKg || 0) + Number(it.grossWtKg || 0)).toFixed(2));
       prev.cbm = Number((Number(prev.cbm || 0) + Number(it.cbm || 0)).toFixed(3));

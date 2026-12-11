@@ -414,6 +414,32 @@ function isModelCodeOnly(v: string): boolean {
   return /\d/.test(s) && /^[A-Za-z0-9\-\/\s.+]{2,20}$/.test(s) && !/[a-z]{4,}/.test(s);
 }
 
+/**
+ * Detects color-only variants ("beige green khaki", "white blue green", "black white")
+ * or placeholder phrases ("Same as the picture", "As picture", "See photo") so they ALWAYS
+ * inherit the real Customs Product Name from the Master Receipt (e.g. "SHOE MATERIAL (beige green khaki)")!
+ */
+function isColorOrPlaceholderDescription(v: string): boolean {
+  const s = String(v || '').replace(/\s+/g, ' ').trim();
+  if (!s) return true;
+  if (/^(?:same\s+as\s+(?:the\s+)?(?:picture|photo|image)|as\s+(?:the\s+)?(?:picture|photo)|see\s+(?:picture|photo)|picture|photo|image|sample|same)$/i.test(s)) {
+    return true;
+  }
+  const tokens = s
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  const colorWords = new Set([
+    'black', 'white', 'red', 'blue', 'green', 'yellow', 'beige', 'khaki', 'brown', 'grey', 'gray',
+    'pink', 'purple', 'orange', 'gold', 'golden', 'silver', 'cyan', 'navy', 'maroon', 'ivory',
+    'cream', 'tan', 'olive', 'teal', 'violet', 'indigo', 'magenta', 'dark', 'light', 'bright',
+    'warm', 'cool', 'mix', 'mixed', 'multi', 'color', 'colour', 'colors', 'colours', 'and',
+  ]);
+  return tokens.every((t) => colorWords.has(t));
+}
+
 function sanitizeReceiptField(v: any): string {
   const s = String(v ?? '').replace(/\s+/g, ' ').trim();
   if (!s || s.length > 22 || /,/.test(s) || /LOGISTICS|LIMITED|CO\.|ADD:|FLOOR|ROAD|CHINA/i.test(s) || isChinaMobilePhone(s)) {
@@ -589,6 +615,59 @@ function normalizeMarkaKey(val: any): string {
     .replace(/[\s_\-\/]+/g, ' ')
     .trim()
     .toUpperCase();
+}
+
+/**
+ * Extracts the trailing expected CTN hint from a Marka sheet name (e.g. "HB 282" -> 282, "HB 405" -> 405, "DAI 84" -> 84)
+ * so when the SAME Marka has multiple receipts in one container, each sheet matches its EXACT Master Receipt!
+ */
+function extractSheetNameCtnHint(sheetName: string): number {
+  const s = String(sheetName || '')
+    .replace(/\u3000/g, ' ')
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .trim();
+  const m = s.match(/(?:^|[\s_\-\/])(\d{1,4})\s*$/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function findBestMasterRowIndex(
+  wbMasters: ParsedSheetExtraction['masterRows'],
+  matchedMasterIdxs: Set<number>,
+  ext: ParsedSheetExtraction,
+  detailTotalCtn: number
+): number {
+  // 1. Exact receipt match (prefer unmatched first)
+  let mIdx = wbMasters.findIndex(
+    (m, i) => !matchedMasterIdxs.has(i) && m.receipt && ext.detailRows.some((d) => d.receipt && d.receipt === m.receipt)
+  );
+  if (mIdx >= 0) return mIdx;
+  mIdx = wbMasters.findIndex(
+    (m) => m.receipt && ext.detailRows.some((d) => d.receipt && d.receipt === m.receipt)
+  );
+  if (mIdx >= 0) return mIdx;
+
+  if (!ext.markaKey) return -1;
+
+  // 2. Marka match: prefer UNMATCHED rows, and disambiguate duplicate Markas (e.g. HB 282 vs HB 405, DAI 30 vs DAI 84)
+  // by closest CTN match against sheetNameCtnHint or detailTotalCtn!
+  const targetCtn = extractSheetNameCtnHint(ext.sheetName) || detailTotalCtn;
+  const candidates: number[] = [];
+  wbMasters.forEach((m, i) => {
+    if (
+      m.markaKey &&
+      (m.markaKey === ext.markaKey || m.markaKey.includes(ext.markaKey) || ext.markaKey.includes(m.markaKey))
+    ) {
+      candidates.push(i);
+    }
+  });
+  if (candidates.length === 0) return -1;
+
+  const unmatched = candidates.filter((i) => !matchedMasterIdxs.has(i));
+  const pool = unmatched.length > 0 ? unmatched : candidates;
+  if (pool.length === 1 || targetCtn <= 0) return pool[0];
+
+  pool.sort((a, b) => Math.abs((wbMasters[a].ctn || 0) - targetCtn) - Math.abs((wbMasters[b].ctn || 0) - targetCtn));
+  return pool[0];
 }
 
 interface ParsedSheetExtraction {
@@ -1324,18 +1403,12 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
     for (const ext of wbExtractions) {
       if (ext.detailRows.length === 0) continue;
       if (wbMasters.length > 0 && /^(拼柜箱单|总箱单|SHEET\d+\s*\(\d+\))$/i.test(ext.sheetName.trim())) continue;
-      let mIdx = wbMasters.findIndex((m) => m.receipt && ext.detailRows.some((d) => d.receipt && d.receipt === m.receipt));
-      if (mIdx < 0 && ext.markaKey) {
-        mIdx = wbMasters.findIndex(
-          (m) => m.markaKey && (m.markaKey === ext.markaKey || m.markaKey.includes(ext.markaKey) || ext.markaKey.includes(m.markaKey))
-        );
-      }
-      const mRef = mIdx >= 0 ? wbMasters[mIdx] : null;
-      if (mIdx >= 0) matchedMasterIdxs.add(mIdx);
-
       const detailTotalCtn = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.ctn || 0)), 0);
       const detailTotalGw = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.grossWtKg || 0)), 0);
       const detailTotalCbm = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.cbm || 0)), 0);
+      const mIdx = findBestMasterRowIndex(wbMasters, matchedMasterIdxs, ext, detailTotalCtn);
+      const mRef = mIdx >= 0 ? wbMasters[mIdx] : null;
+      if (mIdx >= 0) matchedMasterIdxs.add(mIdx);
       const diffCtn = mRef ? Math.round(detailTotalCtn - mRef.ctn) : 0;
       const diffCbm = mRef && detailTotalCbm > 0 ? Math.round((detailTotalCbm - mRef.cbm) * 100) / 100 : 0;
       const diffWt = mRef && detailTotalGw > 0 ? Math.round((detailTotalGw - mRef.grossWtKg) * 100) / 100 : 0;
@@ -1361,6 +1434,9 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
           d.hasPlVsLoadingMismatch = hasPlMismatch;
           if (ctnScaleFactor < 1 && Number(d.ctn || 0) > 0) {
             d.ctn = Math.max(1, Math.round(Number(d.ctn || 0) * ctnScaleFactor));
+            if (Number(d.qty || 0) > 0) {
+              d.qtyPerCtn = Math.round((Number(d.qty) / d.ctn) * 10) / 10;
+            }
           }
           if (cbmScaleFactor < 1 && Number(d.cbm || 0) > 0) {
             d.cbm = Math.round(Number(d.cbm || 0) * cbmScaleFactor * 1000) / 1000;
@@ -1377,11 +1453,30 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
             (mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english)
               ? mRef.english
               : lookupFastCnToCustomsEnglish(mRef.commodity || '')) || '';
-          const detailNoCn = String(d.description || '').replace(/[\u4e00-\u9fff\u0600-\u06ff]+/g, ' ').replace(/\s+/g, ' ').trim();
-          if (masterEngClean && (!d.description || isGarbageOrNumericItemName(d.description) || (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))) {
+          const detailNoCn = String(d.description || '')
+            .replace(/^ITEM REF\s+/i, '')
+            .replace(/[\u4e00-\u9fff\u0600-\u06ff]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const isPlaceholderOnly = /^(?:same\s+as\s+(?:the\s+)?(?:picture|photo|image)|as\s+(?:the\s+)?(?:picture|photo)|see\s+(?:picture|photo)|picture|photo|image|sample|same)$/i.test(detailNoCn);
+          if (
+            masterEngClean &&
+            (!d.description ||
+              isPlaceholderOnly ||
+              isGarbageOrNumericItemName(d.description) ||
+              (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))
+          ) {
             d.description = d.modelNo && !isGarbageOrNumericItemName(d.modelNo) ? `${masterEngClean} (${d.modelNo})` : masterEngClean;
-          } else if (masterEngClean && detailNoCn && (isModelCodeOnly(detailNoCn) || detailNoCn.length < 10) && !isGarbageOrNumericItemName(detailNoCn) && !detailNoCn.toUpperCase().includes(masterEngClean.toUpperCase())) {
-            d.description = `${masterEngClean} (${detailNoCn})`;
+          } else if (
+            masterEngClean &&
+            detailNoCn &&
+            (isModelCodeOnly(detailNoCn) || isColorOrPlaceholderDescription(detailNoCn) || detailNoCn.length < 10) &&
+            !isGarbageOrNumericItemName(detailNoCn) &&
+            !detailNoCn.toUpperCase().includes(masterEngClean.toUpperCase())
+          ) {
+            d.description = masterEngClean.toUpperCase().includes(detailNoCn.toUpperCase())
+              ? masterEngClean
+              : `${masterEngClean} (${detailNoCn})`;
           } else if (masterEngClean && /[\u4e00-\u9fff]/.test(String(d.description || ''))) {
             d.description = masterEngClean;
           }
@@ -1523,27 +1618,14 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
         if (wbMasters.length > 0 && /^(拼柜箱单|总箱单|SHEET\d+\s*\(\d+\))$/i.test(ext.sheetName.trim())) {
           continue;
         }
-        // Find matching Master Summary row by receipt or fuzzy Marka sheet name
-        let mIdx = wbMasters.findIndex(
-          (m) => m.receipt && ext.detailRows.some((d) => d.receipt && d.receipt === m.receipt)
-        );
-        if (mIdx < 0 && ext.markaKey) {
-          mIdx = wbMasters.findIndex(
-            (m) =>
-              m.markaKey &&
-              (m.markaKey === ext.markaKey ||
-                m.markaKey.includes(ext.markaKey) ||
-                ext.markaKey.includes(m.markaKey))
-          );
-        }
-        const mRef = mIdx >= 0 ? wbMasters[mIdx] : null;
-        if (mIdx >= 0) matchedMasterIdxs.add(mIdx);
-
         // Layer 4: If detail sheet is missing Gross Wt or CBM, proportionally backfill from Master Sheet by CTN share
         // AND compute exact Packing List vs Loading List (Master Receipt) CTN / CBM / Weight mismatch!
         const detailTotalCtn = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.ctn || 0)), 0);
         const detailTotalGw = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.grossWtKg || 0)), 0);
         const detailTotalCbm = ext.detailRows.reduce((s, d) => s + Math.max(0, Number(d.cbm || 0)), 0);
+        const mIdx = findBestMasterRowIndex(wbMasters, matchedMasterIdxs, ext, detailTotalCtn);
+        const mRef = mIdx >= 0 ? wbMasters[mIdx] : null;
+        if (mIdx >= 0) matchedMasterIdxs.add(mIdx);
 
         const diffCtn = mRef ? Math.round(detailTotalCtn - mRef.ctn) : 0;
         const diffCbm = mRef && detailTotalCbm > 0 ? Math.round((detailTotalCbm - mRef.cbm) * 100) / 100 : 0;
@@ -1572,6 +1654,9 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
             d.hasPlVsLoadingMismatch = hasPlMismatch;
             if (ctnScaleFactor < 1 && Number(d.ctn || 0) > 0) {
               d.ctn = Math.max(1, Math.round(Number(d.ctn || 0) * ctnScaleFactor));
+              if (Number(d.qty || 0) > 0) {
+                d.qtyPerCtn = Math.round((Number(d.qty) / d.ctn) * 10) / 10;
+              }
             }
             if (cbmScaleFactor < 1 && Number(d.cbm || 0) > 0) {
               d.cbm = Math.round(Number(d.cbm || 0) * cbmScaleFactor * 1000) / 1000;
@@ -1591,12 +1676,30 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
               (mRef.english && /[A-Za-z]{3,}/.test(mRef.english) && !/[\u4e00-\u9fff]/.test(mRef.english)
                 ? mRef.english
                 : lookupFastCnToCustomsEnglish(mRef.commodity || '')) || '';
-            const detailNoCn = String(d.description || '').replace(/[\u4e00-\u9fff\u0600-\u06ff]+/g, ' ').replace(/\s+/g, ' ').trim();
-            if (masterEngClean && (!d.description || isGarbageOrNumericItemName(d.description) || (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))) {
+            const detailNoCn = String(d.description || '')
+              .replace(/^ITEM REF\s+/i, '')
+              .replace(/[\u4e00-\u9fff\u0600-\u06ff]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            const isPlaceholderOnly = /^(?:same\s+as\s+(?:the\s+)?(?:picture|photo|image)|as\s+(?:the\s+)?(?:picture|photo)|see\s+(?:picture|photo)|picture|photo|image|sample|same)$/i.test(detailNoCn);
+            if (
+              masterEngClean &&
+              (!d.description ||
+                isPlaceholderOnly ||
+                isGarbageOrNumericItemName(d.description) ||
+                (/[\u4e00-\u9fff]/.test(d.description) && !/[A-Za-z]{3,}/.test(d.description)))
+            ) {
               d.description = d.modelNo && !isGarbageOrNumericItemName(d.modelNo) ? `${masterEngClean} (${d.modelNo})` : masterEngClean;
-            } else if (masterEngClean && detailNoCn && (isModelCodeOnly(detailNoCn) || detailNoCn.length < 10) && !isGarbageOrNumericItemName(detailNoCn) && !detailNoCn.toUpperCase().includes(masterEngClean.toUpperCase())) {
-              // Prefix verified commodity name onto bare part/model codes (e.g. "6306 ZZ" -> "BALL BEARINGS (6306 ZZ)", "TR414C-B" -> "TYRE VALVE STEMS (TR414C-B)")
-              d.description = `${masterEngClean} (${detailNoCn})`;
+            } else if (
+              masterEngClean &&
+              detailNoCn &&
+              (isModelCodeOnly(detailNoCn) || isColorOrPlaceholderDescription(detailNoCn) || detailNoCn.length < 10) &&
+              !isGarbageOrNumericItemName(detailNoCn) &&
+              !detailNoCn.toUpperCase().includes(masterEngClean.toUpperCase())
+            ) {
+              d.description = masterEngClean.toUpperCase().includes(detailNoCn.toUpperCase())
+                ? masterEngClean
+                : `${masterEngClean} (${detailNoCn})`;
             } else if (masterEngClean && /[\u4e00-\u9fff]/.test(String(d.description || ''))) {
               d.description = masterEngClean;
             }
@@ -1823,7 +1926,10 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       receipt: it.receipt,
       commodity: curDesc,
     });
-    let cleanDesc = mlSug?.suggestedCustomsName && /[\u4e00-\u9fff]/.test(curDesc) ? mlSug.suggestedCustomsName : curDesc;
+    let cleanDesc = (mlSug?.suggestedCustomsName && /[\u4e00-\u9fff]/.test(curDesc) ? mlSug.suggestedCustomsName : curDesc)
+      .replace(/\(\s*ITEM REF\s+/gi, '(')
+      .replace(/^ITEM REF\s+/i, '')
+      .trim();
     // HARD ENGLISH-ONLY CUSTOMS GUARD: Never allow Chinese/Arabic characters to remain in PRODUCT NAME (CUSTOMS)!
     if (/[\u4e00-\u9fff\u0600-\u06ff]/.test(cleanDesc)) {
       const dictHit = lookupFastCnToCustomsEnglish(cleanDesc) || lookupFastCnToCustomsEnglish(rawOrig);
