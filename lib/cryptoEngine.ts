@@ -1,6 +1,14 @@
-import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
+import type * as CryptoType from 'crypto';
+
+function getNodeCrypto(): typeof CryptoType | null {
+  if (typeof window !== 'undefined') return null;
+  try {
+    const nodeRequire: NodeRequire = Function('return require')();
+    return nodeRequire('crypto') as typeof CryptoType;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * End-to-End Application-Layer Encryption Engine (AES-256-GCM + HMAC-SHA256 Blind Indexes)
@@ -29,13 +37,23 @@ let cachedFileKeys: { DATA_ENCRYPTION_KEY?: string; BLIND_INDEX_KEY?: string } |
 
 function loadKeysFromExternalFile(): { DATA_ENCRYPTION_KEY?: string; BLIND_INDEX_KEY?: string } | null {
   if (cachedFileKeys !== undefined) return cachedFileKeys;
-  const candidates = [
-    process.env.ENCRYPTION_KEY_FILE,
-    path.join(process.cwd(), 'PRIVATE_MASTER_KEY_KEEP_SAFE.key.json'),
-  ].filter(Boolean) as string[];
+  if (typeof window !== 'undefined') {
+    cachedFileKeys = null;
+    return null;
+  }
 
-  for (const fp of candidates) {
-    try {
+  try {
+    // Dynamic server-only require so Next.js/Webpack client bundles never try to resolve 'fs'/'path'
+    const nodeRequire: NodeRequire = Function('return require')();
+    const fs = nodeRequire('fs') as typeof import('fs');
+    const path = nodeRequire('path') as typeof import('path');
+
+    const candidates = [
+      process.env.ENCRYPTION_KEY_FILE,
+      path.join(process.cwd(), 'PRIVATE_MASTER_KEY_KEEP_SAFE.key.json'),
+    ].filter(Boolean) as string[];
+
+    for (const fp of candidates) {
       if (fs.existsSync(fp)) {
         const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
         if (parsed && (parsed.DATA_ENCRYPTION_KEY || parsed.dataEncryptionKey)) {
@@ -46,9 +64,9 @@ function loadKeysFromExternalFile(): { DATA_ENCRYPTION_KEY?: string; BLIND_INDEX
           return cachedFileKeys;
         }
       }
-    } catch {
-      // Ignore unreadable key file and fall back to env
     }
+  } catch {
+    // Ignore unreadable key file and fall back to env
   }
   cachedFileKeys = null;
   return null;
@@ -66,10 +84,13 @@ function decodeKeyMaterial(raw: string): Buffer {
     return b64;
   }
   // Fallback: derive deterministic 32-byte key via SHA-256
+  const crypto = getNodeCrypto();
+  if (!crypto) return Buffer.alloc(32);
   return crypto.createHash('sha256').update(trimmed, 'utf8').digest();
 }
 
 export function getDataEncryptionKey(): Buffer | null {
+  if (typeof window !== 'undefined') return null;
   if (cachedDataKey) return cachedDataKey;
   const raw = process.env.DATA_ENCRYPTION_KEY || loadKeysFromExternalFile()?.DATA_ENCRYPTION_KEY;
   if (!raw || !raw.trim()) {
@@ -86,6 +107,7 @@ export function getDataEncryptionKey(): Buffer | null {
 }
 
 export function getBlindIndexKey(): Buffer | null {
+  if (typeof window !== 'undefined') return null;
   if (cachedBlindKey) return cachedBlindKey;
   const fileKeys = loadKeysFromExternalFile();
   const explicitBlind = process.env.BLIND_INDEX_KEY || fileKeys?.BLIND_INDEX_KEY;
@@ -93,6 +115,8 @@ export function getBlindIndexKey(): Buffer | null {
   if (!raw || !raw.trim()) return null;
   // Domain-separate blind index key if derived from DATA_ENCRYPTION_KEY
   if (!explicitBlind) {
+    const crypto = getNodeCrypto();
+    if (!crypto) return null;
     cachedBlindKey = crypto
       .createHash('sha256')
       .update('blind-index-v1:')
@@ -132,8 +156,9 @@ export function encryptString(plaintext: string): string {
   if (typeof plaintext !== 'string' || plaintext.length === 0) return plaintext;
   if (isEncryptedValue(plaintext)) return plaintext;
 
+  const crypto = getNodeCrypto();
   const key = getDataEncryptionKey();
-  if (!key) return plaintext;
+  if (!crypto || !key) return plaintext;
 
   const iv = crypto.randomBytes(IV_LENGTH);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, {
@@ -158,8 +183,9 @@ export function decryptString(ciphertext: string): string {
     return ciphertext;
   }
 
+  const crypto = getNodeCrypto();
   const key = getDataEncryptionKey();
-  if (!key) return ciphertext;
+  if (!crypto || !key) return ciphertext;
 
   try {
     const isJson = ciphertext.startsWith(JSON_PREFIX);
@@ -196,8 +222,9 @@ export function encryptJson(value: unknown): unknown {
     return encryptString(value);
   }
 
+  const crypto = getNodeCrypto();
   const key = getDataEncryptionKey();
-  if (!key) return value;
+  if (!crypto || !key) return value;
 
   const serialized = JSON.stringify(value);
   const iv = crypto.randomBytes(IV_LENGTH);
@@ -245,8 +272,9 @@ export function computeBlindIndex(value: unknown): string {
   const normalized = String(value).trim().toLowerCase();
   if (!normalized) return '';
 
+  const crypto = getNodeCrypto();
   const key = getBlindIndexKey();
-  if (!key) return normalized;
+  if (!crypto || !key) return normalized;
 
   return crypto
     .createHmac('sha256', key)
