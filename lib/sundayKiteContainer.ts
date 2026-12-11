@@ -20,6 +20,8 @@
  * Internal Users (Admin, Staff, Sales Head, Operations, etc.) continue using USSI-102 / USSI-301.
  */
 
+import { SUNDAYKITE_MEANINGFUL_WORDS } from '@/lib/sundayKiteWords';
+
 const DIGIT_TO_LETTER: Record<string, string> = {
   '1': 'S',
   '2': 'U',
@@ -122,36 +124,35 @@ export function encodeSundayKiteContainer(internalContainerNo: string): string {
   }
   const digits4 = extractContainerDigits4(raw);
   if (!digits4) return raw;
+  const numVal = parseInt(digits4, 10);
 
-  // Strictly 4 SUNDAYKITE letters for every container number (e.g. 1 -> 0001 -> EEES, 301 -> 0301 -> ENES)
+  // 1. Real 6-letter (4+2) or 7-letter (4+3) English dictionary word for 0001..2000
+  const dictWord = SUNDAYKITE_MEANINGFUL_WORDS[numVal];
+  if (dictWord) {
+    return dictWord;
+  }
+
+  // 2. Pronounceable 7-letter (4+3) fallback using vowel/consonant-balanced salt letters
   const core4 = digits4
     .split('')
     .map((d) => DIGIT_TO_LETTER[d] || 'E');
 
-  const secret = process.env.SUNDAYKITE_SALT_SECRET || 'USI_SK_2026_V2';
+  const secret = process.env.SUNDAYKITE_SALT_SECRET || 'USI_SK_2026_V3';
   const h1 = deterministicHash(`${secret}:pos:${digits4}`);
   const h2 = deterministicHash(`${secret}:chr:${digits4}`);
+  const SALT_CONS = 'RLMPBGCHVWF';
+  const isVowel = (ch: string) => ch === 'A' || ch === 'E' || ch === 'I' || ch === 'O' || ch === 'U' || ch === 'Y';
 
-  // Pick 2 distinct positions out of 6 slots (0..5) using the 3 fixed O/R/L salt letters
-  const pos1 = h1 % 6;
-  let pos2 = ((h1 >>> 8) % 5);
-  if (pos2 >= pos1) pos2 += 1;
-  const [pA, pB] = pos1 < pos2 ? [pos1, pos2] : [pos2, pos1];
+  // Build 7-letter word (4 core + 3 salt): alternate consonant/vowel so it reads naturally
+  const s1 = isVowel(core4[0]) ? SALT_CONS[h2 % SALT_CONS.length] : 'O';
+  const s2 = isVowel(core4[1]) && isVowel(core4[2]) ? SALT_CONS[(h2 >>> 6) % SALT_CONS.length] : 'O';
+  const s3 = isVowel(core4[3]) ? SALT_CONS[(h2 >>> 12) % SALT_CONS.length] : SALT_CONS[(h1 >>> 4) % SALT_CONS.length];
 
-  const salt1 = SALT_ALPHABET[h2 % SALT_ALPHABET.length];
-  const salt2 = SALT_ALPHABET[(h2 >>> 8) % SALT_ALPHABET.length];
-
-  const out: string[] = new Array(6);
-  out[pA] = salt1;
-  out[pB] = salt2;
-
-  let cIdx = 0;
-  for (let i = 0; i < 6; i++) {
-    if (i === pA || i === pB) continue;
-    out[i] = core4[cIdx++];
-  }
-
-  return out.join('');
+  // Place 3 salt letters cleanly around/between the 4 core letters preserving exact core order
+  const pattern = h1 % 3;
+  if (pattern === 0) return `${s1}${core4[0]}${core4[1]}${s2}${core4[2]}${core4[3]}${s3}`;
+  if (pattern === 1) return `${core4[0]}${s1}${core4[1]}${s2}${core4[2]}${s3}${core4[3]}`;
+  return `${s1}${core4[0]}${s2}${core4[1]}${core4[2]}${s3}${core4[3]}`;
 }
 
 /**
