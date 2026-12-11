@@ -155,14 +155,23 @@ export async function GET(req: NextRequest) {
       ? await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' }).lean()
       : null;
 
-    // Recompute if missing OR if legacy cached draft predates stock_diagnostics
-    if (!plan || !plan.stock_diagnostics) {
+    // Recompute if missing, legacy cached draft, OR older than 10 minutes so verified warehouse balance & goods-level risk are ALWAYS fresh!
+    const planAgeMs = plan?.computed_at ? Date.now() - new Date(plan.computed_at).getTime() : Infinity;
+    if (!plan || !plan.stock_diagnostics || planAgeMs > 10 * 60_000) {
       plan = await generateLiveContainerLoadingPlan({
-        china_synced_only: true,
-        include_rnf_receipts: false,
-        goods_order_mode: 'LIFO_RECENT',
-        strict_target_cbm: true,
-        trigger_source: forceRefresh ? 'manual_refresh' : 'initial_verified_stock_bootstrap',
+        china_synced_only: plan?.china_synced_only !== false,
+        include_rnf_receipts: Boolean(plan?.include_rnf_receipts),
+        goods_order_mode: plan?.goods_order_mode || 'LIFO_RECENT',
+        strict_target_cbm: plan?.strict_target_cbm !== false,
+        target_cbm: Number(plan?.target_cbm) > 0 ? Number(plan.target_cbm) : undefined,
+        max_weight_kg: Number(plan?.max_weight_kg) > 0 ? Number(plan.max_weight_kg) : undefined,
+        include_receipts: Array.isArray(plan?.include_receipts) ? plan.include_receipts : [],
+        exclude_receipts: Array.isArray(plan?.exclude_receipts) ? plan.exclude_receipts : [],
+        include_markas: Array.isArray(plan?.include_markas) ? plan.include_markas : [],
+        exclude_markas: Array.isArray(plan?.exclude_markas) ? plan.exclude_markas : [],
+        warehouse_filter: Array.isArray(plan?.warehouse_filter) ? plan.warehouse_filter : [],
+        container_overrides: Array.isArray(plan?.container_overrides) ? plan.container_overrides : [],
+        trigger_source: forceRefresh ? 'manual_refresh' : 'auto_verified_balance_and_risk_audit',
         persist_draft: true,
       });
     }

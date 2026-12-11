@@ -548,7 +548,7 @@ export default function LiveAutoLoadingPlanPanel({
     setSelectedRowKeys([]);
     setActiveContainerIdx((prev) => {
       const len = p?.containers?.length || 0;
-      if (prev === -1) return -1;
+      if (prev === -1 || prev === -2) return prev;
       if (len === 0) return -1;
       return Math.min(prev, len - 1);
     });
@@ -3454,9 +3454,13 @@ export default function LiveAutoLoadingPlanPanel({
                     >
                       {c.total_cbm.toFixed(1)} m³ {isUnderCbm ? '⚠' : isOverCbm ? '!' : '✓'}
                     </span>
-                    {c.high_risk_cbm_pct === 0 && (
+                    {c.high_risk_cbm_pct === 0 ? (
                       <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
-                        SAFE
+                        100% SAFE
+                      </span>
+                    ) : (
+                      <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[9px] font-semibold text-rose-700">
+                        Risk {c.high_risk_cbm_pct}%
                       </span>
                     )}
                   </div>
@@ -3470,7 +3474,184 @@ export default function LiveAutoLoadingPlanPanel({
                 </button>
               );
             })}
+
+            {/* Top-Level Remaining Warehouse Balance / Partial Plan Container Tab */}
+            {(plan.unassigned_warehouse_goods?.length || 0) > 0 && (() => {
+              const balActive = activeContainerIdx === -2;
+              const balList = plan.unassigned_warehouse_goods || [];
+              const balCbm = balList.reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
+              const balWt = balList.reduce((s, u) => s + Number(u.remaining_weight_kg || 0), 0);
+              const balCtn = balList.reduce((s, u) => s + Number(u.remaining_cartons || 0), 0);
+              const balRiskCbm = balList.filter((u) => u.risk_tier === 'HIGH_RISK').reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
+              const balRiskPct = balCbm > 0 ? Math.round((balRiskCbm / balCbm) * 100) : 0;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setActiveContainerIdx(-2)}
+                  className={`shrink-0 rounded-xl border px-3.5 py-2 text-left transition ${
+                    balActive
+                      ? 'border-amber-500 bg-amber-50 shadow-sm ring-1 ring-amber-500/30'
+                      : 'border-amber-200 bg-amber-50/40 hover:border-amber-400 hover:bg-amber-50'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <span className={`text-xs font-bold ${balActive ? 'text-amber-900' : 'text-amber-800'}`}>
+                      Balance / Partial Plan
+                    </span>
+                    <span className="rounded bg-amber-200/80 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                      {balCbm.toFixed(1)} m³
+                    </span>
+                    {balRiskPct > 0 && (
+                      <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-semibold text-rose-700">
+                        Risk {balRiskPct}%
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 flex items-center gap-2 text-[10px] text-amber-700/90">
+                    <span>{(balWt / 1000).toFixed(1)}T</span>
+                    <span>·</span>
+                    <span>{balCtn} CTN</span>
+                    <span>·</span>
+                    <span>{balList.length} lots (Need {Math.max(0, targetCbm - balCbm).toFixed(1)} m³)</span>
+                  </div>
+                </button>
+              );
+            })()}
           </div>
+
+          {/* Top-Level Balance / Partial Plan Container View (when user clicks the Balance / Partial Plan tab!) */}
+          {activeContainerIdx === -2 && (plan.unassigned_warehouse_goods?.length || 0) > 0 && (() => {
+            const balList = plan.unassigned_warehouse_goods || [];
+            const balCbm = balList.reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
+            const balWt = balList.reduce((s, u) => s + Number(u.remaining_weight_kg || 0), 0);
+            const balCtn = balList.reduce((s, u) => s + Number(u.remaining_cartons || 0), 0);
+            const balSafeCbm = balList.filter((u) => u.risk_tier === 'SAFE').reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
+            const balModCbm = balList.filter((u) => u.risk_tier === 'MODERATE').reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
+            const balRiskCbm = balList.filter((u) => u.risk_tier === 'HIGH_RISK').reduce((s, u) => s + Number(u.remaining_cbm || 0), 0);
+            const safePct = balCbm > 0 ? Math.round((balSafeCbm / balCbm) * 100) : 100;
+            const modPct = balCbm > 0 ? Math.round((balModCbm / balCbm) * 100) : 0;
+            const riskPct = balCbm > 0 ? Math.round((balRiskCbm / balCbm) * 100) : 0;
+            const needMoreCbm = Math.max(0, targetCbm - balCbm);
+            return (
+              <div className="border-b border-slate-200 bg-amber-50/20 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-amber-950">
+                        Balance / Partial Container Plan ({balList.length} Verified Lots)
+                      </h3>
+                      <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-900">
+                        {balCbm.toFixed(2)} / {targetCbm} m³ ({Math.round((balCbm / Math.max(1, targetCbm)) * 100)}%)
+                      </span>
+                      <span className="text-xs font-semibold text-slate-700">
+                        {Math.round(balWt).toLocaleString()} kg · {balCtn.toLocaleString()} CTN
+                      </span>
+                      {needMoreCbm > 0 && (
+                        <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                          Need {needMoreCbm.toFixed(2)} m³ more to complete {targetCbm} m³
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex h-2 w-56 overflow-hidden rounded-full bg-slate-200">
+                        <div style={{ width: `${safePct}%` }} className="bg-emerald-500" />
+                        <div style={{ width: `${modPct}%` }} className="bg-amber-400" />
+                        <div style={{ width: `${riskPct}%` }} className="bg-rose-500" />
+                      </div>
+                      <div className="flex items-center gap-3 text-[11px] text-slate-600">
+                        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-emerald-500" />Safe {safePct}%</span>
+                        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-amber-400" />Mod {modPct}%</span>
+                        <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-rose-500" />Risk {riskPct}%</span>
+                      </div>
+                    </div>
+                  </div>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      disabled={generating}
+                      onClick={() => {
+                        const nextInc = Array.from(new Set([...includeReceipts, ...balList.map((u) => u.receipt)]));
+                        setIncludeReceipts(nextInc);
+                        handleGeneratePlan({ include: nextInc, strictTargetCbm: false });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Convert Balance into Active Container Plan
+                    </button>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-amber-200 bg-white">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-amber-50/70 text-[10px] font-bold uppercase text-amber-900">
+                      <tr>
+                        <th className="px-3 py-2">Receipt</th>
+                        <th className="px-3 py-2">WH</th>
+                        <th className="px-3 py-2">Marka / Party</th>
+                        <th className="px-3 py-2">Commodity</th>
+                        <th className="px-3 py-2 text-right">CTN</th>
+                        <th className="px-3 py-2 text-right">CBM</th>
+                        <th className="px-3 py-2 text-right">Weight (kg)</th>
+                        <th className="px-3 py-2">Risk</th>
+                        <th className="px-3 py-2">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {balList.map((u) => (
+                        <tr key={`top-bal-${u.receipt}`} className="hover:bg-amber-50/30">
+                          <td className="px-3 py-2 font-mono font-bold text-indigo-700">
+                            <button type="button" onClick={() => setHistoryModalReceipt(u.receipt)} className="hover:underline">
+                              #{u.receipt}
+                            </button>
+                          </td>
+                          <td className="px-3 py-2 text-slate-600">{u.warehouse}</td>
+                          <td className="px-3 py-2 font-semibold text-slate-800">{u.main_marka || u.party || '-'}</td>
+                          <td className="px-3 py-2 text-slate-700 max-w-xs truncate">{u.english || u.commodity}</td>
+                          <td className="px-3 py-2 text-right font-semibold">{u.remaining_cartons}</td>
+                          <td className="px-3 py-2 text-right font-bold text-amber-800">{Number(u.remaining_cbm || 0).toFixed(2)}</td>
+                          <td className="px-3 py-2 text-right">{Math.round(u.remaining_weight_kg || 0).toLocaleString()}</td>
+                          <td className="px-3 py-2">
+                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              u.risk_tier === 'HIGH_RISK' ? 'bg-rose-100 text-rose-700' : u.risk_tier === 'MODERATE' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'
+                            }`}>
+                              {u.risk_tier}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2">
+                            {!readOnly && (
+                              <div className="flex flex-wrap items-center gap-1">
+                                {(plan.containers || []).map((c, ci) => (
+                                  <button
+                                    key={`mv-${u.receipt}-${c.container_no}`}
+                                    type="button"
+                                    disabled={generating}
+                                    onClick={() => {
+                                      const nextInc = Array.from(new Set([...includeReceipts, u.receipt]));
+                                      setIncludeReceipts(nextInc);
+                                      const sMatch = String(c.container_no || '').match(/-C(\d+)$/i);
+                                      const cSlot = sMatch ? parseInt(sMatch[1], 10) : ci + 1;
+                                      handleGeneratePlan({
+                                        include: nextInc,
+                                        pinnedAssignments: [{ receipt: u.receipt, warehouse: c.warehouse, container_slot: cSlot }],
+                                      });
+                                    }}
+                                    className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                                  >
+                                    + C{ci + 1}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Active Container / ALL Plans Action & Metrics Header */}
           {(isAllView || activeContainer) && (

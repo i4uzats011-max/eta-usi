@@ -1125,10 +1125,12 @@ export function solveContainerLoadingPlan(params: {
     const remCbm = Array.from(remaining.values()).reduce((s, e) => s + e.cbm, 0);
     if (!progressed) {
       // If an existing bin still has room and only risk cap blocked filling it, relax cap slightly ONLY if no safe goods remain
+      // AND never violate an explicit per-container Safe Level user override!
       const anySafeLeft = Array.from(remaining.values()).some((e) => e.item.risk_tier !== 'HIGH_RISK');
       if (!anySafeLeft) {
         for (const bin of bins) {
-          if (bin.cbm < targetCbm - 0.5) {
+          const bp = getBinParams(bin);
+          if (!bp.hasOverride && bin.cbm < bp.binTargetCbm - 0.5) {
             const before = bin.cbm;
             fillSingleBin(bin, false);
             if (bin.cbm > before + 0.001) progressed = true;
@@ -1145,9 +1147,10 @@ export function solveContainerLoadingPlan(params: {
     const canFillNextByCbmOrWt = remCbm >= minCbmToOpenNext || remWt >= maxWeightKg * 0.94;
     if (canFillNextByCbmOrWt) {
       const nextBin = createBin();
+      const nextBp = getBinParams(nextBin);
       const before = nextBin.cbm;
       fillSingleBin(nextBin, true);
-      if (nextBin.cbm < targetCbm - CBM_TOLERANCE) {
+      if (nextBin.cbm < nextBp.binTargetCbm - CBM_TOLERANCE && !nextBp.hasOverride) {
         fillSingleBin(nextBin, false);
       }
       if (nextBin.items.length === 0 || nextBin.cbm <= before + 0.001) {
