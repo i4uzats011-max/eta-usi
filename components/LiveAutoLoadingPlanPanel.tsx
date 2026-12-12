@@ -33,7 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import MlParameterRulerScales, { MlRulerParameters } from '@/components/MlParameterRulerScales';
-import ReceiptHistoryModal from '@/components/ReceiptHistoryModal';
+import ReceiptHistoryModal, { type PlanAllocationSummary } from '@/components/ReceiptHistoryModal';
 import StockBalanceMlExceptionReport from '@/components/StockBalanceMlExceptionReport';
 
 interface LoadingSequenceItem {
@@ -402,7 +402,12 @@ export default function LiveAutoLoadingPlanPanel({
     weight_kg: number;
   } | null>(null);
   const [resolvingReceipt, setResolvingReceipt] = useState<string | null>(null);
-  const [historyModalReceipt, setHistoryModalReceipt] = useState<string | null>(null);
+  const [historyModalTarget, setHistoryModalTarget] = useState<{
+    receipt: string;
+    warehouse?: string;
+    receiptId?: string;
+    splitKey?: string;
+  } | null>(null);
   const [planViewMode, setPlanViewMode] = useState<'plan' | 'exceptions'>('plan');
   const [runningPrePlanAudit, setRunningPrePlanAudit] = useState(false);
   const [prePlanAudit, setPrePlanAudit] = useState<{
@@ -1268,6 +1273,76 @@ export default function LiveAutoLoadingPlanPanel({
       totals.set(k, Math.max(1, v.loadedSlices + (hasRemainder ? 1 : 0)));
     });
     return totals;
+  }, [plan]);
+
+  const receiptPlanBreakdown = useMemo(() => {
+    const map = new Map<string, PlanAllocationSummary>();
+    if (!plan) return map;
+
+    const getOrInit = (key: string): PlanAllocationSummary => {
+      let entry = map.get(key);
+      if (!entry) {
+        entry = {
+          optimizedContainers: [],
+          pendingContainers: [],
+          unassigned: { ctn: 0, cbm: 0, kg: 0 },
+          optimizedTotal: { ctn: 0, cbm: 0, kg: 0 },
+          pendingTotal: { ctn: 0, cbm: 0, kg: 0 },
+        };
+        map.set(key, entry);
+      }
+      return entry;
+    };
+
+    for (const c of plan.containers) {
+      const isPendingContainer = c.symmetry_status === 'PARTIAL_REMAINDER';
+      for (const r of c.loading_sequence) {
+        const key = String(r.receipt_id || r.receipt || '').trim().toUpperCase();
+        if (!key) continue;
+        const entry = getOrInit(key);
+        const ctn = Math.round(Number(r.loaded_cartons || 0));
+        const cbm = Number(r.loaded_cbm || 0);
+        const kg = Number(r.loaded_weight_kg || 0);
+        const slice = {
+          container_no: c.container_no,
+          ctn,
+          cbm,
+          kg,
+          total_cbm: c.total_cbm,
+          target_cbm: c.target_cbm,
+          symmetry_status: c.symmetry_status,
+        };
+        if (isPendingContainer) {
+          entry.pendingContainers.push(slice);
+          entry.pendingTotal.ctn += ctn;
+          entry.pendingTotal.cbm += cbm;
+          entry.pendingTotal.kg += kg;
+        } else {
+          entry.optimizedContainers.push(slice);
+          entry.optimizedTotal.ctn += ctn;
+          entry.optimizedTotal.cbm += cbm;
+          entry.optimizedTotal.kg += kg;
+        }
+      }
+    }
+
+    const unassignedArr: any[] = (plan as any).unassigned || (plan as any).unassigned_items || [];
+    for (const u of unassignedArr) {
+      const key = String(u.receipt_id || u.receipt || '').trim().toUpperCase();
+      if (!key) continue;
+      const entry = getOrInit(key);
+      const uCtn = Math.round(Number(u.remaining_cartons || 0));
+      const uCbm = Number(u.remaining_cbm || 0);
+      const uKg = Number(u.remaining_weight_kg || 0);
+      entry.unassigned.ctn += uCtn;
+      entry.unassigned.cbm += uCbm;
+      entry.unassigned.kg += uKg;
+      entry.pendingTotal.ctn += uCtn;
+      entry.pendingTotal.cbm += uCbm;
+      entry.pendingTotal.kg += uKg;
+    }
+
+    return map;
   }, [plan]);
 
   const displayedRows = useMemo(() => {
@@ -3349,7 +3424,7 @@ export default function LiveAutoLoadingPlanPanel({
                           <td className="px-2.5 py-2">
                             <button
                               type="button"
-                              onClick={() => setHistoryModalReceipt(u.receipt)}
+                              onClick={() => setHistoryModalTarget({ receipt: u.receipt, warehouse: u.warehouse, receiptId: u.receipt_id })}
                               title="Click to view full receipt loading & container history"
                               className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
                             >
@@ -4023,7 +4098,7 @@ export default function LiveAutoLoadingPlanPanel({
                       {balList.map((u) => (
                         <tr key={`top-bal-${u.receipt}`} className="hover:bg-amber-50/30">
                           <td className="px-3 py-2 font-mono font-bold text-indigo-700">
-                            <button type="button" onClick={() => setHistoryModalReceipt(u.receipt)} className="hover:underline">
+                            <button type="button" onClick={() => setHistoryModalTarget({ receipt: u.receipt, warehouse: u.warehouse, receiptId: u.receipt_id })} className="hover:underline">
                               #{u.receipt}
                             </button>
                           </td>
@@ -4876,7 +4951,14 @@ export default function LiveAutoLoadingPlanPanel({
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setHistoryModalReceipt(row.receipt)}
+                                onClick={() =>
+                                  setHistoryModalTarget({
+                                    receipt: row.receipt,
+                                    warehouse: row.warehouse,
+                                    receiptId: row.receipt_id,
+                                    splitKey,
+                                  })
+                                }
                                 title={
                                   splitTotalSlices === 1
                                     ? `${row.receipt}-S1: Single whole-lot slice (not split). Click to view history.`
@@ -5020,16 +5102,57 @@ export default function LiveAutoLoadingPlanPanel({
                             {Math.round(row.loaded_weight_kg).toLocaleString()}
                           </td>
 
-                          {/* Verified Balance */}
-                          <td className="bg-emerald-50/15 px-1.5 py-2 text-right align-middle font-semibold tabular-nums text-emerald-800">
-                            {row.available_cartons}
-                          </td>
-                          <td className="bg-emerald-50/15 px-1.5 py-2 text-right align-middle font-semibold tabular-nums text-emerald-700">
-                            {row.available_cbm.toFixed(2)}
-                          </td>
-                          <td className="border-r border-slate-100 bg-emerald-50/15 px-1.5 py-2 text-right align-middle tabular-nums text-emerald-700">
-                            {Math.round(row.available_weight_kg).toLocaleString()}
-                          </td>
+                          {/* Pending / Non-Optimized Container Balance */}
+                          {(() => {
+                            const breakdown = receiptPlanBreakdown.get(splitKey);
+                            const pendCtn = breakdown ? Math.round(breakdown.pendingTotal.ctn) : 0;
+                            const pendCbm = breakdown ? breakdown.pendingTotal.cbm : 0;
+                            const pendKg = breakdown ? Math.round(breakdown.pendingTotal.kg) : 0;
+                            const hasPending = pendCtn > 0;
+                            const pendingCntrNames = breakdown?.pendingContainers.map((pc) => shortContainerLabel(pc.container_no)) || [];
+                            return (
+                              <>
+                                <td
+                                  className={`bg-emerald-50/15 px-1.5 py-2 text-right align-middle font-semibold tabular-nums ${
+                                    hasPending ? 'text-amber-700' : 'text-slate-400'
+                                  }`}
+                                  title={
+                                    hasPending
+                                      ? pendingCntrNames.length > 0
+                                        ? `In pending/incomplete container(s): ${pendingCntrNames.join(', ')}`
+                                        : 'Unassigned pending warehouse stock'
+                                      : '0 pending — 100% allocated to 68 CBM optimized containers'
+                                  }
+                                >
+                                  <div>{pendCtn}</div>
+                                  {hasPending && pendingCntrNames.length > 0 && (
+                                    <div className="text-[9px] font-bold text-amber-600 leading-none mt-0.5">
+                                      Pending ({pendingCntrNames.join(', ')})
+                                    </div>
+                                  )}
+                                  {hasPending && pendingCntrNames.length === 0 && (
+                                    <div className="text-[9px] font-bold text-slate-500 leading-none mt-0.5">
+                                      Unassigned
+                                    </div>
+                                  )}
+                                </td>
+                                <td
+                                  className={`bg-emerald-50/15 px-1.5 py-2 text-right align-middle font-semibold tabular-nums ${
+                                    hasPending ? 'text-amber-700' : 'text-slate-400'
+                                  }`}
+                                >
+                                  {pendCbm.toFixed(2)}
+                                </td>
+                                <td
+                                  className={`border-r border-slate-100 bg-emerald-50/15 px-1.5 py-2 text-right align-middle tabular-nums ${
+                                    hasPending ? 'text-amber-700 font-medium' : 'text-slate-400'
+                                  }`}
+                                >
+                                  {pendKg.toLocaleString()}
+                                </td>
+                              </>
+                            );
+                          })()}
 
                           {/* Received in WH */}
                           <td className="px-1.5 py-2 text-right align-middle tabular-nums text-slate-500">
@@ -5340,7 +5463,7 @@ export default function LiveAutoLoadingPlanPanel({
                               <td className="px-3 py-2">
                                 <button
                                   type="button"
-                                  onClick={() => setHistoryModalReceipt(u.receipt)}
+                                  onClick={() => setHistoryModalTarget({ receipt: u.receipt, warehouse: u.warehouse, receiptId: u.receipt_id })}
                                   title="Click to view full receipt loading & container history"
                                   className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
                                 >
@@ -5684,8 +5807,17 @@ export default function LiveAutoLoadingPlanPanel({
         </>
       )}
       <ReceiptHistoryModal
-        receipt={historyModalReceipt}
-        onClose={() => setHistoryModalReceipt(null)}
+        receipt={historyModalTarget?.receipt || null}
+        warehouse={historyModalTarget?.warehouse || null}
+        receiptId={historyModalTarget?.receiptId || null}
+        planAllocation={
+          historyModalTarget?.splitKey
+            ? receiptPlanBreakdown.get(historyModalTarget.splitKey) || null
+            : historyModalTarget?.receipt
+              ? receiptPlanBreakdown.get(String(historyModalTarget.receiptId || historyModalTarget.receipt).trim().toUpperCase()) || null
+              : null
+        }
+        onClose={() => setHistoryModalTarget(null)}
       />
     </div>
   );

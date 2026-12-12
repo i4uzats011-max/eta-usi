@@ -102,15 +102,35 @@ function fmtTriple(t: Triple | null | undefined) {
   return `${Math.round(t.ctn).toLocaleString()} ctn · ${Number(t.cbm || 0).toFixed(2)} m³ · ${Math.round(t.kg || 0).toLocaleString()} kg`;
 }
 
+export interface PlanContainerSlice {
+  container_no: string;
+  ctn: number;
+  cbm: number;
+  kg: number;
+  total_cbm: number;
+  target_cbm: number;
+  symmetry_status: 'OPTIMAL_68_CBM' | 'PARTIAL_REMAINDER' | 'WEIGHT_BALANCED';
+}
+
+export interface PlanAllocationSummary {
+  optimizedContainers: PlanContainerSlice[];
+  pendingContainers: PlanContainerSlice[];
+  unassigned: Triple;
+  optimizedTotal: Triple;
+  pendingTotal: Triple;
+}
+
 export default function ReceiptHistoryModal({
   receipt,
   warehouse,
   receiptId,
+  planAllocation,
   onClose,
 }: {
   receipt: string | null;
   warehouse?: string | null;
   receiptId?: string | null;
+  planAllocation?: PlanAllocationSummary | null;
   onClose: () => void;
 }) {
   const [loading, setLoading] = useState(false);
@@ -288,6 +308,96 @@ export default function ReceiptHistoryModal({
                   </tbody>
                 </table>
               </div>
+
+              {/* Estimated Loading Plan Breakdown (Optimized vs Pending Containers) */}
+              {planAllocation && (
+                <div className="space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                      <Ship className="h-4 w-4 text-indigo-600" />
+                      Estimated Loading Plan (Optimized vs Pending Containers)
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-emerald-800">
+                        Optimized: {Math.round(planAllocation.optimizedTotal.ctn)} ctn ({planAllocation.optimizedTotal.cbm.toFixed(2)} m³)
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 ${
+                          planAllocation.pendingTotal.ctn > 0
+                            ? 'bg-amber-100 text-amber-900'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        Pending Balance: {Math.round(planAllocation.pendingTotal.ctn)} ctn ({planAllocation.pendingTotal.cbm.toFixed(2)} m³)
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                    {/* Optimized Containers */}
+                    <div className="rounded-lg border border-emerald-200 bg-white p-2.5">
+                      <div className="text-[11px] font-bold text-emerald-800 mb-1.5">
+                        Optimized Containers ({planAllocation.optimizedContainers.length})
+                      </div>
+                      {planAllocation.optimizedContainers.length === 0 ? (
+                        <div className="text-[11px] text-slate-400">Not in any 68 CBM optimized container yet.</div>
+                      ) : (
+                        <div className="space-y-1">
+                          {planAllocation.optimizedContainers.map((c, idx) => (
+                            <div key={`${c.container_no}-${idx}`} className="flex items-center justify-between rounded bg-emerald-50/60 px-2 py-1 text-[11px]">
+                              <div>
+                                <span className="font-mono font-bold text-emerald-900">{c.container_no}</span>
+                                <span className="ml-1.5 text-[10px] text-emerald-700">
+                                  ({c.total_cbm.toFixed(1)}/{c.target_cbm} m³)
+                                </span>
+                              </div>
+                              <span className="font-bold tabular-nums text-emerald-950">
+                                {c.ctn} ctn · {c.cbm.toFixed(2)} m³ · {Math.round(c.kg)} kg
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Pending / Non-Optimized Containers & Unassigned */}
+                    <div className="rounded-lg border border-amber-200 bg-white p-2.5">
+                      <div className="text-[11px] font-bold text-amber-900 mb-1.5">
+                        Pending / Incomplete Containers ({planAllocation.pendingContainers.length})
+                      </div>
+                      {planAllocation.pendingContainers.length === 0 && planAllocation.unassigned.ctn === 0 ? (
+                        <div className="text-[11px] text-emerald-700 font-medium">
+                          0 pending — 100% allocated to optimized containers.
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          {planAllocation.pendingContainers.map((c, idx) => (
+                            <div key={`${c.container_no}-${idx}`} className="flex items-center justify-between rounded bg-amber-50/70 px-2 py-1 text-[11px]">
+                              <div>
+                                <span className="font-mono font-bold text-amber-950">{c.container_no}</span>
+                                <span className="ml-1.5 text-[10px] text-amber-700">
+                                  ({c.total_cbm.toFixed(1)}/{c.target_cbm} m³ • Pending)
+                                </span>
+                              </div>
+                              <span className="font-bold tabular-nums text-amber-950">
+                                {c.ctn} ctn · {c.cbm.toFixed(2)} m³ · {Math.round(c.kg)} kg
+                              </span>
+                            </div>
+                          ))}
+                          {planAllocation.unassigned.ctn > 0 && (
+                            <div className="flex items-center justify-between rounded bg-slate-100 px-2 py-1 text-[11px]">
+                              <span className="font-semibold text-slate-700">Unassigned WH Leftover</span>
+                              <span className="font-bold tabular-nums text-slate-900">
+                                {Math.round(planAllocation.unassigned.ctn)} ctn · {planAllocation.unassigned.cbm.toFixed(2)} m³ · {Math.round(planAllocation.unassigned.kg)} kg
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Container-Wise Loading History */}
               <div className="space-y-2">
