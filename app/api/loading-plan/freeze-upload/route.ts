@@ -7,6 +7,7 @@ import DraftLoadingPlan from '@/models/DraftLoadingPlan';
 import { IFrozenPlanItem } from '@/models/FrozenLoadingPlan';
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { canonicalizeMlWarehouseName } from '@/lib/customsRulesEngine';
+import { learnFromFrozenOrCustomPlan } from '@/lib/loadingPlanMlEngine';
 import {
   fetchTrueAvailableWarehouseInventory,
   freezeUploadedPlanItems,
@@ -286,6 +287,21 @@ export async function POST(req: NextRequest) {
       items,
     });
 
+    // Teach ML engine immediately from this user-uploaded custom loading plan
+    const mlLearning = await learnFromFrozenOrCustomPlan({
+      containerPlans: [
+        {
+          planName: customPlanName || defaultName || 'Uploaded Final Plan',
+          warehouse: customWarehouse || undefined,
+          items,
+        },
+      ],
+      sourceAction: 'freeze_uploaded_final_plan',
+    }).catch((err) => {
+      console.warn('[freeze-upload] Non-fatal ML learning warning:', err?.message || err);
+      return null;
+    });
+
     // Immediately re-optimize live draft preserving user's current settings so frozen goods are excluded right away!
     const existing: any = await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' }).lean().catch(() => null);
     const plan = await generateLiveContainerLoadingPlan({
@@ -319,6 +335,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       frozen_record: frozenRecord,
+      ml_learning: mlLearning,
       matched_in_db: dbByNo.size,
       total_rows_frozen: items.length,
       balance_warnings: balanceWarnings,

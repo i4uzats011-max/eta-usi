@@ -1248,6 +1248,70 @@ export default function LiveAutoLoadingPlanPanel({
     return list;
   }, [plan, isAllView, activeContainer, activeContainerIdx, tableSearch, tableRiskFilter, tableBisFilter, tableMarkaFilter]);
 
+  // ML-Learned Risky-Goods Split Suggestions when user is in NO_SPLIT mode
+  const noSplitRiskySuggestions = useMemo(() => {
+    if (splitMode !== 'NO_SPLIT' || !plan || !Array.isArray(plan.containers) || plan.containers.length === 0) {
+      return [];
+    }
+    const learnedCap = Math.max(
+      10,
+      Number(plan.historical_profile?.risk_cap_per_container_cbm || Math.round((targetCbm * rulers.riskCapPct) / 100) || 17)
+    );
+    const out: Array<{
+      rowKey: string;
+      containerNo: string;
+      itemIdx: number;
+      receipt: string;
+      english: string;
+      riskPct: number;
+      loadedCartons: number;
+      suggestedCartons: number;
+      savedCbm: number;
+      containerRiskCbm: number;
+      learnedCap: number;
+    }> = [];
+
+    for (const c of plan.containers) {
+      const cRiskyCbm = c.loading_sequence
+        .filter((x) => x.risk_tier === 'HIGH_RISK' || x.risk_score >= 0.48)
+        .reduce((s, x) => s + Number(x.loaded_cbm || 0), 0);
+      const overCap = cRiskyCbm > learnedCap + 0.25;
+      c.loading_sequence.forEach((row, itemIdx) => {
+        const isHighRisk = row.risk_tier === 'HIGH_RISK' || row.risk_score >= 0.48;
+        if (!isHighRisk || row.loaded_cartons < 2 || row.is_partial_split) return;
+        if (!overCap && row.loaded_cbm < 3.0) return;
+
+        const excessCbm = Math.max(row.loaded_cbm * 0.45, cRiskyCbm - learnedCap);
+        const keepRatio = Math.max(0.35, Math.min(0.65, 1 - excessCbm / Math.max(0.1, row.loaded_cbm)));
+        const suggestedCartons = Math.max(1, Math.min(row.loaded_cartons - 1, Math.round(row.loaded_cartons * keepRatio)));
+        const savedCbm = Math.round((row.loaded_cbm - (row.loaded_cbm * suggestedCartons) / row.loaded_cartons) * 100) / 100;
+
+        out.push({
+          rowKey: `${c.container_no}__${itemIdx}__${row.receipt_id}`,
+          containerNo: c.container_no,
+          itemIdx,
+          receipt: row.receipt,
+          english: (row.english || row.commodity || row.receipt).trim(),
+          riskPct: Math.round(row.risk_score * 100),
+          loadedCartons: row.loaded_cartons,
+          suggestedCartons,
+          savedCbm,
+          containerRiskCbm: cRiskyCbm,
+          learnedCap,
+        });
+      });
+    }
+    return out.sort((a, b) => b.riskPct - a.riskPct || b.savedCbm - a.savedCbm);
+  }, [splitMode, plan, targetCbm, rulers.riskCapPct]);
+
+  const noSplitSuggestionByRowKey = useMemo(() => {
+    const map = new Map<string, (typeof noSplitRiskySuggestions)[number]>();
+    for (const s of noSplitRiskySuggestions) {
+      map.set(s.rowKey, s);
+    }
+    return map;
+  }, [noSplitRiskySuggestions]);
+
   // -------------------------------------------------------------------------
   // Visual Interactive Plan Editor Helpers (Shift / Swap / Reorder / Inline Qty / ML Re-Balance)
   // -------------------------------------------------------------------------
@@ -4451,6 +4515,48 @@ export default function LiveAutoLoadingPlanPanel({
                 </div>
               )}
 
+              {/* ML RISKY-GOODS SPLIT SUGGESTION BANNER (Active in NO_SPLIT Mode) */}
+              {!readOnly && splitMode === 'NO_SPLIT' && noSplitRiskySuggestions.length > 0 && (
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-gradient-to-r from-amber-50 via-orange-50/70 to-rose-50/60 px-3.5 py-2.5 shadow-sm">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center rounded-full bg-amber-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                        ML Risk Split Suggestion
+                      </span>
+                      <span className="text-xs font-bold text-amber-950">
+                        {noSplitRiskySuggestions.length} high-risk lot{noSplitRiskySuggestions.length > 1 ? 's' : ''} detected in No Split mode (learned cap ~{Math.round(noSplitRiskySuggestions[0].learnedCap)} m³/container). Splitting reduces customs hold risk:
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {noSplitRiskySuggestions.slice(0, 3).map((s) => (
+                        <button
+                          key={s.rowKey}
+                          type="button"
+                          onClick={() => handleInlineCartonChange(s.containerNo, s.itemIdx, s.suggestedCartons)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-900 shadow-xs transition hover:bg-rose-50"
+                          title={`Split #${s.receipt} (${s.english}) in ${s.containerNo} from ${s.loadedCartons} to ${s.suggestedCartons} CTN to save ${s.savedCbm.toFixed(2)} m³ risk`}
+                        >
+                          <span>Split #{s.receipt}</span>
+                          <span className="text-rose-600">
+                            ({s.loadedCartons}→{s.suggestedCartons} CTN, -{s.savedCbm.toFixed(1)}m³)
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSplitMode('EXCEPTION_ONLY');
+                      handleGeneratePlan({ split: 'EXCEPTION_ONLY' });
+                    }}
+                    className="shrink-0 rounded-lg bg-amber-700 px-3 py-1.5 text-[11px] font-bold text-white shadow-xs transition hover:bg-amber-800"
+                  >
+                    Switch to Exception Split
+                  </button>
+                </div>
+              )}
+
               {/* RAZOR-SHARP COMPACT INTERACTIVE LOADING MANIFEST TABLE */}
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1140px] border-collapse text-left text-xs">
@@ -4890,6 +4996,19 @@ export default function LiveAutoLoadingPlanPanel({
                                 {row.why_risky && row.risk_tier !== 'SAFE' && (
                                   <div className="whitespace-normal break-words text-rose-700">⚠ {row.why_risky}</div>
                                 )}
+                                {!readOnly && splitMode === 'NO_SPLIT' && noSplitSuggestionByRowKey.has(rowKey) && (() => {
+                                  const sug = noSplitSuggestionByRowKey.get(rowKey)!;
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInlineCartonChange(containerNo, itemIdx, sug.suggestedCartons)}
+                                      className="mt-1 inline-flex items-center gap-1 rounded bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-amber-700"
+                                      title={`ML Suggestion: Split risky lot to ${sug.suggestedCartons} CTN (-${sug.savedCbm.toFixed(1)} m³ risk)`}
+                                    >
+                                      🤖 Split {sug.loadedCartons}→{sug.suggestedCartons} CTN
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             ) : (
                               <span className="text-[11px] text-slate-400">Safe General Cargo</span>

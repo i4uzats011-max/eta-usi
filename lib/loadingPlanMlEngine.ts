@@ -3639,6 +3639,197 @@ export async function learnFromUploadedOrUpdatedPlans(options: {
 }
 
 /**
+ * Direct ML learning from user-uploaded custom loading plans (freeze-upload) or
+ * finalized/edited container manifests (freeze_plan / freeze_all_plans / mark_loaded),
+ * even before the physical container is uploaded to the Container/Shipment collections.
+ * Learns CBM/weight targets, risky-goods share & split ratios, marka/category biases,
+ * GNN co-loading edges, RL policy, and refreshes TF.js weights.
+ */
+export async function learnFromFrozenOrCustomPlan(options: {
+  containerPlans: Array<{
+    planName?: string;
+    warehouse?: string;
+    items: Array<{
+      receipt_no?: string;
+      receipt?: string;
+      warehouse?: string;
+      commodity?: string;
+      english?: string;
+      chinese?: string;
+      main_marka?: string;
+      cargo_type?: string;
+      remarks?: string;
+      notes?: string;
+      loaded_cartons?: number;
+      available_cartons?: number;
+      loaded_cbm?: number;
+      loaded_weight_kg?: number;
+      is_partial_split?: boolean;
+    }>;
+  }>;
+  sourceAction?: string;
+  skipTfRetrain?: boolean;
+}) {
+  const plans = (options.containerPlans || []).filter((p) => Array.isArray(p.items) && p.items.length > 0);
+  if (plans.length === 0) {
+    return { learnedPlansCount: 0, learnedItemsCount: 0, sourceAction: options.sourceAction || 'frozen_custom_plan' };
+  }
+
+  const modelState = await getOrInitModelState();
+  const cal: any = {
+    itemLoadBias: {},
+    itemSplitRatioOverride: {},
+    markaLoadBias: {},
+    categorySplitBias: {},
+    categoryLoadBias: {},
+    warehouseLoadBias: {},
+    fifoWeightMultiplier: 1.0,
+    cbmTargetAdjustment: 0.0,
+    payloadTargetAdjustmentKg: 0.0,
+    riskyShareAdjustment: 0.0,
+    recentMatchLogs: [],
+    ...(modelState.feedbackCalibration || {}),
+  };
+
+  let learnedPlansCount = 0;
+  let learnedItemsCount = 0;
+
+  for (const plan of plans) {
+    const actualShips: any[] = [];
+    const actualReceiptMap = new Map<string, { qty: number; cbm: number; wt: number; doc: any }>();
+    let cbmSum = 0;
+    let wtSum = 0;
+    let riskyCbmSum = 0;
+
+    for (const item of plan.items) {
+      const rKey = String(item.receipt_no || item.receipt || '').trim().toUpperCase();
+      if (!rKey) continue;
+      const qty = Math.max(0, Math.round(Number(item.loaded_cartons || 0)));
+      const availQty = Math.max(qty, Math.round(Number(item.available_cartons || qty)));
+      const cbm = Math.max(0, Number(item.loaded_cbm || 0));
+      const wt = Math.max(0, Number(item.loaded_weight_kg || 0));
+      if (qty <= 0 && cbm <= 0) continue;
+
+      cbmSum += cbm;
+      wtSum += wt;
+
+      const doc = {
+        receipt: rKey,
+        warehouse: item.warehouse || plan.warehouse || '',
+        commodity: item.commodity || '',
+        english: item.english || '',
+        chinese: item.chinese || '',
+        type: item.cargo_type || '',
+        mainMarka: item.main_marka || '',
+        remarks: item.remarks || '',
+        notes: item.notes || '',
+        quantity: qty,
+        volume: cbm,
+        weight: wt,
+      };
+      actualShips.push(doc);
+
+      const prev = actualReceiptMap.get(rKey);
+      if (prev) {
+        prev.qty += qty;
+        prev.cbm += cbm;
+        prev.wt += wt;
+      } else {
+        actualReceiptMap.set(rKey, { qty, cbm, wt, doc });
+      }
+
+      const customs = evaluateItemCustomsRisk({
+        commodity: doc.commodity,
+        english: doc.english,
+        chinese: doc.chinese,
+        type: doc.type,
+        remarks: doc.remarks,
+        notes: doc.notes,
+        remainingQuantity: qty,
+        remainingVolume: cbm,
+        remainingWeight: wt,
+      });
+      if (customs.riskScore >= 0.48 || customs.cargoType !== 'normal') {
+        riskyCbmSum += cbm;
+      }
+
+      // Learn split preference when user explicitly split a receipt (especially risky/high-duty lots)
+      if (item.is_partial_split || (availQty > 0 && qty < availQty)) {
+        const splitFrac = Math.max(0.1, Math.min(0.95, qty / availQty));
+        cal.itemSplitRatioOverride[rKey] = Math.round(splitFrac * 1000) / 1000;
+        const cCat = customs.itemCategory || 'General_Cargo';
+        const prevCatSplit = Number(cal.categorySplitBias[cCat] ?? 0);
+        cal.categorySplitBias[cCat] = Math.max(-0.35, Math.min(0.45, Math.round((prevCatSplit * 0.75 + 0.12) * 1000) / 1000));
+      }
+      learnedItemsCount++;
+    }
+
+    if (actualShips.length === 0) continue;
+    learnedPlansCount++;
+
+    const cGroup = resolveWarehouseGroup(plan.warehouse || actualShips[0]?.warehouse || '').groupKey;
+    if (cbmSum >= 52 && cbmSum <= 72) {
+      cal.cbmTargetAdjustment = Math.max(
+        -1.5,
+        Math.min(1.2, Math.round(((Number(cal.cbmTargetAdjustment || 0) * 0.85) + (cbmSum - 67.7) * 0.15) * 100) / 100)
+      );
+    }
+    if (wtSum >= 16000 && wtSum <= FORTY_FT_SPECS.hardMaxPayloadKg) {
+      cal.payloadTargetAdjustmentKg = Math.max(
+        -3500,
+        Math.min(750, Math.round((Number(cal.payloadTargetAdjustmentKg || 0) * 0.85) + (wtSum - FORTY_FT_SPECS.recommendedMaxPayloadKg) * 0.15))
+      );
+    }
+    if (cbmSum >= 35) {
+      const actualRiskShare = riskyCbmSum / Math.max(1, cbmSum);
+      const baseRiskShare = Number(modelState.learnedConstraints?.maxRiskyCbmRatio ?? 0.3);
+      cal.riskyShareAdjustment = Math.max(
+        -0.08,
+        Math.min(0.08, Math.round(((Number(cal.riskyShareAdjustment || 0) * 0.85) + (actualRiskShare - baseRiskShare) * 0.15) * 1000) / 1000)
+      );
+    }
+
+    const jointUtilBonus = cbmSum >= 62 && wtSum >= 20000 ? 1.2 : 1.05;
+    reinforceActualContainerPatterns(modelState, cal, cGroup, actualShips, actualReceiptMap, jointUtilBonus);
+  }
+
+  if (learnedPlansCount > 0) {
+    await LoadingPlanModelState.findOneAndUpdate(
+      { modelKey: 'primary_loading_plan_model' },
+      {
+        $set: {
+          feedbackCalibration: cal,
+          featureWeights: modelState.featureWeights,
+          gnnModel: modelState.gnnModel,
+          rlPolicy: modelState.rlPolicy,
+          trainedAt: new Date(),
+          lastAutoLearnedAt: new Date(),
+          lastAutoLearnSource: options.sourceAction || 'frozen_custom_plan',
+          source: 'closed_loop_feedback',
+        },
+      }
+    );
+
+    if (!options.skipTfRetrain) {
+      try {
+        await Promise.race([
+          trainAndPersistTfModel(),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      } catch {
+        // Non-fatal: tabular weights, GNN, RL, and feedbackCalibration are already saved
+      }
+    }
+  }
+
+  return {
+    learnedPlansCount,
+    learnedItemsCount,
+    sourceAction: options.sourceAction || 'frozen_custom_plan',
+  };
+}
+
+/**
  * Feature Drift Detection (Weight Density, CBM/CTN, Risk Mix, New Data Delta & Age)
  * + Automated Re-Training Trigger when distribution shift or staleness crosses threshold.
  */

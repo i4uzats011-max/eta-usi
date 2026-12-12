@@ -3,6 +3,7 @@ import { connectToDatabase } from '@/lib/mongodb';
 import { isClearanceUserAuthenticated, isStaffOrAdminAuthenticated } from '@/lib/auth';
 import DraftLoadingPlan, { GoodsOrderMode, IOptimizedContainerManifest } from '@/models/DraftLoadingPlan';
 import { ensureBackgroundChinaSyncAndAudit } from '@/lib/warehouseLoadingHook';
+import { learnFromFrozenOrCustomPlan } from '@/lib/loadingPlanMlEngine';
 import {
   buildChinaVsDbExceptions,
   fetchTrueAvailableWarehouseInventory,
@@ -316,6 +317,16 @@ export async function POST(req: NextRequest) {
           (o) => o.container_no !== container.container_no
         );
       }
+      await learnFromFrozenOrCustomPlan({
+        containerPlans: [
+          {
+            planName: container.container_no,
+            warehouse: container.warehouse,
+            items: container.loading_sequence,
+          },
+        ],
+        sourceAction: 'freeze_plan',
+      }).catch(() => null);
     } else if (action === 'freeze_all_plans') {
       const containers: IOptimizedContainerManifest[] = Array.isArray(body?.containers) ? body.containers : [];
       if (containers.length === 0) {
@@ -332,6 +343,16 @@ export async function POST(req: NextRequest) {
         created.push(rec);
       }
       frozenRecord = created;
+      await learnFromFrozenOrCustomPlan({
+        containerPlans: containers
+          .filter((c) => c && Array.isArray(c.loading_sequence) && c.loading_sequence.length > 0)
+          .map((c) => ({
+            planName: c.container_no,
+            warehouse: c.warehouse,
+            items: c.loading_sequence,
+          })),
+        sourceAction: 'freeze_all_plans',
+      }).catch(() => null);
     } else if (action === 'unfreeze_plan') {
       const freezeId = String(body?.freeze_id || '').trim();
       if (!freezeId) {
@@ -344,6 +365,18 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'freeze_id is required to mark loaded.' }, { status: 400 });
       }
       frozenRecord = await markFrozenPlanLoaded(freezeId);
+      if (frozenRecord && Array.isArray((frozenRecord as any).items)) {
+        await learnFromFrozenOrCustomPlan({
+          containerPlans: [
+            {
+              planName: (frozenRecord as any).plan_name,
+              warehouse: (frozenRecord as any).warehouse,
+              items: (frozenRecord as any).items,
+            },
+          ],
+          sourceAction: 'mark_frozen_plan_loaded',
+        }).catch(() => null);
+      }
     }
 
     const plan = await generateLiveContainerLoadingPlan({

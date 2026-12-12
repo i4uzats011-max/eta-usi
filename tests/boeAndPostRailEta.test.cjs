@@ -94,4 +94,16 @@ test('BOE Tracker, Midnight Cron, Operation Head Click Modal & 68 CBM Optimizer 
   // 12. Verify Loading Plan Receipt Split Suffix (-S1, -S2, -S3, -S4...)
   assert.ok(livePanel.includes('receiptSplitMeta'), 'Loading plan must compute per-receipt split slice count');
   assert.ok(livePanel.includes('-{splitTag}'), 'Loading plan must display <receipt>-S1/-S2/-S4 format');
+
+  // 13. Verify Custom Uploaded & Frozen Loading Plans teach the ML Engine
+  const mlEngine = fs.readFileSync(path.join(root, 'lib', 'loadingPlanMlEngine.ts'), 'utf8');
+  assert.ok(mlEngine.includes('export async function learnFromFrozenOrCustomPlan'), 'Missing learnFromFrozenOrCustomPlan in loadingPlanMlEngine.ts');
+  const freezeUploadRoute = fs.readFileSync(path.join(root, 'app', 'api', 'loading-plan', 'freeze-upload', 'route.ts'), 'utf8');
+  assert.ok(freezeUploadRoute.includes('learnFromFrozenOrCustomPlan'), 'freeze-upload must train ML engine from uploaded custom plans');
+  const generateRoute = fs.readFileSync(path.join(root, 'app', 'api', 'loading-plan', 'generate', 'route.ts'), 'utf8');
+  assert.ok(generateRoute.includes('learnFromFrozenOrCustomPlan'), 'generate route must train ML engine on freeze_plan / freeze_all_plans / mark_loaded');
+
+  // 14. Verify NO_SPLIT Mode ML Risky-Goods Split Suggestions
+  assert.ok(livePanel.includes('noSplitRiskySuggestions'), 'Loading plan UI must compute noSplitRiskySuggestions in NO_SPLIT mode');
+  assert.ok(livePanel.includes('ML Risk Split Suggestion'), 'Loading plan UI must display ML Risk Split Suggestion banner in NO_SPLIT mode');
 });
