@@ -392,6 +392,24 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
     10
   );
 
+  const actToStateCode = parseInt(
+    getStateCode(
+      bill.deliveryStateCode ||
+        bill.shippingStateCode ||
+        bill.consigneeStateCode ||
+        bill.purchaserStateCode ||
+        bill.buyerStateCode ||
+        bill.deliveryState ||
+        bill.consigneeState ||
+        bill.purchaserState ||
+        bill.buyerState ||
+        detectedToEntry?.stateCode ||
+        detectedToEntry?.state ||
+        String(toStateCode)
+    ) || String(toStateCode),
+    10
+  );
+
   const isDelhiIntra = fromStateCode === toStateCode;
 
   // Items List
@@ -465,11 +483,56 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
   const cleanVehicleNo = formatVehicleNumber(bill.vehicleNumber);
   const hasVehicle = Boolean(cleanVehicleNo && cleanVehicleNo.length >= 4);
 
-  // Resolution of PIN code for Seller (North West Delhi / Badli defaults to 110042)
-  let resolvedFromPincode = bill.sellerPincode ? parseInt(bill.sellerPincode, 10) : extractPincode(bill.sellerAddress, 110042);
-  if (!resolvedFromPincode || (resolvedFromPincode === 110006 && String(bill.sellerAddress || '').toLowerCase().includes('badli'))) {
+  // Dispatch From Address (uses sellerDispatchAddress if changed, else seller's registered address)
+  const dispatchAddrFull = String(
+    bill.sellerDispatchAddress ||
+      bill.dispatchAddress ||
+      bill.sellerAddress ||
+      'ground floor, house no. 371 plot no. 319, Badli Road, Badli Sub Post Office, Badli, New Delhi'
+  ).trim();
+  const dispatchCity = String(
+    bill.sellerDispatchCity || bill.dispatchCity || bill.sellerCity || ''
+  ).trim();
+  const actFromStateCode = parseInt(
+    getStateCode(
+      bill.sellerDispatchStateCode ||
+        bill.dispatchStateCode ||
+        bill.sellerStateCode ||
+        bill.sellerState ||
+        'Delhi'
+    ) || String(fromStateCode),
+    10
+  );
+
+  const explicitDispatchPin = Number(
+    String(bill.sellerDispatchPincode || bill.dispatchPincode || '').replace(/\D/g, '').slice(0, 6)
+  );
+  const detectedFromDispatchAddr = dispatchAddrFull ? extractPincode(dispatchAddrFull, 0) : 0;
+  let resolvedFromPincode =
+    explicitDispatchPin >= 100000 && explicitDispatchPin <= 999999
+      ? explicitDispatchPin
+      : detectedFromDispatchAddr >= 100000
+      ? detectedFromDispatchAddr
+      : bill.sellerPincode
+      ? parseInt(bill.sellerPincode, 10)
+      : extractPincode(bill.sellerAddress, 110042);
+  if (!resolvedFromPincode || (resolvedFromPincode === 110006 && dispatchAddrFull.toLowerCase().includes('badli'))) {
     resolvedFromPincode = 110042;
   }
+
+  // NIC transactionType:
+  // 1 = Regular, 2 = Bill To - Ship To, 3 = Bill From - Dispatch From, 4 = Combination of 2 and 3
+  const dispatchStateDiffers = fromStateCode !== actFromStateCode;
+  const shippingStateDiffers = toStateCode !== actToStateCode;
+  const computedTransactionType =
+    dispatchStateDiffers && shippingStateDiffers
+      ? 4
+      : shippingStateDiffers
+      ? 2
+      : dispatchStateDiffers
+      ? 3
+      : 1;
+  const finalTransactionType = Number(bill.transactionType || bill.transType) || computedTransactionType;
 
   const mainHsnCode = String(itemList[0]?.hsnCode || bill.hsnCode || '94039900').replace(/\D/g, '');
 
@@ -481,15 +544,15 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
     docType: 'INV',
     docNo: docNo.slice(0, 16),
     docDate,
-    transactionType: Number(bill.transactionType || bill.transType || 1) || 1,
-    transType: Number(bill.transactionType || bill.transType || 1) || 1,
+    transactionType: finalTransactionType,
+    transType: finalTransactionType,
     fromGstin,
     fromTrdName,
-    fromAddr1: (bill.sellerAddress || 'ground floor, house no. 371 plot no. 319, Badli Road, Badli Sub Post Office, Badli, New Delhi').trim().slice(0, 120),
+    fromAddr1: dispatchAddrFull.slice(0, 120),
     fromAddr2: String(resolvedFromPincode),
-    fromPlace: '',
-    actualFromStateCode: fromStateCode,
-    actFromStateCode: fromStateCode,
+    fromPlace: dispatchCity.slice(0, 50),
+    actualFromStateCode: actFromStateCode,
+    actFromStateCode,
     fromPincode: resolvedFromPincode,
     fromStateCode,
     toGstin,
@@ -498,8 +561,8 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
     toAddr2: '',
     toPlace: '',
     toPincode,
-    actualToStateCode: toStateCode,
-    actToStateCode: toStateCode,
+    actualToStateCode: actToStateCode,
+    actToStateCode,
     toStateCode,
     totalValue: Number(totalTaxable.toFixed(2)),
     cgstValue: cgstVal,

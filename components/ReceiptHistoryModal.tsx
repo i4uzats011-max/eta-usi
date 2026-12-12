@@ -75,6 +75,25 @@ interface ReceiptHistoryResponse {
     status: string;
     summary: string;
     detected_at: string;
+    resolved_at?: string | null;
+    resolved_by?: string;
+  }>;
+  db_history?: Array<{
+    event: string;
+    date: string;
+    timestamp: string | null;
+    details: string;
+    actor: string;
+    type: string;
+  }>;
+  china_history?: Array<{
+    event: string;
+    date: string;
+    timestamp: string | null;
+    details: string;
+    status: string;
+    resolved_at?: string | null;
+    resolved_by?: string;
   }>;
 }
 
@@ -85,9 +104,13 @@ function fmtTriple(t: Triple | null | undefined) {
 
 export default function ReceiptHistoryModal({
   receipt,
+  warehouse,
+  receiptId,
   onClose,
 }: {
   receipt: string | null;
+  warehouse?: string | null;
+  receiptId?: string | null;
   onClose: () => void;
 }) {
   const [loading, setLoading] = useState(false);
@@ -102,7 +125,10 @@ export default function ReceiptHistoryModal({
     let active = true;
     setLoading(true);
     setError(null);
-    fetch(`/api/warehouse/receipt-history?receipt=${encodeURIComponent(receipt)}`, { cache: 'no-store' })
+    const params = new URLSearchParams({ receipt });
+    if (warehouse) params.set('warehouse', warehouse);
+    if (receiptId) params.set('receiptId', receiptId);
+    fetch(`/api/warehouse/receipt-history?${params.toString()}`, { cache: 'no-store' })
       .then((res) => res.json().then((d) => ({ ok: res.ok, d })))
       .then(({ ok, d }) => {
         if (!active) return;
@@ -118,7 +144,7 @@ export default function ReceiptHistoryModal({
     return () => {
       active = false;
     };
-  }, [receipt]);
+  }, [receipt, warehouse, receiptId]);
 
   if (!receipt) return null;
 
@@ -128,7 +154,7 @@ export default function ReceiptHistoryModal({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
+        className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 bg-slate-900 px-5 py-3.5 text-white">
@@ -334,6 +360,64 @@ export default function ReceiptHistoryModal({
                   ))}
                 </div>
               )}
+
+              {/* DB Warehouse History & China Warehouse History */}
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {/* DB Warehouse History */}
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/50 p-3">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                    <Warehouse className="h-4 w-4 text-emerald-600" />
+                    Our DB Warehouse History ({data.db_history?.length || 0})
+                  </div>
+                  {!data.db_history || data.db_history.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">No DB warehouse events recorded.</div>
+                  ) : (
+                    <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
+                      {data.db_history.map((ev, idx) => (
+                        <div key={idx} className="rounded-lg border border-slate-200/80 bg-white p-2 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-800">{ev.event}</span>
+                            <span className="text-[10px] text-slate-400">
+                              {ev.date || (ev.timestamp ? new Date(ev.timestamp).toLocaleDateString() : '—')}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-slate-600">{ev.details}</div>
+                          {ev.actor && <div className="mt-0.5 text-[10px] text-slate-400">By: {ev.actor}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* China Warehouse History */}
+                <div className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/30 p-3">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-sky-950">
+                    <Warehouse className="h-4 w-4 text-sky-600" />
+                    China Warehouse History ({data.china_history?.length || 0})
+                  </div>
+                  {!data.china_history || data.china_history.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">No China Warehouse sync history yet.</div>
+                  ) : (
+                    <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
+                      {data.china_history.map((ev, idx) => (
+                        <div key={idx} className="rounded-lg border border-sky-200/70 bg-white p-2 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-sky-900">{ev.event}</span>
+                            <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[9px] font-bold text-sky-800">
+                              {ev.status}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-slate-600">{ev.details}</div>
+                          <div className="mt-0.5 text-[10px] text-slate-400">
+                            {ev.date || (ev.timestamp ? new Date(ev.timestamp).toLocaleString() : '—')}
+                            {ev.resolved_at ? ` • Resolved ${new Date(ev.resolved_at).toLocaleDateString()}` : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
 
               {/* Mismatches */}
               {data.mismatches.length > 0 && (

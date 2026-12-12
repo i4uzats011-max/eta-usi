@@ -677,16 +677,25 @@ export default function LiveAutoLoadingPlanPanel({
     let dbCtn = 0;
     let dbCbm = 0;
     let dbKg = 0;
+    let syncedDbCtn = 0;
+    let syncedDbCbm = 0;
+    let syncedDbKg = 0;
     let cnCtn = 0;
     let cnCbm = 0;
     let cnKg = 0;
     let syncedCount = 0;
     for (const u of filteredUnverifiedReceipts) {
-      dbCtn += u.db_cartons ?? u.cartons ?? 0;
-      dbCbm += u.db_cbm ?? u.cbm ?? 0;
-      dbKg += u.db_weight_kg ?? u.weight_kg ?? 0;
+      const dCtn = u.db_cartons ?? u.cartons ?? 0;
+      const dCbm = u.db_cbm ?? u.cbm ?? 0;
+      const dKg = u.db_weight_kg ?? u.weight_kg ?? 0;
+      dbCtn += dCtn;
+      dbCbm += dCbm;
+      dbKg += dKg;
       if (u.china_cartons !== null && u.china_cartons !== undefined) {
         syncedCount++;
+        syncedDbCtn += dCtn;
+        syncedDbCbm += dCbm;
+        syncedDbKg += dKg;
         cnCtn += u.china_cartons;
         cnCbm += u.china_cbm ?? 0;
         cnKg += u.china_weight_kg ?? 0;
@@ -697,12 +706,15 @@ export default function LiveAutoLoadingPlanPanel({
       dbCtn: Math.round(dbCtn),
       dbCbm: Math.round(dbCbm * 100) / 100,
       dbKg: Math.round(dbKg),
+      syncedDbCtn: Math.round(syncedDbCtn),
+      syncedDbCbm: Math.round(syncedDbCbm * 100) / 100,
+      syncedDbKg: Math.round(syncedDbKg),
       cnCtn: Math.round(cnCtn),
       cnCbm: Math.round(cnCbm * 100) / 100,
       cnKg: Math.round(cnKg),
-      diffCtn: Math.round(cnCtn - dbCtn),
-      diffCbm: Math.round((cnCbm - dbCbm) * 100) / 100,
-      diffKg: Math.round(cnKg - dbKg),
+      diffCtn: Math.round(cnCtn - syncedDbCtn),
+      diffCbm: Math.round((cnCbm - syncedDbCbm) * 100) / 100,
+      diffKg: Math.round(cnKg - syncedDbKg),
     };
   }, [filteredUnverifiedReceipts]);
 
@@ -3249,10 +3261,12 @@ export default function LiveAutoLoadingPlanPanel({
               </div>
             </div>
 
-            {/* Stacked 3-Tier Summary: 1. Total in DB -> 2. Total in China WH -> 3. Balance Difference */}
+            {/* Stacked 3-Tier Summary: 1. Total in DB -> 2. Total in China WH -> 3. Synced Balance Difference */}
             <div className="grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-white p-2.5 text-[11px] sm:grid-cols-3">
               <div className="rounded-lg bg-slate-50 px-3 py-1.5">
-                <div className="text-[10px] font-bold uppercase text-slate-500">1. Total in Our DB</div>
+                <div className="text-[10px] font-bold uppercase text-slate-500">
+                  1. Our DB ({unverifiedTotals.syncedCount} synced: {unverifiedTotals.syncedDbCtn.toLocaleString()} ctn)
+                </div>
                 <div className="mt-0.5 font-bold tabular-nums text-slate-900">
                   {unverifiedTotals.dbCtn.toLocaleString()} ctn · {unverifiedTotals.dbCbm.toFixed(2)} m³ · {unverifiedTotals.dbKg.toLocaleString()} kg
                 </div>
@@ -3266,7 +3280,7 @@ export default function LiveAutoLoadingPlanPanel({
                 </div>
               </div>
               <div className="rounded-lg bg-rose-50/70 px-3 py-1.5">
-                <div className="text-[10px] font-bold uppercase text-rose-700">3. Balance Difference (China − DB)</div>
+                <div className="text-[10px] font-bold uppercase text-rose-700">3. Synced Difference (China − DB)</div>
                 <div className="mt-0.5 font-bold tabular-nums text-rose-800">
                   {unverifiedTotals.diffCtn > 0 ? `+${unverifiedTotals.diffCtn}` : unverifiedTotals.diffCtn} ctn ·{' '}
                   {unverifiedTotals.diffCbm > 0 ? `+${unverifiedTotals.diffCbm.toFixed(2)}` : unverifiedTotals.diffCbm.toFixed(2)} m³ ·{' '}
@@ -3297,7 +3311,11 @@ export default function LiveAutoLoadingPlanPanel({
                         Difference (China − DB)
                       </th>
                       <th rowSpan={2} className="px-2.5 py-2">Why Excluded</th>
-                      {!readOnly && <th rowSpan={2} className="px-2.5 py-2 text-right">Actions</th>}
+                      {!readOnly && (
+                        <th rowSpan={2} className="sticky right-0 z-20 bg-slate-50 px-2.5 py-2 text-right shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.08)]">
+                          Actions
+                        </th>
+                      )}
                     </tr>
                     <tr className="border-b border-slate-200">
                       <th className="border-l border-slate-200 bg-sky-50/40 px-2 py-1 text-right text-sky-700">CTN</th>
@@ -3430,7 +3448,7 @@ export default function LiveAutoLoadingPlanPanel({
                             )}
                           </td>
                           {!readOnly && (
-                            <td className="px-2.5 py-2 text-right">
+                            <td className="sticky right-0 z-10 bg-white px-2.5 py-2 text-right shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.08)]">
                               <div className="inline-flex items-center gap-1">
                                 {isEditing ? (
                                   <>

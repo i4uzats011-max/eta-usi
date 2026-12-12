@@ -279,6 +279,18 @@ export async function POST(req: NextRequest) {
       let sellerPincode = item.sellerPincode || '';
       let sellerState = item.sellerState || '';
       let sellerStateCode = item.sellerStateCode || '';
+      const sellerDispatchAddress = String(item.sellerDispatchAddress || sellerAddress || '').trim();
+      const sellerDispatchCity = String(item.sellerDispatchCity || sellerCity || '').trim();
+      const sellerDispatchPincode = String(
+        item.sellerDispatchPincode ||
+          extractPincodeFromAddress(sellerDispatchAddress) ||
+          autoDetectPincodeFromAddress(sellerDispatchAddress)?.pincode ||
+          sellerPincode ||
+          ''
+      ).trim();
+      const sellerDispatchStateCode = String(item.sellerDispatchStateCode || sellerStateCode || '07').trim();
+      const deliveryState = String(item.deliveryState || item.consigneeState || '').trim();
+      const deliveryStateCode = String(item.deliveryStateCode || item.consigneeStateCode || '').trim();
       let sellerPhone = item.sellerPhone || '';
       let sellerEmail = item.sellerEmail || '';
       let sellerId = item.sellerId || '';
@@ -515,6 +527,10 @@ export async function POST(req: NextRequest) {
         existingBill.sellerPincode = sellerPincode;
         existingBill.sellerState = sellerState;
         existingBill.sellerStateCode = sellerStateCode;
+        if (sellerDispatchAddress) existingBill.sellerDispatchAddress = sellerDispatchAddress;
+        if (sellerDispatchCity) existingBill.sellerDispatchCity = sellerDispatchCity;
+        if (sellerDispatchPincode) existingBill.sellerDispatchPincode = sellerDispatchPincode;
+        if (sellerDispatchStateCode) existingBill.sellerDispatchStateCode = sellerDispatchStateCode;
         existingBill.sellerPhone = sellerPhone;
         existingBill.sellerEmail = sellerEmail;
 
@@ -534,6 +550,8 @@ export async function POST(req: NextRequest) {
         if (consigneePincode) existingBill.consigneePincode = consigneePincode;
         if (deliveryAddress) existingBill.deliveryAddress = deliveryAddress;
         if (deliveryPincode) existingBill.deliveryPincode = deliveryPincode;
+        if (deliveryState) existingBill.deliveryState = deliveryState;
+        if (deliveryStateCode) existingBill.deliveryStateCode = deliveryStateCode;
 
         existingBill.buyerName = buyerName;
         existingBill.buyerAddress = buyerAddress;
@@ -600,6 +618,10 @@ export async function POST(req: NextRequest) {
           sellerPincode,
           sellerState,
           sellerStateCode,
+          sellerDispatchAddress: sellerDispatchAddress || sellerAddress,
+          sellerDispatchCity: sellerDispatchCity || sellerCity,
+          sellerDispatchPincode: sellerDispatchPincode || sellerPincode,
+          sellerDispatchStateCode: sellerDispatchStateCode || sellerStateCode,
           sellerPhone,
           sellerEmail,
           purchaserName,
@@ -616,6 +638,8 @@ export async function POST(req: NextRequest) {
           consigneePincode,
           deliveryAddress,
           deliveryPincode,
+          deliveryState: deliveryState || consigneeState,
+          deliveryStateCode: deliveryStateCode || consigneeStateCode,
           buyerName,
           buyerAddress,
           buyerGstin,
@@ -873,12 +897,13 @@ export async function PUT(req: NextRequest) {
       'taxableValue', 'igstAmount', 'totalAmount', 'rate',
       'sellerId', 'sellerName', 'sellerGstin', 'sellerAddress', 'sellerCity',
       'sellerPincode', 'sellerState', 'sellerStateCode', 'sellerPhone', 'sellerEmail',
+      'sellerDispatchAddress', 'sellerDispatchCity', 'sellerDispatchPincode', 'sellerDispatchStateCode',
       'purchaserName', 'purchaserRegistrationType', 'purchaserGstin', 'purchaserAddress',
       'purchaserState', 'purchaserStateCode',
       'consigneeName', 'consigneeAddress', 'consigneeGstin', 'consigneeState', 'consigneeStateCode', 'consigneePincode',
       'buyerName', 'buyerAddress', 'buyerGstin', 'buyerState', 'buyerStateCode',
       'vehicleNumber', 'destination', 'eWayBillNo', 'deliveryDate', 'deliveryTime',
-      'deliveryAddressTitle', 'deliveryAddress', 'deliveryPincode', 'deliveryPhone',
+      'deliveryAddressTitle', 'deliveryAddress', 'deliveryPincode', 'deliveryState', 'deliveryStateCode', 'deliveryPhone',
       'modeOfPayment', 'referenceNo', 'otherReferences', 'buyerOrderNo', 'buyerOrderDate',
       'dispatchDocNo', 'deliveryNote', 'deliveryNoteDate', 'termsOfDelivery',
       'container', 'containerNumber', 'commodity', 'mainMarka', 'subMarka', 'party'

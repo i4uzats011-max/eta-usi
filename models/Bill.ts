@@ -55,6 +55,10 @@ export interface IBill extends Document {
   sellerPincode?: string;
   sellerState?: string;
   sellerStateCode?: string;
+  sellerDispatchAddress?: string;
+  sellerDispatchCity?: string;
+  sellerDispatchPincode?: string;
+  sellerDispatchStateCode?: string;
   sellerPhone?: string;
   sellerEmail?: string;
 
@@ -89,6 +93,8 @@ export interface IBill extends Document {
   deliveryAddressTitle?: string;
   deliveryAddress?: string;
   deliveryPincode?: string;
+  deliveryState?: string;
+  deliveryStateCode?: string;
   deliveryPhone?: string;
 
   // Dispatcher & Vehicle Workflow Details
@@ -198,6 +204,10 @@ const BillSchema = new Schema<IBill>(
     sellerPincode: { type: String, default: '' },
     sellerState: { type: String, default: '' },
     sellerStateCode: { type: String, default: '' },
+    sellerDispatchAddress: { type: String, default: '' },
+    sellerDispatchCity: { type: String, default: '' },
+    sellerDispatchPincode: { type: String, default: '' },
+    sellerDispatchStateCode: { type: String, default: '' },
     sellerPhone: { type: String, default: '' },
     sellerEmail: { type: String, default: '' },
 
@@ -232,6 +242,8 @@ const BillSchema = new Schema<IBill>(
     deliveryAddressTitle: { type: String, default: '' },
     deliveryAddress: { type: String, default: '' },
     deliveryPincode: { type: String, default: '' },
+    deliveryState: { type: String, default: '' },
+    deliveryStateCode: { type: String, default: '' },
     deliveryPhone: { type: String, default: '' },
 
     vehicleNumber: { type: String, default: '', index: true, trim: true },

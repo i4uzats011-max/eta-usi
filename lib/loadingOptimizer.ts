@@ -1972,12 +1972,20 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     learnCopyItemMlPriors().catch(() => null),
   ]);
 
-  const unresolvedSet = new Set(
-    (unresolvedLogs as any[]).map((x) => normalizeReceiptKey(x.receipt)).filter(Boolean)
-  );
-  const criticalChinaMismatchSet = new Set(
-    (pendingChinaMismatches as any[]).map((x) => normalizeReceiptKey(x.receipt)).filter(Boolean)
-  );
+  const unresolvedSet = new Set<string>();
+  for (const x of unresolvedLogs as any[]) {
+    const rk = normalizeReceiptKey(x.receipt);
+    if (!rk) continue;
+    const xWh = x.warehouse ? canonicalizeMlWarehouseName(x.warehouse) : '';
+    unresolvedSet.add(xWh ? `${xWh}___${rk}` : rk);
+  }
+  const criticalChinaMismatchSet = new Set<string>();
+  for (const x of pendingChinaMismatches as any[]) {
+    const rk = normalizeReceiptKey(x.receipt);
+    if (!rk) continue;
+    const xWh = x.warehouse ? canonicalizeMlWarehouseName(x.warehouse) : '';
+    criticalChinaMismatchSet.add(xWh ? `${xWh}___${rk}` : rk);
+  }
 
   // Build active Stage-2 frozen lock ledger per receipt_id & receipt_no
   const frozenById = new Map<string, { cartons: number; cbm: number; weight_kg: number }>();
@@ -2034,12 +2042,13 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       const arr = shipsById.get(idStr) || [];
       arr.push(s);
       shipsById.set(idStr, arr);
-    }
-    const rKey = normalizeReceiptKey(s.receipt);
-    if (rKey) {
-      const arr = shipsByNo.get(rKey) || [];
-      arr.push(s);
-      shipsByNo.set(rKey, arr);
+    } else {
+      const rKey = normalizeReceiptKey(s.receipt);
+      if (rKey) {
+        const arr = shipsByNo.get(rKey) || [];
+        arr.push(s);
+        shipsByNo.set(rKey, arr);
+      }
     }
   }
 
@@ -2060,7 +2069,10 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
   const mismatchByReceipt = new Map<string, any>();
   for (const m of pendingChinaMismatches as any[]) {
     const rk = normalizeReceiptKey(m.receipt);
-    if (rk && !mismatchByReceipt.has(rk)) mismatchByReceipt.set(rk, m);
+    if (!rk) continue;
+    const mWh = m.warehouse ? canonicalizeMlWarehouseName(m.warehouse) : '';
+    const wk = mWh ? `${mWh}___${rk}` : rk;
+    if (!mismatchByReceipt.has(wk)) mismatchByReceipt.set(wk, m);
   }
 
   for (const doc of rawReceipts as any[]) {
@@ -2184,12 +2196,13 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
         ? Math.max(0, Math.round(Number(doc.chinaDeliveredQty)))
         : null;
 
+    const whKey = `${wh}___${rKey}`;
     let unverifiedReason = '';
     if (doc.chinaStockState === 1) {
       unverifiedReason = 'China WH Dispatched / DB Still Open';
-    } else if (unresolvedSet.has(rKey)) {
+    } else if (unresolvedSet.has(whKey) || unresolvedSet.has(rKey)) {
       unverifiedReason = 'Unresolved Inventory Balance Exception';
-    } else if (criticalChinaMismatchSet.has(rKey)) {
+    } else if (criticalChinaMismatchSet.has(whKey) || criticalChinaMismatchSet.has(rKey)) {
       unverifiedReason = 'China WH vs DB Qty/CBM/Status Mismatch';
     } else if (disc.status !== 'Approved' && (doc.hasMismatch || disc.hasDiscrepancy)) {
       unverifiedReason = 'Unapproved Discrepancy Flagged';
@@ -2224,7 +2237,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       else if (unverifiedReason === 'Not Verified in Live China WH Sync') excludedUnsyncedLegacy++;
       else excludedShippedOrZero++;
 
-      const mDoc = mismatchByReceipt.get(rKey);
+      const mDoc = mismatchByReceipt.get(whKey) || mismatchByReceipt.get(rKey);
       const pData = mDoc?.portalData;
       // ALWAYS show TRUE DB Shipment-ledger balance (Received − Loaded in Container) on Our DB side,
       // NOT Math.min(db, china), so mismatches like 261201004 (DB 202 vs China 62 => -140 diff) show accurately!

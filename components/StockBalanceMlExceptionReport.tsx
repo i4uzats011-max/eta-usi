@@ -155,7 +155,11 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
   const [partyFilter, setPartyFilter] = useState<string>('ALL');
   const [search, setSearch] = useState<string>('');
   const [expandedReceipt, setExpandedReceipt] = useState<string | null>(null);
-  const [historyModalReceipt, setHistoryModalReceipt] = useState<string | null>(null);
+  const [historyModalTarget, setHistoryModalTarget] = useState<{
+    receipt: string;
+    warehouse: string;
+    receiptId: string;
+  } | null>(null);
   const [showErrorReport, setShowErrorReport] = useState(false);
   const [errorTypeFilter, setErrorTypeFilter] = useState<'ALL' | ZeroBalanceErrorType>('ALL');
   const [editingRow, setEditingRow] = useState<{
@@ -443,108 +447,85 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
         </div>
       )}
 
-      {/* 3-Tier Stacked Comparison Cards: 1) Our DB Warehouse -> 2) China Warehouse -> 3) Balance Difference */}
-      <div className="space-y-2.5">
-        {/* Tier 1: Total in Our DB Warehouse */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="mb-2.5 flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-800">
-              <Warehouse className="h-3.5 w-3.5 text-slate-600" />
-              1. Total in Our DB Warehouse ({totals.total_receipts} Receipts)
+      {/* Simple Current Stock Balance Comparison: Our DB Warehouse vs China Warehouse vs Difference */}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 shadow-sm">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-emerald-900">
+              <Warehouse className="h-3.5 w-3.5 text-emerald-600" />
+              Our DB Warehouse (Current Balance)
             </span>
-            <span className="text-[11px] font-medium text-slate-500">
-              Equation: DB Balance = DB Received − Loaded in Container
-            </span>
+            <span className="text-[11px] font-semibold text-emerald-700">{totals.total_receipts} Receipts</span>
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <div className="rounded-xl border border-slate-100 bg-slate-50/80 px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Total Received in DB WH</div>
-              <div className="mt-1 text-sm">
-                <TripleCompact triple={totals.db_received} tone="slate" />
-              </div>
+          <div className="mt-2.5 grid grid-cols-3 gap-2 tabular-nums">
+            <div className="rounded-xl bg-white px-3 py-2 border border-emerald-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">Cartons</div>
+              <div className="text-base font-black text-emerald-900">{Math.round(totals.db_balance.ctn).toLocaleString()}</div>
             </div>
-            <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-700">Loaded in Container (DB)</div>
-              <div className="mt-1 text-sm">
-                <TripleCompact triple={totals.db_loaded} tone="indigo" />
-              </div>
+            <div className="rounded-xl bg-white px-3 py-2 border border-emerald-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">CBM (m³)</div>
+              <div className="text-base font-black text-emerald-900">{totals.db_balance.cbm.toFixed(2)}</div>
             </div>
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">Balance Available in DB WH</div>
-              <div className="mt-1 text-sm">
-                <TripleCompact triple={totals.db_balance} tone="emerald" />
-              </div>
+            <div className="rounded-xl bg-white px-3 py-2 border border-emerald-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">Weight (kg)</div>
+              <div className="text-base font-black text-emerald-900">{Math.round(totals.db_balance.kg).toLocaleString()}</div>
             </div>
           </div>
         </div>
 
-        {/* Tier 2: Total in China Warehouse */}
-        <div className="rounded-2xl border border-sky-200 bg-sky-50/30 p-4 shadow-sm">
-          <div className="mb-2.5 flex items-center justify-between">
+        <div className="rounded-2xl border border-sky-200 bg-sky-50/40 p-4 shadow-sm">
+          <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-sky-900">
               <Warehouse className="h-3.5 w-3.5 text-sky-600" />
-              2. Total in China Warehouse ({totals.total_receipts - totals.unsynced_receipts} Synced · {totals.unsynced_receipts} Unsynced)
+              China Warehouse (Current Balance)
             </span>
-            <span className="text-[11px] font-medium text-sky-700">
-              Equation: China Total = China Delivered + China Balance Available
+            <span className="text-[11px] font-semibold text-sky-700">
+              {totals.total_receipts - totals.unsynced_receipts} Synced
             </span>
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <div className="rounded-xl border border-sky-200/80 bg-white px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-700">Total Stock in China WH</div>
-              <div className="mt-1 text-sm">
-                <TripleCompact triple={totals.china_received} tone="sky" />
-              </div>
+          <div className="mt-2.5 grid grid-cols-3 gap-2 tabular-nums">
+            <div className="rounded-xl bg-white px-3 py-2 border border-sky-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">Cartons</div>
+              <div className="text-base font-black text-sky-900">{Math.round(totals.china_balance.ctn).toLocaleString()}</div>
             </div>
-            <div className="rounded-xl border border-sky-200/80 bg-white px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-700">Delivered from China WH</div>
-              <div className="mt-1 text-sm">
-                <TripleCompact triple={totals.china_delivered} tone="sky" />
-              </div>
+            <div className="rounded-xl bg-white px-3 py-2 border border-sky-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">CBM (m³)</div>
+              <div className="text-base font-black text-sky-900">{totals.china_balance.cbm.toFixed(2)}</div>
             </div>
-            <div className="rounded-xl border border-sky-300 bg-white px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-900">Balance Available in China WH</div>
-              <div className="mt-1 text-sm">
-                <TripleCompact triple={totals.china_balance} tone="sky" />
-              </div>
+            <div className="rounded-xl bg-white px-3 py-2 border border-sky-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">Weight (kg)</div>
+              <div className="text-base font-black text-sky-900">{Math.round(totals.china_balance.kg).toLocaleString()}</div>
             </div>
           </div>
         </div>
 
-        {/* Tier 3: Net Difference (China WH − Our DB) */}
         <div className="rounded-2xl border border-rose-200 bg-rose-50/40 p-4 shadow-sm">
-          <div className="mb-2.5 flex items-center justify-between">
+          <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-rose-900">
               <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
-              3. Balance Difference (China Warehouse − Our DB Warehouse)
+              Balance Difference (China − DB)
             </span>
             <span className="text-[11px] font-semibold text-rose-700">
-              CTN Diff: {report.parameter_counts.ctn_diff} · CBM Diff: {report.parameter_counts.cbm_diff} · KG Diff: {report.parameter_counts.kg_diff}
+              {totals.exception_receipts} Exceptions
             </span>
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <div className="rounded-xl border border-rose-200/70 bg-white px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Δ Total Received (China − DB)</div>
-              <div className="mt-1 flex flex-wrap gap-3 text-sm tabular-nums">
-                <span className={diffColor(totals.diff_received.ctn, 0)}>{fmtSigned(totals.diff_received.ctn, 0)} ctn</span>
-                <span className={diffColor(totals.diff_received.cbm, 0.05)}>{fmtSigned(totals.diff_received.cbm, 2)} m³</span>
-                <span className={diffColor(totals.diff_received.kg, 1)}>{fmtSigned(totals.diff_received.kg, 0)} kg</span>
+          <div className="mt-2.5 grid grid-cols-3 gap-2 tabular-nums">
+            <div className="rounded-xl bg-white px-3 py-2 border border-rose-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">Δ CTN</div>
+              <div className={`text-base font-black ${diffColor(totals.diff_balance.ctn, 0)}`}>
+                {fmtSigned(totals.diff_balance.ctn, 0)}
               </div>
             </div>
-            <div className="rounded-xl border border-rose-200/70 bg-white px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Δ Delivered vs Loaded (China − DB)</div>
-              <div className="mt-1 flex flex-wrap gap-3 text-sm tabular-nums">
-                <span className={diffColor(totals.diff_delivered_vs_loaded.ctn, 0)}>{fmtSigned(totals.diff_delivered_vs_loaded.ctn, 0)} ctn</span>
-                <span className={diffColor(totals.diff_delivered_vs_loaded.cbm, 0.05)}>{fmtSigned(totals.diff_delivered_vs_loaded.cbm, 2)} m³</span>
-                <span className={diffColor(totals.diff_delivered_vs_loaded.kg, 1)}>{fmtSigned(totals.diff_delivered_vs_loaded.kg, 0)} kg</span>
+            <div className="rounded-xl bg-white px-3 py-2 border border-rose-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">Δ CBM</div>
+              <div className={`text-base font-black ${diffColor(totals.diff_balance.cbm, 0.05)}`}>
+                {fmtSigned(totals.diff_balance.cbm, 2)}
               </div>
             </div>
-            <div className="rounded-xl border border-rose-300 bg-white px-3.5 py-2.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-rose-800">Δ Available Balance (China − DB)</div>
-              <div className="mt-1 flex flex-wrap gap-3 text-sm tabular-nums">
-                <span className={diffColor(totals.diff_balance.ctn, 0)}>{fmtSigned(totals.diff_balance.ctn, 0)} ctn</span>
-                <span className={diffColor(totals.diff_balance.cbm, 0.05)}>{fmtSigned(totals.diff_balance.cbm, 2)} m³</span>
-                <span className={diffColor(totals.diff_balance.kg, 1)}>{fmtSigned(totals.diff_balance.kg, 0)} kg</span>
+            <div className="rounded-xl bg-white px-3 py-2 border border-rose-100">
+              <div className="text-[10px] font-bold uppercase text-slate-400">Δ KG</div>
+              <div className={`text-base font-black ${diffColor(totals.diff_balance.kg, 1)}`}>
+                {fmtSigned(totals.diff_balance.kg, 0)}
               </div>
             </div>
           </div>
@@ -767,7 +748,13 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
                           <td className="px-2.5 py-2">
                             <button
                               type="button"
-                              onClick={() => setHistoryModalReceipt(e.receipt)}
+                              onClick={() =>
+                                setHistoryModalTarget({
+                                  receipt: e.receipt,
+                                  warehouse: e.warehouse,
+                                  receiptId: e.receipt_id,
+                                })
+                              }
                               title="Click to view full receipt loading & container history"
                               className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
                             >
@@ -807,27 +794,27 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
             Showing {Math.min(filteredItems.length, 200)} of {filteredItems.length} records
           </span>
           <span className="text-[11px] text-slate-500">
-            Click any row to inspect the full 3×3 matrix (Received / Delivered-Loaded / Balance × CTN·CBM·KG)
+            Click a Receipt No. for full DB &amp; China Warehouse History • Click row for Received/Loaded breakdown
           </span>
         </div>
 
         <div className="max-h-[620px] overflow-auto">
-          <table className="w-full min-w-[1220px] border-collapse text-left text-xs">
+          <table className="w-full min-w-[1120px] border-collapse text-left text-xs">
             <thead className="sticky top-0 z-10 bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500">
               <tr className="border-b border-slate-200">
                 <th className="w-7 px-2 py-2.5" />
                 <th className="px-2.5 py-2.5">Receipt / WH / Marka</th>
                 <th className="px-2.5 py-2.5">Item</th>
-                <th className="border-l border-slate-200 bg-slate-100/70 px-2.5 py-2.5 text-slate-800">
-                  Our DB Warehouse (Recv / Load / Bal)
+                <th className="border-l border-slate-200 bg-emerald-50/70 px-2.5 py-2.5 text-emerald-900">
+                  DB Warehouse (Current Balance)
                 </th>
                 <th className="border-l border-slate-200 bg-sky-50/70 px-2.5 py-2.5 text-sky-900">
-                  China Warehouse (Total / Deliv / Bal)
+                  China Warehouse (Current Balance)
                 </th>
                 <th className="border-l border-slate-200 bg-rose-50/70 px-2.5 py-2.5 text-rose-900">
                   Balance Diff (China − DB)
                 </th>
-                <th className="border-l border-slate-200 px-2.5 py-2.5">ML Verdict & Root Cause</th>
+                <th className="border-l border-slate-200 px-2.5 py-2.5">Stock Status &amp; Reason</th>
                 {!readOnly && <th className="px-2.5 py-2.5 text-right">Action</th>}
               </tr>
             </thead>
@@ -859,9 +846,13 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
                             type="button"
                             onClick={(ev) => {
                               ev.stopPropagation();
-                              setHistoryModalReceipt(it.receipt);
+                              setHistoryModalTarget({
+                                receipt: it.receipt,
+                                warehouse: it.warehouse,
+                                receiptId: it.receipt_id,
+                              });
                             }}
-                            title="Click to view full receipt loading & container history"
+                            title="Click to view full DB & China Warehouse history"
                             className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
                           >
                             {it.receipt}
@@ -882,42 +873,44 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
                           {it.commodity}
                         </td>
 
-                        {/* Our DB 3 Pillars */}
-                        <td className="border-l border-slate-100 bg-slate-50/40 px-2.5 py-2.5 align-top space-y-1">
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <span className="text-[10px] font-semibold text-slate-400">Recv</span>
-                            <TripleCompact triple={it.db_received} muted />
-                          </div>
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <span className="text-[10px] font-semibold text-indigo-500">Load</span>
-                            <TripleCompact triple={it.db_loaded} tone="indigo" />
-                          </div>
-                          <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-1 text-[11px]">
-                            <span className="text-[10px] font-bold text-emerald-700">Bal</span>
-                            <TripleCompact triple={it.db_balance} tone="emerald" />
+                        {/* DB Warehouse Current Balance (CTN / CBM / KG) */}
+                        <td className="border-l border-slate-100 bg-emerald-50/20 px-2.5 py-2.5 align-top tabular-nums">
+                          <div className="space-y-0.5 text-[11px]">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] text-slate-400">CTN</span>
+                              <span className="font-bold text-emerald-900">{Math.round(it.db_balance.ctn).toLocaleString()} ctn</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] text-slate-400">CBM</span>
+                              <span className="font-semibold text-emerald-800">{it.db_balance.cbm.toFixed(2)} m³</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] text-slate-400">WT</span>
+                              <span className="text-slate-700">{Math.round(it.db_balance.kg).toLocaleString()} kg</span>
+                            </div>
                           </div>
                         </td>
 
-                        {/* China WH 3 Pillars */}
-                        <td className="border-l border-slate-100 bg-sky-50/20 px-2.5 py-2.5 align-top space-y-1">
-                          {it.china_synced ? (
-                            <>
-                              <div className="flex items-center justify-between gap-2 text-[11px]">
-                                <span className="text-[10px] font-semibold text-sky-500">Total</span>
-                                <TripleCompact triple={it.china_received} muted />
+                        {/* China Warehouse Current Balance (CTN / CBM / KG) */}
+                        <td className="border-l border-slate-100 bg-sky-50/20 px-2.5 py-2.5 align-top tabular-nums">
+                          {it.china_synced && it.china_balance ? (
+                            <div className="space-y-0.5 text-[11px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] text-slate-400">CTN</span>
+                                <span className="font-bold text-sky-900">{Math.round(it.china_balance.ctn).toLocaleString()} ctn</span>
                               </div>
-                              <div className="flex items-center justify-between gap-2 text-[11px]">
-                                <span className="text-[10px] font-semibold text-sky-600">Deliv</span>
-                                <TripleCompact triple={it.china_delivered} tone="sky" />
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] text-slate-400">CBM</span>
+                                <span className="font-semibold text-sky-800">{it.china_balance.cbm.toFixed(2)} m³</span>
                               </div>
-                              <div className="flex items-center justify-between gap-2 border-t border-sky-200/70 pt-1 text-[11px]">
-                                <span className="text-[10px] font-bold text-sky-900">Bal</span>
-                                <TripleCompact triple={it.china_balance} tone="sky" />
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] text-slate-400">WT</span>
+                                <span className="text-slate-700">{Math.round(it.china_balance.kg).toLocaleString()} kg</span>
                               </div>
-                            </>
+                            </div>
                           ) : (
                             <div className="py-2 text-[11px] font-semibold text-slate-400">
-                              Not verified in live China WH sync
+                              Not Synced
                             </div>
                           )}
                         </td>
@@ -1201,10 +1194,12 @@ export default function StockBalanceMlExceptionReport({ readOnly = false, initia
         </div>
       </div>
 
-      {/* Full Receipt History Modal (Received / Loaded in Containers / DB vs China Balance) */}
+      {/* Full Receipt History Modal (DB Warehouse History + China Warehouse History) */}
       <ReceiptHistoryModal
-        receipt={historyModalReceipt}
-        onClose={() => setHistoryModalReceipt(null)}
+        receipt={historyModalTarget?.receipt || null}
+        warehouse={historyModalTarget?.warehouse || null}
+        receiptId={historyModalTarget?.receiptId || null}
+        onClose={() => setHistoryModalTarget(null)}
       />
     </div>
   );

@@ -363,7 +363,7 @@ async function loadReconciledDataset(options?: {
       .lean()
       .catch(() => []),
     InventoryExceptionLog.find({ status: 'UNRESOLVED' })
-      .select('receipt')
+      .select('receipt warehouse')
       .lean()
       .catch(() => []),
   ]);
@@ -373,13 +373,19 @@ async function loadReconciledDataset(options?: {
   for (const m of pendingMismatches as any[]) {
     const rk = normKey(m.receipt);
     if (!rk) continue;
-    if (!mismatchByReceipt.has(rk)) mismatchByReceipt.set(rk, m);
+    const mWh = m.warehouse ? canonicalWarehouse(m.warehouse) : '';
+    const wk = mWh ? `${mWh}___${rk}` : rk;
+    if (!mismatchByReceipt.has(wk)) mismatchByReceipt.set(wk, m);
     if (m.receipt) mismatchReceiptNos.push(String(m.receipt).trim());
   }
 
-  const unresolvedSet = new Set(
-    (unresolvedLogs as any[]).map((x) => normKey(x.receipt)).filter(Boolean)
-  );
+  const unresolvedSet = new Set<string>();
+  for (const x of unresolvedLogs as any[]) {
+    const rk = normKey(x.receipt);
+    if (!rk) continue;
+    const xWh = x.warehouse ? canonicalWarehouse(x.warehouse) : '';
+    unresolvedSet.add(xWh ? `${xWh}___${rk}` : rk);
+  }
 
   // Fetch all receipts that are EITHER:
   //   1. Currently open in DB (remainingQuantity > 0 or not fully delivered), OR
@@ -435,12 +441,13 @@ async function loadReconciledDataset(options?: {
       const arr = shipsById.get(k) || [];
       arr.push(s);
       shipsById.set(k, arr);
-    }
-    const rk = normKey(s.receipt);
-    if (rk) {
-      const arr = shipsByNo.get(rk) || [];
-      arr.push(s);
-      shipsByNo.set(rk, arr);
+    } else {
+      const rk = normKey(s.receipt);
+      if (rk) {
+        const arr = shipsByNo.get(rk) || [];
+        arr.push(s);
+        shipsByNo.set(rk, arr);
+      }
     }
   }
 
@@ -504,8 +511,10 @@ async function loadReconciledDataset(options?: {
 
     const dbInternalDriftCtn = dbBalance.ctn - storedRemCtn;
 
+    const whKey = `${wh}___${rKey}`;
     // Resolve China Warehouse 3 Pillars (Delivered, Balance Available, Total Received = Delivered + Balance)
-    const mDoc = mismatchByReceipt.get(rKey);
+    const mDoc = mismatchByReceipt.get(whKey) || mismatchByReceipt.get(rKey);
+    const hasUnresolvedEx = unresolvedSet.has(whKey) || unresolvedSet.has(rKey);
     const pData = mDoc?.portalData;
     const hasExplicitChinaFields =
       doc.chinaBalanceQty !== undefined &&
@@ -602,7 +611,7 @@ async function loadReconciledDataset(options?: {
       storedRemCtn === 0 &&
       (!chinaBalance || chinaBalance.ctn === 0) &&
       !mDoc &&
-      !unresolvedSet.has(rKey) &&
+      !hasUnresolvedEx &&
       dbLoaded.ctn === dbReceived.ctn;
 
     if (isCompletelyClosedClean && !options?.includeFullyMatchedClosed) {
@@ -652,7 +661,7 @@ async function loadReconciledDataset(options?: {
       diff_delivered_vs_loaded: diffDeliveredVsLoaded,
       diff_balance: diffBalance,
       has_pending_mismatch: Boolean(mDoc),
-      has_unresolved_exception: unresolvedSet.has(rKey),
+      has_unresolved_exception: hasUnresolvedEx,
       mismatch_id: mDoc?._id ? String(mDoc._id) : undefined,
       density_kg_per_cbm: density,
       cbm_per_ctn: cbmPerCtn,
@@ -1337,9 +1346,13 @@ export async function runStockBalanceMlAudit(options?: {
  * Audit a single receipt using the 6-Pillar ML Stock Balance Engine.
  * Used by ReceiptHistoryModal so clicking any receipt shows exact DB vs China CTN/CBM/KG & ML verdict.
  */
-export async function runSingleReceiptStockAudit(receipt: string): Promise<StockBalanceMlItem | null> {
+export async function runSingleReceiptStockAudit(
+  receipt: string,
+  warehouse?: string
+): Promise<StockBalanceMlItem | null> {
   const target = normKey(receipt);
   if (!target) return null;
+  const whCanon = warehouse && warehouse !== 'ALL' ? canonicalWarehouse(warehouse) : '';
 
   const model: any = await StockBalanceMlModel.findOne({ modelKey: 'stock_balance_reconcile_ml_v1' })
     .lean()
@@ -1352,11 +1365,13 @@ export async function runSingleReceiptStockAudit(receipt: string): Promise<Stock
   const baselines: Record<string, IWarehouseBaselineStats> = model?.warehouseBaselines || {};
 
   const records = await loadReconciledDataset({
-    warehouseFilter: 'ALL',
+    warehouseFilter: whCanon || 'ALL',
     includeFullyMatchedClosed: true,
     limitReceipts: 2500,
   });
-  const match = records.find((r) => normKey(r.receipt) === target);
+  const match = records.find(
+    (r) => normKey(r.receipt) === target && (!whCanon || canonicalWarehouse(r.warehouse) === whCanon)
+  );
   if (!match) return null;
 
   return scoreRecordWithRulesAndMl(match, weights, baselines);

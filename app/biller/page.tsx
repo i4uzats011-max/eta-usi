@@ -376,6 +376,17 @@ export default function BillerPortalPage() {
   const [buyerState, setBuyerState] = useState('Delhi');
   const [buyerStateCode, setBuyerStateCode] = useState('07');
   const [sameAsConsignee, setSameAsConsignee] = useState(true);
+  // Dispatch Address & Shipping Address Change Toggles
+  const [changeDispatchAddress, setChangeDispatchAddress] = useState(false);
+  const [customDispatchAddress, setCustomDispatchAddress] = useState('');
+  const [customDispatchCity, setCustomDispatchCity] = useState('');
+  const [customDispatchPincode, setCustomDispatchPincode] = useState('');
+  const [customDispatchStateCode, setCustomDispatchStateCode] = useState('07');
+  const [changeShippingAddress, setChangeShippingAddress] = useState(false);
+  const [customShippingAddress, setCustomShippingAddress] = useState('');
+  const [customShippingPincode, setCustomShippingPincode] = useState('');
+  const [customShippingState, setCustomShippingState] = useState('Delhi');
+  const [customShippingStateCode, setCustomShippingStateCode] = useState('07');
   const [addressMode, setAddressMode] = useState<'select' | 'new'>('select');
   const [purchaserPhone, setPurchaserPhone] = useState('');
   const [isSavingMarkaDirect, setIsSavingMarkaDirect] = useState(false);
@@ -3736,7 +3747,7 @@ export default function BillerPortalPage() {
         container: (containerAlias || singleContainer).trim(),
         commodity: finalItems[0]?.description || commodity.trim() || 'COMMERCIAL GOODS',
 
-        // Seller party
+        // Seller party (Registered + Dispatch Address)
         sellerId: currentSeller?._id || '',
         sellerName: currentSeller?.name || 'NORDEX INTERNATIONAL',
         sellerGstin: currentSeller?.gstin || '',
@@ -3745,10 +3756,22 @@ export default function BillerPortalPage() {
         sellerPincode: currentSeller?.pincode || '',
         sellerState: currentSeller?.state || 'Delhi',
         sellerStateCode: currentSeller?.stateCode || '07',
+        sellerDispatchAddress: changeDispatchAddress
+          ? (customDispatchAddress.trim() || currentSeller?.address || '')
+          : (currentSeller?.address || ''),
+        sellerDispatchCity: changeDispatchAddress
+          ? (customDispatchCity.trim() || currentSeller?.city || '')
+          : (currentSeller?.city || ''),
+        sellerDispatchPincode: changeDispatchAddress
+          ? (customDispatchPincode.trim() || extractPincodeFromAddress(customDispatchAddress) || currentSeller?.pincode || '')
+          : (currentSeller?.pincode || extractPincodeFromAddress(currentSeller?.address || '') || ''),
+        sellerDispatchStateCode: changeDispatchAddress
+          ? (customDispatchStateCode.trim() || currentSeller?.stateCode || '07')
+          : (currentSeller?.stateCode || '07'),
         sellerPhone: currentSeller?.phone || '',
         sellerEmail: currentSeller?.email || '',
 
-        // Purchaser & Consignee (Ship to)
+        // Purchaser & Consignee (Party Address) + Shipping / Delivery Address
         purchaserName: finalPurchaser,
         purchaserRegistrationType: registrationType,
         purchaserGstin: registrationType === 'Registered' ? purchaserGstin.trim().toUpperCase() : '',
@@ -3759,8 +3782,18 @@ export default function BillerPortalPage() {
         consigneeState: consigneeState.trim() || 'Delhi',
         consigneeStateCode: consigneeStateCode.trim() || '07',
         consigneePincode: (deliveryPincode.trim() || extractPincodeFromAddress(finalConsigneeAddr) || ''),
-        deliveryAddress: finalConsigneeAddr,
-        deliveryPincode: (deliveryPincode.trim() || extractPincodeFromAddress(finalConsigneeAddr) || ''),
+        deliveryAddress: changeShippingAddress
+          ? (customShippingAddress.trim() || finalConsigneeAddr)
+          : finalConsigneeAddr,
+        deliveryPincode: changeShippingAddress
+          ? (customShippingPincode.trim() || extractPincodeFromAddress(customShippingAddress) || '')
+          : (deliveryPincode.trim() || extractPincodeFromAddress(finalConsigneeAddr) || ''),
+        deliveryState: changeShippingAddress
+          ? (customShippingState.trim() || consigneeState.trim() || 'Delhi')
+          : (consigneeState.trim() || 'Delhi'),
+        deliveryStateCode: changeShippingAddress
+          ? (customShippingStateCode.trim() || consigneeStateCode.trim() || '07')
+          : (consigneeStateCode.trim() || '07'),
 
         // Buyer (Bill to)
         buyerName: finalBuyerName,
@@ -4266,11 +4299,33 @@ export default function BillerPortalPage() {
       sellerCity: currentSeller?.city || 'Delhi',
       sellerPincode: currentSeller?.pincode || '110042',
       sellerStateCode: currentSeller?.stateCode || '07',
+      sellerDispatchAddress: changeDispatchAddress
+        ? (customDispatchAddress.trim() || currentSeller?.address || '')
+        : (currentSeller?.address || ''),
+      sellerDispatchCity: changeDispatchAddress
+        ? (customDispatchCity.trim() || currentSeller?.city || 'Delhi')
+        : (currentSeller?.city || 'Delhi'),
+      sellerDispatchPincode: changeDispatchAddress
+        ? (customDispatchPincode.trim() || extractPincodeFromAddress(customDispatchAddress) || currentSeller?.pincode || '110042')
+        : (currentSeller?.pincode || extractPincodeFromAddress(currentSeller?.address || '') || '110042'),
+      sellerDispatchStateCode: changeDispatchAddress
+        ? (customDispatchStateCode.trim() || currentSeller?.stateCode || '07')
+        : (currentSeller?.stateCode || '07'),
       consigneeGstin: registrationType === 'Registered' && purchaserGstin ? purchaserGstin : 'URP',
       consigneeName: purchaserName || partyName || 'General Party',
       consigneeAddress: consigneeAddress || purchaserAddress || formDestination || 'Delhi',
-      deliveryAddress: consigneeAddress || purchaserAddress || formDestination || 'Delhi',
-      deliveryPincode: deliveryPincode.trim() || extractPincodeFromAddress(consigneeAddress || purchaserAddress || '') || '',
+      deliveryAddress: changeShippingAddress
+        ? (customShippingAddress.trim() || consigneeAddress || purchaserAddress || formDestination || 'Delhi')
+        : (consigneeAddress || purchaserAddress || formDestination || 'Delhi'),
+      deliveryPincode: changeShippingAddress
+        ? (customShippingPincode.trim() || extractPincodeFromAddress(customShippingAddress) || '')
+        : (deliveryPincode.trim() || extractPincodeFromAddress(consigneeAddress || purchaserAddress || '') || ''),
+      deliveryState: changeShippingAddress
+        ? (customShippingState.trim() || consigneeState || 'Delhi')
+        : (consigneeState || 'Delhi'),
+      deliveryStateCode: changeShippingAddress
+        ? (customShippingStateCode.trim() || consigneeStateCode || '07')
+        : (consigneeStateCode || '07'),
       consigneePincode: deliveryPincode.trim() || extractPincodeFromAddress(consigneeAddress || purchaserAddress || '') || '',
       consigneeState: consigneeState || 'Delhi',
       consigneeStateCode: consigneeStateCode || '07',
@@ -5584,6 +5639,90 @@ export default function BillerPortalPage() {
                         <Plus className="w-3.5 h-3.5" />
                       </button>
                     </div>
+                    <div className="pt-1">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={changeDispatchAddress}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setChangeDispatchAddress(next);
+                            if (next && !customDispatchAddress) {
+                              const defAddr = currentSeller?.dispatchAddress || currentSeller?.address || '';
+                              setCustomDispatchAddress(defAddr);
+                              setCustomDispatchCity(currentSeller?.dispatchCity || currentSeller?.city || 'Delhi');
+                              setCustomDispatchPincode(
+                                currentSeller?.dispatchPincode ||
+                                  currentSeller?.pincode ||
+                                  extractPincodeFromAddress(defAddr) ||
+                                  ''
+                              );
+                              setCustomDispatchStateCode(currentSeller?.dispatchStateCode || currentSeller?.stateCode || '07');
+                            }
+                          }}
+                          className="rounded border-amber-500/60 bg-slate-900 text-amber-500 focus:ring-amber-500"
+                        />
+                        <span>Change Dispatch Address</span>
+                      </label>
+                      {!changeDispatchAddress ? (
+                        <p className="text-[10px] text-slate-400 truncate mt-0.5" title={currentSeller?.address || ''}>
+                          Dispatch = Registered Address{currentSeller?.pincode ? ` (${currentSeller.pincode})` : ''}
+                        </p>
+                      ) : (
+                        <div className="mt-1.5 space-y-1.5 p-2.5 rounded-xl bg-slate-950/90 border border-amber-500/40">
+                          <input
+                            type="text"
+                            value={customDispatchAddress}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setCustomDispatchAddress(val);
+                              const pin = extractPincodeFromAddress(val) || autoDetectPincodeFromAddress(val)?.pincode || '';
+                              if (pin) setCustomDispatchPincode(pin);
+                              const st = autoDetectPincodeFromAddress(val)?.stateCode;
+                              if (st) setCustomDispatchStateCode(st);
+                            }}
+                            onBlur={() => {
+                              if (!customDispatchPincode && customDispatchAddress.trim().length >= 3) {
+                                fetch(`/api/pincode?address=${encodeURIComponent(customDispatchAddress)}`)
+                                  .then((r) => (r.ok ? r.json() : null))
+                                  .then((d) => {
+                                    const p = String(d?.detectedPincode || d?.matches?.[0]?.pincode || '').replace(/\D/g, '').slice(0, 6);
+                                    if (p.length === 6) setCustomDispatchPincode(p);
+                                  })
+                                  .catch(() => {});
+                              }
+                            }}
+                            placeholder="Enter Dispatch Address (auto-picks PIN)"
+                            className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-[11px] text-white placeholder-slate-500 outline-none focus:border-amber-400"
+                          />
+                          <div className="grid grid-cols-3 gap-1.5">
+                            <input
+                              type="text"
+                              value={customDispatchCity}
+                              onChange={(e) => setCustomDispatchCity(e.target.value)}
+                              placeholder="City"
+                              className="px-2 py-1 bg-slate-900 border border-slate-700 rounded-lg text-[10px] text-white outline-none"
+                            />
+                            <input
+                              type="text"
+                              maxLength={6}
+                              value={customDispatchPincode}
+                              onChange={(e) => setCustomDispatchPincode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                              placeholder="PIN"
+                              className="px-2 py-1 bg-slate-900 border border-amber-500/50 rounded-lg text-[10px] font-mono text-amber-300 outline-none"
+                            />
+                            <input
+                              type="text"
+                              maxLength={2}
+                              value={customDispatchStateCode}
+                              onChange={(e) => setCustomDispatchStateCode(e.target.value.replace(/\D/g, '').slice(0, 2))}
+                              placeholder="St Code"
+                              className="px-2 py-1 bg-slate-900 border border-slate-700 rounded-lg text-[10px] font-mono text-slate-200 outline-none"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Vehicle Number + ML Vehicle Type (Biller or Dispatcher) */}
@@ -6780,6 +6919,105 @@ export default function BillerPortalPage() {
                 )}
 
 
+
+                {/* Change Shipping Address Toggle (Default: Party Address = Shipping Address) */}
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-xs font-bold text-cyan-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={changeShippingAddress}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setChangeShippingAddress(next);
+                          if (next && !customShippingAddress) {
+                            const baseAddr = consigneeAddress || purchaserAddress || '';
+                            setCustomShippingAddress(baseAddr);
+                            setCustomShippingPincode(
+                              deliveryPincode.trim() || extractPincodeFromAddress(baseAddr) || autoDetectPincodeFromAddress(baseAddr)?.pincode || ''
+                            );
+                            setCustomShippingState(consigneeState || 'Delhi');
+                            setCustomShippingStateCode(consigneeStateCode || '07');
+                          }
+                        }}
+                        className="rounded border-cyan-500/60 bg-slate-950 text-cyan-500 focus:ring-cyan-500"
+                      />
+                      <span>Change Shipping Address (Ship To different from Party Address)</span>
+                    </label>
+                    {!changeShippingAddress && (
+                      <span className="text-[11px] text-slate-400">
+                        Shipping = Party Address
+                      </span>
+                    )}
+                  </div>
+
+                  {changeShippingAddress && (
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-1">
+                      <div className="sm:col-span-2">
+                        <label className="text-[11px] font-bold text-slate-300 block mb-1">
+                          Shipping Address * (Auto-picks PIN)
+                        </label>
+                        <input
+                          type="text"
+                          value={customShippingAddress}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setCustomShippingAddress(val);
+                            const pinMatch = autoDetectPincodeFromAddress(val);
+                            const pin = extractPincodeFromAddress(val) || pinMatch?.pincode || '';
+                            if (pin) setCustomShippingPincode(pin);
+                            if (pinMatch?.state) {
+                              setCustomShippingState(pinMatch.state);
+                              setCustomShippingStateCode(pinMatch.stateCode || getStateCode(pinMatch.state) || '07');
+                            }
+                          }}
+                          onBlur={() => {
+                            if (!customShippingPincode && customShippingAddress.trim().length >= 3) {
+                              fetch(`/api/pincode?address=${encodeURIComponent(customShippingAddress)}`)
+                                .then((r) => (r.ok ? r.json() : null))
+                                .then((d) => {
+                                  const p = String(d?.detectedPincode || d?.matches?.[0]?.pincode || '').replace(/\D/g, '').slice(0, 6);
+                                  if (p.length === 6) setCustomShippingPincode(p);
+                                })
+                                .catch(() => {});
+                            }
+                          }}
+                          placeholder="Enter Shipping / Delivery Address"
+                          className="w-full px-3 py-2 bg-slate-950 border border-cyan-500/40 rounded-xl text-xs text-white placeholder-slate-500 outline-none focus:ring-2 focus:ring-cyan-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-bold text-slate-300 block mb-1">Shipping PIN</label>
+                        <input
+                          type="text"
+                          maxLength={6}
+                          value={customShippingPincode}
+                          onChange={(e) => setCustomShippingPincode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder="110006"
+                          className="w-full px-3 py-2 bg-slate-950 border border-cyan-500/40 rounded-xl text-xs font-mono text-cyan-300 outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-bold text-slate-300 block mb-1">Shipping State</label>
+                        <select
+                          value={customShippingState}
+                          onChange={(e) => {
+                            const st = e.target.value;
+                            setCustomShippingState(st);
+                            setCustomShippingStateCode(getStateCode(st) || '07');
+                          }}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-white outline-none"
+                        >
+                          {INDIAN_STATES.map((st) => (
+                            <option key={st.name} value={st.name}>
+                              {st.name} ({st.code})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {/* Instant Save Marka Address Bar */}
                 <div className="border-t border-slate-800/80 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">

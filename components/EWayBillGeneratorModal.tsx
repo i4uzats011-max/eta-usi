@@ -564,16 +564,43 @@ export default function EWayBillGeneratorModal({
       }
 
       // Calculate distance using Agent (0 paid API credits used)
-      const localSellerPin = String(
-        billData.sellerPincode || extractPincode(billData.sellerAddress || '', 0) || ''
+      const activeDispatchAddr = String(
+        billData.sellerDispatchAddress || billData.dispatchAddress || billData.sellerAddress || ''
+      ).trim();
+      const explicitDispatchPin = String(
+        billData.sellerDispatchPincode || billData.dispatchPincode || billData.sellerPincode || ''
       )
         .replace(/\D/g, '')
         .slice(0, 6);
+      const localSellerPin =
+        explicitDispatchPin.length === 6
+          ? explicitDispatchPin
+          : String(extractPincode(activeDispatchAddr, 0) || '').replace(/\D/g, '').slice(0, 6);
       const originPin = localSellerPin.length === 6 ? localSellerPin : String(fromPincode || '110006');
       if (localSellerPin.length === 6) {
         setFromPincode(localSellerPin);
       }
       handleCalculateDistance(originPin, destPin, false);
+
+      // Async India Post / `/api/pincode?address=` fallback for Origin (Dispatch Address) when no 6-digit PIN matched locally
+      if (localSellerPin.length !== 6 && activeDispatchAddr.length >= 3) {
+        fetch(`/api/pincode?address=${encodeURIComponent(activeDispatchAddr)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            const resolvedPin = String(d?.detectedPincode || d?.matches?.[0]?.pincode || '').replace(/\D/g, '').slice(0, 6);
+            if (resolvedPin.length === 6) {
+              setFromPincode(resolvedPin);
+              if (d?.detectedEntry?.area) setFromPinArea(d.detectedEntry.area);
+              setParsedJsonPayload((prev: any) => {
+                if (!prev) return prev;
+                const next = { ...prev, fromPincode: Number(resolvedPin), fromAddr2: resolvedPin };
+                setUploadedJsonString(JSON.stringify(next, null, 2));
+                return next;
+              });
+            }
+          })
+          .catch(() => {});
+      }
 
       // Async India Post / `/api/pincode?address=` fallback when address has locality words without a locally matched 6-digit PIN
       const asyncLookupAddress = deliveryAddrOnly || consigneeAddrOnly || combinedDestAddress;

@@ -10,6 +10,8 @@ import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import FrozenLoadingPlan from '@/models/FrozenLoadingPlan';
 import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
+import InventoryExceptionLog from '@/models/InventoryExceptionLog';
+import EditLog from '@/models/EditLog';
 import { calculateReceiptBalance, parseMetricNumber } from '@/lib/metricUtils';
 import { toCanonicalWarehouse } from '@/lib/chinaWarehouseClient';
 import { runSingleReceiptStockAudit } from '@/lib/stockBalanceMlEngine';
@@ -24,6 +26,18 @@ function r3(n: number) {
   return Math.round((Number(n) || 0) * 1000) / 1000;
 }
 
+function chinaTotalsSafe(
+  recv: { ctn: number; cbm: number; kg: number } | null,
+  deliv: { ctn: number; cbm: number; kg: number } | null,
+  bal: { ctn: number; cbm: number; kg: number } | null
+) {
+  const parts: string[] = [];
+  if (recv) parts.push(`Total ${recv.ctn} ctn / ${recv.cbm.toFixed(2)} m³ / ${Math.round(recv.kg)} kg`);
+  if (deliv) parts.push(`Delivered ${deliv.ctn} ctn / ${deliv.cbm.toFixed(2)} m³ / ${Math.round(deliv.kg)} kg`);
+  if (bal) parts.push(`Balance ${bal.ctn} ctn / ${bal.cbm.toFixed(2)} m³ / ${Math.round(bal.kg)} kg`);
+  return parts.join(' • ');
+}
+
 export async function GET(req: NextRequest) {
   if (
     !isStaffOrAdminAuthenticated(req) &&
@@ -33,7 +47,10 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const receipt = new URL(req.url).searchParams.get('receipt')?.trim();
+  const url = new URL(req.url);
+  const receipt = url.searchParams.get('receipt')?.trim();
+  const warehouseParam = url.searchParams.get('warehouse')?.trim() || '';
+  const receiptIdParam = url.searchParams.get('receiptId')?.trim() || '';
   if (!receipt) {
     return NextResponse.json({ error: 'Receipt number is required.' }, { status: 400 });
   }
@@ -41,11 +58,33 @@ export async function GET(req: NextRequest) {
   try {
     await connectToDatabase();
     const rx = new RegExp(`^${receipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    const whCanon = warehouseParam ? toCanonicalWarehouse(warehouseParam) : '';
+    const whFilter = whCanon
+      ? { warehouse: new RegExp(`^${whCanon.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+      : {};
 
-    const [whDoc, shipments, frozenPlans, mismatches, mlAudit] = await Promise.all([
-      WarehouseReceipt.findOne({ receipt: rx }).lean() as Promise<any>,
-      Shipment.find({ receipt: rx })
-        .select('receipt container containerNumber loadingDate date eta destinationDate deliveryDate isDelivered status quantity weight volume commodity english')
+    const whDoc: any = receiptIdParam && /^[0-9a-fA-F]{24}$/.test(receiptIdParam)
+      ? await WarehouseReceipt.findById(receiptIdParam).lean()
+      : await WarehouseReceipt.findOne({ receipt: rx, ...whFilter }).lean();
+
+    const resolvedWh = whDoc?.warehouse ? toCanonicalWarehouse(whDoc.warehouse) : whCanon;
+    const resolvedWhFilter = resolvedWh
+      ? { warehouse: new RegExp(`^${resolvedWh.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+      : {};
+
+    const shipmentQuery = whDoc?._id
+      ? {
+          $or: [
+            { receiptId: whDoc._id },
+            { receipt: rx, receiptId: { $exists: false } },
+            { receipt: rx, receiptId: null },
+          ],
+        }
+      : { receipt: rx };
+
+    const [shipments, frozenPlans, mismatches, exceptionLogs, editLogs, mlAudit] = await Promise.all([
+      Shipment.find(shipmentQuery)
+        .select('receipt receiptId container containerNumber loadingDate date eta destinationDate deliveryDate isDelivered status quantity weight volume commodity english createdAt')
         .sort({ _id: -1 })
         .allowDiskUse(true)
         .lean() as Promise<any[]>,
@@ -56,13 +95,25 @@ export async function GET(req: NextRequest) {
         .select('freeze_id plan_name warehouse status frozen_at items')
         .lean()
         .catch(() => []) as Promise<any[]>,
-      ChinaSyncMismatch.find({ receipt: rx })
-        .select('mismatchType status diffSummary portalData detectedAt resolvedAt')
+      ChinaSyncMismatch.find({ receipt: rx, ...(resolvedWh ? resolvedWhFilter : {}) })
+        .select('mismatchType status warehouse diffSummary portalData dbData detectedAt resolvedAt resolvedBy')
         .sort({ detectedAt: -1 })
-        .limit(10)
+        .limit(20)
         .lean()
         .catch(() => []) as Promise<any[]>,
-      runSingleReceiptStockAudit(receipt).catch(() => null),
+      InventoryExceptionLog.find({ receipt: rx, ...(resolvedWh ? resolvedWhFilter : {}) })
+        .select('exceptionType status warehouse received loaded availableToLoad variance firstDetectedAt lastDetectedAt resolvedAt resolvedBy resolutionMethod resolutionNotes')
+        .sort({ lastDetectedAt: -1 })
+        .limit(20)
+        .lean()
+        .catch(() => []) as Promise<any[]>,
+      EditLog.find({ entityId: rx })
+        .select('action entityType username role description details timestamp')
+        .sort({ timestamp: -1 })
+        .limit(30)
+        .lean()
+        .catch(() => []) as Promise<any[]>,
+      runSingleReceiptStockAudit(receipt, resolvedWh || undefined).catch(() => null),
     ]);
 
     if (!whDoc && shipments.length === 0) {
@@ -255,7 +306,82 @@ export async function GET(req: NextRequest) {
         status: m.status,
         summary: m.diffSummary,
         detected_at: m.detectedAt,
+        resolved_at: m.resolvedAt || null,
+        resolved_by: m.resolvedBy || '',
       })),
+      db_history: [
+        ...(whDoc
+          ? [
+              {
+                event: 'Receipt Received in DB Warehouse',
+                date: whDoc.date || (whDoc.uploadedAt ? new Date(whDoc.uploadedAt).toISOString().slice(0, 10) : ''),
+                timestamp: whDoc.uploadedAt || whDoc.createdAt || null,
+                details: `${dbReceived.ctn} ctn · ${dbReceived.cbm.toFixed(2)} m³ · ${Math.round(dbReceived.kg)} kg (${toCanonicalWarehouse(whDoc.warehouse || '') || whDoc.warehouse || 'WH'}${whDoc.uploadBatchId ? ` • Batch ${whDoc.uploadBatchId}` : ''})`,
+                actor: whDoc.lastModifiedBy || 'System Upload',
+                type: 'RECEIVED',
+              },
+            ]
+          : []),
+        ...containerHistory.map((c) => ({
+          event: c.is_delivered ? `Delivered via ${c.container}` : `Loaded in Container ${c.container}`,
+          date: c.delivery_date || c.loading_date || '',
+          timestamp: null,
+          details: `${c.cartons} ctn · ${c.cbm.toFixed(2)} m³ · ${Math.round(c.weight_kg)} kg (${c.status}${c.eta ? ` • ETA ${c.eta}` : ''})`,
+          actor: 'Loading / Shipment',
+          type: c.is_delivered ? 'DELIVERED' : 'LOADED',
+        })),
+        ...(whDoc?.unloadedAt
+          ? [
+              {
+                event: 'Unloaded / Adjusted in DB',
+                date: new Date(whDoc.unloadedAt).toISOString().slice(0, 10),
+                timestamp: whDoc.unloadedAt,
+                details: whDoc.unloadRemarks || 'Container unload recorded',
+                actor: whDoc.unloadedBy || 'Staff',
+                type: 'UNLOAD',
+              },
+            ]
+          : []),
+        ...editLogs.map((e: any) => ({
+          event: `${e.action} ${e.entityType}`,
+          date: e.timestamp ? new Date(e.timestamp).toISOString().slice(0, 10) : '',
+          timestamp: e.timestamp || null,
+          details: e.description || '',
+          actor: e.username ? `${e.username} (${e.role || 'staff'})` : 'Staff',
+          type: 'EDIT_LOG',
+        })),
+      ],
+      china_history: [
+        ...(hasChinaSync
+          ? [
+              {
+                event: whDoc?.chinaStockState === 1 ? 'China Warehouse: Dispatched' : 'China Warehouse: In-Stock Sync',
+                date: whDoc?.lastChinaSyncAt ? new Date(whDoc.lastChinaSyncAt).toISOString().slice(0, 10) : '',
+                timestamp: whDoc?.lastChinaSyncAt || null,
+                details: chinaTotalsSafe(chinaReceived, chinaDelivered, chinaBalance),
+                status: whDoc?.chinaStockState === 1 ? 'DISPATCHED' : 'IN_STOCK',
+              },
+            ]
+          : []),
+        ...mismatches.map((m: any) => ({
+          event: `China Sync ${m.mismatchType || 'Mismatch'}`,
+          date: m.detectedAt ? new Date(m.detectedAt).toISOString().slice(0, 10) : '',
+          timestamp: m.detectedAt || null,
+          details: m.diffSummary || '',
+          status: m.status || 'PENDING',
+          resolved_at: m.resolvedAt || null,
+          resolved_by: m.resolvedBy || '',
+        })),
+        ...exceptionLogs.map((ex: any) => ({
+          event: `Exception: ${ex.exceptionType || 'AUDIT'}`,
+          date: ex.lastDetectedAt ? new Date(ex.lastDetectedAt).toISOString().slice(0, 10) : '',
+          timestamp: ex.lastDetectedAt || ex.firstDetectedAt || null,
+          details: `Recv ${ex.received?.ctn ?? 0} ctn, Load ${ex.loaded?.ctn ?? 0} ctn, Avail ${ex.availableToLoad?.ctn ?? 0} ctn${ex.resolutionNotes ? ` • ${ex.resolutionNotes}` : ''}`,
+          status: ex.status || 'UNRESOLVED',
+          resolved_at: ex.resolvedAt || null,
+          resolved_by: ex.resolvedBy || '',
+        })),
+      ],
     });
   } catch (error: any) {
     console.error('[GET /api/warehouse/receipt-history] Error:', error);
