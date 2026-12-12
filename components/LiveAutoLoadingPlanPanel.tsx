@@ -1182,6 +1182,35 @@ export default function LiveAutoLoadingPlanPanel({
     return Array.from(s).sort((a, b) => a.localeCompare(b));
   }, [plan, isAllView, activeContainer]);
 
+  const receiptSplitMeta = useMemo(() => {
+    const counts = new Map<string, { loadedSlices: number; loadedCtnSum: number; maxAvailCtn: number; anyPartial: boolean }>();
+    if (!plan) return new Map<string, number>();
+    const unassignedKeys = new Set<string>();
+    const unassignedArr: any[] = (plan as any).unassigned || (plan as any).unassigned_items || [];
+    for (const u of unassignedArr) {
+      const uk = String(u.receipt_id || u.receipt || '').trim().toUpperCase();
+      if (uk) unassignedKeys.add(uk);
+    }
+    for (const c of plan.containers) {
+      for (const r of c.loading_sequence) {
+        const key = String(r.receipt_id || r.receipt || '').trim().toUpperCase();
+        if (!key) continue;
+        const cur = counts.get(key) || { loadedSlices: 0, loadedCtnSum: 0, maxAvailCtn: 0, anyPartial: false };
+        cur.loadedSlices += 1;
+        cur.loadedCtnSum += Math.round(Number(r.loaded_cartons || 0));
+        cur.maxAvailCtn = Math.max(cur.maxAvailCtn, Math.round(Number(r.available_cartons || 0)));
+        if (r.is_partial_split) cur.anyPartial = true;
+        counts.set(key, cur);
+      }
+    }
+    const totals = new Map<string, number>();
+    counts.forEach((v, k) => {
+      const hasRemainder = unassignedKeys.has(k) || v.maxAvailCtn > v.loadedCtnSum || (v.loadedSlices === 1 && v.anyPartial);
+      totals.set(k, Math.max(1, v.loadedSlices + (hasRemainder ? 1 : 0)));
+    });
+    return totals;
+  }, [plan]);
+
   const displayedRows = useMemo(() => {
     if (!plan) return [] as Array<{ containerNo: string; containerIdx: number; itemIdx: number; rowKey: string; row: LoadingSequenceItem }>;
     const list: Array<{ containerNo: string; containerIdx: number; itemIdx: number; rowKey: string; row: LoadingSequenceItem }> = [];
@@ -4525,6 +4554,9 @@ export default function LiveAutoLoadingPlanPanel({
                       const isDocExpanded = expandedDocKey === rowKey;
 
                       const rKey = row.receipt.trim().toUpperCase();
+                      const splitKey = String(row.receipt_id || row.receipt || '').trim().toUpperCase();
+                      const splitTotalSlices = receiptSplitMeta.get(splitKey) || 1;
+                      const splitTag = `S${splitTotalSlices}`;
                       const isLockedInclude = includeReceipts.includes(rKey);
                       const isChecked = selectedRowKeys.includes(rowKey);
                       const containerLen = plan.containers[containerIdx]?.loading_sequence.length || 0;
@@ -4624,10 +4656,21 @@ export default function LiveAutoLoadingPlanPanel({
                               <button
                                 type="button"
                                 onClick={() => setHistoryModalReceipt(row.receipt)}
-                                title="Click to view full receipt loading & container history"
-                                className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600"
+                                title={
+                                  splitTotalSlices === 1
+                                    ? `${row.receipt}-S1: Single whole-lot slice (not split). Click to view history.`
+                                    : `${row.receipt}-${splitTag}: Split into ${splitTotalSlices} slices. Click to view history.`
+                                }
+                                className="cursor-pointer text-left font-bold text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 hover:decoration-indigo-600 whitespace-nowrap"
                               >
                                 {row.receipt}
+                                <span
+                                  className={`font-mono font-black ${
+                                    splitTotalSlices > 1 ? 'text-amber-700' : 'text-slate-600'
+                                  }`}
+                                >
+                                  -{splitTag}
+                                </span>
                               </button>
                               <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${zonePill}`}>
                                 #{row.sequence_no} {row.zone === 'FRONT_SAFE' ? 'Safe' : row.zone === 'MID_MODERATE' ? 'Mid' : 'Door'}

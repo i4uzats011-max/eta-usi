@@ -90,4 +90,8 @@ test('BOE Tracker, Midnight Cron, Operation Head Click Modal & 68 CBM Optimizer 
   assert.ok(!opsPage.includes('STATUS & LOCATION'), 'Operations Fleet table must remove STATUS & LOCATION column');
   assert.ok(opsPage.includes('🤖 ML ETA Activity'), 'Operations History modal must highlight ML ETA activity in red');
   assert.ok(opsPage.includes('buildSimpleEnglishSummary'), 'Operations History modal must render simple English ML ETA reason');
+
+  // 12. Verify Loading Plan Receipt Split Suffix (-S1, -S2, -S3, -S4...)
+  assert.ok(livePanel.includes('receiptSplitMeta'), 'Loading plan must compute per-receipt split slice count');
+  assert.ok(livePanel.includes('-{splitTag}'), 'Loading plan must display <receipt>-S1/-S2/-S4 format');
 });
