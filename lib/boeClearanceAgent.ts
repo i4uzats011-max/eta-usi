@@ -391,12 +391,20 @@ export async function runBoeClearanceTrackingAgent(options?: {
 
     // 3. Recompute ML Post-Rail-Out 4..7d Holiday-Aware ETA whenever online railOutDate is confirmed
     const finalRailOut = updates.railOutDate ?? c.railOutDate;
+    let etaChangeRemarkObj: { date: string; remarks: string; createdAt: Date; createdBy: string } | null = null;
     if (finalRailOut && finalRailOut <= todayIstYmd && !c.isDelivered && isRailOutDestination(c.shippedTo || '', remarks)) {
       const mlPost = computeMlPostRailOutBufferEta({ anchorDate: finalRailOut });
       if (mlPost.eta && mlPost.eta !== 'Pending' && c.eta !== mlPost.eta) {
+        const prevEta = String(c.eta || 'Pending');
         updates.eta = mlPost.eta;
         updates.internalEta = mlPost.eta;
         updates.etaBufferDays = mlPost.bufferDays;
+        etaChangeRemarkObj = {
+          date: todayIstYmd,
+          remarks: `[Tracking Agent Auto-Update] ETA: ${prevEta} ➔ ${mlPost.eta} | Reason: Rail-Out ${finalRailOut} + ${mlPost.bufferDays}d ML Post-Rail-Out buffer (${mlPost.reason})`,
+          createdAt: new Date(),
+          createdBy: 'Tracking Agent (Auto-Update)',
+        };
       }
     }
 
@@ -405,7 +413,11 @@ export async function runBoeClearanceTrackingAgent(options?: {
       updates.boeLastTrackedAt = new Date();
       updates.boeSource = sourceTag || 'Online Carrier + LDB';
       if (options?.updatedBy) updates.lastModifiedBy = options.updatedBy;
-      await Container.updateOne({ _id: c._id }, { $set: updates });
+      const updateOp: Record<string, any> = { $set: updates };
+      if (etaChangeRemarkObj) {
+        updateOp.$push = { remarks: etaChangeRemarkObj };
+      }
+      await Container.updateOne({ _id: c._id }, updateOp);
       if (changedKeys.length > 0) updatedCount += 1;
     }
 

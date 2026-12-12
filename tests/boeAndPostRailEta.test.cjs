@@ -85,4 +85,9 @@ test('BOE Tracker, Midnight Cron, Operation Head Click Modal & 68 CBM Optimizer 
   assert.ok(pinUtils.includes('resolvePincodeFromAddressAsync'), 'Missing resolvePincodeFromAddressAsync in pincodeUtils.ts');
   const billingMl = fs.readFileSync(path.join(root, 'lib', 'billingAutofillMlModel.ts'), 'utf8');
   assert.ok(billingMl.includes('primaryMaAddr.pincode'), 'billingAutofillMlModel must read MarkaAddress.addresses[].pincode');
+
+  // 11. Verify Operations Fleet Table merged Status/History into 5-Stage Column & Red ML ETA cards show plain English reason
+  assert.ok(!opsPage.includes('STATUS & LOCATION'), 'Operations Fleet table must remove STATUS & LOCATION column');
+  assert.ok(opsPage.includes('🤖 ML ETA Activity'), 'Operations History modal must highlight ML ETA activity in red');
+  assert.ok(opsPage.includes('buildSimpleEnglishSummary'), 'Operations History modal must render simple English ML ETA reason');
 });

@@ -2096,10 +2096,7 @@ export default function OperationsPortalPage() {
                       <th className="py-3 px-3 border-r border-slate-800 whitespace-nowrap bg-slate-950 font-bold text-orange-300">
                         CONTAINER NO.
                       </th>
-                      <th className="py-3 px-3 border-r border-slate-800 min-w-[200px]">
-                        STATUS & LOCATION 💬
-                      </th>
-                      <th className="py-2.5 px-2.5 border-r border-slate-800 whitespace-nowrap text-slate-200 text-[11px] font-bold min-w-[235px]">
+                      <th className="py-2.5 px-2.5 border-r border-slate-800 whitespace-nowrap text-slate-200 text-[11px] font-bold min-w-[250px]">
                         ROUTE &amp; 5-STAGE STATUS ⚓
                       </th>
                       <th className="py-2 px-2.5 border-r border-slate-800 bg-orange-950/90 text-orange-200 font-black tracking-wide min-w-[185px] max-w-[205px] align-middle">
@@ -2128,7 +2125,7 @@ export default function OperationsPortalPage() {
                   <tbody className="divide-y divide-slate-200">
                     {loadingFleet ? (
                       <tr>
-                        <td colSpan={8} className="py-12 text-center text-slate-500">
+                        <td colSpan={7} className="py-12 text-center text-slate-500">
                           <div className="flex flex-col items-center justify-center space-y-2">
                             <RefreshCw className="w-6 h-6 text-orange-500 animate-spin" />
                             <span className="text-xs font-semibold">Loading Container Fleet...</span>
@@ -2137,7 +2134,7 @@ export default function OperationsPortalPage() {
                       </tr>
                     ) : filteredFleetContainers.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-12 text-center text-slate-500">
+                        <td colSpan={7} className="py-12 text-center text-slate-500">
                           No containers found matching the filter criteria.
                         </td>
                       </tr>
@@ -2221,10 +2218,10 @@ export default function OperationsPortalPage() {
                               </div>
                             </td>
 
-                            {/* 2. STATUS & CONTAINER MILESTONES (Green Actual vs Yellow Predicted) */}
-                            <td className="py-2.5 px-3 border-r border-slate-200 min-w-[220px]">
+                            {/* 2. ROUTE & 5-STAGE GREEN-TICK TIMELINE + STATUS & HISTORY TAGS */}
+                            <td className="py-2 px-2.5 border-r border-slate-200 min-w-[250px] max-w-[285px]">
                               <div className="space-y-1.5">
-                                <div className="flex items-center justify-between gap-1">
+                                <div className="flex items-center justify-between gap-1.5 pb-1 border-b border-slate-200/80">
                                   <span
                                     className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
                                       isDelivered
@@ -2248,104 +2245,45 @@ export default function OperationsPortalPage() {
                                         e.stopPropagation();
                                         setRemarksModalContainer(c);
                                       }}
-                                      className="text-[10px] text-emerald-800 hover:text-emerald-950 font-black underline cursor-pointer"
+                                      className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 hover:bg-emerald-100 text-emerald-800 hover:text-emerald-950 border border-slate-300 font-black cursor-pointer transition"
+                                      title="View Timestamped History (Green=Done, Yellow=Estimated, Red=ML ETA Log)"
                                     >
                                       History ({remarksCount})
                                     </button>
                                   )}
                                 </div>
 
-                                {/* Actual Current Status (GREEN - Latest Authentic) */}
-                                <div className="bg-emerald-50/90 border border-emerald-300 rounded-lg p-2 text-xs shadow-2xs space-y-1">
-                                  <div className="text-[10px] font-black uppercase tracking-wide flex items-center justify-between">
-                                    <div className="flex items-center gap-1.5 text-emerald-900">
-                                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                                      <span>✓ Actual Current Status</span>
-                                    </div>
-                                    {milestones.actualDate && (
-                                      <span className="bg-emerald-200 text-emerald-950 px-2 py-0.5 rounded font-mono font-bold text-[10px] border border-emerald-400">
-                                        📅 {milestones.actualDate}
+                                <div className="space-y-1">
+                                  {getRouteFiveStages(c, portInfo).map((st) => (
+                                    <div
+                                      key={st.key}
+                                      className={`flex items-center justify-between gap-1.5 px-1.5 py-0.5 rounded border text-[10px] ${
+                                        st.done
+                                          ? 'bg-emerald-50/90 border-emerald-300 text-emerald-950'
+                                          : 'bg-slate-50 border-slate-200 text-slate-600'
+                                      }`}
+                                      title={`${st.label}: ${st.dateText}`}
+                                    >
+                                      <span className="inline-flex items-center gap-1 font-bold truncate">
+                                        <span
+                                          className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-full text-[8.5px] font-black shrink-0 ${
+                                            st.done ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-500'
+                                          }`}
+                                        >
+                                          {st.done ? '✓' : '○'}
+                                        </span>
+                                        <span className="truncate">{st.label}</span>
                                       </span>
-                                    )}
-                                  </div>
-                                  <p className="font-black text-emerald-950 text-xs leading-snug">
-                                    {milestones.actualSummary}
-                                  </p>
-                                </div>
-
-                                {/* Next Predicted Step (YELLOW) OR Final Destination (BLUE) */}
-                                {milestones.hasPredicted && (
-                                  milestones.isFinalDestinationEta ? (
-                                    <div className="bg-blue-50/90 border border-blue-300 rounded-lg p-2 text-xs shadow-2xs space-y-1">
-                                      <div className="text-[10px] font-black uppercase tracking-wide flex items-center justify-between text-blue-900">
-                                        <div className="flex items-center gap-1.5">
-                                          <span>🏁</span>
-                                          <span>Final Destination Arrival</span>
-                                        </div>
-                                        {milestones.predictedDate && (
-                                          <span className="bg-blue-200 text-blue-950 px-2 py-0.5 rounded font-mono font-bold text-[10px] border border-blue-400">
-                                            📅 Expected: {milestones.predictedDate}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <p className="font-bold text-blue-950 text-xs leading-snug">
-                                        This is the final destination ({portInfo.finalDest}). Reaching by {milestones.predictedDate}.
-                                      </p>
-                                    </div>
-                                  ) : (
-                                    <div className="bg-amber-50/90 border border-amber-300 rounded-lg p-2 text-xs shadow-2xs space-y-1">
-                                      <div className="text-[10px] font-black uppercase tracking-wide flex items-center justify-between text-amber-900">
-                                        <div className="flex items-center gap-1.5 text-amber-900">
-                                          <span>⏳</span>
-                                          <span>Next Predicted Step</span>
-                                        </div>
-                                        {milestones.predictedDate && (
-                                          <span className="bg-amber-200 text-amber-950 px-2 py-0.5 rounded font-mono font-bold text-[10px] border border-amber-400">
-                                            📅 {milestones.predictedDate}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <p className="font-bold text-amber-950 text-xs leading-snug">
-                                        {milestones.predictedSummary}
-                                      </p>
-                                    </div>
-                                  )
-                                )}
-                              </div>
-                            </td>
-
-                            {/* 3. ROUTE & 5-STAGE GREEN-TICK TIMELINE (China -> Sea Port -> Dry Port -> Duty Paid -> Cleared) */}
-                            <td className="py-2 px-2.5 border-r border-slate-200 min-w-[235px] max-w-[265px]">
-                              <div className="space-y-1">
-                                {getRouteFiveStages(c, portInfo).map((st) => (
-                                  <div
-                                    key={st.key}
-                                    className={`flex items-center justify-between gap-1.5 px-1.5 py-0.5 rounded border text-[10px] ${
-                                      st.done
-                                        ? 'bg-emerald-50/90 border-emerald-300 text-emerald-950'
-                                        : 'bg-slate-50 border-slate-200 text-slate-600'
-                                    }`}
-                                    title={`${st.label}: ${st.dateText}`}
-                                  >
-                                    <span className="inline-flex items-center gap-1 font-bold truncate">
                                       <span
-                                        className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-full text-[8.5px] font-black shrink-0 ${
-                                          st.done ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-500'
+                                        className={`font-mono text-[9.5px] font-bold shrink-0 ${
+                                          st.done ? 'text-emerald-800' : 'text-slate-500'
                                         }`}
                                       >
-                                        {st.done ? '✓' : '○'}
+                                        {st.dateText}
                                       </span>
-                                      <span className="truncate">{st.label}</span>
-                                    </span>
-                                    <span
-                                      className={`font-mono text-[9.5px] font-bold shrink-0 ${
-                                        st.done ? 'text-emerald-800' : 'text-slate-500'
-                                      }`}
-                                    >
-                                      {st.dateText}
-                                    </span>
-                                  </div>
-                                ))}
+                                    </div>
+                                  ))}
+                                </div>
                               </div>
                             </td>
 
@@ -3824,11 +3762,17 @@ export default function OperationsPortalPage() {
                     const now = new Date();
                     now.setHours(23, 59, 59, 999);
                     const rTime = new Date(r.date || r.createdAt || 0).getTime();
-                    const isFuture = rTime > now.getTime();
+                    const remarkText = String(r?.remarks || '');
+                    const createdByStr = String(r?.createdBy || '');
                     const isAgentUpdate =
-                      String(r.createdBy || '').includes('Tracking Agent (Auto-Update)') ||
-                      String(r.remarks || '').startsWith('[Tracking Agent Auto-Update]');
-                    const isUnhidden = Boolean(expandedAgentRemarks[idx]);
+                      createdByStr.includes('Tracking Agent (Auto-Update)') ||
+                      remarkText.startsWith('[Tracking Agent Auto-Update]') ||
+                      remarkText.includes('Multi-Site ETA ML') ||
+                      /ML\s+Audit|ML\s+Post-Rail-Out|ML_PRECISION_ENSEMBLE|STABILITY_LOCKED_ETA/i.test(remarkText);
+                    const isFuture =
+                      !isAgentUpdate &&
+                      (rTime > now.getTime() || /\b(?:EXPECTED|ESTIMATED|PREDICTED|AWAITING\s+TRAIN)\b/i.test(remarkText));
+                    const isCollapsed = Boolean(expandedAgentRemarks[idx]);
                     const tsDisplay = r.createdAt
                       ? new Date(r.createdAt).toLocaleString('en-IN', {
                           timeZone: 'Asia/Kolkata',
@@ -3841,6 +3785,28 @@ export default function OperationsPortalPage() {
                         })
                       : r.date;
 
+                    // Build simple plain-English explanation for why ML calculated/changed this ETA
+                    const buildSimpleEnglishSummary = (raw: string): string => {
+                      if (raw.includes('Multi-Site ETA ML')) {
+                        const mCarrier = raw.match(/Carrier=([A-Z0-9_]+)/i);
+                        const mConf = raw.match(/(\d+%\s*conf)/i);
+                        return `Machine Learning verified live carrier (${mCarrier?.[1] || 'Carrier'}) & Indian Railway LDB tracking (${mConf?.[1] || 'high confidence'}) to keep ETA accurate.`;
+                      }
+                      const parts: string[] = [];
+                      const etaMove = raw.match(/ETA:\s*([^|]+➔[^|]+)/i);
+                      if (etaMove) parts.push(`ETA updated: ${etaMove[1].trim()}.`);
+                      const railM = raw.match(/Rail-Out\s+(\d{4}-\d{2}-\d{2})/i);
+                      if (railM) parts.push(`Container railed out on ${railM[1]}.`);
+                      const bufM = raw.match(/ML\s+Post-Rail-Out\s+\+(\d+)d/i);
+                      if (bufM) parts.push(`Added +${bufM[1]} days clearance buffer after Rail-Out.`);
+                      const holM = raw.match(/Holidays:\s*([^|\]]+)/i);
+                      if (holM) parts.push(`Adjusted for holidays (${holM[1].trim()}).`);
+                      if (raw.includes('PROACTIVE_2D_BUFFER')) {
+                        parts.push('Added +2 extra safety days because arrival is within 2 days and not yet delivered.');
+                      }
+                      return parts.join(' ') || raw.replace(/^\[Tracking Agent Auto-Update\]\s*/i, '');
+                    };
+
                     if (isAgentUpdate) {
                       return (
                         <div
@@ -3848,12 +3814,12 @@ export default function OperationsPortalPage() {
                           className="p-3 rounded-xl space-y-1.5 border border-red-300 bg-red-50/90 transition shadow-2xs"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                            <div className="flex items-center space-x-1.5">
+                            <div className="flex items-center space-x-1.5 flex-wrap">
                               <span className="font-black text-red-700 bg-red-100 border border-red-300 px-2 py-0.5 rounded">
                                 🕒 {tsDisplay}
                               </span>
                               <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase border bg-red-200 text-red-950 border-red-400">
-                                Agent Auto-Update
+                                🤖 ML ETA Activity
                               </span>
                             </div>
                             <button
@@ -3863,13 +3829,18 @@ export default function OperationsPortalPage() {
                               }
                               className="px-2.5 py-0.5 rounded bg-red-600 hover:bg-red-700 text-white text-[10px] font-bold cursor-pointer transition"
                             >
-                              {isUnhidden ? 'Hide Remark' : 'View Agent Remark'}
+                              {isCollapsed ? 'Show Details' : 'Hide Details'}
                             </button>
                           </div>
-                          {isUnhidden && (
-                            <p className="text-xs font-bold p-2.5 rounded-lg border border-red-200 bg-white text-red-900 leading-relaxed">
-                              {r.remarks}
-                            </p>
+                          {!isCollapsed && (
+                            <div className="space-y-1.5">
+                              <p className="text-xs font-bold p-2.5 rounded-lg border border-red-200 bg-white text-red-950 leading-relaxed">
+                                {buildSimpleEnglishSummary(remarkText)}
+                              </p>
+                              <p className="text-[10.5px] font-mono px-2.5 py-1.5 rounded-lg border border-red-200/70 bg-red-100/50 text-red-900 leading-relaxed break-words">
+                                {remarkText}
+                              </p>
+                            </div>
                           )}
                         </div>
                       );
