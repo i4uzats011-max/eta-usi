@@ -234,9 +234,13 @@ export function computeDynamicTimestampPermutations(
   pushMs('warehouse_receipt', earliestReceiptYmd || containerDoc.earliestReceiptDate);
   pushMs('loading', containerDoc.loadingDate || containerDoc.startDate);
   pushMs('sea_port', containerDoc.portDate || containerDoc.rawEta);
+  pushMs('rail_out', containerDoc.railOutDate);
   pushMs('dry_port', containerDoc.destinationDate);
+  pushMs('boe_filed', containerDoc.boeDate);
+  pushMs('duty_paid', containerDoc.dutyPaidDate);
+  pushMs('customs_ooc', containerDoc.oocDate);
   pushMs('eta', containerDoc.eta);
-  pushMs('delivery', containerDoc.deliveryDate);
+  pushMs('delivery', containerDoc.deliveryDate || containerDoc.gateOutDate);
 
   // Dynamically append all unique dated remark milestones (supports any newly added timestamp)
   const remarks = Array.isArray(containerDoc.remarks) ? containerDoc.remarks : [];
@@ -648,7 +652,7 @@ export async function buildHistoricalCarrierStats(options?: {
       isDelivered: true,
       loadingDate: { $exists: true, $ne: '' },
     })
-      .select('container shippingLine warehouse shippedFrom shippedTo vesselName shipmentCount totalQuantity totalWeight totalVolume loadingDate startDate portDate rawEta destinationDate eta deliveryDate remarks')
+      .select('container shippingLine warehouse shippedFrom shippedTo vesselName shipmentCount totalQuantity totalWeight totalVolume loadingDate startDate portDate rawEta railOutDate destinationDate boeDate dutyPaidDate oocDate gateOutDate eta deliveryDate remarks')
       .lean(),
     Shipment.find({
       date: { $exists: true, $nin: ['', null, '—', 'N/A'] },
@@ -835,9 +839,13 @@ export async function buildHistoricalCarrierStats(options?: {
     const cAlias = String(d.container || '').trim().toUpperCase();
     const load = toYmdFlexible(d.loadingDate || d.startDate);
     const port = toYmdFlexible(d.portDate || d.rawEta);
+    const railOutHist = toYmdFlexible(d.railOutDate) || detectActualRailOutDate(d.remarks, undefined, d.railOutDate) || '';
     const dest = toYmdFlexible(d.destinationDate);
+    const boeDtHist = toYmdFlexible(d.boeDate);
+    const dutyPaidDtHist = toYmdFlexible(d.dutyPaidDate);
+    const oocDtHist = toYmdFlexible(d.oocDate);
     const etaYmd = toYmdFlexible(d.eta);
-    const deliv = toYmdFlexible(d.deliveryDate);
+    const deliv = toYmdFlexible(d.deliveryDate || d.gateOutDate);
 
     const carrier = normalizeCarrierName(d.shippingLine);
     const wh = String(d.warehouse || 'UNKNOWN').toUpperCase().trim();
@@ -1050,7 +1058,11 @@ export async function buildHistoricalCarrierStats(options?: {
       { key: 'warehouse_receipt', date: earliestRec || '' },
       { key: 'loading', date: load },
       { key: 'sea_port', date: port },
+      { key: 'rail_out', date: railOutHist },
       { key: 'dry_port', date: dest },
+      { key: 'boe_filed', date: boeDtHist },
+      { key: 'duty_paid', date: dutyPaidDtHist },
+      { key: 'customs_ooc', date: oocDtHist },
       { key: 'eta', date: etaYmd },
       { key: 'delivery', date: deliv },
       ...remarkCorePoints,
@@ -1699,25 +1711,66 @@ export function predictProperEta(
     mlPredictedPortDate && mlPredictedPortDate !== 'Pending'
       ? calculateContainerEtaDates(mlPredictedPortDate, isRail, undefined, shippedTo, remarks, ldbData, railOutRemarkYmd || undefined).destinationDate
       : baseDestDate;
-  const modelPredictedEta =
+  let modelPredictedEta =
     mlEtaFromAnchor !== 'Pending'
       ? mlEtaFromAnchor
       : mlPredictedPortDate && mlPredictedPortDate !== 'Pending'
       ? addFilingBufferDays(isRail ? mlPredDestFromOcean : mlPredictedPortDate, mlEstimatedBufferDays)
       : 'Pending';
+
+  // Live 5-Stage Customs Clearance Timestamp Refinement (BOE Filed -> Duty Paid -> OOC Granted):
+  // Once a container hits later customs clearance stages, tighten ML ETA using learned pairwise post-stage days!
+  const liveBoeYmd = toYmdFlexible(containerDoc.boeDate);
+  const liveDutyPaidYmd = toYmdFlexible(containerDoc.dutyPaidDate);
+  const liveOocYmd = toYmdFlexible(containerDoc.oocDate);
+  const validLiveOoc = liveOocYmd && liveOocYmd <= todayStr ? liveOocYmd : '';
+  const validLiveDutyPaid = liveDutyPaidYmd && liveDutyPaidYmd <= todayStr ? liveDutyPaidYmd : '';
+  const validLiveBoe = liveBoeYmd && liveBoeYmd <= todayStr ? liveBoeYmd : '';
+
+  let stageRefinedCustomerEta = '';
+  if (!deliveryYmd && validLiveOoc) {
+    const oocBucket =
+      histStats.stageByKey.get(`pair|customs_ooc->delivery|${carrier}`) ||
+      histStats.stageByKey.get('pair|customs_ooc->delivery');
+    const oocRemDays = Math.max(1, Math.min(3, Math.round(oocBucket?.avgDays ?? 1)));
+    modelPredictedEta = skipHolidayOrSunday(addFilingBufferDays(validLiveOoc, oocRemDays));
+    stageRefinedCustomerEta = skipHolidayOrSunday(addFilingBufferDays(validLiveOoc, Math.min(4, oocRemDays + 1)));
+    modelFactors.push(`Stage 5 Customs OOC Timestamp (${validLiveOoc}): +${oocRemDays}d learned OOC->Delivery -> ${modelPredictedEta}`);
+  } else if (!deliveryYmd && validLiveDutyPaid) {
+    const dpBucket =
+      histStats.stageByKey.get(`pair|duty_paid->delivery|${carrier}`) ||
+      histStats.stageByKey.get('pair|duty_paid->delivery');
+    const dpRemDays = Math.max(1, Math.min(5, Math.round(dpBucket?.avgDays ?? 2)));
+    modelPredictedEta = skipHolidayOrSunday(addFilingBufferDays(validLiveDutyPaid, dpRemDays));
+    stageRefinedCustomerEta = skipHolidayOrSunday(addFilingBufferDays(validLiveDutyPaid, Math.min(6, dpRemDays + 1)));
+    modelFactors.push(`Stage 4 Duty Paid Timestamp (${validLiveDutyPaid}): +${dpRemDays}d learned DutyPaid->Delivery -> ${modelPredictedEta}`);
+  } else if (!deliveryYmd && validLiveBoe) {
+    const boeBucket =
+      histStats.stageByKey.get(`pair|boe_filed->delivery|${carrier}`) ||
+      histStats.stageByKey.get('pair|boe_filed->delivery');
+    const boeRemDays = Math.max(2, Math.min(7, Math.round(boeBucket?.avgDays ?? 4)));
+    const boeEtaCandidate = skipHolidayOrSunday(addFilingBufferDays(validLiveBoe, boeRemDays));
+    if (modelPredictedEta === 'Pending' || boeEtaCandidate >= todayStr) {
+      modelPredictedEta = boeEtaCandidate;
+      stageRefinedCustomerEta = skipHolidayOrSunday(addFilingBufferDays(validLiveBoe, Math.min(7, boeRemDays + 1)));
+      modelFactors.push(`Stage 3b BOE Filed Timestamp (${validLiveBoe}): +${boeRemDays}d learned BOE->Delivery -> ${modelPredictedEta}`);
+    }
+  }
+
   const internalEta = modelPredictedEta;
   const rawCustomerAnchor = isRail ? (railOutRemarkYmd || anchorDryForFormula || mlPredDestFromOcean) : (effectiveAnchorPort || mlPredictedPortDate);
-  const customerStableEta =
-    isRail && mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
-      ? skipHolidayOrSunday(
-          addFilingBufferDays(
-            rawCustomerAnchor,
-            Math.max(4, Math.min(7, Math.max(mlPostRailResult.bufferDays, mlCustomerBufferDays)))
-          )
+  const customerStableEta = stageRefinedCustomerEta
+    ? stageRefinedCustomerEta
+    : isRail && mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
+    ? skipHolidayOrSunday(
+        addFilingBufferDays(
+          rawCustomerAnchor,
+          Math.max(4, Math.min(7, Math.max(mlPostRailResult.bufferDays, mlCustomerBufferDays)))
         )
-      : rawCustomerAnchor && rawCustomerAnchor !== 'Pending'
-      ? skipHolidayOrSunday(addFilingBufferDays(rawCustomerAnchor, mlCustomerBufferDays))
-      : modelPredictedEta;
+      )
+    : rawCustomerAnchor && rawCustomerAnchor !== 'Pending'
+    ? skipHolidayOrSunday(addFilingBufferDays(rawCustomerAnchor, mlCustomerBufferDays))
+    : modelPredictedEta;
 
   // Point-by-Point Next-Step Timestamps & Durations
   const step1ReceiptToLoadDays =

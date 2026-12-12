@@ -509,18 +509,38 @@ export default function EWayBillGeneratorModal({
         setScheduledExtendAt(null);
       }
 
-      // Auto-extract destination PIN and calculate distance
-      const destPin = String(
-        billData.purchaserPincode ||
+      // Auto-extract destination PIN from all bill address fields (local + live India Post API fallback) and calculate distance
+      const combinedDestAddress = [
+        billData.deliveryAddress,
+        billData.consigneeAddress,
+        billData.purchaserAddress,
+        billData.buyerAddress,
+        billData.destination,
+        billData.consigneeState || billData.purchaserState || billData.buyerState,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      const explicitDestPin = String(
+        billData.deliveryPincode ||
         billData.consigneePincode ||
-        extractPincode(billData.purchaserAddress || billData.deliveryAddress || billData.destination, 110006)
-      );
+        billData.purchaserPincode ||
+        billData.buyerPincode ||
+        ''
+      )
+        .replace(/\D/g, '')
+        .slice(0, 6);
+      const localDetectedPin =
+        explicitDestPin.length === 6
+          ? explicitDestPin
+          : String(extractPincode(combinedDestAddress, 0) || '');
+      const destPin = localDetectedPin.length === 6 ? localDetectedPin : '110006';
       setToPincode(destPin);
 
       // Auto-populate JSON payload from billData
       try {
         const autoEntry = convertBillToEWayEntry(billData);
         if (autoEntry) {
+          if (destPin.length === 6) autoEntry.toPincode = Number(destPin);
           setParsedJsonPayload(autoEntry);
           setUploadedJsonString(JSON.stringify(autoEntry, null, 2));
         }
@@ -529,11 +549,36 @@ export default function EWayBillGeneratorModal({
       }
 
       // Calculate distance using Agent (0 paid API credits used)
-      const originPin = String(billData.sellerPincode || fromPincode || '110006');
-      if (billData.sellerPincode) {
-        setFromPincode(String(billData.sellerPincode));
+      const localSellerPin = String(
+        billData.sellerPincode || extractPincode(billData.sellerAddress || '', 0) || ''
+      )
+        .replace(/\D/g, '')
+        .slice(0, 6);
+      const originPin = localSellerPin.length === 6 ? localSellerPin : String(fromPincode || '110006');
+      if (localSellerPin.length === 6) {
+        setFromPincode(localSellerPin);
       }
       handleCalculateDistance(originPin, destPin, false);
+
+      // Async India Post / `/api/pincode?address=` fallback when address has locality words without a locally matched 6-digit PIN
+      if (localDetectedPin.length !== 6 && combinedDestAddress.trim().length >= 3) {
+        fetch(`/api/pincode?address=${encodeURIComponent(combinedDestAddress)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            const resolvedPin = String(d?.detectedPincode || d?.matches?.[0]?.pincode || '').replace(/\D/g, '').slice(0, 6);
+            if (resolvedPin.length === 6) {
+              setToPincode(resolvedPin);
+              if (d?.detectedEntry?.area) setToPinArea(d.detectedEntry.area);
+              setParsedJsonPayload((prev: any) => {
+                if (!prev) return prev;
+                const next = { ...prev, toPincode: Number(resolvedPin) };
+                setUploadedJsonString(JSON.stringify(next, null, 2));
+                return next;
+              });
+            }
+          })
+          .catch(() => {});
+      }
     } else if (ewayBillsList.length > 0 && !selectedManageBillId) {
       handleSelectManageBill(ewayBillsList[0]._id);
     }

@@ -306,14 +306,18 @@ export async function GET(req: NextRequest) {
       const publicContainerCode = finalContainer ? maskContainerForPublic(finalContainer) : '';
       const isInternalReceiptCall = searchParams.get('internal') === '1' && isStaff;
 
+      const publicSafeReceiptStatus = isItemDelivered ? 'Delivered' : 'In Transit';
+
       return {
         id: shipment._id,
         receipt: shipment.receipt,
         party: shipment.party || whItem?.party || 'General Party',
         container: isInternalReceiptCall ? finalContainer : publicContainerCode,
         publicContainerCode,
-        status: isItemDelivered ? 'Delivered' : (shipment.status && shipment.status !== 'Planning' ? shipment.status : 'In Transit'),
-        portDate: isStaff ? (formattedPortDate || null) : undefined,
+        status: isInternalReceiptCall
+          ? (isItemDelivered ? 'Delivered' : (shipment.status && shipment.status !== 'Planning' ? shipment.status : 'In Transit'))
+          : publicSafeReceiptStatus,
+        portDate: isInternalReceiptCall ? (formattedPortDate || null) : undefined,
         dateOfDelivery: isItemDelivered ? formattedDeliveryDate : publicDeliveryDate,
         expectedDeliveryDate: publicDeliveryDate,
         eta: publicDeliveryDate,

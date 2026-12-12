@@ -6,6 +6,8 @@ import Seller from '@/models/Seller';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import { getStateCode } from '@/lib/states';
 import { convertBillToEWayEntry, extractPincode, normalizeNicUqcUnit, sanitizeVehicleNumber } from '@/lib/ewayBillJson';
+import { resolvePincodeFromAddressAsync } from '@/lib/pincodeUtils';
+import { calculatePinToPinDistance } from '@/lib/pincodeDistanceAgent';
 
 export interface VehicleTypeProfile {
   vehicleTypeKey: string;
@@ -360,20 +362,47 @@ export async function predictBillingAndEwayAutofill(params: {
     (sellers as any[])[0] ||
     {};
 
-  // Consignee / Buyer resolution (MarkaAddress -> Past Bill -> Shipment Party)
+  // Consignee / Buyer resolution (MarkaAddress.addresses[] -> MarkaAddress.buyerAddress -> Past Bill -> Shipment Party)
   const ma: any = markaAddr || {};
+  const maAddrList: any[] = Array.isArray(ma.addresses) ? ma.addresses : [];
+  const primaryMaAddr: any = maAddrList.find((a: any) => a && a.isDefault) || maAddrList[0] || {};
   const consigneeName =
+    ma.purchaserName ||
     ma.buyerName ||
     ma.companyName ||
     matchingBillSample?.consigneeName ||
+    matchingBillSample?.purchaserName ||
     matchingBillSample?.buyerName ||
     shipArr[0]?.party ||
     markaClean ||
     'Consignee Party';
-  const consigneeGstin = String(ma.gstin || matchingBillSample?.consigneeGstin || matchingBillSample?.buyerGstin || 'URP').toUpperCase();
-  const consigneeAddress = ma.address || matchingBillSample?.consigneeAddress || matchingBillSample?.buyerAddress || 'Delhi NCR';
+  const consigneeGstin = String(
+    ma.gstin || ma.buyerGstin || matchingBillSample?.consigneeGstin || matchingBillSample?.purchaserGstin || matchingBillSample?.buyerGstin || 'URP'
+  ).toUpperCase();
+  const consigneeAddress =
+    primaryMaAddr.address ||
+    ma.address ||
+    ma.buyerAddress ||
+    matchingBillSample?.deliveryAddress ||
+    matchingBillSample?.consigneeAddress ||
+    matchingBillSample?.purchaserAddress ||
+    matchingBillSample?.buyerAddress ||
+    'Delhi NCR';
+  const explicitMaPincode = String(primaryMaAddr.pincode || '').replace(/\D/g, '').slice(0, 6);
+  const resolvedDestPinObj =
+    explicitMaPincode.length === 6
+      ? { pincode: explicitMaPincode, entry: null }
+      : await resolvePincodeFromAddressAsync(
+          `${consigneeAddress} ${primaryMaAddr.city || ma.city || matchingBillSample?.destination || ''} ${primaryMaAddr.state || ma.state || ''}`,
+          '110006'
+        );
+  const resolvedToPincode = Number(resolvedDestPinObj.pincode) || extractPincode(consigneeAddress, 110006);
   const consigneeStateCode = String(
-    ma.stateCode || matchingBillSample?.consigneeStateCode || getStateCode(ma.state || matchingBillSample?.consigneeState || '07') || '07'
+    (consigneeGstin !== 'URP' && /^\d{2}/.test(consigneeGstin) ? consigneeGstin.slice(0, 2) : '') ||
+      getStateCode(primaryMaAddr.state || ma.stateCode || ma.state || resolvedDestPinObj.entry?.stateCode || resolvedDestPinObj.entry?.state || '') ||
+      matchingBillSample?.consigneeStateCode ||
+      getStateCode(matchingBillSample?.consigneeState || '07') ||
+      '07'
   ).padStart(2, '0');
   const sellerStateCode = String(activeSeller.dispatchStateCode || activeSeller.stateCode || '07').padStart(2, '0');
   const isIntraState = sellerStateCode === consigneeStateCode;
@@ -388,7 +417,26 @@ export async function predictBillingAndEwayAutofill(params: {
   const totalAmount = Number((taxableValue + cgstAmount + sgstAmount + igstAmount).toFixed(2));
 
   const cleanVehNo = sanitizeVehicleNumber(params.vehicleNumber || matchingBillSample?.vehicleNumber || 'DL01AB1234');
-  const estimatedDistance = Number(matchingBillSample?.distance || mlVal.vehicleProfile.defaultDistanceKm || 50);
+  const sellerAddressStr = activeSeller.dispatchAddress || activeSeller.address || 'Badli Industrial Area, Delhi';
+  const rawSellerPin = String(activeSeller.dispatchPincode || activeSeller.pincode || '').replace(/\D/g, '').slice(0, 6);
+  const resolvedSellerPinObj =
+    rawSellerPin.length === 6
+      ? { pincode: rawSellerPin, entry: null }
+      : await resolvePincodeFromAddressAsync(sellerAddressStr, '110042');
+  const resolvedFromPincode = Number(resolvedSellerPinObj.pincode) || extractPincode(sellerAddressStr, 110042);
+
+  let estimatedDistance = Number(matchingBillSample?.distance || 0);
+  if (!estimatedDistance || estimatedDistance <= 0) {
+    try {
+      const pinDist = await calculatePinToPinDistance({
+        fromPincode: String(resolvedFromPincode),
+        toPincode: String(resolvedToPincode),
+      });
+      estimatedDistance = pinDist.distanceKm || Number(mlVal.vehicleProfile.defaultDistanceKm || 50);
+    } catch {
+      estimatedDistance = Number(mlVal.vehicleProfile.defaultDistanceKm || 50);
+    }
+  }
   const receiptList = shipArr.map((s) => s.receipt).filter(Boolean);
   const billNo = `ML-${(containerClean || 'INV').replace(/[^A-Z0-9]/gi, '').slice(-5)}-${String(Date.now()).slice(-4)}`;
 
@@ -416,15 +464,16 @@ export async function predictBillingAndEwayAutofill(params: {
     sellerId: activeSeller._id ? String(activeSeller._id) : '',
     sellerName: activeSeller.name || 'NORDEX INTERNATIONAL',
     sellerGstin: activeSeller.gstin || '07AABCU9603R1ZM',
-    sellerAddress: activeSeller.dispatchAddress || activeSeller.address || 'Badli Industrial Area, Delhi',
+    sellerAddress: sellerAddressStr,
     sellerCity: activeSeller.dispatchCity || activeSeller.city || 'Delhi',
-    sellerPincode: String(activeSeller.dispatchPincode || activeSeller.pincode || '110042'),
+    sellerPincode: String(resolvedFromPincode),
     sellerStateCode,
     consigneeName,
     consigneeGstin,
     consigneeAddress,
+    consigneePincode: String(resolvedToPincode),
     consigneeStateCode,
-    destination: ma.city || matchingBillSample?.destination || 'Delhi',
+    destination: primaryMaAddr.city || ma.city || resolvedDestPinObj.entry?.city || matchingBillSample?.destination || 'Delhi',
     vehicleNumber: cleanVehNo,
     distance: estimatedDistance,
     items: [
@@ -441,8 +490,9 @@ export async function predictBillingAndEwayAutofill(params: {
   };
 
   const ewayEntry = convertBillToEWayEntry(billDraft);
-  ewayEntry.fromPincode = Number(activeSeller.dispatchPincode || extractPincode(billDraft.sellerAddress, 110042));
-  ewayEntry.toPincode = extractPincode(consigneeAddress, 110006);
+  ewayEntry.fromPincode = resolvedFromPincode;
+  ewayEntry.toPincode = resolvedToPincode;
+  ewayEntry.toPlace = billDraft.destination;
   ewayEntry.transDistance = estimatedDistance;
 
   return {

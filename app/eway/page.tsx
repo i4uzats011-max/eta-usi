@@ -248,6 +248,7 @@ export default function MobileEwayPortalPage() {
   const [qDocNo, setQDocNo] = useState(() => `MOB-${Date.now().toString().slice(-5)}`);
   const [qBuyerName, setQBuyerName] = useState('');
   const [qBuyerGstin, setQBuyerGstin] = useState('URP');
+  const [qToAddr, setQToAddr] = useState('');
   const [qToPin, setQToPin] = useState('110006');
   const [qItemName, setQItemName] = useState('Commercial Cargo Goods');
   const [qHsn, setQHsn] = useState('85399090');
@@ -1118,9 +1119,39 @@ export default function MobileEwayPortalPage() {
                     />
                     <input
                       type="text"
+                      value={qToAddr}
+                      onChange={(e) => {
+                        const addrVal = e.target.value;
+                        setQToAddr(addrVal);
+                        if (addrVal.trim().length >= 3) {
+                          fetch(`/api/pincode?address=${encodeURIComponent(addrVal)}`)
+                            .then((r) => (r.ok ? r.json() : null))
+                            .then((d) => {
+                              const detected = String(d?.detectedPincode || d?.matches?.[0]?.pincode || '').replace(/\D/g, '').slice(0, 6);
+                              if (detected.length === 6) {
+                                setQToPin(detected);
+                                const origPin = String(extPin || '110042').replace(/\D/g, '').slice(0, 6);
+                                if (origPin.length === 6) {
+                                  fetch(`/api/billing/ewaybill/distance?from=${origPin}&to=${detected}`)
+                                    .then((dr) => (dr.ok ? dr.json() : null))
+                                    .then((dd) => {
+                                      if (dd?.distanceKm) setQDistKm(String(dd.distanceKm));
+                                    })
+                                    .catch(() => {});
+                                }
+                              }
+                            })
+                            .catch(() => {});
+                        }
+                      }}
+                      placeholder="Delivery Address / Locality (Auto-detects PIN)"
+                      className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    />
+                    <input
+                      type="text"
                       value={qToPin}
                       onChange={(e) => setQToPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="To Pincode (e.g. 110006)"
+                      placeholder="To Pincode (Auto from Address)"
                       className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
                     />
                     <input
@@ -1213,8 +1244,8 @@ export default function MobileEwayPortalPage() {
                             actualFromStateCode: qSupplyType === 'I' ? toSt : fromSt,
                             toGstin: qSupplyType === 'I' ? fromG : toG,
                             toTrdName: qBuyerName.trim() || 'Consignee Party',
-                            toAddr1: 'Delivery Address',
-                            toPlace: 'Delivery City',
+                            toAddr1: qToAddr.trim() || 'Delivery Address',
+                            toPlace: qToAddr.trim() ? qToAddr.trim().split(',').slice(-1)[0].trim().slice(0, 50) : 'Delivery City',
                             toPincode: Number(qToPin) || 110006,
                             toStateCode: qSupplyType === 'I' ? fromSt : toSt,
                             actualToStateCode: qSupplyType === 'I' ? fromSt : toSt,

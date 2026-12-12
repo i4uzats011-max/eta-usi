@@ -171,6 +171,10 @@ export async function GET(req: NextRequest) {
       remarks: target.remarks || target.containerRemarks,
     }).status;
 
+    // Customer-facing status rule: external customers ONLY ever see 'In Transit' or 'Delivered'.
+    // Multi-stage statuses ('Arrived', 'Processing for Clearance', 'Pending', BOE stages) are strictly internal.
+    const publicSafeStatus = isDelivered ? 'Delivered' : 'In Transit';
+
     const payload = {
       success: true,
       container: isInternalCall ? target.container : publicCode,
@@ -183,7 +187,7 @@ export async function GET(req: NextRequest) {
       deliveryDate: formattedDeliveryDate,
       dateOfDelivery: isDelivered ? formattedDeliveryDate : publicEta,
       isDelivered,
-      status: computedStatus,
+      status: isInternalCall ? computedStatus : publicSafeStatus,
       daysToDeliver: target.daysToDeliver ?? null,
       etaUpdatedAt: null,
       remarks: isInternalCall ? (target.remarks || target.containerRemarks || []) : undefined,

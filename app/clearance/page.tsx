@@ -1227,10 +1227,10 @@ export default function ClearanceDashboardPage() {
                   </select>
                   <input
                     value={containerNo}
-                    onChange={(e) => setContainerNo(e.target.value.toUpperCase().replace(/^USSI[\s\-_]*/i, 'USI-'))}
-                    placeholder="e.g. USI-364 / BEAU6150833"
-                    className="w-40 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
-                    title="Canonical Container # (auto-normalizes USSI-364 → USI-364)"
+                    onChange={(e) => setContainerNo(e.target.value.toUpperCase())}
+                    placeholder="e.g. USSI-364 / BEAU6150833"
+                    className="w-44 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono text-cyan-300"
+                    title="Internal Container # (e.g. USSI-364) or Actual Carrier #"
                   />
                   <select
                     value={docRole}

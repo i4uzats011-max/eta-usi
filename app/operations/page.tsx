@@ -305,20 +305,84 @@ export default function OperationsPortalPage() {
   }, []);
 
   // ----------------------------------------------------
-  // 2. FETCH FLEET CONTAINERS (FOR CONTAINER STATUS TAB)
+  // 2. FETCH FLEET CONTAINERS + 30-MIN LIVE AGENT REFRESH
   // ----------------------------------------------------
-  const fetchFleetContainers = async () => {
+  const [agentRefreshing, setAgentRefreshing] = useState(false);
+  const [agentCooldownUntilMs, setAgentCooldownUntilMs] = useState<number>(0);
+  const [agentRemainingSec, setAgentRemainingSec] = useState<number>(0);
+
+  useEffect(() => {
+    try {
+      const saved = Number(localStorage.getItem('ops_agent_cooldown_until_ms') || 0);
+      if (saved > Date.now()) {
+        setAgentCooldownUntilMs(saved);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    const updateRem = () => {
+      const rem = Math.max(0, Math.ceil((agentCooldownUntilMs - Date.now()) / 1000));
+      setAgentRemainingSec(rem);
+    };
+    updateRem();
+    if (agentCooldownUntilMs <= Date.now()) return;
+    const t = setInterval(updateRem, 1000);
+    return () => clearInterval(t);
+  }, [agentCooldownUntilMs]);
+
+  const formatCooldownClock = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+
+  const fetchFleetContainers = async (forceRefresh = false) => {
     setLoadingFleet(true);
     try {
-      const res = await fetch('/api/operations/containers');
+      const res = await fetch(`/api/operations/containers${forceRefresh ? '?refresh=1' : ''}`);
       const data = await res.json();
       if (data.success && Array.isArray(data.containers)) {
         setFleetContainers(data.containers);
+        if (typeof data.agentCooldownUntilMs === 'number' && data.agentCooldownUntilMs > Date.now()) {
+          setAgentCooldownUntilMs((prev) => Math.max(prev, data.agentCooldownUntilMs));
+        }
       }
     } catch (e) {
       console.error('Failed to fetch fleet containers:', e);
     } finally {
       setLoadingFleet(false);
+    }
+  };
+
+  const handleRunLiveOperationsAgent = async () => {
+    if (agentRefreshing || agentRemainingSec > 0) return;
+    setAgentRefreshing(true);
+    try {
+      const res = await fetch('/api/operations/containers', { method: 'POST' });
+      const data = await res.json();
+      if (data.cooldownUntilMs) {
+        setAgentCooldownUntilMs(data.cooldownUntilMs);
+        try {
+          localStorage.setItem('ops_agent_cooldown_until_ms', String(data.cooldownUntilMs));
+        } catch {
+          // ignore
+        }
+      }
+      if (res.ok && data.success) {
+        await fetchFleetContainers(true);
+        showToast(
+          `Agent Updated ${data.trackedContainers || 0} containers & ${data.boeUpdated || 0} BOE/Clearance records!`
+        );
+      } else if (data.error) {
+        showToast(data.error);
+      }
+    } catch {
+      showToast('Failed to run live status & BOE agent');
+    } finally {
+      setAgentRefreshing(false);
     }
   };
 
@@ -767,7 +831,7 @@ export default function OperationsPortalPage() {
     if (/kathuwas|khatuwas/i.test(finalDest) && !/neemrana/i.test(finalDest)) {
       finalDest = 'ICD Kathuwas (Neemrana)';
     } else if (/pending/i.test(finalDest)) {
-      finalDest = 'Dry Port (Kathuwas Pending)';
+      finalDest = 'ICD Kathuwas';
     } else if (!finalDest || finalDest === seaPort) {
       finalDest = 'ICD Kathuwas (Neemrana)';
     }
@@ -777,6 +841,84 @@ export default function OperationsPortalPage() {
       finalDest,
       fullRoute: `${seaPort} ➔ ${finalDest}`,
     };
+  };
+
+  // ----------------------------------------------------
+  // HELPER: 5-Stage Route & Customs Clearance Green-Tick Stepper (Strictly Operation Head Only)
+  // 1. China Cleared & Sailed -> 2. India Sea Port -> 3. Dry Port / ICD -> 4. Duty Paid -> 5. Customs Cleared / Delivered
+  // ----------------------------------------------------
+  const getRouteFiveStages = (c: any, portInfo: { seaPort: string; finalDest: string }) => {
+    const todayYmd = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    const boe = (c as any).boeDetails || {};
+    const isDeliv = Boolean(c.isDelivered || (c.status || '').toLowerCase() === 'delivered' || boe.gateOutDate);
+    const toCleanYmd = (raw?: string) => {
+      const s = String(raw || '').trim();
+      if (!s || /^(—|-|pending|n\/a)$/i.test(s)) return '';
+      if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+      return '';
+    };
+
+    const loadYmd = toCleanYmd(c.loadingDate);
+    const rawPortYmd = toCleanYmd((c as any).rawPortDate || boe.portDate || c.rawEta);
+    const dutyPaidYmd = toCleanYmd(boe.dutyPaidDate);
+    const clearedOocYmd = toCleanYmd(boe.oocDate) || toCleanYmd(c.deliveryDate) || toCleanYmd(boe.gateOutDate);
+
+    const hasIso = Boolean(c.containerNumber && c.containerNumber !== '—');
+    const stage1Done = Boolean((loadYmd && loadYmd <= todayYmd) || hasIso || isDeliv);
+    const stage2Done = Boolean((rawPortYmd && rawPortYmd <= todayYmd) || boe.railOutDate || isDeliv);
+    const stage3Done = Boolean(
+      (boe.railOutDate && boe.railOutDate <= todayYmd) ||
+        (stage2Done && c.rawDestinationDate && toCleanYmd(c.rawDestinationDate) <= todayYmd) ||
+        clearedOocYmd ||
+        isDeliv
+    );
+    const stage4Done = Boolean(
+      (boe.dutyPaidStatus && /paid/i.test(boe.dutyPaidStatus)) ||
+        dutyPaidYmd ||
+        clearedOocYmd ||
+        isDeliv
+    );
+    const stage5Done = Boolean(
+      clearedOocYmd ||
+        isDeliv ||
+        (boe.boeStatus && /ooc|cleared/i.test(boe.boeStatus))
+    );
+
+    const seaShort = portInfo.seaPort.replace(/\s*Port\s*/i, '').trim() || 'Sea Port';
+    const dryShort = portInfo.finalDest.replace(/^Dry Port\s*\(|\)$/gi, '').replace(/\(Neemrana\)/i, '').trim() || 'Dry Port';
+
+    return [
+      {
+        key: 'china',
+        label: '1. China Cleared',
+        done: stage1Done,
+        dateText: loadYmd || (stage1Done ? 'Sailed' : 'Pending'),
+      },
+      {
+        key: 'sea_port',
+        label: `2. ${seaShort}${boe.portCode ? ` (${boe.portCode})` : ''}`,
+        done: stage2Done,
+        dateText: rawPortYmd || (c.portDate && c.portDate !== '—' ? c.portDate : 'Pending'),
+      },
+      {
+        key: 'dry_port',
+        label: `3. ${dryShort}`,
+        done: stage3Done,
+        dateText: boe.railOutDate || toCleanYmd(c.rawDestinationDate) || c.destinationDate || 'Pending',
+      },
+      {
+        key: 'duty_paid',
+        label: '4. Duty Paid',
+        done: stage4Done,
+        dateText: dutyPaidYmd || (stage4Done ? 'Paid' : boe.boeNumber ? `BOE #${boe.boeNumber}` : 'Pending'),
+      },
+      {
+        key: 'cleared',
+        label: isDeliv ? '5. Cleared & Deliv.' : '5. Customs Cleared',
+        done: stage5Done,
+        dateText: clearedOocYmd || (c.eta && c.eta !== 'Pending' ? `ETA ${c.eta}` : 'Pending'),
+      },
+    ];
   };
 
   // ----------------------------------------------------
@@ -832,15 +974,14 @@ export default function OperationsPortalPage() {
     } else if (predicted?.remarks) {
       predictedSummary = simplifyText(predicted.remarks);
       predictedDate = predicted?.date || '';
+    } else if (c?.eta && c?.eta !== actualDate) {
+      isFinalDestinationEta = true;
+      predictedSummary = `Final Clearance & Delivery ETA: ${c.eta}.`;
+      predictedDate = c.eta;
     } else if (c?.destinationDate && c?.destinationDate !== 'Pending' && c?.destinationDate !== '—' && c?.destinationDate !== actualDate) {
       isFinalDestinationEta = true;
-      predictedSummary = `This is the final destination. Reaching by ${c.destinationDate}.`;
+      predictedSummary = `Reaching Final ICD by ${c.destinationDate}.`;
       predictedDate = c.destinationDate;
-    } else if (c?.eta && c?.eta !== actualDate) {
-      // User rule: "अगर कुछ स्टेटस नहीं मिल रहा है, तो यह लिख दो कि दिस इज द फाइनल डेस्टिनेशन। इट विल बी रीच्ड बाय दिस।"
-      isFinalDestinationEta = true;
-      predictedSummary = `This is the final destination. Reaching by ${c.eta}.`;
-      predictedDate = c.eta;
     }
 
     return {
@@ -1314,18 +1455,42 @@ export default function OperationsPortalPage() {
                   </div>
                 </div>
 
-                <div className="flex items-center space-x-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={fetchFleetContainers}
+                    type="button"
+                    onClick={handleRunLiveOperationsAgent}
+                    disabled={agentRefreshing || agentRemainingSec > 0}
+                    title={
+                      agentRemainingSec > 0
+                        ? `30-minute cooldown active — available again in ${formatCooldownClock(agentRemainingSec)}`
+                        : 'Run Live Tracking + BOE & Customs Clearance Agent across all containers'
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition border ${
+                      agentRemainingSec > 0
+                        ? 'bg-amber-50 text-amber-800 border-amber-300 cursor-not-allowed'
+                        : 'bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-700 cursor-pointer'
+                    }`}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${agentRefreshing ? 'animate-spin' : ''}`} />
+                    <span>
+                      {agentRefreshing
+                        ? 'Agent Syncing...'
+                        : agentRemainingSec > 0
+                        ? `Agent Cooldown (${formatCooldownClock(agentRemainingSec)})`
+                        : 'Sync Status, ETA & Clearance'}
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => fetchFleetContainers(true)}
                     disabled={loadingFleet}
-                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition border border-slate-300"
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition border border-slate-300 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${loadingFleet ? 'animate-spin' : ''}`} />
-                    <span>Refresh</span>
+                    <span>Reload View</span>
                   </button>
                   <button
                     onClick={handleExportContainersExcel}
-                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition"
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Export Excel</span>
@@ -1523,11 +1688,14 @@ export default function OperationsPortalPage() {
                                   containerNumber={c.containerNumber}
                                   initialBoeDetails={(c as any).boeDetails}
                                 >
-                                  <SundayKiteCodeBadge
-                                    code={encodeSundayKiteContainer(c.container)}
-                                    showPill
-                                    className="text-xs"
-                                  />
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span className="font-mono font-black text-slate-900 text-xs">{c.container}</span>
+                                    <SundayKiteCodeBadge
+                                      code={encodeSundayKiteContainer(c.container)}
+                                      showPill
+                                      className="text-[10.5px]"
+                                    />
+                                  </span>
                                 </BoeHoverQuestionBadge>
                                 <button
                                   type="button"
@@ -1647,19 +1815,32 @@ export default function OperationsPortalPage() {
                           )}
                         </div>
 
-                        {/* Route / Port & Unloading ICD Display */}
-                        <div className="space-y-1 text-xs bg-slate-100/90 p-2.5 rounded-xl border border-slate-200">
-                          <div className="flex items-center space-x-1.5 text-slate-900 font-bold">
-                            <Anchor className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                            <span>Port: {portInfo.seaPort}</span>
-                          </div>
-                          <div className="flex items-center space-x-1.5 text-slate-800 text-[11px] font-semibold bg-white px-2 py-1 rounded-lg border border-slate-200">
-                            <Navigation className="w-3 h-3 text-orange-600 shrink-0" />
-                            <span className="text-slate-500 font-medium text-[10px] uppercase">Unload at:</span>
-                            <span className="font-bold text-slate-900 truncate" title={portInfo.finalDest}>
-                              {portInfo.finalDest}
-                            </span>
-                          </div>
+                        {/* 5-Stage Route & Customs Clearance Checklist (Mobile) */}
+                        <div className="space-y-1 text-[11px] bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                          {getRouteFiveStages(c, portInfo).map((st) => (
+                            <div
+                              key={st.key}
+                              className={`flex items-center justify-between gap-2 px-2 py-1 rounded-lg border ${
+                                st.done
+                                  ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                                  : 'bg-white border-slate-200 text-slate-600'
+                              }`}
+                            >
+                              <span className="inline-flex items-center gap-1.5 font-bold truncate">
+                                <span
+                                  className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-full text-[9px] font-black shrink-0 ${
+                                    st.done ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-500'
+                                  }`}
+                                >
+                                  {st.done ? '✓' : '○'}
+                                </span>
+                                <span className="truncate">{st.label}</span>
+                              </span>
+                              <span className={`font-mono text-[10px] font-bold shrink-0 ${st.done ? 'text-emerald-800' : 'text-slate-500'}`}>
+                                {st.dateText}
+                              </span>
+                            </div>
+                          ))}
                         </div>
 
                         {/* Dates Group: ETA, Port Date, Loading Date, Total Taking Time */}
@@ -1918,8 +2099,8 @@ export default function OperationsPortalPage() {
                       <th className="py-3 px-3 border-r border-slate-800 min-w-[200px]">
                         STATUS & LOCATION 💬
                       </th>
-                      <th className="py-2.5 px-2.5 border-r border-slate-800 whitespace-nowrap text-slate-200 text-[11px] font-bold max-w-[155px]">
-                        PORT & ROUTE ⚓
+                      <th className="py-2.5 px-2.5 border-r border-slate-800 whitespace-nowrap text-slate-200 text-[11px] font-bold min-w-[235px]">
+                        ROUTE &amp; 5-STAGE STATUS ⚓
                       </th>
                       <th className="py-2 px-2.5 border-r border-slate-800 bg-orange-950/90 text-orange-200 font-black tracking-wide min-w-[185px] max-w-[205px] align-middle">
                         <div className="leading-tight text-[11px] uppercase">DATES &amp; TIME 📅</div>
@@ -2007,11 +2188,14 @@ export default function OperationsPortalPage() {
                                   containerNumber={c.containerNumber}
                                   initialBoeDetails={(c as any).boeDetails}
                                 >
-                                  <SundayKiteCodeBadge
-                                    code={encodeSundayKiteContainer(c.container)}
-                                    showPill
-                                    className="text-xs"
-                                  />
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span className="font-mono font-black text-slate-900 text-xs">{c.container}</span>
+                                    <SundayKiteCodeBadge
+                                      code={encodeSundayKiteContainer(c.container)}
+                                      showPill
+                                      className="text-[10.5px]"
+                                    />
+                                  </span>
                                 </BoeHoverQuestionBadge>
                                 <button
                                   type="button"
@@ -2130,20 +2314,38 @@ export default function OperationsPortalPage() {
                               </div>
                             </td>
 
-                            {/* 3. COMPACT PORT & ROUTE (Sea Port + Unloading ICD) */}
-                            <td className="py-2 px-2.5 border-r border-slate-200 max-w-[155px]">
+                            {/* 3. ROUTE & 5-STAGE GREEN-TICK TIMELINE (China -> Sea Port -> Dry Port -> Duty Paid -> Cleared) */}
+                            <td className="py-2 px-2.5 border-r border-slate-200 min-w-[235px] max-w-[265px]">
                               <div className="space-y-1">
-                                <div className="flex items-center space-x-1.5 text-slate-900 font-bold text-xs truncate" title={portInfo.seaPort}>
-                                  <Anchor className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                                  <span className="truncate">Port: {portInfo.seaPort}</span>
-                                </div>
-                                <div className="flex items-center space-x-1 text-[10.5px] text-slate-800 font-semibold bg-slate-100/90 px-1.5 py-0.5 rounded border border-slate-200 truncate" title={portInfo.finalDest}>
-                                  <Navigation className="w-3 h-3 text-orange-600 shrink-0" />
-                                  <span className="text-slate-500 font-medium text-[9px] uppercase shrink-0">Unload:</span>
-                                  <span className="font-bold text-slate-900 truncate">
-                                    {portInfo.finalDest}
-                                  </span>
-                                </div>
+                                {getRouteFiveStages(c, portInfo).map((st) => (
+                                  <div
+                                    key={st.key}
+                                    className={`flex items-center justify-between gap-1.5 px-1.5 py-0.5 rounded border text-[10px] ${
+                                      st.done
+                                        ? 'bg-emerald-50/90 border-emerald-300 text-emerald-950'
+                                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                                    }`}
+                                    title={`${st.label}: ${st.dateText}`}
+                                  >
+                                    <span className="inline-flex items-center gap-1 font-bold truncate">
+                                      <span
+                                        className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-full text-[8.5px] font-black shrink-0 ${
+                                          st.done ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-500'
+                                        }`}
+                                      >
+                                        {st.done ? '✓' : '○'}
+                                      </span>
+                                      <span className="truncate">{st.label}</span>
+                                    </span>
+                                    <span
+                                      className={`font-mono text-[9.5px] font-bold shrink-0 ${
+                                        st.done ? 'text-emerald-800' : 'text-slate-500'
+                                      }`}
+                                    >
+                                      {st.dateText}
+                                    </span>
+                                  </div>
+                                ))}
                               </div>
                             </td>
 
@@ -2582,7 +2784,10 @@ export default function OperationsPortalPage() {
                             <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-blue-700 whitespace-nowrap">
                               {row.container ? (
                                 <BoeHoverQuestionBadge container={row.container} containerNumber={row.containerNumber}>
-                                  <SundayKiteCodeBadge code={encodeSundayKiteContainer(row.container)} showPill className="text-[11px]" />
+                                  <span className="inline-flex items-center gap-1">
+                                    <span>{row.container}</span>
+                                    <SundayKiteCodeBadge code={encodeSundayKiteContainer(row.container)} showPill className="text-[10.5px]" />
+                                  </span>
                                 </BoeHoverQuestionBadge>
                               ) : (
                                 '—'
@@ -2685,7 +2890,6 @@ export default function OperationsPortalPage() {
                   containers={containersOptions}
                   selectedContainers={selectedContainers}
                   onChangeContainers={handleContainersChange}
-                  preferCodingOnly
                 />
               </div>
 
@@ -2853,7 +3057,10 @@ export default function OperationsPortalPage() {
                               </td>
                               <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-blue-800 whitespace-nowrap">
                                 <BoeHoverQuestionBadge container={c.container} containerNumber={c.containerNumber}>
-                                  <SundayKiteCodeBadge code={encodeSundayKiteContainer(c.container)} showPill className="text-xs" />
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span>{c.container}</span>
+                                    <SundayKiteCodeBadge code={encodeSundayKiteContainer(c.container)} showPill className="text-[11px]" />
+                                  </span>
                                 </BoeHoverQuestionBadge>
                               </td>
                               <td className="py-2 px-3 border-r border-slate-200 font-mono text-slate-700 whitespace-nowrap">
@@ -2929,12 +3136,13 @@ export default function OperationsPortalPage() {
                           key={cName}
                           className="bg-white text-blue-900 border border-blue-300 px-2 py-0.5 rounded font-mono font-bold text-[11px] shadow-2xs flex items-center space-x-1"
                         >
-                          <SundayKiteCodeBadge code={encodeSundayKiteContainer(cName)} className="text-[11px]" />
+                          <span>{cName}</span>
+                          <SundayKiteCodeBadge code={encodeSundayKiteContainer(cName)} showPill className="text-[10px]" />
                           <button
                             type="button"
                             onClick={() => handleSelectContainerRow(cName)}
                             className="hover:text-rose-600 text-slate-400"
-                            title={`Remove ${encodeSundayKiteContainer(cName)}`}
+                            title={`Remove ${cName}`}
                           >
                             <X className="w-3 h-3" />
                           </button>
@@ -3577,6 +3785,7 @@ export default function OperationsPortalPage() {
                 <div>
                   <h3 className="font-bold text-sm flex items-center gap-2">
                     <span>Container Status &amp; Remarks History:</span>
+                    <span className="font-mono font-black text-amber-300">{remarksModalContainer.container}</span>
                     <SundayKiteCodeBadge
                       code={encodeSundayKiteContainer(remarksModalContainer.container)}
                       showPill
@@ -3737,7 +3946,7 @@ export default function OperationsPortalPage() {
                     <span>
                       {drilldownContainer.split(',').length > 1
                         ? `Cargo Sheet: ${drilldownContainer.split(',').length} Containers Selected`
-                        : `Container Cargo Sheet: ${encodeSundayKiteContainer(drilldownContainer)}`}
+                        : `Container Cargo Sheet: ${drilldownContainer} (${encodeSundayKiteContainer(drilldownContainer)})`}
                     </span>
                     <span className="text-[10px] bg-slate-800 text-orange-400 font-mono px-2 py-0.5 rounded">
                       View-Only 🔒
@@ -3850,7 +4059,10 @@ export default function OperationsPortalPage() {
                             {drilldownContainer.split(',').length > 1 && (
                               <td className="py-2 px-3 border-r border-slate-200 font-mono font-bold text-blue-700 whitespace-nowrap bg-blue-50/40">
                                 {it.container ? (
-                                  <SundayKiteCodeBadge code={encodeSundayKiteContainer(it.container)} showPill className="text-[11px]" />
+                                  <span className="inline-flex items-center gap-1">
+                                    <span>{it.container}</span>
+                                    <SundayKiteCodeBadge code={encodeSundayKiteContainer(it.container)} showPill className="text-[11px]" />
+                                  </span>
                                 ) : (
                                   it.containerNumber || '—'
                                 )}

@@ -637,6 +637,9 @@ export function detectActualRailOutDate(
   ldbData?: { found?: boolean; statusType?: string; orgName?: string },
   explicitRailOutDate?: string
 ): string {
+  const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
+  const todayIstYmd = nowIst.toISOString().slice(0, 10);
+
   const cleanExplicit =
     explicitRailOutDate &&
     explicitRailOutDate !== 'Pending' &&
@@ -645,15 +648,18 @@ export function detectActualRailOutDate(
     /^\d{4}-\d{2}-\d{2}/.test(explicitRailOutDate.trim())
       ? explicitRailOutDate.trim().slice(0, 10)
       : '';
-  if (cleanExplicit) return cleanExplicit;
+  if (cleanExplicit && cleanExplicit <= todayIstYmd) return cleanExplicit;
 
   if (Array.isArray(remarks) && remarks.length > 0) {
     const asc = [...remarks].sort((a: any, b: any) => String(a?.date || '').localeCompare(String(b?.date || '')));
     for (const r of asc) {
       const text = String(typeof r === 'string' ? r : r?.remarks || '').toUpperCase();
+      const createdBy = String(typeof r === 'object' ? r?.createdBy || '' : '').toUpperCase();
       const rawDt = String(typeof r === 'object' ? r?.date || '' : '').trim();
       const dt = /^\d{4}-\d{2}-\d{2}/.test(rawDt) ? rawDt.slice(0, 10) : '';
-      if (!dt) continue;
+      // Never treat future predicted timeline milestones (> todayIstYmd) as actual confirmed Rail-Out!
+      if (!dt || dt > todayIstYmd) continue;
+      if (createdBy.includes('PREDICTED')) continue;
       if (
         (text.includes('RAIL OUT') ||
           text.includes('RAILED OUT') ||
@@ -663,7 +669,10 @@ export function detectActualRailOutDate(
           text.includes('LOADED ON RAIL')) &&
         !text.includes('PENDING') &&
         !text.includes('AWAITING') &&
-        !text.includes('EXPECTED')
+        !text.includes('EXPECTED') &&
+        !text.includes('ESTIMATED') &&
+        !text.includes('PREDICTED') &&
+        !text.includes('WILL ')
       ) {
         return dt;
       }
@@ -671,8 +680,7 @@ export function detectActualRailOutDate(
   }
 
   if (ldbData?.statusType === 'RAIL_OUT') {
-    const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
-    return nowIst.toISOString().slice(0, 10);
+    return todayIstYmd;
   }
 
   return '';

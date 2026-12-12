@@ -26,8 +26,25 @@ export const POPULAR_PINCODES: PincodeEntry[] = [
   { pincode: '110020', area: 'Okhla Industrial Area Phase I/II/III', city: 'Delhi', district: 'South Delhi', state: 'Delhi', stateCode: '07' },
   { pincode: '110028', area: 'Naraina Industrial Area / Mayapuri', city: 'Delhi', district: 'West Delhi', state: 'Delhi', stateCode: '07' },
   { pincode: '110015', area: 'Kirti Nagar / Moti Nagar / Zakhira', city: 'Delhi', district: 'West Delhi', state: 'Delhi', stateCode: '07' },
-  { pincode: '110033', area: 'Adarsh Nagar / Jahangirpuri', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
-  { pincode: '110085', area: 'Rohini Sector 1 to 24', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
+  { pincode: '110085', area: 'Rohini Sector 1, 2, 3, 4, 5, 6, 8, 9, 13, 14 / Manglam Place', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
+  { pincode: '110086', area: 'Rohini Sector 7, 20, 21, 22 / Sultanpuri / Kirari', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
+  { pincode: '110089', area: 'Rohini Sector 11, 15, 16, 17, 18, 25', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
+  { pincode: '110036', area: 'Alipur / Singhu Border / Bakoli / GT Karnal Road', city: 'Delhi', district: 'North Delhi', state: 'Delhi', stateCode: '07' },
+  { pincode: '110033', area: 'Adarsh Nagar / Jahangirpuri / Sanjay Gandhi Transport Nagar (SGTN)', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
+  { pincode: '110092', area: 'Laxmi Nagar / Shakarpur / Anand Vihar / Patparganj ICD', city: 'Delhi', district: 'East Delhi', state: 'Delhi', stateCode: '07' },
+  { pincode: '122015', area: 'Sector 18 / Sector 17 / Udyog Vihar Gurugram', city: 'Gurugram', district: 'Gurugram', state: 'Haryana', stateCode: '06' },
+  { pincode: '122505', area: 'Garhi Harsaru ICD / Farrukhnagar', city: 'Gurugram', district: 'Gurugram', state: 'Haryana', stateCode: '06' },
+  { pincode: '121102', area: 'Palwal / Piyala ICD / Prithla Industrial Area', city: 'Palwal', district: 'Palwal', state: 'Haryana', stateCode: '06' },
+  { pincode: '301705', area: 'Kathuwas ICD / Neemrana / Behror', city: 'Alwar', district: 'Alwar', state: 'Rajasthan', stateCode: '08' },
+  { pincode: '203207', area: 'Dadri ICD / Greater Noida Dadri', city: 'Gautam Buddha Nagar', district: 'Gautam Buddha Nagar', state: 'Uttar Pradesh', stateCode: '09' },
+  { pincode: '244001', area: 'Moradabad Brass Market / Transport Nagar', city: 'Moradabad', district: 'Moradabad', state: 'Uttar Pradesh', stateCode: '09' },
+  { pincode: '560002', area: 'Bengaluru Chickpet / Avenue Road / KR Market', city: 'Bengaluru', district: 'Bengaluru Urban', state: 'Karnataka', stateCode: '29' },
+  { pincode: '560058', area: 'Peenya Industrial Area Bengaluru', city: 'Bengaluru', district: 'Bengaluru Urban', state: 'Karnataka', stateCode: '29' },
+  { pincode: '600001', area: 'Chennai George Town / Parry Corner / Broadway', city: 'Chennai', district: 'Chennai', state: 'Tamil Nadu', stateCode: '33' },
+  { pincode: '641001', area: 'Coimbatore Town Hall / Oppanakara Street', city: 'Coimbatore', district: 'Coimbatore', state: 'Tamil Nadu', stateCode: '33' },
+  { pincode: '500012', area: 'Hyderabad Begum Bazar / Afzalgunj / Osmangunj', city: 'Hyderabad', district: 'Hyderabad', state: 'Telangana', stateCode: '36' },
+  { pincode: '452001', area: 'Indore Rajwada / Siyaganj / Maharani Road', city: 'Indore', district: 'Indore', state: 'Madhya Pradesh', stateCode: '23' },
+  { pincode: '800001', area: 'Patna Junction / Fraser Road / Exhibition Road', city: 'Patna', district: 'Patna', state: 'Bihar', stateCode: '10' },
   { pincode: '110034', area: 'Pitampura / Shakurpur / Lawrence Road', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
   { pincode: '110052', area: 'Ashok Vihar / Wazirpur Industrial Area', city: 'Delhi', district: 'North West Delhi', state: 'Delhi', stateCode: '07' },
   { pincode: '110007', area: 'Kashmere Gate / Mori Gate / Kamla Nagar', city: 'Delhi', district: 'North Delhi', state: 'Delhi', stateCode: '07' },
@@ -126,13 +143,41 @@ export const POPULAR_PINCODES: PincodeEntry[] = [
 ];
 
 /**
- * Extract an explicit 6-digit PIN code from an address string
+ * Extract an explicit 6-digit PIN code from an address string.
+ * Supports:
+ * - "PIN: 110086", "Pincode - 110020", "Delhi-110042", "Delhi,110085"
+ * - Spaced Indian PIN format "110 085" / "400 003"
+ * - Prefers explicit PIN-labeled matches or the LAST valid 6-digit PIN in the address
+ *   (so earlier plot/khasra numbers do not override the trailing postal PIN),
+ *   while ignoring 10-digit mobile numbers and 15-character GSTINs.
  */
 export function extractPincodeFromAddress(address: string): string | null {
   if (!address) return null;
-  // Match standard 6-digit Indian PIN code starting with digits 1-9
-  const match = address.match(/\b([1-9][0-9]{5})\b/);
-  return match ? match[1] : null;
+  const cleaned = String(address)
+    // Strip 15-char GSTIN tokens (e.g. 07ERUPB5508M1Z9) and 10+ digit phone numbers so digits inside them never false-match
+    .replace(/\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/gi, ' ')
+    .replace(/\b(?:\+?91[\s\-]?)?[6-9]\d{9}\b/g, ' ');
+
+  // 1. Explicit PIN / PINCODE label match (e.g. "PIN: 110086" or "PIN - 110 085")
+  const labeled = cleaned.match(/\b(?:PIN(?:\s*CODE)?|POSTAL(?:\s*CODE)?)\s*[:\-]?\s*([1-9]\d{2})\s*(\d{3})\b/i);
+  if (labeled) {
+    return `${labeled[1]}${labeled[2]}`;
+  }
+
+  // 2. Collect all contiguous 6-digit PIN codes (even after '-', ',', ':')
+  const contiguousMatches = Array.from(cleaned.matchAll(/(?:^|[\s,:\-./(])([1-9]\d{5})(?=$|[\s,.\-)/])/g));
+  if (contiguousMatches.length > 0) {
+    return contiguousMatches[contiguousMatches.length - 1][1];
+  }
+
+  // 3. Spaced 3+3 PIN format at end or after state/city/hyphen (e.g. "New Delhi - 110 085")
+  const spacedMatches = Array.from(cleaned.matchAll(/(?:^|[\s,:\-])([1-9]\d{2})\s+(\d{3})(?=$|[\s,.)])/g));
+  if (spacedMatches.length > 0) {
+    const last = spacedMatches[spacedMatches.length - 1];
+    return `${last[1]}${last[2]}`;
+  }
+
+  return null;
 }
 
 /**
@@ -209,6 +254,94 @@ export function autoDetectPincodeFromAddress(address: string): PincodeEntry | nu
   }
 
   // 2. Search by address text
+  // Special handling for Rohini sector numbers (e.g. "Rohini Sec 7" -> 110086, "Rohini Sec 15" -> 110089, "Rohini Sec 3" -> 110085)
+  const lower = address.toLowerCase();
+  const rohiniSec = lower.match(/rohini[\s,.\-]*(?:sec(?:tor)?\.?\s*)(\d{1,2})\b/);
+  if (rohiniSec) {
+    const secNum = parseInt(rohiniSec[1], 10);
+    if ([7, 20, 21, 22, 23, 24].includes(secNum)) {
+      return POPULAR_PINCODES.find((p) => p.pincode === '110086') || null;
+    }
+    if ([11, 15, 16, 17, 18, 19, 25, 26, 28].includes(secNum)) {
+      return POPULAR_PINCODES.find((p) => p.pincode === '110089') || null;
+    }
+    return POPULAR_PINCODES.find((p) => p.pincode === '110085') || null;
+  }
+
   const results = searchPincodes(address, 1);
   return results.length > 0 ? results[0] : null;
+}
+
+/**
+ * Async address-to-PIN resolver:
+ * 1. Tries explicit 6-digit PIN + local commercial/industrial hub dictionary (`autoDetectPincodeFromAddress`).
+ * 2. Falls back to India Post `api.postalpincode.in/postoffice/<locality>` for any Indian town/locality not in the local table.
+ */
+export async function resolvePincodeFromAddressAsync(
+  address: string,
+  fallbackPincode: string = '110006'
+): Promise<{ pincode: string; entry: PincodeEntry | null }> {
+  const syncDetected = autoDetectPincodeFromAddress(address);
+  if (syncDetected?.pincode) {
+    return { pincode: syncDetected.pincode, entry: syncDetected };
+  }
+
+  const clean = String(address || '').trim();
+  if (clean.length >= 3) {
+    const stopWords = new Set([
+      'shop', 'plot', 'floor', 'ground', 'first', 'second', 'third', 'basement',
+      'building', 'flat', 'house', 'road', 'street', 'main', 'near', 'opp', 'opposite',
+      'complex', 'tower', 'market', 'phase', 'block', 'sector', 'industrial', 'area',
+      'estate', 'village', 'gali', 'lane', 'nagar', 'colony', 'india', 'gst', 'gstin',
+    ]);
+    // Check comma-separated segments from specific locality towards city
+    const segments = clean
+      .split(/[,/\n]+/)
+      .map((s) => s.replace(/[^a-zA-Z\s]/g, ' ').trim())
+      .filter((s) => s.length >= 3);
+
+    const candidateQueries: string[] = [];
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const words = segments[i]
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !stopWords.has(w.toLowerCase()));
+      if (words.length > 0) {
+        candidateQueries.push(words.slice(0, 2).join(' '));
+        if (words[0].length >= 4) candidateQueries.push(words[0]);
+      }
+    }
+
+    const uniqueQueries = Array.from(new Set(candidateQueries)).slice(0, 3);
+    for (const q of uniqueQueries) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1800);
+        const res = await fetch(`https://api.postalpincode.in/postoffice/${encodeURIComponent(q)}`, {
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (res.ok) {
+          const data: any = await res.json();
+          if (Array.isArray(data) && data[0]?.Status === 'Success' && Array.isArray(data[0]?.PostOffice) && data[0].PostOffice.length > 0) {
+            const po = data[0].PostOffice[0];
+            if (po?.Pincode && /^\d{6}$/.test(String(po.Pincode))) {
+              const entry: PincodeEntry = {
+                pincode: String(po.Pincode),
+                area: String(po.Name || q),
+                city: String(po.District || po.Block || ''),
+                district: String(po.District || ''),
+                state: String(po.State || ''),
+                stateCode: '',
+              };
+              return { pincode: entry.pincode, entry };
+            }
+          }
+        }
+      } catch {
+        // Continue to next token or fallback if offline
+      }
+    }
+  }
+
+  return { pincode: fallbackPincode, entry: null };
 }

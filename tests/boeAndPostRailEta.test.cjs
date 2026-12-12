@@ -28,12 +28,15 @@ test('BOE Tracker, Midnight Cron, Operation Head Click Modal & 68 CBM Optimizer 
   assert.ok(clearancePage.includes("'clearance_user'"), 'clearance_user role must be permitted in /clearance');
   assert.ok(clearancePage.includes('5. BOE &amp; Clearance Tracker'), 'Tab 5 BOE & Clearance Tracker missing');
 
-  // 5. Verify Operation Head & Sales Head use Coding Container Number
+  // 5. Verify Operation Head & Sales Head show BOTH Internal + Coding Container Numbers & 5-Stage Route/Clearance Stepper + 30m Cooldown
   const opsPage = fs.readFileSync(path.join(root, 'app', 'operations', 'page.tsx'), 'utf8');
   const salesPage = fs.readFileSync(path.join(root, 'app', 'sales', 'page.tsx'), 'utf8');
   assert.ok(opsPage.includes('BoeHoverQuestionBadge'), 'Operations page missing click-to-open BOE container modal');
-  assert.ok(opsPage.includes('preferCodingOnly'), 'Operations page must pass preferCodingOnly');
-  assert.ok(salesPage.includes('preferCodingOnly'), 'Sales page must pass preferCodingOnly');
+  assert.ok(opsPage.includes('getRouteFiveStages'), 'Operations page missing 5-stage green-tick route & clearance timeline');
+  assert.ok(opsPage.includes('1. China Cleared'), 'Operations page missing Stage 1 China Cleared');
+  assert.ok(opsPage.includes('4. Duty Paid'), 'Operations page missing Stage 4 Duty Paid');
+  assert.ok(opsPage.includes('handleRunLiveOperationsAgent'), 'Operations page missing live agent refresh button');
+  assert.ok(salesPage.includes('SundayKiteCodeBadge'), 'Sales page missing Coding Container badge');
 
   // 6. Verify 68 CBM + 28T weight maximization, 3 Split Modes, Copy ML & Restricted blocking, and Nightly 12 AM ML Tagging Agent
   const optimizer = fs.readFileSync(path.join(root, 'lib', 'loadingOptimizer.ts'), 'utf8');
@@ -52,4 +55,34 @@ test('BOE Tracker, Midnight Cron, Operation Head Click Modal & 68 CBM Optimizer 
   assert.ok(remarkEngine.includes('runNightlyCustomsMlTaggingAgent'), 'Missing runNightlyCustomsMlTaggingAgent');
   const midnightRoute = fs.readFileSync(path.join(root, 'app', 'api', 'cron', 'boe-midnight-sync', 'route.ts'), 'utf8');
   assert.ok(midnightRoute.includes('runNightlyCustomsMlTaggingAgent'), 'Midnight cron must invoke runNightlyCustomsMlTaggingAgent');
+
+  // 7. Verify ML BOE Archive stays intact for ML/Packing Lists while Live Tracker is strictly 100% Online Only
+  const boeIdxPath = path.join(root, 'ml_customs', 'data', 'boe_enriched_index.json');
+  assert.ok(fs.existsSync(boeIdxPath), 'ML Packing List training index ml_customs/data/boe_enriched_index.json must stay intact');
+
+  const boeAgent = fs.readFileSync(path.join(root, 'lib', 'boeClearanceAgent.ts'), 'utf8');
+  assert.ok(!boeAgent.includes('boe_enriched_index.json'), 'boeClearanceAgent.ts must NOT inject local archive data into online tracker');
+  assert.ok(boeAgent.includes('fetchLdbTracking'), 'boeClearanceAgent.ts must fetch live online LDB Gatishakti data');
+
+  const trackerTable = fs.readFileSync(path.join(root, 'components', 'ClearanceBoeTrackerTable.tsx'), 'utf8');
+  assert.ok(trackerTable.includes('3 Container Nos (Internal USSI / Coding / Actual ISO)'), 'Clearance table must prominently show all 3 container numbers including USSI');
+  assert.ok(trackerTable.includes('5. Clearance / Gate-Out Date'), 'Clearance table must show online Clearance / Gate-Out Date column');
+
+  // 8. Verify 5-Stage Clearance Timestamps feed ML ETA Model
+  const etaModel = fs.readFileSync(path.join(root, 'lib', 'etaPredictionModel.ts'), 'utf8');
+  for (const stageKey of ['boe_filed', 'duty_paid', 'customs_ooc', 'rail_out']) {
+    assert.ok(etaModel.includes(stageKey), `etaPredictionModel.ts missing stage timestamp key ${stageKey}`);
+  }
+
+  // 9. Verify Customer-Facing Endpoints Strictly Only Expose 'In Transit' or 'Delivered'
+  const trackCont = fs.readFileSync(path.join(root, 'app', 'api', 'track', 'container', 'route.ts'), 'utf8');
+  assert.ok(trackCont.includes("const publicSafeStatus = isDelivered ? 'Delivered' : 'In Transit'"), 'Public container status must only be In Transit or Delivered');
+  const liveResolver = fs.readFileSync(path.join(root, 'lib', 'liveTrackingResolver.ts'), 'utf8');
+  assert.ok(!liveResolver.includes('/deliver|arrived/i'), 'liveTrackingResolver must never treat Arrived as Delivered');
+
+  // 10. Verify E-Way Bill Address-to-Pincode Auto-Extraction & MarkaAddress.addresses[] wiring
+  const pinUtils = fs.readFileSync(path.join(root, 'lib', 'pincodeUtils.ts'), 'utf8');
+  assert.ok(pinUtils.includes('resolvePincodeFromAddressAsync'), 'Missing resolvePincodeFromAddressAsync in pincodeUtils.ts');
+  const billingMl = fs.readFileSync(path.join(root, 'lib', 'billingAutofillMlModel.ts'), 'utf8');
+  assert.ok(billingMl.includes('primaryMaAddr.pincode'), 'billingAutofillMlModel must read MarkaAddress.addresses[].pincode');
 });

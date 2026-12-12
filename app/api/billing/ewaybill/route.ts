@@ -21,9 +21,17 @@ import { ensureAutomationTimerRunning } from '@/lib/ewayBillAutomationAgent';
 import { recordEditLog } from '@/lib/auditLog';
 import { getStateCode } from '@/lib/states';
 import { normalizeNicUqcUnit, normalizeSingleEwayJsonEntry } from '@/lib/ewayBillJson';
+import { resolvePincodeFromAddressAsync } from '@/lib/pincodeUtils';
 import { generateEWayBillPDF } from '@/lib/ewayBillPdf';
 
 export const dynamic = 'force-dynamic';
+
+function eHasExplicitToState(rawPayload: any): boolean {
+  if (!rawPayload || typeof rawPayload !== 'object') return false;
+  const toG = String(rawPayload.toGstin || '').trim();
+  if (/^\d{2}[A-Z0-9]{13}$/i.test(toG)) return true;
+  return Boolean(rawPayload.toStateCode && Number(rawPayload.toStateCode) !== 7);
+}
 
 export async function GET(req: NextRequest) {
   if (!isAnyAuthenticated(req)) {
@@ -338,6 +346,29 @@ export async function POST(req: NextRequest) {
         if (payload.supplyType === 'I' && (!payload.toGstin || payload.toGstin === 'URP')) {
           payload.toGstin = gstin;
         }
+        // Auto-resolve From/To Pincodes from address whenever missing or left at generic default while address specifies another area/PIN
+        if (payload.fromStateCode !== 99 && (!payload.fromPincode || Number(payload.fromPincode) === 110006)) {
+          const fromAddrStr = `${payload.fromAddr1 || ''} ${payload.fromAddr2 || ''} ${payload.fromPlace || ''}`.trim();
+          if (fromAddrStr && !/sadar\s+bazar|chandni\s+chowk|110006/i.test(fromAddrStr)) {
+            const resolvedFrom = await resolvePincodeFromAddressAsync(fromAddrStr, String(payload.fromPincode || fromPincode || '110006'));
+            if (resolvedFrom.pincode) payload.fromPincode = Number(resolvedFrom.pincode) || payload.fromPincode;
+          }
+        }
+        if (payload.toStateCode !== 99 && (!payload.toPincode || Number(payload.toPincode) === 110006)) {
+          const toAddrStr = `${payload.toAddr1 || ''} ${payload.toAddr2 || ''} ${payload.toPlace || ''}`.trim();
+          if (toAddrStr && !/sadar\s+bazar|chandni\s+chowk|110006/i.test(toAddrStr)) {
+            const resolvedTo = await resolvePincodeFromAddressAsync(toAddrStr, String(payload.toPincode || '110006'));
+            if (resolvedTo.pincode) payload.toPincode = Number(resolvedTo.pincode) || payload.toPincode;
+            if (resolvedTo.entry?.state) {
+              const stCode = Number(getStateCode(resolvedTo.entry.stateCode || resolvedTo.entry.state) || 0);
+              if (stCode > 0 && (!eHasExplicitToState(body.payload) || payload.toStateCode === 7)) {
+                payload.toStateCode = stCode;
+                payload.actualToStateCode = stCode;
+                payload.actToStateCode = stCode;
+              }
+            }
+          }
+        }
         if (!payload.vehicleNo && customVehicle) {
           payload.vehicleNo = sanitizeVehicleNumber(customVehicle);
         }
@@ -398,9 +429,34 @@ export async function POST(req: NextRequest) {
               },
             ];
 
-        // Format to Destination Pincode & compute true Pin-to-Pin Distance when missing
-        const fromPinNum = Number(String(billDoc.sellerPincode || fromPincode).replace(/\D/g, '').slice(0, 6)) || 110006;
-        const toPincodeRaw = String(billDoc.consigneePincode || billDoc.purchaserPincode || billDoc.consigneeAddress || billDoc.buyerAddress || '').match(/\b\d{6}\b/)?.[0] || '110001';
+        // Format Origin & Destination Pincode accurately from full addresses (local dictionary + India Post fallback) & compute Pin-to-Pin Distance
+        const rawSellerPinClean = String(billDoc.sellerPincode || '').replace(/\D/g, '').slice(0, 6);
+        const resolvedSellerPin =
+          rawSellerPinClean.length === 6
+            ? rawSellerPinClean
+            : (await resolvePincodeFromAddressAsync(String(billDoc.sellerAddress || billDoc.sellerCity || ''), String(fromPincode || '110006'))).pincode;
+        const fromPinNum = Number(resolvedSellerPin) || 110006;
+
+        const rawDestPinClean = String(
+          billDoc.deliveryPincode || billDoc.consigneePincode || billDoc.purchaserPincode || billDoc.buyerPincode || ''
+        )
+          .replace(/\D/g, '')
+          .slice(0, 6);
+        const fullDestAddress = [
+          billDoc.deliveryAddress,
+          billDoc.consigneeAddress,
+          billDoc.purchaserAddress,
+          billDoc.buyerAddress,
+          billDoc.destination,
+          billDoc.consigneeState || billDoc.purchaserState || billDoc.buyerState,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        const resolvedDestPinObj =
+          rawDestPinClean.length === 6
+            ? { pincode: rawDestPinClean, entry: null }
+            : await resolvePincodeFromAddressAsync(fullDestAddress, '110006');
+        const toPincodeRaw = resolvedDestPinObj.pincode || '110006';
         let resolvedDistance = Number(transDistance || billDoc.distance || 0);
         if (!resolvedDistance || resolvedDistance <= 0) {
           const { calculatePinToPinDistance } = await import('@/lib/pincodeDistanceAgent');

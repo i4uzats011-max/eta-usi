@@ -8,7 +8,8 @@ import { parseReceiptDate, getEtaBucket, formatGlobalDate } from '@/lib/dateUtil
 import { computeContainerStatus } from '@/lib/containerStatus';
 import { evaluateItemCustomsRisk, FORTY_FT_SPECS } from '@/lib/customsRulesEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
-import { formatBoeClearanceRecord } from '@/lib/boeClearanceAgent';
+import { formatBoeClearanceRecord, runBoeClearanceTrackingAgent } from '@/lib/boeClearanceAgent';
+import { runContainerTrackingAgent } from '@/lib/containerTrackingAgent';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
@@ -17,6 +18,10 @@ export const maxDuration = 60;
 // Short-lived cache for full fleet container summary to eliminate repeated 2,800-item risk loops
 let operationsContainersCache: { payload: any; cachedAt: number } | null = null;
 const OPS_CACHE_TTL_MS = 60_000;
+
+// 30-Minute Cooldown Guard for Operations Head Manual Agent Refresh Button
+const OPS_AGENT_COOLDOWN_MS = 30 * 60 * 1000;
+let lastOpsAgentRunAtMs = 0;
 
 function calculateDaysRemaining(dateStr?: string | null): number | null {
   if (!dateStr || dateStr === 'N/A' || dateStr === 'Pending' || dateStr === '—') {
@@ -404,7 +409,7 @@ export async function GET(req: NextRequest) {
       const isAuthenticMilestone = (r: any) => {
         const text = typeof r === 'string' ? r : (r?.remarks || '');
         const createdBy = typeof r === 'object' ? (r?.createdBy || '') : '';
-        const junkRegex = /parul|bill\s*number|bl\s*number|eta\s*update\s*by/i;
+        const junkRegex = /parul|bill\s*number|bl\s*number|eta\s*update\s*by|^\[Tracking Agent Auto-Update\]/i;
         return !junkRegex.test(text) && !junkRegex.test(createdBy);
       };
 
@@ -475,7 +480,7 @@ export async function GET(req: NextRequest) {
         codingContainer: encodeSundayKiteContainer(c.container),
         containerNumber: c.containerNumber || '—',
         boeDetails,
-        blNumber: c.blNumber || '—',
+        blNumber: c.blNumber || boeDetails.blNumber || '—',
         shippingLine: c.shippingLine || 'MSC',
         status: computedStatus,
         portName: c.shippedTo || c.shippedFrom || 'Nhava Sheva / Mundra, India',
@@ -483,6 +488,7 @@ export async function GET(req: NextRequest) {
         shippedTo: c.shippedTo || 'India Port',
         destination: c.shippedTo || 'Nhava Sheva / Mundra, India',
         portDate: portDate,
+        rawPortDate: rawPortDate || '',
         destinationDate: destinationDateDisplay,
         rawDestinationDate: c.destinationDate || '',
         eta: etaDisplay,
@@ -561,11 +567,55 @@ export async function GET(req: NextRequest) {
       success: true,
       count: containers.length,
       containers,
+      agentCooldownUntilMs: lastOpsAgentRunAtMs > 0 ? lastOpsAgentRunAtMs + OPS_AGENT_COOLDOWN_MS : 0,
     };
     operationsContainersCache = { payload: responsePayload, cachedAt: Date.now() };
     return NextResponse.json(responsePayload);
   } catch (error: any) {
     console.error('Error fetching operations containers:', error);
     return NextResponse.json({ error: error?.message || 'Server error' }, { status: 500 });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  if (!isOperationsHeadAuthenticated(req) && !isStaffOrAdminAuthenticated(req)) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  try {
+    await connectToDatabase();
+    const nowMs = Date.now();
+    const cooldownUntilMs = lastOpsAgentRunAtMs + OPS_AGENT_COOLDOWN_MS;
+    if (lastOpsAgentRunAtMs > 0 && nowMs < cooldownUntilMs) {
+      const remainingSeconds = Math.ceil((cooldownUntilMs - nowMs) / 1000);
+      return NextResponse.json(
+        {
+          success: false,
+          cooldownActive: true,
+          cooldownUntilMs,
+          remainingSeconds,
+          error: `Agent cooldown active — please wait ${Math.ceil(remainingSeconds / 60)} min before running again.`,
+        },
+        { status: 429 }
+      );
+    }
+
+    lastOpsAgentRunAtMs = nowMs;
+    const [trackRes, boeRes] = await Promise.all([
+      runContainerTrackingAgent({ forceRun: true, source: 'operations_head_manual_refresh' }),
+      runBoeClearanceTrackingAgent({ updatedBy: 'Operations Head (Live Agent)' }),
+    ]);
+    operationsContainersCache = null;
+
+    return NextResponse.json({
+      success: true,
+      trackedContainers: trackRes.totalTracked,
+      boeTracked: boeRes.trackedCount,
+      boeUpdated: boeRes.updatedCount,
+      cooldownUntilMs: lastOpsAgentRunAtMs + OPS_AGENT_COOLDOWN_MS,
+    });
+  } catch (error: any) {
+    console.error('Operations live agent refresh error:', error);
+    return NextResponse.json({ error: error?.message || 'Agent refresh failed' }, { status: 500 });
   }
 }

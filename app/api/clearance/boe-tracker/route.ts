@@ -58,50 +58,12 @@ export async function GET(req: NextRequest) {
       ];
     }
 
-    const [containers, vectorDocs, shipmentPartiesAgg]: [any[], any[], any[]] = await Promise.all([
-      Container.find(query).select('-jsonCargoData -apiCallHistory').sort({ container: 1 }).lean(),
-      ClearanceVectorDoc.find({}).select('containerNo header vectorData').lean(),
-      (await import('@/models/Shipment')).default.aggregate([
-        { $match: { container: { $exists: true, $nin: ['', null] } } },
-        {
-          $group: {
-            _id: { $toUpper: '$container' },
-            parties: { $addToSet: '$party' },
-            markas: { $addToSet: '$mainMarka' },
-          },
-        },
-      ]),
-    ]);
+    const containers: any[] = await Container.find(query)
+      .select('-apiCallHistory')
+      .sort({ container: 1 })
+      .lean();
 
-    const firstLine = (s?: string) => String(s || '').split(/\r?\n/)[0].trim();
-    const metaMap = new Map<string, { totalUsd: number | null; importerParty: string; exporterParty: string }>();
-    for (const d of vectorDocs) {
-      if (d.containerNo) {
-        metaMap.set(String(d.containerNo).trim().toUpperCase(), {
-          totalUsd: Number(d.vectorData?.totalUsd) > 0 ? Number(d.vectorData.totalUsd) : null,
-          importerParty: firstLine(d.header?.consigneeText),
-          exporterParty: firstLine(d.header?.exporterText),
-        });
-      }
-    }
-    const partiesMap = new Map<string, string[]>();
-    for (const sp of shipmentPartiesAgg) {
-      const list = [...(sp.parties || []), ...(sp.markas || [])]
-        .map((x: any) => String(x || '').trim())
-        .filter(Boolean);
-      partiesMap.set(String(sp._id || '').trim().toUpperCase(), Array.from(new Set(list)).slice(0, 6));
-    }
-
-    const records: IBoeClearanceRecord[] = containers.map((c) => {
-      const k = String(c.container || '').trim().toUpperCase();
-      const m = metaMap.get(k);
-      return formatBoeClearanceRecord(c, {
-        totalUsd: m?.totalUsd ?? null,
-        importerParty: m?.importerParty || '',
-        exporterParty: m?.exporterParty || '',
-        customerParties: partiesMap.get(k) || [],
-      });
-    });
+    const records: IBoeClearanceRecord[] = containers.map((c) => formatBoeClearanceRecord(c));
     records.sort((a, b) => b.container.localeCompare(a.container, undefined, { numeric: true }));
 
     const ulipConfigured = Boolean((process.env.ULIP_BEARER_TOKEN || process.env.ICEGATE_API_TOKEN || '').trim());

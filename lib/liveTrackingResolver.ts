@@ -588,17 +588,23 @@ export async function resolveLiveReceiptsForTrackingDoc(
           : null;
 
         // Live Delivery & Status Resolution
+        // Strict rule: 'Arrived' / 'Processing for Clearance' are internal clearance stages, NOT Delivered!
         const isDelivered = Boolean(
           cDoc?.isDelivered ||
           s.isDelivered ||
-          (cDoc?.status && /deliver|arrived/i.test(cDoc.status)) ||
-          (s.status && /deliver|arrived/i.test(s.status)) ||
-          (entry.status && /deliver|arrived/i.test(entry.status))
+          (cDoc?.deliveryDate && String(cDoc.deliveryDate).trim() !== '') ||
+          (s.deliveryDate && String(s.deliveryDate).trim() !== '') ||
+          (cDoc?.status && /\bdeliver/i.test(cDoc.status)) ||
+          (s.status && /\bdeliver/i.test(s.status)) ||
+          (entry.status && /\bdeliver/i.test(entry.status))
         );
 
+        // Customer public tracking links strictly only expose 'In Transit' or 'Delivered' for loaded cargo
         const rawStatus = isDelivered
           ? 'Delivered'
-          : cleanDisplayStatus(cDoc?.status || s.status || entry.status || 'In Transit');
+          : options.includeAdminFields
+          ? cleanDisplayStatus(cDoc?.status || s.status || entry.status || 'In Transit')
+          : 'In Transit';
 
         const markedDate =
           entry.deliveryDate ||
@@ -782,11 +788,11 @@ export async function resolveLiveReceiptsForTrackingDoc(
     // =========================================================================
     else if (whDoc) {
       const whStatus = whDoc.status || 'Received in Warehouse';
-      const isDelivered = /deliver/i.test(whStatus);
+      const isDelivered = /\bdeliver/i.test(whStatus);
       const markedDate = whDoc.deliveryDate || entry.deliveryDate || null;
       const whDate = whDoc.date || whDoc.createdAt;
       const fallbackEta = null; // Unloaded warehouse receipts do not show estimated ETA
-      const publicStatus = isDelivered ? 'Delivered' : (cleanDisplayStatus(whStatus) || 'Received in Warehouse');
+      const publicStatus = isDelivered ? 'Delivered' : 'In Transit';
 
       // Multi-item check in warehouse receipt
       if (Array.isArray(whDoc.items) && whDoc.items.length > 1) {
@@ -854,7 +860,7 @@ export async function resolveLiveReceiptsForTrackingDoc(
     // CASE C: Standalone Entry (Custom entry added directly via link manager)
     // =========================================================================
     else {
-      const isDelivered = /deliver|arrived/i.test(entry.status || '');
+      const isDelivered = /\bdeliver/i.test(entry.status || '');
       const markedDate = entry.deliveryDate || entry.markedDate || null;
       const refDate = entry.date || entry.createdAt || trackingDoc.createdAt;
       const fallbackEta = null; // Unloaded standalone entries without ETA do not calculate committed ETA

@@ -5,6 +5,7 @@
  */
 
 import { getStateCode } from './states';
+import { autoDetectPincodeFromAddress, extractPincodeFromAddress } from './pincodeUtils';
 
 /**
  * Clean & sanitize vehicle number to uppercase without spaces, hyphens, or underscores
@@ -102,14 +103,20 @@ export function formatEWayBillDate(dateInput?: string | Date): string {
 }
 
 /**
- * Extract 6-digit Indian PIN code from address string
+ * Extract or auto-detect 6-digit Indian PIN code from address string
+ * (handles explicit 6-digit PINs, spaced PINs like "110 085", and locality/city names like "Okhla Phase II" or "Kundli, Sonipat")
  */
 export function extractPincode(address?: string, fallback: number = 110006): number {
   if (!address) return fallback;
-  const match = address.match(/\b([1-9][0-9]{5})\b/);
-  if (match) {
-    const pin = parseInt(match[1], 10);
-    if (!isNaN(pin)) return pin;
+  const explicit = extractPincodeFromAddress(address);
+  if (explicit) {
+    const pin = parseInt(explicit, 10);
+    if (!isNaN(pin) && pin >= 100000 && pin <= 999999) return pin;
+  }
+  const detected = autoDetectPincodeFromAddress(address);
+  if (detected?.pincode) {
+    const pin = parseInt(detected.pincode, 10);
+    if (!isNaN(pin) && pin >= 100000 && pin <= 999999) return pin;
   }
   return fallback;
 }
@@ -331,13 +338,38 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
     !bill.purchaserGstin ||
     bill.purchaserGstin.trim().toUpperCase() === 'URP';
 
-  const toGstin = isUnregistered ? 'URP' : String(bill.purchaserGstin || bill.consigneeGstin).trim().toUpperCase();
-  const toTrdName = String(bill.purchaserName || bill.consigneeName || bill.party || 'General Party').trim().slice(0, 100);
-  const consigneeAddrFull = bill.consigneeAddress || bill.purchaserAddress || bill.buyerAddress || 'SHOP NO -17/18, MAIN ROAD, SADAR BAZAR, DELHI - 110006';
+  const toGstin = isUnregistered ? 'URP' : String(bill.purchaserGstin || bill.consigneeGstin || bill.buyerGstin).trim().toUpperCase();
+  const toTrdName = String(bill.purchaserName || bill.consigneeName || bill.buyerName || bill.party || 'General Party').trim().slice(0, 100);
+  const consigneeAddrFull =
+    bill.deliveryAddress ||
+    bill.consigneeAddress ||
+    bill.purchaserAddress ||
+    bill.buyerAddress ||
+    bill.destination ||
+    'SHOP NO -17/18, MAIN ROAD, SADAR BAZAR, DELHI - 110006';
   const toAddr = splitAddress(consigneeAddrFull);
-  const toPincode = extractPincode(consigneeAddrFull, 110006);
+  const explicitToPin = Number(
+    String(bill.deliveryPincode || bill.consigneePincode || bill.purchaserPincode || bill.buyerPincode || '').replace(/\D/g, '').slice(0, 6)
+  );
+  const detectedToEntry = autoDetectPincodeFromAddress(
+    `${consigneeAddrFull} ${bill.destination || ''} ${bill.consigneeState || bill.purchaserState || bill.buyerState || ''}`
+  );
+  const toPincode =
+    explicitToPin >= 100000 && explicitToPin <= 999999
+      ? explicitToPin
+      : extractPincode(`${consigneeAddrFull} ${bill.destination || ''}`, 110006);
   const toStateCode = parseInt(
-    getStateCode(bill.consigneeStateCode || bill.consigneeState || bill.buyerState || 'Delhi') || '7',
+    getStateCode(
+      bill.consigneeStateCode ||
+        bill.purchaserStateCode ||
+        bill.buyerStateCode ||
+        bill.consigneeState ||
+        bill.purchaserState ||
+        bill.buyerState ||
+        detectedToEntry?.stateCode ||
+        detectedToEntry?.state ||
+        (toGstin !== 'URP' && /^\d{2}/.test(toGstin) ? toGstin.slice(0, 2) : 'Delhi')
+    ) || '7',
     10
   );
 
@@ -600,6 +632,29 @@ export function normalizeSingleEwayJsonEntry(raw: Record<string, any>): Record<s
       ? Number(e.totInvValue)
       : Number((totalValue + cgstValue + sgstValue + igstValue + cessValue + othValue).toFixed(2));
 
+  const fromAddrCombined = `${e.fromAddr1 || ''} ${e.fromAddr2 || ''} ${e.fromPlace || ''}`.trim();
+  const toAddrCombined = `${e.toAddr1 || ''} ${e.toAddr2 || ''} ${e.toPlace || ''}`.trim();
+  const addrDetectedFromPin = fromAddrCombined ? extractPincode(fromAddrCombined, 0) : 0;
+  const addrDetectedToPin = toAddrCombined ? extractPincode(toAddrCombined, 0) : 0;
+  const rawFromPin = Number(String(e.fromPincode || '').replace(/\D/g, '').slice(0, 6)) || 0;
+  const rawToPin = Number(String(e.toPincode || '').replace(/\D/g, '').slice(0, 6)) || 0;
+  const resolvedNormFromPin =
+    fromStateCode === 99
+      ? 999999
+      : (rawFromPin >= 100000 && !(rawFromPin === 110006 && addrDetectedFromPin >= 100000 && addrDetectedFromPin !== 110006)
+          ? rawFromPin
+          : addrDetectedFromPin >= 100000
+          ? addrDetectedFromPin
+          : 110006);
+  const resolvedNormToPin =
+    toStateCode === 99
+      ? 999999
+      : (rawToPin >= 100000 && !(rawToPin === 110006 && addrDetectedToPin >= 100000 && addrDetectedToPin !== 110006)
+          ? rawToPin
+          : addrDetectedToPin >= 100000
+          ? addrDetectedToPin
+          : 110006);
+
   return {
     ...e,
     supplyType,
@@ -614,7 +669,7 @@ export function normalizeSingleEwayJsonEntry(raw: Record<string, any>): Record<s
     fromTrdName: String(e.fromTrdName || 'Consignor').trim().slice(0, 100),
     fromAddr1: String(e.fromAddr1 || 'Dispatch Address').trim().slice(0, 120),
     fromPlace: String(e.fromPlace || 'Delhi').trim().slice(0, 50),
-    fromPincode: Number(e.fromPincode) || 110006,
+    fromPincode: resolvedNormFromPin,
     fromStateCode,
     actualFromStateCode,
     actFromStateCode: Number(e.actFromStateCode || actualFromStateCode || fromStateCode),
@@ -622,7 +677,7 @@ export function normalizeSingleEwayJsonEntry(raw: Record<string, any>): Record<s
     toTrdName: String(e.toTrdName || 'Consignee').trim().slice(0, 100),
     toAddr1: String(e.toAddr1 || 'Delivery Address').trim().slice(0, 120),
     toPlace: String(e.toPlace || 'Delhi').trim().slice(0, 50),
-    toPincode: Number(e.toPincode) || 110006,
+    toPincode: resolvedNormToPin,
     toStateCode,
     actualToStateCode,
     actToStateCode: Number(e.actToStateCode || actualToStateCode || toStateCode),
