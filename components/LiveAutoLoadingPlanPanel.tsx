@@ -24,6 +24,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-react';
 import MlParameterRulerScales, { MlRulerParameters } from '@/components/MlParameterRulerScales';
 import ReceiptHistoryModal from '@/components/ReceiptHistoryModal';
+import StockBalanceMlExceptionReport from '@/components/StockBalanceMlExceptionReport';
 
 interface LoadingSequenceItem {
   sequence_no: number;
@@ -401,6 +403,16 @@ export default function LiveAutoLoadingPlanPanel({
   } | null>(null);
   const [resolvingReceipt, setResolvingReceipt] = useState<string | null>(null);
   const [historyModalReceipt, setHistoryModalReceipt] = useState<string | null>(null);
+  const [planViewMode, setPlanViewMode] = useState<'plan' | 'exceptions'>('plan');
+  const [runningPrePlanAudit, setRunningPrePlanAudit] = useState(false);
+  const [prePlanAudit, setPrePlanAudit] = useState<{
+    auditedAt: string;
+    verifiedCount: number;
+    exceptionCount: number;
+    verifiedCbm: number;
+    exceptionCbm: number;
+    modelAccuracyPct: number;
+  } | null>(null);
   const autoChinaSyncTriggeredRef = useRef(false);
 
   // Core directly-adjustable optimizer parameters
@@ -896,10 +908,45 @@ export default function LiveAutoLoadingPlanPanel({
     ]
   );
 
+  const runPrePlanStockAudit = useCallback(async (showNotification = true) => {
+    setRunningPrePlanAudit(true);
+    try {
+      const res = await fetch('/api/ml/stock-balance-audit', { cache: 'no-store' });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.report) {
+        const t = data.report.totals;
+        const verifiedCount = Number(t?.verified_receipts || 0);
+        const exceptionCount = Number(t?.exception_receipts || 0);
+        const verifiedCbm = Number(t?.synced_db_balance?.cbm || 0);
+        const exceptionCbm = Math.max(0, Number(t?.db_balance?.cbm || 0) - verifiedCbm);
+        setPrePlanAudit({
+          auditedAt: data.report.generated_at || new Date().toISOString(),
+          verifiedCount,
+          exceptionCount,
+          verifiedCbm,
+          exceptionCbm,
+          modelAccuracyPct: Number(data.report.model_meta?.validation_accuracy_pct || 0),
+        });
+        if (showNotification) {
+          showToast(`Stock Audit Done: ${verifiedCount} Verified, ${exceptionCount} Unverified/Exceptions`);
+        }
+        return true;
+      }
+    } catch {
+      // Non-blocking fallback
+    } finally {
+      setRunningPrePlanAudit(false);
+    }
+    return false;
+  }, [showToast]);
+
   const handleGeneratePlan = async (overrides?: Parameters<typeof buildRequestPayload>[0]) => {
     setGenerating(true);
     setError(null);
     try {
+      // Always run Stock Audit BEFORE generating Loading Plan
+      await runPrePlanStockAudit(false);
+
       const res = await fetch('/api/loading-plan/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2122,6 +2169,27 @@ export default function LiveAutoLoadingPlanPanel({
               <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5 text-xs">
                 <button
                   type="button"
+                  onClick={() => setPlanViewMode('plan')}
+                  className={`rounded-lg px-3 py-1 font-bold transition cursor-pointer ${
+                    planViewMode === 'plan' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  📦 Loading Plan (Verified)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlanViewMode('exceptions')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-bold transition cursor-pointer ${
+                    planViewMode === 'exceptions' ? 'bg-rose-600 text-white shadow-xs' : 'text-rose-700 hover:bg-rose-50'
+                  }`}
+                >
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  <span>Exception Report ({unverifiedReceipts.length})</span>
+                </button>
+              </div>
+              <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5 text-xs">
+                <button
+                  type="button"
                   onClick={() => {
                     setSimple68Mode(true);
                     setShowGlobalDefaults(false);
@@ -2259,6 +2327,10 @@ export default function LiveAutoLoadingPlanPanel({
       </div>
 
       {/* Toast & Error Alerts */}
+      {planViewMode === 'exceptions' ? (
+        <StockBalanceMlExceptionReport readOnly={readOnly} />
+      ) : (
+        <>
       {toast && (
         <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800">
           <span className="flex items-center gap-2">
@@ -2296,6 +2368,47 @@ export default function LiveAutoLoadingPlanPanel({
           </ul>
         </div>
       )}
+
+      {/* PRE-PLAN STOCK AUDIT GATE (Step 1: Audit Stock -> Step 2: Loading Plan) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-indigo-50/60 px-4 py-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white">
+            Step 1: Stock Audit
+          </span>
+          {prePlanAudit ? (
+            <span className="text-slate-700">
+              <strong className="text-emerald-700">{prePlanAudit.verifiedCount} Verified</strong> •{' '}
+              <strong className="text-rose-700">{prePlanAudit.exceptionCount} Unverified/Excluded</strong>{' '}
+              <span className="text-slate-500">
+                (ML {prePlanAudit.modelAccuracyPct.toFixed(1)}% · Audited {new Date(prePlanAudit.auditedAt).toLocaleTimeString()})
+              </span>
+            </span>
+          ) : (
+            <span className="text-slate-600">
+              Audit compares China WH vs DB Warehouse (CTN/CBM/KG) before building the Loading Plan.
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={runningPrePlanAudit}
+            onClick={() => runPrePlanStockAudit(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${runningPrePlanAudit ? 'animate-spin' : ''}`} />
+            <span>{runningPrePlanAudit ? 'Auditing...' : 'Run Stock Audit'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setPlanViewMode('exceptions')}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100"
+          >
+            <ShieldAlert className="h-3.5 w-3.5" />
+            <span>Edit / Include Unverified ({unverifiedReceipts.length})</span>
+          </button>
+        </div>
+      </div>
 
       {/* 2. FOUR CLEAN MINIMAL KPI CARDS */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -2474,26 +2587,10 @@ export default function LiveAutoLoadingPlanPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setChinaSyncedOnly(true)}
-                className={`rounded-md px-2.5 py-1 font-medium transition ${
-                  chinaSyncedOnly ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                Live China Synced
-              </button>
-              <button
-                type="button"
-                onClick={() => setChinaSyncedOnly(false)}
-                className={`rounded-md px-2.5 py-1 font-medium transition ${
-                  !chinaSyncedOnly ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-700'
-                }`}
-              >
-                All Legacy + Live
-              </button>
-            </div>
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800">
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+              Verified Stock Only (Unverified Auto-Excluded)
+            </span>
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-500">
               <input
                 type="checkbox"
@@ -5566,6 +5663,8 @@ export default function LiveAutoLoadingPlanPanel({
       )}
 
       {/* Full Receipt History Modal (Received / Loaded in Containers / DB vs China Balance) */}
+        </>
+      )}
       <ReceiptHistoryModal
         receipt={historyModalReceipt}
         onClose={() => setHistoryModalReceipt(null)}

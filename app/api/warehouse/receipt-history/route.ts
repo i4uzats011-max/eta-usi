@@ -12,6 +12,7 @@ import FrozenLoadingPlan from '@/models/FrozenLoadingPlan';
 import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
 import { calculateReceiptBalance, parseMetricNumber } from '@/lib/metricUtils';
 import { toCanonicalWarehouse } from '@/lib/chinaWarehouseClient';
+import { runSingleReceiptStockAudit } from '@/lib/stockBalanceMlEngine';
 
 export const dynamic = 'force-dynamic';
 
@@ -41,7 +42,7 @@ export async function GET(req: NextRequest) {
     await connectToDatabase();
     const rx = new RegExp(`^${receipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
 
-    const [whDoc, shipments, frozenPlans, mismatches] = await Promise.all([
+    const [whDoc, shipments, frozenPlans, mismatches, mlAudit] = await Promise.all([
       WarehouseReceipt.findOne({ receipt: rx }).lean() as Promise<any>,
       Shipment.find({ receipt: rx })
         .select('receipt container containerNumber loadingDate date eta destinationDate deliveryDate isDelivered status quantity weight volume commodity english')
@@ -61,6 +62,7 @@ export async function GET(req: NextRequest) {
         .limit(10)
         .lean()
         .catch(() => []) as Promise<any[]>,
+      runSingleReceiptStockAudit(receipt).catch(() => null),
     ]);
 
     if (!whDoc && shipments.length === 0) {
@@ -106,33 +108,53 @@ export async function GET(req: NextRequest) {
       kg: r2(Math.max(0, bal.balanceWeight)),
     };
 
-    const hasChinaSync = Boolean(whDoc?.lastChinaSyncAt);
-    const chinaBalance = hasChinaSync
-      ? whDoc.chinaStockState === 1
+    const pData = mismatches[0]?.portalData;
+    const hasExplicitChinaFields =
+      whDoc?.chinaBalanceQty !== undefined &&
+      whDoc?.chinaBalanceQty !== null &&
+      whDoc?.chinaDeliveredQty !== undefined &&
+      whDoc?.chinaDeliveredQty !== null;
+    const hasChinaSync = Boolean(whDoc?.lastChinaSyncAt) || Boolean(pData) || hasExplicitChinaFields || whDoc?.chinaStockState === 1;
+
+    const chinaBalance = mlAudit?.china_balance
+      ? mlAudit.china_balance
+      : hasChinaSync
+      ? whDoc?.chinaStockState === 1
         ? { ctn: 0, cbm: 0, kg: 0 }
+        : pData
+        ? {
+            ctn: Math.max(0, Math.round(Number(pData.actualQuantity ?? 0))),
+            cbm: r3(Math.max(0, parseMetricNumber(pData.volume))),
+            kg: r2(Math.max(0, parseMetricNumber(pData.weight))),
+          }
         : {
-            ctn: Math.max(0, Math.round(Number(whDoc.chinaBalanceQty ?? whDoc.remainingQuantity ?? 0))),
-            cbm: r3(Math.max(0, parseMetricNumber(whDoc.chinaBalanceVolume ?? whDoc.remainingVolume ?? 0))),
-            kg: r2(Math.max(0, parseMetricNumber(whDoc.chinaBalanceWeight ?? whDoc.remainingWeight ?? 0))),
+            ctn: Math.max(0, Math.round(Number(whDoc?.chinaBalanceQty ?? whDoc?.remainingQuantity ?? 0))),
+            cbm: r3(Math.max(0, parseMetricNumber(whDoc?.chinaBalanceVolume ?? whDoc?.remainingVolume ?? 0))),
+            kg: r2(Math.max(0, parseMetricNumber(whDoc?.chinaBalanceWeight ?? whDoc?.remainingWeight ?? 0))),
           }
       : null;
-    const chinaDelivered = hasChinaSync
-      ? whDoc.chinaStockState === 1
+
+    const chinaDelivered = mlAudit?.china_delivered
+      ? mlAudit.china_delivered
+      : hasChinaSync
+      ? whDoc?.chinaStockState === 1
         ? { ...dbReceived }
         : {
-            ctn: Math.max(0, Math.round(Number(whDoc.chinaDeliveredQty ?? whDoc.loadedQuantity ?? 0))),
-            cbm: r3(Math.max(0, parseMetricNumber(whDoc.chinaDeliveredVolume ?? whDoc.loadedVolume ?? 0))),
-            kg: r2(Math.max(0, parseMetricNumber(whDoc.chinaDeliveredWeight ?? whDoc.loadedWeight ?? 0))),
+            ctn: Math.max(0, Math.round(Number(whDoc?.chinaDeliveredQty ?? whDoc?.loadedQuantity ?? 0))),
+            cbm: r3(Math.max(0, parseMetricNumber(whDoc?.chinaDeliveredVolume ?? whDoc?.loadedVolume ?? 0))),
+            kg: r2(Math.max(0, parseMetricNumber(whDoc?.chinaDeliveredWeight ?? whDoc?.loadedWeight ?? 0))),
           }
       : null;
-    const chinaReceived =
-      chinaBalance && chinaDelivered
-        ? {
-            ctn: chinaBalance.ctn + chinaDelivered.ctn,
-            cbm: r3(chinaBalance.cbm + chinaDelivered.cbm),
-            kg: r2(chinaBalance.kg + chinaDelivered.kg),
-          }
-        : null;
+
+    const chinaReceived = mlAudit?.china_received
+      ? mlAudit.china_received
+      : chinaBalance && chinaDelivered
+      ? {
+          ctn: Math.max(chinaBalance.ctn + chinaDelivered.ctn, Math.round(Number(whDoc?.chinaReceivedQty ?? 0))),
+          cbm: r3(Math.max(chinaBalance.cbm + chinaDelivered.cbm, parseMetricNumber(whDoc?.chinaReceivedVolume ?? 0))),
+          kg: r2(Math.max(chinaBalance.kg + chinaDelivered.kg, parseMetricNumber(whDoc?.chinaReceivedWeight ?? 0))),
+        }
+      : null;
 
     const containerHistory = shipments.map((s) => {
       const cd = s.container ? cMap.get(String(s.container).toLowerCase()) : null;
@@ -193,6 +215,37 @@ export async function GET(req: NextRequest) {
             received: chinaReceived,
             delivered: chinaDelivered,
             balance: chinaBalance,
+          }
+        : null,
+      comparison: chinaReceived && chinaDelivered && chinaBalance
+        ? {
+            diff_received: {
+              ctn: chinaReceived.ctn - dbReceived.ctn,
+              cbm: r3(chinaReceived.cbm - dbReceived.cbm),
+              kg: r2(chinaReceived.kg - dbReceived.kg),
+            },
+            diff_delivered_vs_loaded: {
+              ctn: chinaDelivered.ctn - dbLoaded.ctn,
+              cbm: r3(chinaDelivered.cbm - dbLoaded.cbm),
+              kg: r2(chinaDelivered.kg - dbLoaded.kg),
+            },
+            diff_balance: {
+              ctn: chinaBalance.ctn - dbBalance.ctn,
+              cbm: r3(chinaBalance.cbm - dbBalance.cbm),
+              kg: r2(chinaBalance.kg - dbBalance.kg),
+            },
+          }
+        : null,
+      ml_audit: mlAudit
+        ? {
+            is_verified_for_loading: mlAudit.is_verified_for_loading,
+            exception_category: mlAudit.exception_category,
+            severity: mlAudit.severity,
+            ml_anomaly_score: mlAudit.ml_anomaly_score,
+            ml_confidence_pct: mlAudit.ml_confidence_pct,
+            ml_diagnosis: mlAudit.ml_diagnosis,
+            recommended_action: mlAudit.recommended_action,
+            hard_rule_violations: mlAudit.hard_rule_violations,
           }
         : null,
       container_history: containerHistory,

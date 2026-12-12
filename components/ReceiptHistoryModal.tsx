@@ -34,6 +34,21 @@ interface ReceiptHistoryResponse {
     delivered: Triple;
     balance: Triple;
   } | null;
+  comparison?: {
+    diff_received: Triple;
+    diff_delivered_vs_loaded: Triple;
+    diff_balance: Triple;
+  } | null;
+  ml_audit?: {
+    is_verified_for_loading: boolean;
+    exception_category: string;
+    severity: string;
+    ml_anomaly_score: number;
+    ml_confidence_pct: number;
+    ml_diagnosis: string;
+    recommended_action: string;
+    hard_rule_violations: string[];
+  } | null;
   container_history: Array<{
     container: string;
     container_number: string;
@@ -151,56 +166,102 @@ export default function ReceiptHistoryModal({
             <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-rose-800">{error}</div>
           ) : data ? (
             <>
-              {/* Our DB 3-Pillar Breakdown */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
-                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase text-slate-600">
-                  <Warehouse className="h-3.5 w-3.5" /> Our DB Warehouse Ledger
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <div className="rounded-lg bg-white p-2.5 border border-slate-200">
-                    <div className="text-[10px] font-bold uppercase text-slate-400">Total Received</div>
-                    <div className="mt-0.5 font-bold text-slate-900 tabular-nums">{fmtTriple(data.db_totals.received)}</div>
-                  </div>
-                  <div className="rounded-lg bg-indigo-50/60 p-2.5 border border-indigo-200">
-                    <div className="text-[10px] font-bold uppercase text-indigo-700">Loaded in Containers</div>
-                    <div className="mt-0.5 font-bold text-indigo-900 tabular-nums">{fmtTriple(data.db_totals.loaded_in_containers)}</div>
-                  </div>
-                  <div className="rounded-lg bg-emerald-50/70 p-2.5 border border-emerald-200">
-                    <div className="text-[10px] font-bold uppercase text-emerald-700">Balance in Our DB</div>
-                    <div className="mt-0.5 font-bold text-emerald-900 tabular-nums">{fmtTriple(data.db_totals.balance_in_db)}</div>
-                  </div>
-                </div>
-              </div>
-
-              {/* China Warehouse 3-Pillar Breakdown */}
-              {data.china_totals && (
-                <div className="rounded-xl border border-sky-200 bg-sky-50/40 p-3 space-y-2">
-                  <div className="flex items-center justify-between text-[11px] font-bold uppercase text-sky-800">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Warehouse className="h-3.5 w-3.5" /> China Warehouse ({data.receipt_summary.china_status})
-                    </span>
-                    {data.receipt_summary.last_china_sync_at && (
-                      <span className="text-[10px] font-normal text-sky-600">
-                        Synced: {new Date(data.receipt_summary.last_china_sync_at).toLocaleString()}
+              {/* ML Verification Status Banner */}
+              {data.ml_audit && (
+                <div
+                  className={`rounded-xl border p-3 ${
+                    data.ml_audit.is_verified_for_loading
+                      ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+                      : 'border-rose-200 bg-rose-50/70 text-rose-950'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-bold">
+                      {data.ml_audit.is_verified_for_loading ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                      ) : (
+                        <AlertTriangle className="h-4 w-4 text-rose-600" />
+                      )}
+                      <span>
+                        {data.ml_audit.is_verified_for_loading
+                          ? 'Verified Stock — Safe for Loading Plan'
+                          : `Unverified Stock — Excluded from Loading (${data.ml_audit.severity})`}
                       </span>
-                    )}
+                    </div>
+                    <span className="rounded-full bg-white/80 px-2 py-0.5 text-[10px] font-bold text-slate-700 border border-slate-200">
+                      ML Score: {data.ml_audit.ml_anomaly_score}/100 ({data.ml_audit.ml_confidence_pct}% conf.)
+                    </span>
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                    <div className="rounded-lg bg-white p-2.5 border border-sky-200">
-                      <div className="text-[10px] font-bold uppercase text-sky-600">China Total Stock</div>
-                      <div className="mt-0.5 font-bold text-sky-900 tabular-nums">{fmtTriple(data.china_totals.received)}</div>
-                    </div>
-                    <div className="rounded-lg bg-white p-2.5 border border-sky-200">
-                      <div className="text-[10px] font-bold uppercase text-sky-600">China Delivered</div>
-                      <div className="mt-0.5 font-bold text-sky-900 tabular-nums">{fmtTriple(data.china_totals.delivered)}</div>
-                    </div>
-                    <div className="rounded-lg bg-white p-2.5 border border-sky-300">
-                      <div className="text-[10px] font-bold uppercase text-sky-800">China Balance Left</div>
-                      <div className="mt-0.5 font-bold text-sky-950 tabular-nums">{fmtTriple(data.china_totals.balance)}</div>
-                    </div>
-                  </div>
+                  <div className="mt-1 text-[11px]">{data.ml_audit.ml_diagnosis}</div>
+                  {data.ml_audit.hard_rule_violations.length > 0 && (
+                    <ul className="mt-1.5 list-disc pl-4 text-[11px] font-medium text-rose-800 space-y-0.5">
+                      {data.ml_audit.hard_rule_violations.map((v, idx) => (
+                        <li key={idx}>{v}</li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )}
+
+              {/* Full Side-by-Side Comparison: Our DB Warehouse vs China Warehouse (CTN / CBM / KG) */}
+              <div className="overflow-x-auto rounded-xl border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-100 text-[10px] font-bold uppercase text-slate-600">
+                    <tr className="border-b border-slate-200">
+                      <th className="px-3 py-2">Stock Pillar</th>
+                      <th className="px-3 py-2 bg-slate-50">Our DB Warehouse</th>
+                      <th className="px-3 py-2 bg-sky-50/70 text-sky-900">
+                        China Warehouse ({data.receipt_summary.china_status})
+                      </th>
+                      <th className="px-3 py-2 bg-rose-50/60 text-rose-900">Diff (China − DB)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    <tr>
+                      <td className="px-3 py-2 font-bold text-slate-800">
+                        1. Original / Total Received
+                      </td>
+                      <td className="px-3 py-2 font-bold text-slate-900 bg-slate-50/40">
+                        {fmtTriple(data.db_totals.received)}
+                      </td>
+                      <td className="px-3 py-2 font-bold text-sky-900 bg-sky-50/30">
+                        {data.china_totals ? fmtTriple(data.china_totals.received) : <span className="text-slate-400 font-normal">Not Synced</span>}
+                      </td>
+                      <td className="px-3 py-2 font-bold bg-rose-50/20">
+                        {data.comparison ? fmtTriple(data.comparison.diff_received) : '—'}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 font-bold text-indigo-800">
+                        2. Loaded in Container / China Delivered
+                      </td>
+                      <td className="px-3 py-2 font-bold text-indigo-900 bg-slate-50/40">
+                        {fmtTriple(data.db_totals.loaded_in_containers)}
+                      </td>
+                      <td className="px-3 py-2 font-bold text-sky-900 bg-sky-50/30">
+                        {data.china_totals ? fmtTriple(data.china_totals.delivered) : <span className="text-slate-400 font-normal">Not Synced</span>}
+                      </td>
+                      <td className="px-3 py-2 font-bold bg-rose-50/20">
+                        {data.comparison ? fmtTriple(data.comparison.diff_delivered_vs_loaded) : '—'}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3 py-2 font-bold text-emerald-800">
+                        3. Balance Available
+                      </td>
+                      <td className="px-3 py-2 font-bold text-emerald-900 bg-slate-50/40">
+                        {fmtTriple(data.db_totals.balance_in_db)}
+                      </td>
+                      <td className="px-3 py-2 font-bold text-sky-950 bg-sky-50/30">
+                        {data.china_totals ? fmtTriple(data.china_totals.balance) : <span className="text-slate-400 font-normal">Not Synced</span>}
+                      </td>
+                      <td className="px-3 py-2 font-bold bg-rose-50/20">
+                        {data.comparison ? fmtTriple(data.comparison.diff_balance) : '—'}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
 
               {/* Container-Wise Loading History */}
               <div className="space-y-2">

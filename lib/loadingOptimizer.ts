@@ -1924,7 +1924,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
   const explicitUserIncludes = new Set(
     (params?.include_receipts || []).map((x) => normalizeReceiptKey(x)).filter(Boolean)
   );
-  const chinaSyncedOnly = params?.china_synced_only !== false;
+  const chinaSyncedOnly = true; // Strictly exclude all unverified stock from loading plans
   const includeRnf = Boolean(params?.include_rnf_receipts);
   const recentDaysOnly =
     Number.isFinite(Number(params?.recent_days_only)) && Number(params?.recent_days_only) > 0
@@ -1945,7 +1945,7 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       ],
     })
       .select(
-        'receipt warehouse warehouseEntry date chinaRawDate uploadedAt createdAt updatedAt lastChinaSyncAt party phone partyPhone mainMarka subMarka packaging commodity english chinese quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume remarks notes salesRemarks rate isLabblerGoods clearanceRiskPct bisRequired aiClearanceSummary aiClearanceDetails costTagDetails status stockstatus isDelivered chinaStockState hasMismatch salesDiscrepancy salesStatus holdReason holdUpdatedBy loadingHold loadingHoldReason loadingHoldBy loadingHoldByRole restrictedApprovedBySalesHead'
+        'receipt warehouse warehouseEntry date chinaRawDate uploadedAt createdAt updatedAt lastChinaSyncAt party phone partyPhone mainMarka subMarka packaging commodity english chinese quantity loadedQuantity remainingQuantity weight loadedWeight remainingWeight volume loadedVolume remainingVolume chinaReceivedQty chinaReceivedVolume chinaReceivedWeight chinaDeliveredQty chinaDeliveredVolume chinaDeliveredWeight chinaBalanceQty chinaBalanceVolume chinaBalanceWeight remarks notes salesRemarks rate isLabblerGoods clearanceRiskPct bisRequired aiClearanceSummary aiClearanceDetails costTagDetails status stockstatus isDelivered chinaStockState hasMismatch salesDiscrepancy salesStatus holdReason holdUpdatedBy loadingHold loadingHoldReason loadingHoldBy loadingHoldByRole restrictedApprovedBySalesHead'
       )
       .sort({ _id: 1 })
       .allowDiskUse(true)
@@ -2163,13 +2163,25 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
     const dbBalRatioCheck = origQty > 0 ? Math.min(1, bal.balanceQty / origQty) : 1;
     const dbBalCbmCheck = round2(Math.max(0, bal.balanceCbm > 0 ? bal.balanceCbm : origCbm * dbBalRatioCheck));
     const dbBalWtCheck = round2(Math.max(0, bal.balanceWeight > 0 ? bal.balanceWeight : origWt * dbBalRatioCheck));
+    const chinaBalCtnExplicit =
+      doc.chinaBalanceQty !== undefined && doc.chinaBalanceQty !== null
+        ? Math.max(0, Math.round(Number(doc.chinaBalanceQty)))
+        : null;
     const chinaRemCbmNum =
-      doc.remainingVolume !== undefined && doc.remainingVolume !== null
+      doc.chinaBalanceVolume !== undefined && doc.chinaBalanceVolume !== null
+        ? round2(Math.max(0, parseMetricNumber(doc.chinaBalanceVolume)))
+        : doc.remainingVolume !== undefined && doc.remainingVolume !== null
         ? round2(Math.max(0, parseMetricNumber(doc.remainingVolume)))
         : null;
     const chinaRemWtNum =
-      doc.remainingWeight !== undefined && doc.remainingWeight !== null
+      doc.chinaBalanceWeight !== undefined && doc.chinaBalanceWeight !== null
+        ? round2(Math.max(0, parseMetricNumber(doc.chinaBalanceWeight)))
+        : doc.remainingWeight !== undefined && doc.remainingWeight !== null
         ? round2(Math.max(0, parseMetricNumber(doc.remainingWeight)))
+        : null;
+    const chinaDelivCtnExplicit =
+      doc.chinaDeliveredQty !== undefined && doc.chinaDeliveredQty !== null
+        ? Math.max(0, Math.round(Number(doc.chinaDeliveredQty)))
         : null;
 
     let unverifiedReason = '';
@@ -2185,6 +2197,10 @@ export async function fetchTrueAvailableWarehouseInventory(params?: {
       unverifiedReason = 'RNF Placeholder Receipt';
     } else if (chinaSyncedOnly && !isChinaSynced) {
       unverifiedReason = 'Not Verified in Live China WH Sync';
+    } else if (chinaSyncedOnly && chinaBalCtnExplicit !== null && chinaBalCtnExplicit !== dbBalCtn) {
+      unverifiedReason = `China WH Balance (${chinaBalCtnExplicit} ctn) ≠ DB Balance (${dbBalCtn} ctn)`;
+    } else if (chinaSyncedOnly && chinaDelivCtnExplicit !== null && chinaDelivCtnExplicit !== Math.round(bal.loadedQty)) {
+      unverifiedReason = `China Delivered (${chinaDelivCtnExplicit} ctn) ≠ DB Loaded (${Math.round(bal.loadedQty)} ctn)`;
     } else if (chinaSyncedOnly && hasDbRemField && dbRemQtyNum !== dbBalCtn) {
       unverifiedReason = `China WH Balance (${dbRemQtyNum} ctn) ≠ DB Balance (${dbBalCtn} ctn)`;
     } else if (

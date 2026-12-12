@@ -718,8 +718,20 @@ function scoreRecordWithRulesAndMl(
   if (rec.china_synced && delivDiffCtn > 0) {
     hardViolations.push(`China Delivered (${rec.china_delivered?.ctn} CTN) ≠ DB Loaded in Container (${rec.db_loaded.ctn} CTN)`);
   }
+  if (rec.china_synced && delivDiffCbm > 0.08) {
+    hardViolations.push(`China Delivered CBM (${rec.china_delivered?.cbm.toFixed(2)}) ≠ DB Loaded CBM (${rec.db_loaded.cbm.toFixed(2)})`);
+  }
+  if (rec.china_synced && delivDiffKg > 2.0) {
+    hardViolations.push(`China Delivered KG (${Math.round(rec.china_delivered?.kg || 0)}) ≠ DB Loaded KG (${Math.round(rec.db_loaded.kg)})`);
+  }
   if (rec.china_synced && recvDiffCtn > 0) {
     hardViolations.push(`China Total Received (${rec.china_received?.ctn} CTN) ≠ DB Total Received (${rec.db_received.ctn} CTN)`);
+  }
+  if (rec.china_synced && recvDiffCbm > 0.08) {
+    hardViolations.push(`China Total Received CBM (${rec.china_received?.cbm.toFixed(2)}) ≠ DB Received CBM (${rec.db_received.cbm.toFixed(2)})`);
+  }
+  if (rec.china_synced && recvDiffKg > 2.0) {
+    hardViolations.push(`China Total Received KG (${Math.round(rec.china_received?.kg || 0)}) ≠ DB Received KG (${Math.round(rec.db_received.kg)})`);
   }
   if (Math.abs(rec.db_internal_drift_ctn) > 0) {
     hardViolations.push(`DB internal ledger drift: Received−Loaded=${rec.db_balance.ctn} CTN vs Stored Remaining=${rec.db_stored_remaining.ctn} CTN`);
@@ -1319,4 +1331,33 @@ export async function runStockBalanceMlAudit(options?: {
     available_warehouses: warehouseTotals.map((w) => w.warehouse),
     available_parties: Array.from(partySet).sort((a, b) => a.localeCompare(b)),
   };
+}
+
+/**
+ * Audit a single receipt using the 6-Pillar ML Stock Balance Engine.
+ * Used by ReceiptHistoryModal so clicking any receipt shows exact DB vs China CTN/CBM/KG & ML verdict.
+ */
+export async function runSingleReceiptStockAudit(receipt: string): Promise<StockBalanceMlItem | null> {
+  const target = normKey(receipt);
+  if (!target) return null;
+
+  const model: any = await StockBalanceMlModel.findOne({ modelKey: 'stock_balance_reconcile_ml_v1' })
+    .lean()
+    .catch(() => null);
+
+  const weights: typeof DEFAULT_WEIGHTS = {
+    ...DEFAULT_WEIGHTS,
+    ...(model?.featureWeights || {}),
+  };
+  const baselines: Record<string, IWarehouseBaselineStats> = model?.warehouseBaselines || {};
+
+  const records = await loadReconciledDataset({
+    warehouseFilter: 'ALL',
+    includeFullyMatchedClosed: true,
+    limitReceipts: 2500,
+  });
+  const match = records.find((r) => normKey(r.receipt) === target);
+  if (!match) return null;
+
+  return scoreRecordWithRulesAndMl(match, weights, baselines);
 }
