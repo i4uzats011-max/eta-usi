@@ -56,7 +56,7 @@ import {
 import ChangePasswordModal from '@/components/ChangePasswordModal';
 import ContainerDeliveryModal from '@/components/ContainerDeliveryModal';
 import EWayBillGeneratorModal from '@/components/EWayBillGeneratorModal';
-import { generateBillPDF, generateEWayBillPDF, generateBothBillAndEWayPDF } from '@/lib/billPdf';
+import { generateBillPDF, generateEWayBillPDF, generateBothBillAndEWayPDF, downloadCombinedBillAndOfficialEWayPDF } from '@/lib/billPdf';
 import { downloadEWayBillJson, matchCustomUnitToNicUqc } from '@/lib/ewayBillJson';
 import { INDIAN_STATES, getStateCode, getStateName, getStateCodeByName, getStateByGstinOrCode, detectStateFromAddress } from '@/lib/states';
 import { inferHsnByItemName, findHsnSuggestions, MASTER_HSN_CATALOG } from '@/lib/hsnCatalog';
@@ -475,6 +475,7 @@ export default function BillerPortalPage() {
   // Marka Multiple Addresses (Sending / Dispatch Locations)
   const [currentMarkaAddresses, setCurrentMarkaAddresses] = useState<any[]>([]);
   const [selectedDeliveryAddressId, setSelectedDeliveryAddressId] = useState<string>('');
+  const [deliveryPincode, setDeliveryPincode] = useState<string>('');
   const [showAddLocationModal, setShowAddLocationModal] = useState(false);
   const [newLocTitle, setNewLocTitle] = useState('');
   const [newLocAddress, setNewLocAddress] = useState('');
@@ -1175,15 +1176,16 @@ export default function BillerPortalPage() {
   };
 
   const handleDownloadBillAndEWay = async (b: BillItem) => {
-    // 1. Download Invoice Bill PDF
-    generateBillPDF({ ...b, theme: pdfTheme }, true);
-    handleMarkBillDownloaded(b._id);
-
-    // 2. When downloading a bill, also download its official E-Way Bill PDF!
-    if (b.eWayBillNo) {
-      setTimeout(() => {
-        handleDownloadOfficialEWayPdf(b);
-      }, 600);
+    setDownloadingEwayPdfId(b._id);
+    try {
+      await downloadCombinedBillAndOfficialEWayPDF({ ...b, theme: pdfTheme });
+      handleMarkBillDownloaded(b._id);
+    } catch (err: any) {
+      console.error('Error downloading combined Bill & E-Way PDF:', err);
+      generateBillPDF({ ...b, theme: pdfTheme }, true);
+      handleMarkBillDownloaded(b._id);
+    } finally {
+      setDownloadingEwayPdfId(null);
     }
   };
 
@@ -1300,6 +1302,7 @@ export default function BillerPortalPage() {
         setSelectedDeliveryAddressId(def._id || '');
         setConsigneeAddress(def.address || addr);
         setPurchaserAddress(def.address || addr);
+        setDeliveryPincode(def.pincode || extractPincodeFromAddress(def.address || addr) || '');
         setAddressMode('select');
       } else if (addr) {
         setCurrentMarkaAddresses([{
@@ -2319,6 +2322,7 @@ export default function BillerPortalPage() {
             setSelectedDeliveryAddressId(def._id || '');
             setConsigneeAddress(def.address || '');
             setPurchaserAddress(def.address || '');
+            setDeliveryPincode(def.pincode || extractPincodeFromAddress(def.address || '') || '');
             if (def.state) setConsigneeState(def.state);
             if (def.stateCode) setConsigneeStateCode(def.stateCode);
             if (def.phone) setPurchaserPhone(def.phone);
@@ -2359,6 +2363,7 @@ export default function BillerPortalPage() {
   const handleSelectDeliveryAddress = (addr: any) => {
     setSelectedDeliveryAddressId(addr._id || '');
     setConsigneeAddress(addr.address || '');
+    setDeliveryPincode(addr.pincode || extractPincodeFromAddress(addr.address || '') || '');
     if (addr.state) setConsigneeState(addr.state);
     if (addr.stateCode) setConsigneeStateCode(addr.stateCode);
     if (addr.phone) setPurchaserPhone(addr.phone);
@@ -2828,6 +2833,9 @@ export default function BillerPortalPage() {
       setBillToEdit(null);
 
       generateBillPDF({ ...updatedBill, theme: pdfTheme }, true);
+      if (updatedBill.eWayBillNo) {
+        downloadCombinedBillAndOfficialEWayPDF({ ...updatedBill, theme: pdfTheme }).catch(() => {});
+      }
       alert('✓ Bill updated successfully and new PDF downloaded!');
     } catch (err: any) {
       alert(err.message || 'Error updating bill');
@@ -2890,7 +2898,7 @@ export default function BillerPortalPage() {
       handleMarkBillDownloaded(eWayModalBill._id);
     }
     if (mode === 'both') {
-      generateBothBillAndEWayPDF(updatedData, true);
+      await downloadCombinedBillAndOfficialEWayPDF({ ...updatedData, theme: pdfTheme }, { includeEWayFallback: true });
     } else {
       generateEWayBillPDF(updatedData, true);
     }
@@ -3750,6 +3758,9 @@ export default function BillerPortalPage() {
         consigneeGstin: registrationType === 'Registered' ? purchaserGstin.trim().toUpperCase() : '',
         consigneeState: consigneeState.trim() || 'Delhi',
         consigneeStateCode: consigneeStateCode.trim() || '07',
+        consigneePincode: (deliveryPincode.trim() || extractPincodeFromAddress(finalConsigneeAddr) || ''),
+        deliveryAddress: finalConsigneeAddr,
+        deliveryPincode: (deliveryPincode.trim() || extractPincodeFromAddress(finalConsigneeAddr) || ''),
 
         // Buyer (Bill to)
         buyerName: finalBuyerName,
@@ -3785,9 +3796,9 @@ export default function BillerPortalPage() {
       if (autoDownloadOnGenerate) {
         try {
           if (createdBillRecord.eWayBillNo) {
-            generateBothBillAndEWayPDF(createdBillRecord, true);
+            await downloadCombinedBillAndOfficialEWayPDF({ ...createdBillRecord, theme: pdfTheme });
           } else {
-            generateBillPDF(createdBillRecord, true);
+            generateBillPDF({ ...createdBillRecord, theme: pdfTheme }, true);
           }
           if (createdBillRecord._id && createdBillRecord._id !== 'temp') {
             handleMarkBillDownloaded(createdBillRecord._id);
@@ -4002,6 +4013,9 @@ export default function BillerPortalPage() {
           const rate = Number(getVal(['rate', 'item rate', 'price', 'unit rate', 'unit price'])) || 0;
           const vehicleNumber = String(getVal(['vehicle no', 'vehicle number', 'vehicle', 'truck no', 'gadi no', 'lorry no', 'gaadi no'])).trim();
           const destination = String(getVal(['destination', 'dest', 'place of supply'])).trim();
+          const deliveryAddress = String(getVal(['delivery address', 'deliveryaddress', 'ship to address', 'shipto', 'consignee address', 'address'])).trim();
+          const rawExcelPin = String(getVal(['delivery pincode', 'delivery pin', 'pincode', 'pin code', 'pin', 'zip', 'postal code'])).replace(/\D/g, '').slice(0, 6);
+          const deliveryPincode = rawExcelPin.length === 6 ? rawExcelPin : (extractPincodeFromAddress(deliveryAddress) || '');
 
           const igstAmt = Number((taxable * (igst / 100)).toFixed(2));
           const total = Number((taxable + igstAmt).toFixed(2));
@@ -4021,6 +4035,8 @@ export default function BillerPortalPage() {
             rate,
             vehicleNumber,
             destination,
+            deliveryAddress,
+            deliveryPincode,
             quantityPcs: pcs,
             quantityKg: kg,
             taxableValue: taxable,
@@ -4096,6 +4112,8 @@ export default function BillerPortalPage() {
           rate: primary.rate || 0,
           vehicleNumber: primary.vehicleNumber || undefined,
           destination: primary.destination || undefined,
+          deliveryAddress: primary.deliveryAddress || undefined,
+          deliveryPincode: primary.deliveryPincode || undefined,
           items: isMultiItem ? items : undefined,
 
           // Apply selected seller
@@ -4251,6 +4269,9 @@ export default function BillerPortalPage() {
       consigneeGstin: registrationType === 'Registered' && purchaserGstin ? purchaserGstin : 'URP',
       consigneeName: purchaserName || partyName || 'General Party',
       consigneeAddress: consigneeAddress || purchaserAddress || formDestination || 'Delhi',
+      deliveryAddress: consigneeAddress || purchaserAddress || formDestination || 'Delhi',
+      deliveryPincode: deliveryPincode.trim() || extractPincodeFromAddress(consigneeAddress || purchaserAddress || '') || '',
+      consigneePincode: deliveryPincode.trim() || extractPincodeFromAddress(consigneeAddress || purchaserAddress || '') || '',
       consigneeState: consigneeState || 'Delhi',
       consigneeStateCode: consigneeStateCode || '07',
       party: partyName || purchaserName || 'General Party',
@@ -4423,73 +4444,102 @@ export default function BillerPortalPage() {
       </header>
 
       {/* Main Container */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-6">
-        {/* ========================================================================= */}
-        {/* PROMINENT GOVERNMENT E-WAY BILL GENERATOR QUICK-ACTION BANNER            */}
-        {/* ========================================================================= */}
-        <div className="bg-gradient-to-r from-amber-950/70 via-slate-900 to-amber-900/50 border-2 border-amber-500/50 rounded-3xl p-4 sm:p-5 shadow-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex items-start sm:items-center space-x-3.5">
-            <div className="p-3 bg-gradient-to-br from-amber-500 to-yellow-600 rounded-2xl text-slate-950 font-black shrink-0 shadow-lg shadow-amber-500/30">
-              <Zap className="w-7 h-7 fill-current" />
-            </div>
-            <div>
-              <div className="flex items-center space-x-2 flex-wrap">
-                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500 text-slate-950">
-                  Government NIC Portal Live
-                </span>
-                <span className="text-xs font-black text-amber-400">
-                  Official E-Way Bill API Generation
-                </span>
-              </div>
-              <h2 className="text-sm sm:text-base font-black text-white mt-0.5">
-                Generate Government E-Way Bill, Pre-Validate (0-Credit Free) &amp; Download Official PDF
-              </h2>
-              <p className="text-xs text-slate-300 mt-0.5">
-                {singleContainer || containerAlias
-                  ? `Active Selection: Container ${singleContainer || containerAlias} • Party: ${purchaserName || partyName || 'Ready'}`
-                  : 'Select any container & marka below or click to create with custom details'}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={openEWayBillModalWithCurrentData}
-              className="w-full sm:w-auto px-5 py-3 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 text-xs sm:text-sm font-black transition shadow-xl shadow-amber-500/25 flex items-center justify-center space-x-2 cursor-pointer active:scale-95"
-            >
-              <Zap className="w-4 h-4 fill-current text-slate-950" />
-              <span>⚡ Generate Official E-Way Bill</span>
-            </button>
-          </div>
-        </div>
-
-        {/* CONTAINER SELECTION & EXCEL DOWNLOAD CARD (User Workflow Feature) */}
-        <div className="bg-gradient-to-r from-amber-950/40 via-slate-900 to-slate-900 border border-amber-500/30 rounded-3xl p-5 shadow-xl space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center space-x-3">
-              <div className="p-2.5 bg-amber-500/10 border border-amber-500/30 rounded-2xl text-amber-400">
-                <Ship className="w-6 h-6" />
-              </div>
-              <div>
-                <div className="text-xs font-bold uppercase tracking-wider text-amber-400 flex items-center space-x-1.5">
-                  <span>Download Container Billing Data</span>
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 space-y-4">
+        {/* COMPACT TOP SETUP BAR: SELLER COMPANY + CONTAINER EXCEL */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Left: Billing Company / Seller */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-lg flex flex-col justify-between gap-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start space-x-3 min-w-0">
+                <div className="p-2.5 bg-sky-500/10 border border-sky-500/30 rounded-xl text-sky-400 shrink-0">
+                  <Building2 className="w-5 h-5" />
                 </div>
-                <h2 className="text-sm font-black text-white">
-                  Select container, download Excel template, fill HSN/Tax, and re-upload
-                </h2>
+                <div className="min-w-0">
+                  <div className="flex items-center space-x-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                      Seller Company
+                    </span>
+                    {currentSeller?.isDefault && (
+                      <span className="text-[10px] bg-sky-500/20 text-sky-300 font-bold px-2 py-0.5 rounded-full">
+                        Default
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-sm font-black text-white truncate mt-0.5">
+                    {currentSeller?.name || 'Loading Sellers...'}
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {currentSeller?.gstin ? `GSTIN: ${currentSeller.gstin}` : 'No GSTIN'}
+                    {currentSeller?.pincode ? ` • PIN: ${currentSeller.pincode}` : ''}
+                  </div>
+                </div>
               </div>
+              <select
+                value={selectedSellerId}
+                onChange={(e) => setSelectedSellerId(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:ring-2 focus:ring-sky-500 outline-none max-w-[190px]"
+              >
+                {sellers.map((s) => (
+                  <option key={s._id} value={s._id}>
+                    {s.name} {s.isDefault ? '★' : ''}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-              <div className="relative">
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
+              {currentSeller && (
+                <button
+                  type="button"
+                  onClick={() => openEditSellerModal(currentSeller)}
+                  className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-[11px] font-bold transition flex items-center space-x-1"
+                >
+                  <Edit3 className="w-3 h-3 text-sky-400" />
+                  <span>Edit Seller</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openNewSellerModal}
+                className="px-2.5 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-[11px] font-bold transition flex items-center space-x-1"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Add Company</span>
+              </button>
+              <button
+                type="button"
+                onClick={openMarkaModal}
+                className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-bold rounded-xl text-[11px] transition flex items-center space-x-1 ml-auto"
+              >
+                <Building2 className="w-3 h-3" />
+                <span>Party &amp; Address Directory</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Right: Container Selection & Excel Download */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-lg flex flex-col justify-between gap-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center space-x-2.5">
+                <div className="p-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-400 shrink-0">
+                  <Ship className="w-5 h-5" />
+                </div>
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400 block">
+                    Container Manifest
+                  </span>
+                  <span className="text-xs font-bold text-white">Download Excel or Mark Delivered</span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
                 <input
                   type="text"
                   list="biller-containers-list"
                   value={selectedDownloadContainer}
                   onChange={(e) => setSelectedDownloadContainer(e.target.value)}
-                  placeholder="Type container # (e.g. 208, USSI-139)"
-                  className="w-48 sm:w-56 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-amber-500/50 text-xs font-black text-amber-300 placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none uppercase"
+                  placeholder="Container # (e.g. 208)"
+                  className="w-36 px-3 py-1.5 rounded-xl bg-slate-950 border border-amber-500/40 text-xs font-bold text-amber-300 placeholder-slate-500 focus:ring-2 focus:ring-amber-500 outline-none uppercase"
                 />
                 <datalist id="biller-containers-list">
                   {containersList.map((c) => (
@@ -4498,246 +4548,109 @@ export default function BillerPortalPage() {
                     </option>
                   ))}
                 </datalist>
-              </div>
 
-              <select
-                value={selectedDownloadContainer}
-                onChange={(e) => setSelectedDownloadContainer(e.target.value)}
-                className="px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-slate-300 focus:ring-2 focus:ring-amber-500 outline-none max-w-[180px]"
-              >
-                <option value="">-- Choose Container --</option>
-                {containersList.map((c) => (
-                  <option key={c.container} value={c.container}>
-                    {c.container} ({c.shipmentCount || 0} Shipments)
-                  </option>
-                ))}
-              </select>
-
-              <button
-                onClick={handleDownloadContainerExcel}
-                disabled={isDownloadingContainer || !selectedDownloadContainer.trim()}
-                className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black transition flex items-center justify-center space-x-1.5 shadow-lg shadow-amber-500/20 disabled:opacity-50"
-              >
-                <Download className="w-4 h-4" />
-                <span>{isDownloadingContainer ? 'Preparing Excel...' : 'Download Container Excel'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const selected = selectedDownloadContainer.trim();
-                  if (!selected) {
-                    alert('Please select a container first.');
-                    return;
-                  }
-                  const found = containersList.find(
-                    (c: any) =>
-                      c.container?.toLowerCase() === selected.toLowerCase() ||
-                      c.containerNumber?.toLowerCase() === selected.toLowerCase()
-                  );
-                  setDeliveryModalContainer(found?.container || selected);
-                  setDeliveryModalReceipt(found?.container || selected);
-                  setShowDeliveryModal(true);
-                }}
-                disabled={!selectedDownloadContainer.trim()}
-                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black transition flex items-center justify-center space-x-1.5 shadow-lg shadow-emerald-500/20 disabled:opacity-50"
-                title="Mark the selected container as delivered"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Mark Delivered</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Quick Container Pills */}
-          <div className="flex items-center space-x-2 overflow-x-auto pb-1 scrollbar-thin">
-            <span className="text-[11px] text-slate-500 font-semibold flex-shrink-0">Recent Containers:</span>
-            {containersList.slice(0, 7).map((c) => {
-              const cName = c?.container || c?.containerNumber || '';
-              if (!cName) return null;
-              const isSelected = (selectedDownloadContainer || '').toLowerCase() === cName.toLowerCase();
-              return (
                 <button
-                  key={cName}
-                  onClick={() => setSelectedDownloadContainer(cName)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition flex-shrink-0 ${
-                    isSelected
-                      ? 'bg-amber-500 text-slate-950 font-black'
-                      : 'bg-slate-800 text-slate-300 hover:text-white border border-slate-700'
-                  }`}
+                  onClick={handleDownloadContainerExcel}
+                  disabled={isDownloadingContainer || !selectedDownloadContainer.trim()}
+                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black transition flex items-center space-x-1 disabled:opacity-50"
                 >
-                  {cName}
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isDownloadingContainer ? 'Loading...' : 'Excel'}</span>
                 </button>
-              );
-            })}
-          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-400 pt-1 border-t border-slate-800">
-            <div className="flex items-center space-x-1.5">
-              <span className="w-4 h-4 rounded-full bg-amber-500/20 text-amber-400 font-bold flex items-center justify-center text-[10px]">1</span>
-              <span>Select Container (e.g. USSI-139 / 208)</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const selected = selectedDownloadContainer.trim();
+                    if (!selected) {
+                      alert('Please select a container first.');
+                      return;
+                    }
+                    const found = containersList.find(
+                      (c: any) =>
+                        c.container?.toLowerCase() === selected.toLowerCase() ||
+                        c.containerNumber?.toLowerCase() === selected.toLowerCase()
+                    );
+                    setDeliveryModalContainer(found?.container || selected);
+                    setDeliveryModalReceipt(found?.container || selected);
+                    setShowDeliveryModal(true);
+                  }}
+                  disabled={!selectedDownloadContainer.trim()}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition flex items-center space-x-1 disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Delivered</span>
+                </button>
+              </div>
             </div>
-            <div className="flex items-center space-x-1.5">
-              <span className="w-4 h-4 rounded-full bg-amber-500/20 text-amber-400 font-bold flex items-center justify-center text-[10px]">2</span>
-              <span>Fill HSN, IGST, Unit (Pcs/KG/CTN) & Taxable in Excel</span>
-            </div>
-            <div className="flex items-center space-x-1.5">
-              <span className="w-4 h-4 rounded-full bg-amber-500/20 text-amber-400 font-bold flex items-center justify-center text-[10px]">3</span>
-              <span>Upload updated Excel below — generate all bills instantly!</span>
+
+            {/* Quick Container Pills */}
+            <div className="flex items-center space-x-1.5 overflow-x-auto pb-0.5 pt-2 border-t border-slate-800/80 scrollbar-thin">
+              <span className="text-[10px] text-slate-500 font-semibold flex-shrink-0">Recent:</span>
+              {containersList.slice(0, 7).map((c) => {
+                const cName = c?.container || c?.containerNumber || '';
+                if (!cName) return null;
+                const isSelected = (selectedDownloadContainer || '').toLowerCase() === cName.toLowerCase();
+                return (
+                  <button
+                    key={cName}
+                    onClick={() => setSelectedDownloadContainer(cName)}
+                    className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition flex-shrink-0 ${
+                      isSelected
+                        ? 'bg-amber-500 text-slate-950 font-black'
+                        : 'bg-slate-800 text-slate-300 hover:text-white border border-slate-700'
+                    }`}
+                  >
+                    {cName}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
 
-        {/* SELLER PARTY SELECTION & MANAGER BAR */}
-        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-xl flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start space-x-3.5">
-            <div className="p-3 bg-sky-500/10 border border-sky-500/30 rounded-2xl text-sky-400 mt-0.5">
-              <Building2 className="w-6 h-6" />
-            </div>
+        {/* COMPACT KPI SUMMARY STRIP */}
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
             <div>
-              <div className="flex items-center space-x-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-sky-400">
-                  Billing Company / Seller (Invoice Header)
-                </span>
-                {currentSeller?.isDefault && (
-                  <span className="text-[10px] bg-sky-500/20 text-sky-300 font-bold px-2 py-0.5 rounded-full border border-sky-500/30">
-                    Default
-                  </span>
-                )}
-              </div>
+              <div className="text-[11px] text-slate-400">Total Bills</div>
+              <div className="text-lg font-black text-white">{metrics.totalBills}</div>
+            </div>
+            <FileText className="w-4 h-4 text-blue-400" />
+          </div>
 
-              <div className="text-base font-black text-white flex flex-wrap items-center gap-2 mt-0.5">
-                <span>{currentSeller?.name || 'Loading Sellers...'}</span>
-                {currentSeller?.gstin && (
-                  <span className="text-xs font-mono font-bold text-emerald-400 bg-emerald-950/40 px-2 py-0.5 rounded-md border border-emerald-800/40">
-                    GSTIN: {currentSeller.gstin}
-                  </span>
-                )}
-              </div>
+          <div className="bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+            <div>
+              <div className="text-[11px] text-slate-400">Awaiting Dispatch</div>
+              <div className="text-lg font-black text-amber-400">{metrics.pendingCount}</div>
+            </div>
+            <Clock className="w-4 h-4 text-amber-400" />
+          </div>
 
-              <p className="text-xs text-slate-300 mt-1">
-                {currentSeller?.address || 'Address'}
-                {currentSeller?.city ? `, ${currentSeller.city}` : ''}
-                {currentSeller?.state ? `, ${currentSeller.state}` : ''}
-                {currentSeller?.pincode ? ` - ${currentSeller.pincode}` : ''}
-              </p>
+          <div className="bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+            <div>
+              <div className="text-[11px] text-slate-400">Total Pieces</div>
+              <div className="text-lg font-black text-purple-300">{metrics.totalPcs.toLocaleString('en-IN')}</div>
+            </div>
+            <Box className="w-4 h-4 text-purple-400" />
+          </div>
 
-              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 mt-1.5">
-                {currentSeller?.phone && (
-                  <span className="flex items-center space-x-1 text-slate-300">
-                    <Phone className="w-3 h-3 text-sky-400" />
-                    <span>{currentSeller.phone}</span>
-                  </span>
-                )}
-                {currentSeller?.email && (
-                  <span className="flex items-center space-x-1 text-slate-300">
-                    <Mail className="w-3 h-3 text-sky-400" />
-                    <span>{currentSeller.email}</span>
-                  </span>
-                )}
-                {currentSeller?.stateCode && (
-                  <span className="text-slate-400 font-mono">
-                    State Code: {currentSeller.stateCode}
-                  </span>
-                )}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+            <div>
+              <div className="text-[11px] text-slate-400">Total Weight (KG)</div>
+              <div className="text-lg font-black text-cyan-300">{metrics.totalKg.toLocaleString('en-IN')}</div>
+            </div>
+            <Layers className="w-4 h-4 text-cyan-400" />
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between col-span-2 md:col-span-1">
+            <div>
+              <div className="text-[11px] text-slate-400">Taxable Total</div>
+              <div className="text-lg font-black text-emerald-400">
+                ₹{metrics.totalTaxable.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
               </div>
             </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={selectedSellerId}
-              onChange={(e) => setSelectedSellerId(e.target.value)}
-              className="px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white focus:ring-2 focus:ring-sky-500 outline-none"
-            >
-              {sellers.map((s) => (
-                <option key={s._id} value={s._id}>
-                  {s.name} {s.gstin ? `(${s.gstin})` : ''} {s.isDefault ? '★' : ''}
-                </option>
-              ))}
-            </select>
-
-            {currentSeller && (
-              <button
-                type="button"
-                onClick={() => openEditSellerModal(currentSeller)}
-                className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold transition flex items-center space-x-1.5"
-                title="Edit current company details"
-              >
-                <Edit3 className="w-3.5 h-3.5 text-sky-400" />
-                <span>Edit Company</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={openNewSellerModal}
-              className="px-3 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-bold transition flex items-center space-x-1.5 shadow-md shadow-sky-950/30"
-              title="Add a new billing company"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>+ Add Company</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={openMarkaModal}
-              className="px-3.5 py-2 bg-gradient-to-r from-amber-600 to-amber-500 hover:from-amber-500 hover:to-amber-400 text-slate-950 font-black rounded-xl text-xs transition flex items-center space-x-1.5 shadow-lg shadow-amber-950/40"
-              title="Manage saved Party Names, GSTIN, and Addresses for each Marka"
-            >
-              <Building2 className="w-3.5 h-3.5" />
-              <span>Marka &amp; Party Directory</span>
-            </button>
-          </div>
-        </div>
-
-        {/* KPI Metrics */}
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-              <span>Total Bills</span>
-              <FileText className="w-4 h-4 text-blue-400" />
-            </div>
-            <div className="text-2xl font-black text-white">{metrics.totalBills}</div>
-            <span className="text-[11px] text-slate-500">Receipts processed</span>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-              <span>Awaiting Dispatch</span>
-              <Clock className="w-4 h-4 text-amber-400" />
-            </div>
-            <div className="text-2xl font-black text-amber-400">{metrics.pendingCount}</div>
-            <span className="text-[11px] text-slate-500">Without vehicle no.</span>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-              <span>Total Pieces</span>
-              <Box className="w-4 h-4 text-purple-400" />
-            </div>
-            <div className="text-2xl font-black text-purple-300">{metrics.totalPcs.toLocaleString('en-IN')}</div>
-            <span className="text-[11px] text-slate-500">Quantity (Pcs)</span>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-              <span>Total Weight (KG)</span>
-              <Layers className="w-4 h-4 text-cyan-400" />
-            </div>
-            <div className="text-2xl font-black text-cyan-300">{metrics.totalKg.toLocaleString('en-IN')}</div>
-            <span className="text-[11px] text-slate-500">Quantity (KG)</span>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 col-span-2 md:col-span-1">
-            <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-              <span>Taxable Total</span>
-              <span className="text-emerald-400 font-bold">₹</span>
-            </div>
-            <div className="text-xl font-black text-emerald-400 truncate">
-              ₹{metrics.totalTaxable.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-            </div>
-            <span className="text-[11px] text-slate-500">Taxable amount</span>
+            <span className="text-emerald-400 font-bold text-sm">₹</span>
           </div>
         </div>
 
@@ -5150,12 +5063,14 @@ export default function BillerPortalPage() {
                         {/* Print Both (Invoice + e-Way Bill) Together */}
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
                             const billWithEway = {
                               ...justCreatedBill,
+                              theme: pdfTheme,
                               eWayBillNo: justCreatedEWayNo || justCreatedBill.eWayBillNo,
                             };
-                            generateBothBillAndEWayPDF(billWithEway, true); if (justCreatedBill?._id) handleMarkBillDownloaded(justCreatedBill._id);
+                            await downloadCombinedBillAndOfficialEWayPDF(billWithEway, { includeEWayFallback: true });
+                            if (justCreatedBill?._id) handleMarkBillDownloaded(justCreatedBill._id);
                           }}
                           className="px-3.5 py-1.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black rounded-xl text-xs transition flex items-center space-x-1.5 shadow-md shadow-emerald-950/40"
                           title="Print Invoice + Government e-Way Bill Together in 1 PDF"
@@ -7534,14 +7449,16 @@ export default function BillerPortalPage() {
                             <Edit3 className="w-3.5 h-3.5" />
                           </button>
 
-                          {/* Download Invoice PDF (+ E-Way PDF if generated) */}
+                          {/* Download Combined Bill + Official Government E-Way Bill PDF */}
                           <button
                             type="button"
+                            disabled={downloadingEwayPdfId === b._id}
                             onClick={() => handleDownloadBillAndEWay(b)}
-                            title={b.eWayBillNo ? 'Download Bill + Official Government E-Way Bill PDF' : 'Download PDF Bill'}
-                            className="p-1.5 bg-slate-800 hover:bg-amber-500/20 hover:text-amber-400 text-slate-300 rounded-lg transition"
+                            title={b.eWayBillNo ? 'Download Combined Bill + Official E-Way Bill PDF (Marks_Units_Qty_Vehicle)' : 'Download Bill PDF (Marks_Units_Qty_Vehicle)'}
+                            className="px-2.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black rounded-lg transition flex items-center space-x-1 disabled:opacity-50"
                           >
-                            <Download className="w-3.5 h-3.5" />
+                            <Download className={`w-3.5 h-3.5 ${downloadingEwayPdfId === b._id ? 'animate-spin' : ''}`} />
+                            <span className="text-[10px]">{b.eWayBillNo ? 'Bill+EWay' : 'Download'}</span>
                           </button>
 
                           {/* Dedicated Official Government E-Way Bill PDF Download Button */}
@@ -9997,18 +9914,19 @@ export default function BillerPortalPage() {
 
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     if (billToEdit) {
                       const snapshot: any = {
                         ...billToEdit,
                         ...editBillData,
+                        theme: pdfTheme,
                         billNumber: editBillData.billNumber.trim(),
                         eWayBillNo: editBillData.eWayBillNo.trim(),
                         vehicleNumber: editBillData.vehicleNumber.trim(),
                         destination: editBillData.destination.trim(),
                         items: editBillData.items,
                       };
-                      generateBothBillAndEWayPDF(snapshot, true);
+                      await downloadCombinedBillAndOfficialEWayPDF(snapshot, { includeEWayFallback: true });
                     }
                   }}
                   className="px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black rounded-xl text-xs transition flex items-center space-x-1.5 shadow"

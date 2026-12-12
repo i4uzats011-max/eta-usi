@@ -72,6 +72,7 @@ export interface IBill extends Document {
   consigneeGstin?: string;
   consigneeState?: string;
   consigneeStateCode?: string;
+  consigneePincode?: string;
 
   // Buyer (Bill To) Details
   buyerName?: string;
@@ -87,6 +88,7 @@ export interface IBill extends Document {
   // Dispatch Destination Address (Selected by Dispatcher from Marka addresses)
   deliveryAddressTitle?: string;
   deliveryAddress?: string;
+  deliveryPincode?: string;
   deliveryPhone?: string;
 
   // Dispatcher & Vehicle Workflow Details
@@ -213,6 +215,7 @@ const BillSchema = new Schema<IBill>(
     consigneeGstin: { type: String, default: '' },
     consigneeState: { type: String, default: '' },
     consigneeStateCode: { type: String, default: '' },
+    consigneePincode: { type: String, default: '' },
 
     // Buyer (Bill to) fields
     buyerName: { type: String, default: '' },
@@ -228,6 +231,7 @@ const BillSchema = new Schema<IBill>(
     // Destination address fields
     deliveryAddressTitle: { type: String, default: '' },
     deliveryAddress: { type: String, default: '' },
+    deliveryPincode: { type: String, default: '' },
     deliveryPhone: { type: String, default: '' },
 
     vehicleNumber: { type: String, default: '', index: true, trim: true },

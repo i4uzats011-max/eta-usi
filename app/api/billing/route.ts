@@ -9,6 +9,7 @@ import { getStateCode, getStateName } from '@/lib/states';
 import { isAnyAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import { recordEditLog } from '@/lib/auditLog';
 import { generateInvoiceNumberFromReceipt } from '@/lib/invoiceUtils';
+import { extractPincodeFromAddress, autoDetectPincodeFromAddress } from '@/lib/pincodeUtils';
 
 /**
  * Resolve a unique bill / invoice number taking receipt as base, with last 2 or 3 digits randomized.
@@ -325,6 +326,21 @@ export async function POST(req: NextRequest) {
       const consigneeStateCode = getStateCode(item.consigneeStateCode || item.purchaserStateCode || existingMarkaRecord?.stateCode || rawCState) || '07';
       const consigneeState = getStateName(rawCState) || 'Delhi';
 
+      const deliveryAddress = String(item.deliveryAddress || item['Delivery Address'] || consigneeAddress || existingMarkaRecord?.addresses?.[0]?.address || '').trim();
+      const rawExplicitDelPin = String(
+        item.deliveryPincode ||
+        item.consigneePincode ||
+        item['Delivery Pincode'] ||
+        item['Pincode'] ||
+        existingMarkaRecord?.addresses?.[0]?.pincode ||
+        ''
+      ).replace(/\D/g, '').slice(0, 6);
+      const deliveryPincode =
+        rawExplicitDelPin.length === 6
+          ? rawExplicitDelPin
+          : (extractPincodeFromAddress(deliveryAddress) || autoDetectPincodeFromAddress(deliveryAddress)?.pincode || '');
+      const consigneePincode = String(item.consigneePincode || '').replace(/\D/g, '').slice(0, 6) || deliveryPincode;
+
       const buyerName = item.buyerName || existingMarkaRecord?.buyerName || consigneeName;
       const buyerAddress = item.buyerAddress || existingMarkaRecord?.buyerAddress || consigneeAddress;
       const buyerGstin = item.buyerGstin || existingMarkaRecord?.buyerGstin || consigneeGstin;
@@ -515,6 +531,9 @@ export async function POST(req: NextRequest) {
         existingBill.consigneeGstin = consigneeGstin;
         existingBill.consigneeState = consigneeState;
         existingBill.consigneeStateCode = consigneeStateCode;
+        if (consigneePincode) existingBill.consigneePincode = consigneePincode;
+        if (deliveryAddress) existingBill.deliveryAddress = deliveryAddress;
+        if (deliveryPincode) existingBill.deliveryPincode = deliveryPincode;
 
         existingBill.buyerName = buyerName;
         existingBill.buyerAddress = buyerAddress;
@@ -594,6 +613,9 @@ export async function POST(req: NextRequest) {
           consigneeGstin,
           consigneeState,
           consigneeStateCode,
+          consigneePincode,
+          deliveryAddress,
+          deliveryPincode,
           buyerName,
           buyerAddress,
           buyerGstin,
@@ -853,10 +875,10 @@ export async function PUT(req: NextRequest) {
       'sellerPincode', 'sellerState', 'sellerStateCode', 'sellerPhone', 'sellerEmail',
       'purchaserName', 'purchaserRegistrationType', 'purchaserGstin', 'purchaserAddress',
       'purchaserState', 'purchaserStateCode',
-      'consigneeName', 'consigneeAddress', 'consigneeGstin', 'consigneeState', 'consigneeStateCode',
+      'consigneeName', 'consigneeAddress', 'consigneeGstin', 'consigneeState', 'consigneeStateCode', 'consigneePincode',
       'buyerName', 'buyerAddress', 'buyerGstin', 'buyerState', 'buyerStateCode',
       'vehicleNumber', 'destination', 'eWayBillNo', 'deliveryDate', 'deliveryTime',
-      'deliveryAddressTitle', 'deliveryAddress', 'deliveryPhone',
+      'deliveryAddressTitle', 'deliveryAddress', 'deliveryPincode', 'deliveryPhone',
       'modeOfPayment', 'referenceNo', 'otherReferences', 'buyerOrderNo', 'buyerOrderDate',
       'dispatchDocNo', 'deliveryNote', 'deliveryNoteDate', 'termsOfDelivery',
       'container', 'containerNumber', 'commodity', 'mainMarka', 'subMarka', 'party'

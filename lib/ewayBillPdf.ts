@@ -1,5 +1,5 @@
 import jsPDF from 'jspdf';
-import { BillPdfData, formatIndianNumber, formatIndianCurrency, renderBillPDFPage } from './billPdf';
+import { BillPdfData, formatIndianNumber, formatIndianCurrency, renderBillPDFPage, buildBillingFileName } from './billPdf';
 import { getStateCode, getStateName } from './states';
 import { formatEWayBillDate, extractPincode } from './ewayBillJson';
 
@@ -751,8 +751,7 @@ export function generateBothBillAndEWayPDF(bill: BillPdfData, autoDownload: bool
   renderEWayBillPDFPage(doc, bill);
 
   if (autoDownload) {
-    const rawInv = (bill.billNumber || bill.receipt || 'BILL').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const filename = `Invoice_And_Official_EWayBill_${rawInv}.pdf`;
+    const filename = buildBillingFileName(bill);
     doc.save(filename);
   }
   return doc;

@@ -349,15 +349,34 @@ export function convertBillToEWayEntry(bill: any): EWayBillEntryPayload {
     'SHOP NO -17/18, MAIN ROAD, SADAR BAZAR, DELHI - 110006';
   const toAddr = splitAddress(consigneeAddrFull);
   const explicitToPin = Number(
-    String(bill.deliveryPincode || bill.consigneePincode || bill.purchaserPincode || bill.buyerPincode || '').replace(/\D/g, '').slice(0, 6)
+    String(bill.deliveryPincode || bill.consigneePincode || '').replace(/\D/g, '').slice(0, 6)
   );
+  const explicitBuyerPin = Number(
+    String(bill.purchaserPincode || bill.buyerPincode || '').replace(/\D/g, '').slice(0, 6)
+  );
+  // Strict priority: exact deliveryAddress PIN first, then consigneeAddress, then purchaser/buyer/destination
+  const deliveryAddrOnly = String(bill.deliveryAddress || '').trim();
+  const consigneeAddrOnly = String(bill.consigneeAddress || '').trim();
+  const fallbackAddrOnly = [bill.purchaserAddress, bill.buyerAddress, bill.destination].filter(Boolean).join(', ');
+  const detectedFromDelivery = deliveryAddrOnly
+    ? extractPincode(`${deliveryAddrOnly} ${bill.consigneeState || ''}`, 0)
+    : 0;
+  const detectedFromConsignee = !detectedFromDelivery && consigneeAddrOnly
+    ? extractPincode(`${consigneeAddrOnly} ${bill.consigneeState || ''}`, 0)
+    : 0;
   const detectedToEntry = autoDetectPincodeFromAddress(
-    `${consigneeAddrFull} ${bill.destination || ''} ${bill.consigneeState || bill.purchaserState || bill.buyerState || ''}`
+    deliveryAddrOnly || consigneeAddrOnly || `${fallbackAddrOnly} ${bill.consigneeState || bill.purchaserState || bill.buyerState || ''}`
   );
   const toPincode =
     explicitToPin >= 100000 && explicitToPin <= 999999
       ? explicitToPin
-      : extractPincode(`${consigneeAddrFull} ${bill.destination || ''}`, 110006);
+      : detectedFromDelivery >= 100000
+      ? detectedFromDelivery
+      : detectedFromConsignee >= 100000
+      ? detectedFromConsignee
+      : explicitBuyerPin >= 100000 && explicitBuyerPin <= 999999
+      ? explicitBuyerPin
+      : extractPincode(`${fallbackAddrOnly} ${bill.destination || ''}`, 110006);
   const toStateCode = parseInt(
     getStateCode(
       bill.consigneeStateCode ||

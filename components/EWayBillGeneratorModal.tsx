@@ -509,10 +509,12 @@ export default function EWayBillGeneratorModal({
         setScheduledExtendAt(null);
       }
 
-      // Auto-extract destination PIN from all bill address fields (local + live India Post API fallback) and calculate distance
+      // Auto-extract destination PIN in strict priority: exact deliveryPincode -> deliveryAddress -> consigneeAddress -> purchaser/buyer/destination
+      const deliveryAddrOnly = String(billData.deliveryAddress || '').trim();
+      const consigneeAddrOnly = String(billData.consigneeAddress || '').trim();
       const combinedDestAddress = [
-        billData.deliveryAddress,
-        billData.consigneeAddress,
+        deliveryAddrOnly,
+        consigneeAddrOnly,
         billData.purchaserAddress,
         billData.buyerAddress,
         billData.destination,
@@ -520,18 +522,31 @@ export default function EWayBillGeneratorModal({
       ]
         .filter(Boolean)
         .join(', ');
-      const explicitDestPin = String(
-        billData.deliveryPincode ||
-        billData.consigneePincode ||
-        billData.purchaserPincode ||
-        billData.buyerPincode ||
-        ''
+      const explicitDeliveryPin = String(
+        billData.deliveryPincode || billData.consigneePincode || ''
       )
         .replace(/\D/g, '')
         .slice(0, 6);
+      const explicitBuyerPin = String(
+        billData.purchaserPincode || billData.buyerPincode || ''
+      )
+        .replace(/\D/g, '')
+        .slice(0, 6);
+      const deliveryDetectedPin = deliveryAddrOnly
+        ? String(extractPincode(deliveryAddrOnly, 0) || '')
+        : '';
+      const consigneeDetectedPin = !deliveryDetectedPin && consigneeAddrOnly
+        ? String(extractPincode(consigneeAddrOnly, 0) || '')
+        : '';
       const localDetectedPin =
-        explicitDestPin.length === 6
-          ? explicitDestPin
+        explicitDeliveryPin.length === 6
+          ? explicitDeliveryPin
+          : deliveryDetectedPin.length === 6
+          ? deliveryDetectedPin
+          : consigneeDetectedPin.length === 6
+          ? consigneeDetectedPin
+          : explicitBuyerPin.length === 6
+          ? explicitBuyerPin
           : String(extractPincode(combinedDestAddress, 0) || '');
       const destPin = localDetectedPin.length === 6 ? localDetectedPin : '110006';
       setToPincode(destPin);
@@ -561,8 +576,9 @@ export default function EWayBillGeneratorModal({
       handleCalculateDistance(originPin, destPin, false);
 
       // Async India Post / `/api/pincode?address=` fallback when address has locality words without a locally matched 6-digit PIN
-      if (localDetectedPin.length !== 6 && combinedDestAddress.trim().length >= 3) {
-        fetch(`/api/pincode?address=${encodeURIComponent(combinedDestAddress)}`)
+      const asyncLookupAddress = deliveryAddrOnly || consigneeAddrOnly || combinedDestAddress;
+      if (localDetectedPin.length !== 6 && asyncLookupAddress.trim().length >= 3) {
+        fetch(`/api/pincode?address=${encodeURIComponent(asyncLookupAddress)}`)
           .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
             const resolvedPin = String(d?.detectedPincode || d?.matches?.[0]?.pincode || '').replace(/\D/g, '').slice(0, 6);

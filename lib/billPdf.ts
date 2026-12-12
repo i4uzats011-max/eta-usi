@@ -1,5 +1,7 @@
 import jsPDF from 'jspdf';
+import { PDFDocument } from 'pdf-lib';
 import { getStateCode, getStateName } from './states';
+import { generateEWayBillPDF } from './ewayBillPdf';
 
 export interface BillLineItem {
   itemNo?: number;
@@ -70,6 +72,7 @@ export interface BillPdfData {
   consigneeGstin?: string;
   consigneeState?: string;
   consigneeStateCode?: string;
+  consigneePincode?: string;
 
   // Buyer (Bill to)
   buyerName?: string;
@@ -81,6 +84,7 @@ export interface BillPdfData {
   // Dispatch & Vehicle Workflow
   deliveryAddressTitle?: string;
   deliveryAddress?: string;
+  deliveryPincode?: string;
   deliveryPhone?: string;
   vehicleNumber?: string;
   isDispatched?: boolean;
@@ -939,6 +943,42 @@ export function renderBillPDFPage(doc: jsPDF, bill: BillPdfData) {
 }
 
 /**
+ * Build standardized billing download filename: Marks_Units_Quantity_VehicleNo.pdf
+ */
+export function buildBillingFileName(bill: BillPdfData): string {
+  const sanitize = (val: string, fallback: string) =>
+    String(val || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || fallback;
+
+  const marks = bill.mainMarka || bill.subMarka || bill.party || bill.billNumber || 'BILL';
+
+  const hasItems = Array.isArray(bill.items) && bill.items.length > 0;
+  const rawUnit = hasItems
+    ? String(bill.items![0].unit || bill.billingUnit || 'Pcs')
+    : String(bill.billingUnit || 'Pcs');
+
+  let qty = 0;
+  if (hasItems) {
+    qty = bill.items!.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+  } else {
+    const u = rawUnit.toUpperCase();
+    if (u.includes('KG')) {
+      qty = Number(bill.quantityKg) || 0;
+    } else if (u.includes('CARTON') || u.includes('CTN')) {
+      qty = Number(bill.totalCartons) || Number(bill.dispatchedCartons) || 0;
+    } else {
+      qty = Number(bill.quantityPcs) || Number(bill.quantityKg) || Number(bill.totalCartons) || 0;
+    }
+  }
+  const qtyStr = Number.isInteger(qty) ? String(qty) : String(Number(qty.toFixed(2)));
+  const vehicle = bill.vehicleNumber || 'NA';
+
+  return `${sanitize(marks, 'BILL')}_${sanitize(rawUnit, 'Pcs')}_${sanitize(qtyStr, '0')}_${sanitize(vehicle, 'NA')}.pdf`;
+}
+
+/**
  * Generate standalone GST Tax Invoice PDF
  */
 export function generateBillPDF(bill: BillPdfData, autoDownload: boolean = true): jsPDF {
@@ -946,12 +986,96 @@ export function generateBillPDF(bill: BillPdfData, autoDownload: boolean = true)
   renderBillPDFPage(doc, bill);
 
   if (autoDownload) {
-    const invNo = cleanInvoiceNumber(bill.billNumber, bill.receipt);
-    const filename = `Invoice_${invNo.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+    const filename = buildBillingFileName(bill);
     doc.save(filename);
   }
 
   return doc;
+}
+
+/**
+ * Combine Tax Invoice PDF + Official Government E-Way Bill PDF into a single PDF file
+ * named Marks_Units_Quantity_VehicleNo.pdf
+ */
+export async function downloadCombinedBillAndOfficialEWayPDF(
+  bill: BillPdfData & { _id?: string; sellerId?: string; eWayBillPdfBase64?: string },
+  options?: { includeEWayFallback?: boolean }
+): Promise<string> {
+  const filename = buildBillingFileName(bill);
+  const invoiceDoc = generateBillPDF(bill, false);
+  const invoiceBytes = invoiceDoc.output('arraybuffer');
+
+  const mergedPdf = await PDFDocument.create();
+  const invoicePdf = await PDFDocument.load(invoiceBytes);
+  const invoicePages = await mergedPdf.copyPages(invoicePdf, invoicePdf.getPageIndices());
+  invoicePages.forEach((p) => mergedPdf.addPage(p));
+
+  let ewayBytes: ArrayBuffer | Uint8Array | null = null;
+
+  if (bill.eWayBillNo || options?.includeEWayFallback) {
+    let base64Str = bill.eWayBillPdfBase64 && bill.eWayBillPdfBase64.length > 200 ? bill.eWayBillPdfBase64 : '';
+
+    if (!base64Str && bill.eWayBillNo) {
+      try {
+        const res = await fetch('/api/billing/ewaybill/pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            billId: bill._id,
+            sellerId: bill.sellerId,
+            ewaybill_no: bill.eWayBillNo,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.pdf_base64) {
+            base64Str = data.pdf_base64;
+          }
+        }
+      } catch (err) {
+        console.warn('Official E-Way PDF fetch failed, falling back to local NIC PDF:', err);
+      }
+    }
+
+    if (base64Str) {
+      const binary = atob(base64Str);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      ewayBytes = bytes;
+    } else if (bill.eWayBillNo || options?.includeEWayFallback) {
+      const ewayDoc = generateEWayBillPDF(bill, false);
+      ewayBytes = ewayDoc.output('arraybuffer');
+    }
+  }
+
+  if (ewayBytes) {
+    try {
+      const ewayPdf = await PDFDocument.load(ewayBytes);
+      const ewayPages = await mergedPdf.copyPages(ewayPdf, ewayPdf.getPageIndices());
+      ewayPages.forEach((p) => mergedPdf.addPage(p));
+    } catch (err) {
+      console.warn('Failed to merge E-Way PDF bytes, falling back to local NIC PDF:', err);
+      const ewayDoc = generateEWayBillPDF(bill, false);
+      const fallbackPdf = await PDFDocument.load(ewayDoc.output('arraybuffer'));
+      const fallbackPages = await mergedPdf.copyPages(fallbackPdf, fallbackPdf.getPageIndices());
+      fallbackPages.forEach((p) => mergedPdf.addPage(p));
+    }
+  }
+
+  const mergedBytes = await mergedPdf.save();
+  const blob = new Blob([new Uint8Array(mergedBytes)], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+  return filename;
 }
 
 /**

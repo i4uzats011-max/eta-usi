@@ -438,13 +438,18 @@ export async function POST(req: NextRequest) {
         const fromPinNum = Number(resolvedSellerPin) || 110006;
 
         const rawDestPinClean = String(
-          billDoc.deliveryPincode || billDoc.consigneePincode || billDoc.purchaserPincode || billDoc.buyerPincode || ''
+          billDoc.deliveryPincode || billDoc.consigneePincode || ''
         )
           .replace(/\D/g, '')
           .slice(0, 6);
-        const fullDestAddress = [
-          billDoc.deliveryAddress,
-          billDoc.consigneeAddress,
+        const rawBuyerPinClean = String(
+          billDoc.purchaserPincode || billDoc.buyerPincode || ''
+        )
+          .replace(/\D/g, '')
+          .slice(0, 6);
+        const deliveryAddrOnly = String(billDoc.deliveryAddress || '').trim();
+        const consigneeAddrOnly = String(billDoc.consigneeAddress || '').trim();
+        const fallbackDestAddr = [
           billDoc.purchaserAddress,
           billDoc.buyerAddress,
           billDoc.destination,
@@ -452,10 +457,22 @@ export async function POST(req: NextRequest) {
         ]
           .filter(Boolean)
           .join(', ');
-        const resolvedDestPinObj =
-          rawDestPinClean.length === 6
-            ? { pincode: rawDestPinClean, entry: null }
-            : await resolvePincodeFromAddressAsync(fullDestAddress, '110006');
+
+        let resolvedDestPinObj: { pincode: string; entry: any } = { pincode: '', entry: null };
+        if (rawDestPinClean.length === 6) {
+          resolvedDestPinObj = { pincode: rawDestPinClean, entry: null };
+        } else if (deliveryAddrOnly) {
+          resolvedDestPinObj = await resolvePincodeFromAddressAsync(deliveryAddrOnly, '');
+        }
+        if (!resolvedDestPinObj.pincode && consigneeAddrOnly) {
+          resolvedDestPinObj = await resolvePincodeFromAddressAsync(consigneeAddrOnly, '');
+        }
+        if (!resolvedDestPinObj.pincode && rawBuyerPinClean.length === 6) {
+          resolvedDestPinObj = { pincode: rawBuyerPinClean, entry: null };
+        }
+        if (!resolvedDestPinObj.pincode) {
+          resolvedDestPinObj = await resolvePincodeFromAddressAsync(fallbackDestAddr, '110006');
+        }
         const toPincodeRaw = resolvedDestPinObj.pincode || '110006';
         let resolvedDistance = Number(transDistance || billDoc.distance || 0);
         if (!resolvedDistance || resolvedDistance <= 0) {
@@ -482,7 +499,7 @@ export async function POST(req: NextRequest) {
           actFromStateCode: sellerStateCodeNum,
           toGstin: (billDoc.consigneeGstin || billDoc.buyerGstin || 'URP').toUpperCase(),
           toTrdName: billDoc.consigneeName || billDoc.buyerName || billDoc.party || 'Consignee Party',
-          toAddr1: billDoc.consigneeAddress || billDoc.buyerAddress || 'Destination Address',
+          toAddr1: billDoc.deliveryAddress || billDoc.consigneeAddress || billDoc.buyerAddress || 'Destination Address',
           toPlace: billDoc.destination || billDoc.consigneeState || 'Delhi',
           toPincode: Number(toPincodeRaw) || 110001,
           toStateCode: buyerStateCodeNum,
