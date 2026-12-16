@@ -100,11 +100,16 @@ export async function runChinaWarehouseSync(
   const fetchedByWh = await Promise.all(
     whList.map(async (wh) => {
       try {
+        const canonWh = toCanonicalWarehouse(wh);
+        const existingCount = await WarehouseReceipt.countDocuments({
+          warehouse: { $in: [canonWh, wh] },
+        }).catch(() => 1);
+        const whRange = existingCount === 0 && days < 30 ? getDateRange(30) : dateRange;
         const portalRecords = await client.fetchAllRecords(wh, {
-          startDate: dateRange.startDate,
-          endDate: dateRange.endDate,
+          startDate: whRange.startDate,
+          endDate: whRange.endDate,
           limitPerPage: 200,
-          maxPages: mode === 'audit_month' ? 40 : 15,
+          maxPages: mode === 'audit_month' || existingCount === 0 ? 40 : 15,
         });
         return { wh, portalRecords, error: '' };
       } catch (err: any) {
