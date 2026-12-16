@@ -59,6 +59,14 @@ export async function GET(req: NextRequest) {
       }
     });
 
+    // Always include the 4 configured China Portal warehouses so they are selectable even before first sync
+    ['RS-21', 'AS-14', 'YW-55', 'KS-29'].forEach((w) => {
+      const key = w.toLowerCase();
+      if (!canonicalMap.has(key)) {
+        canonicalMap.set(key, w);
+      }
+    });
+
     // Only populate defaults if database is completely empty (fresh initialization)
     if (canonicalMap.size === 0) {
       DEFAULT_WAREHOUSES.forEach((w) => canonicalMap.set(w.toLowerCase(), w));

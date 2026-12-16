@@ -4247,7 +4247,7 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
                   </span>
                 </div>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Fetch live data from Guangzhou (RS-21) &amp; Yiwu (AS-14), auto-translate with Gemini AI, and compare DB vs China portal.
+                  Fetch live data from Guangzhou (RS-21), Yiwu (AS-14, YW-55) &amp; Air (KS-29), auto-translate with Gemini AI, and compare DB vs China portal.
                 </p>
               </div>
             </div>
@@ -9601,7 +9601,11 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
                         .filter((w) => w !== 'ALL')
                         .map((wh) => (
                           <option key={wh} value={wh}>
-                            {wh === 'YW-55' ? 'YW-55 (Yiwu Portal UID: YW-55)' : wh}
+                            {wh === 'YW-55'
+                              ? 'YW-55 (Yiwu Portal UID: YW-55)'
+                              : wh === 'KS-29'
+                                ? 'KS-29 (Air Warehouse)'
+                                : wh}
                           </option>
                         ))}
                     </select>
