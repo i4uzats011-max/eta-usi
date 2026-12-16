@@ -860,32 +860,52 @@ export default function OperationsPortalPage() {
 
     const loadYmd = toCleanYmd(c.loadingDate);
     const rawPortYmd = toCleanYmd((c as any).rawPortDate || boe.portDate || c.rawEta);
+    const rawDestYmd = toCleanYmd(c.rawDestinationDate || c.destinationDate);
+    const rawRailOutYmd = toCleanYmd(boe.railOutDate);
     const dutyPaidYmd = toCleanYmd(boe.dutyPaidDate);
     const clearedOocYmd = toCleanYmd(boe.oocDate) || toCleanYmd(c.deliveryDate) || toCleanYmd(boe.gateOutDate);
 
+    // Valid Dry Port date must NOT be earlier than Sea Port arrival date
+    const validRailOutYmd =
+      rawRailOutYmd && (!rawPortYmd || rawRailOutYmd >= rawPortYmd) ? rawRailOutYmd : '';
+    const validDestYmd =
+      rawDestYmd && (!rawPortYmd || rawDestYmd >= rawPortYmd) ? rawDestYmd : '';
+
     const hasIso = Boolean(c.containerNumber && c.containerNumber !== '—');
-    const stage1Done = Boolean((loadYmd && loadYmd <= todayYmd) || hasIso || isDeliv);
-    const stage2Done = Boolean((rawPortYmd && rawPortYmd <= todayYmd) || boe.railOutDate || isDeliv);
+    const stage1Done = Boolean((loadYmd && loadYmd <= todayYmd) || (hasIso && !loadYmd) || isDeliv);
+    // Stage 2 (Sea Port): NEVER mark ticked if rawPortYmd is in the future (> todayYmd)
+    const stage2Done = Boolean(isDeliv || (rawPortYmd && rawPortYmd <= todayYmd));
+    // Stage 3 (Dry Port / ICD): Must have completed Stage 2, and dry-port date must be <= todayYmd and >= rawPortYmd
     const stage3Done = Boolean(
-      (boe.railOutDate && boe.railOutDate <= todayYmd) ||
-        (stage2Done && c.rawDestinationDate && toCleanYmd(c.rawDestinationDate) <= todayYmd) ||
-        clearedOocYmd ||
-        isDeliv
+      isDeliv ||
+        (clearedOocYmd && clearedOocYmd <= todayYmd) ||
+        (stage2Done &&
+          ((validRailOutYmd && validRailOutYmd <= todayYmd) ||
+            (validDestYmd && validDestYmd <= todayYmd)))
     );
     const stage4Done = Boolean(
       (boe.dutyPaidStatus && /paid/i.test(boe.dutyPaidStatus)) ||
-        dutyPaidYmd ||
-        clearedOocYmd ||
+        (dutyPaidYmd && dutyPaidYmd <= todayYmd) ||
+        (clearedOocYmd && clearedOocYmd <= todayYmd) ||
         isDeliv
     );
     const stage5Done = Boolean(
-      clearedOocYmd ||
+      (clearedOocYmd && clearedOocYmd <= todayYmd) ||
         isDeliv ||
         (boe.boeStatus && /ooc|cleared/i.test(boe.boeStatus))
     );
 
     const seaShort = portInfo.seaPort.replace(/\s*Port\s*/i, '').trim() || 'Sea Port';
     const dryShort = portInfo.finalDest.replace(/^Dry Port\s*\(|\)$/gi, '').replace(/\(Neemrana\)/i, '').trim() || 'Dry Port';
+
+    // If Stage 3 date is missing or was an invalid pre-port date, show estimated post-port date
+    let stage3DateText = validRailOutYmd || validDestYmd || '';
+    if (!stage3DateText && rawPortYmd) {
+      const pMs = new Date(rawPortYmd).getTime();
+      if (!isNaN(pMs)) {
+        stage3DateText = `Est. ${new Date(pMs + 5 * 86400000).toISOString().slice(0, 10)}`;
+      }
+    }
 
     return [
       {
@@ -904,7 +924,7 @@ export default function OperationsPortalPage() {
         key: 'dry_port',
         label: `3. ${dryShort}`,
         done: stage3Done,
-        dateText: boe.railOutDate || toCleanYmd(c.rawDestinationDate) || c.destinationDate || 'Pending',
+        dateText: stage3DateText || 'Pending',
       },
       {
         key: 'duty_paid',

@@ -539,8 +539,16 @@ function computeReconciledMilestoneDates(params: {
   const isRailOutRequired = isRailOutDestinationUtil(destinationStr, remarks, ldbData);
   const railInfo = calculateRailTransitInfo(destinationStr, remarks, ldbData);
 
-  const actualDryPortDate = isRailOutRequired ? detectActualDryPortDate(remarks, ldbData, seaPortName, existingDestDate) : '';
-  const actualRailOutDate = isRailOutRequired ? detectActualRailOutDate(remarks, ldbData) : '';
+  const rawDryPortDate = isRailOutRequired ? detectActualDryPortDate(remarks, ldbData, seaPortName, existingDestDate) : '';
+  const actualDryPortDate =
+    rawDryPortDate && (!resolvedPortDate || rawDryPortDate >= resolvedPortDate.slice(0, 10))
+      ? rawDryPortDate
+      : '';
+  const rawRailOutDate = isRailOutRequired ? detectActualRailOutDate(remarks, ldbData) : '';
+  const actualRailOutDate =
+    rawRailOutDate && (!resolvedPortDate || rawRailOutDate >= resolvedPortDate.slice(0, 10))
+      ? rawRailOutDate
+      : '';
   const estimated = calculateContainerEtaDates(
     resolvedPortDate,
     isRailOutRequired,
@@ -695,7 +703,15 @@ function resolvePorts(c: any, ldbData?: ILdbTrackResult): { seaPort: string; dry
     dryPort = 'ICD Delhi / NCR (Dry Port Destination)';
   }
 
-  const fullRoute = `${seaPort} ➔ Rail Out (CONCOR) ➔ ${dryPort}`;
+  const todayYmd = getTodayIstYmd();
+  const portYmd = normalizeDateToYmd(c.portDate || c.rawEta || '');
+  const hasReachedPortOrRail =
+    ldbData?.statusType === 'RAIL_OUT' ||
+    ldbData?.statusType === 'SEA_PORT' ||
+    Boolean(portYmd && portYmd <= todayYmd);
+  const fullRoute = hasReachedPortOrRail
+    ? `${seaPort} ➔ Rail Out (CONCOR) ➔ ${dryPort}`
+    : `${seaPort} (Sea Transit) ➔ ${dryPort}`;
   return { seaPort, dryPort, fullRoute };
 }
 
@@ -1262,6 +1278,28 @@ async function processSingleContainerTracking(params: {
       suggestedEta = anchoredMlPred.mlCorrectedEta;
       etaMethodUsed = anchoredMlPred.mlRecommendedMethod;
       reconciliationNote = `${reconciliationNote} | ${anchoredMlPred.mlRecommendedMethod} -> ${suggestedEta}`.trim();
+    }
+
+    // Strict Chronological Invariant: Dry Port >= Sea Port + railDays, and Final ETA >= Dry Port + clearanceDays
+    if (resolvedPortDate && resolvedPortDate !== 'Pending') {
+      const portYmdClean = resolvedPortDate.slice(0, 10);
+      if (isRailRoute) {
+        const minRailDays = Math.max(3, Math.min(8, railTransitBufferDays || 5));
+        const minDryDate = addFilingBufferDays(portYmdClean, minRailDays);
+        if (!suggestedDestDate || suggestedDestDate === 'Pending' || suggestedDestDate < portYmdClean || (!milestoneCalc.actualDryPortDate && suggestedDestDate < minDryDate)) {
+          suggestedDestDate = minDryDate;
+        }
+        const minClearDays = Math.max(4, Math.min(10, clearanceBufferDays || 5));
+        const minFinalEta = addFilingBufferDays(suggestedDestDate, minClearDays);
+        if (!suggestedEta || suggestedEta === 'Pending' || suggestedEta < minFinalEta) {
+          suggestedEta = minFinalEta;
+        }
+      } else {
+        const minSeaEta = addFilingBufferDays(portYmdClean, 7);
+        if (!suggestedEta || suggestedEta === 'Pending' || suggestedEta < minSeaEta) {
+          suggestedEta = minSeaEta;
+        }
+      }
     }
 
     // Date-wise Milestone Remarks
