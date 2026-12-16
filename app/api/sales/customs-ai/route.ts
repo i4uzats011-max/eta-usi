@@ -127,7 +127,7 @@ export async function POST(req: NextRequest) {
     await connectToDatabase();
 
     // Check if Sales Head is asking about a specific Receipt, Container, Party/Marka, or general summary
-    const receiptTokenMatch = rawQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
+    const receiptTokenMatch = rawQuery.match(/\b((?:RS|AS|YW|KS)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
     const containerTokenMatch = rawQuery.match(/\b((?:USSI|USI)[-_ ]?\d{1,4}|[A-Z]{4}\d{7})\b/i);
     let operationalRecordsContext: any = null;
     if (receiptTokenMatch || containerTokenMatch) {

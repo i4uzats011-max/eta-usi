@@ -44,9 +44,17 @@ export async function GET(req: NextRequest) {
       User.find({ role: 'sales_person', isActive: true }).select('username name phone').lean(),
     ]);
 
-    const warehouses = (rawWarehouses || [])
-      .filter((w: any) => typeof w === 'string' && w.trim().length > 0)
-      .sort();
+    const warehouses = Array.from(
+      new Set([
+        'RS-21',
+        'AS-14',
+        'YW-55',
+        'KS-29',
+        ...(rawWarehouses || [])
+          .filter((w: any) => typeof w === 'string' && w.trim().length > 0)
+          .map((w: string) => w.trim()),
+      ])
+    ).sort();
 
     const dates = (rawDates || [])
       .filter((d: any) => typeof d === 'string' && d.trim().length > 0)

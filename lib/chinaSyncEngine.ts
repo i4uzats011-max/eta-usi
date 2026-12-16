@@ -108,7 +108,7 @@ export async function runChinaWarehouseSync(
         const portalRecords = await client.fetchAllRecords(wh, {
           startDate: whRange.startDate,
           endDate: whRange.endDate,
-          limitPerPage: 200,
+          limitPerPage: 100,
           maxPages: mode === 'audit_month' || existingCount === 0 ? 40 : 15,
         });
         return { wh, portalRecords, error: '' };

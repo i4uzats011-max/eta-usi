@@ -54,7 +54,9 @@ function normalizeWarehouseLabel(rawWh: string): string {
     upper === 'AS14' ||
     upper === 'YW' ||
     upper === 'YIWU' ||
-    upper === 'YW55'
+    upper === 'YW55' ||
+    upper === 'KS29' ||
+    upper === 'GZSEA'
   ) {
     return toCanonicalWarehouse(clean);
   }
@@ -71,6 +73,8 @@ function getWarehouseAliasRegexes(rawWh: string): RegExp[] {
     ['AS-14', 'AS14', 'YW', 'Yiwu'].forEach((a) => aliases.add(a));
   } else if (upper === 'YW55') {
     ['YW-55', 'YW55', 'Yiwu-55'].forEach((a) => aliases.add(a));
+  } else if (upper === 'KS29' || upper === 'GZSEA') {
+    ['KS-29', 'KS29', 'GZ-SEA', 'GZSEA'].forEach((a) => aliases.add(a));
   }
   return Array.from(aliases)
     .filter(Boolean)
