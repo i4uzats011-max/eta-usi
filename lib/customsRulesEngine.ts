@@ -57,6 +57,7 @@ export function canonicalizeMlWarehouseName(warehouseName?: string): string {
   }
   if (upper.includes('AS-14') || upper.includes('AS14')) return 'AS-14';
   if (upper.includes('YW-55') || upper.includes('YW55')) return 'YW-55';
+  if (upper.includes('KS-29') || upper.includes('KS29') || upper.includes('GZ-SEA') || upper.includes('GZSEA')) return 'KS-29';
   return upper;
 }
 
