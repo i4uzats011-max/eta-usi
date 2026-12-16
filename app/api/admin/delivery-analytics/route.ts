@@ -7,15 +7,24 @@ import { isStaffOrAdminAuthenticated } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 
-function diffDays(startDateStr?: string | null, endDateStr?: string | null): number | null {
+function diffDays(startDateStr?: string | null, endDateStr?: string | null, minDays = 0, maxDays = 365): number | null {
   if (!startDateStr || !endDateStr) return null;
   const s = parseReceiptDate(startDateStr);
   const e = parseReceiptDate(endDateStr);
   if (!s || !e) return null;
   const diffMs = e.getTime() - s.getTime();
   const days = Math.round(diffMs / (1000 * 60 * 60 * 24));
-  // Filter out negative or extreme out-of-range dates
-  return days >= 0 && days <= 365 ? days : null;
+  // Filter out negative or extreme data-entry error dates
+  return days >= minDays && days <= maxDays ? days : null;
+}
+
+function normalizeCarrierName(raw?: string | null): string {
+  const c = String(raw || 'MSC').toUpperCase().trim();
+  if (!c || c === 'DEFAULT' || c === 'UNKNOWN' || c === 'N/A') return 'UNSPECIFIED';
+  if (c === 'CMA CGM' || c.includes('CMA')) return 'CMA_CGM';
+  if (c.includes('FLORENS') || c.includes('COSCO')) return 'COSCO';
+  if (c.includes('BEACON')) return 'MSC';
+  return c;
 }
 
 export interface MetricStats {
@@ -124,8 +133,17 @@ export async function GET(req: NextRequest) {
       }
     > = {};
 
+    const excludedOutliers: Array<{
+      container: string;
+      shippingLine: string;
+      loadingDate: string;
+      deliveryDate: string;
+      rawDays: number;
+      reason: string;
+    }> = [];
+
     const containerExportList = deliveredContainers.map((c: any) => {
-      const carrier = (c.shippingLine || 'MSC').toUpperCase().trim();
+      const carrier = normalizeCarrierName(c.shippingLine);
       if (!carrierContainerMap[carrier]) {
         carrierContainerMap[carrier] = {
           whToDelivery: [],
@@ -139,9 +157,21 @@ export async function GET(req: NextRequest) {
       const effectivePort = c.portDate || c.rawEta || c.destinationDate || '';
       const effectiveDelivery = c.deliveryDate || '';
 
-      const whToDel = diffDays(effectiveLoading, effectiveDelivery);
-      const loadToPort = diffDays(effectiveLoading, effectivePort);
-      const portToDel = diffDays(effectivePort, effectiveDelivery);
+      const rawWhToDel = diffDays(effectiveLoading, effectiveDelivery, 0, 365);
+      // Plausible China WH -> India Delivery window: 12..80 days (filters out wrong data-entry dates like 110-113d)
+      const whToDel = rawWhToDel !== null && rawWhToDel >= 12 && rawWhToDel <= 80 ? rawWhToDel : null;
+      if (rawWhToDel !== null && whToDel === null) {
+        excludedOutliers.push({
+          container: c.container,
+          shippingLine: carrier,
+          loadingDate: effectiveLoading,
+          deliveryDate: effectiveDelivery,
+          rawDays: rawWhToDel,
+          reason: `Outlier transit time (${rawWhToDel}d outside 12–80d valid range)`,
+        });
+      }
+      const loadToPort = diffDays(effectiveLoading, effectivePort, 7, 55);
+      const portToDel = diffDays(effectivePort, effectiveDelivery, 1, 45);
 
       if (whToDel !== null) {
         overallContainerWhToDelivery.push(whToDel);
@@ -196,7 +226,7 @@ export async function GET(req: NextRequest) {
     > = {};
 
     const shipmentExportList = shipmentsWithDates.map((s: any) => {
-      const carrier = (s.shippingLine || 'MSC').toUpperCase().trim();
+      const carrier = normalizeCarrierName(s.shippingLine);
       if (!carrierShipmentMap[carrier]) {
         carrierShipmentMap[carrier] = {
           receiptToLoading: [],
@@ -217,11 +247,11 @@ export async function GET(req: NextRequest) {
         (effectiveDelivery && !['', '—', 'N/A', 'In Transit', 'Pending'].includes(String(effectiveDelivery).trim()))
       );
 
-      const recToLoad = diffDays(receiptDate, effectiveLoading);
-      const recToDel = isShipmentDelivered ? diffDays(receiptDate, effectiveDelivery) : null;
-      const whToDel = isShipmentDelivered ? diffDays(effectiveLoading, effectiveDelivery) : null;
-      const loadToPort = isShipmentDelivered ? diffDays(effectiveLoading, effectivePort) : null;
-      const portToDel = isShipmentDelivered ? diffDays(effectivePort, effectiveDelivery) : null;
+      const recToLoad = diffDays(receiptDate, effectiveLoading, 0, 60);
+      const recToDel = isShipmentDelivered ? diffDays(receiptDate, effectiveDelivery, 12, 95) : null;
+      const whToDel = isShipmentDelivered ? diffDays(effectiveLoading, effectiveDelivery, 12, 80) : null;
+      const loadToPort = isShipmentDelivered ? diffDays(effectiveLoading, effectivePort, 7, 55) : null;
+      const portToDel = isShipmentDelivered ? diffDays(effectivePort, effectiveDelivery, 1, 45) : null;
 
       if (recToLoad !== null) {
         overallShipmentReceiptToLoading.push(recToLoad);
@@ -267,10 +297,22 @@ export async function GET(req: NextRequest) {
       return record;
     });
 
-    // 5. Build unique carriers list
+    // 5. Build unique carriers list (exclude UNSPECIFIED/empty carriers with 0 valid samples)
     const carrierSet = new Set<string>();
-    Object.keys(carrierContainerMap).forEach((c) => carrierSet.add(c));
-    Object.keys(carrierShipmentMap).forEach((c) => carrierSet.add(c));
+    Object.keys(carrierContainerMap).forEach((c) => {
+      if (c === 'UNSPECIFIED') return;
+      const cd = carrierContainerMap[c];
+      if (cd.whToDelivery.length > 0 || cd.loadingToPort.length > 0 || cd.portToDelivery.length > 0) {
+        carrierSet.add(c);
+      }
+    });
+    Object.keys(carrierShipmentMap).forEach((c) => {
+      if (c === 'UNSPECIFIED') return;
+      const sd = carrierShipmentMap[c];
+      if (sd.whToDelivery.length > 0 || sd.receiptToLoading.length > 0 || sd.receiptToDelivery.length > 0) {
+        carrierSet.add(c);
+      }
+    });
     const allCarriers = Array.from(carrierSet).sort();
 
     // 6. Aggregate carrier-wise summary
@@ -318,6 +360,7 @@ export async function GET(req: NextRequest) {
       overall,
       carrierStats,
       allCarriers,
+      excludedOutliers,
       containerList: containerExportList,
       shipmentList: shipmentExportList,
     });

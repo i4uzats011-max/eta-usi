@@ -78,6 +78,14 @@ interface AnalyticsApiResponse {
     }
   >;
   allCarriers: string[];
+  excludedOutliers?: Array<{
+    container: string;
+    shippingLine: string;
+    loadingDate: string;
+    deliveryDate: string;
+    rawDays: number;
+    reason: string;
+  }>;
   containerList: Array<{
     container: string;
     containerNumber: string;
@@ -941,8 +949,16 @@ export default function CargoMasterChart({ containers }: CargoMasterChartProps) 
                   <Building2 className="w-4 h-4 text-indigo-600" />
                   Shipping Line Wise Performance Matrix (Click row or button for Excel format)
                 </h4>
-                <p className="text-[11px] text-slate-500">
-                  Full statistical breakdown: Average, Minimum, Maximum, and Standard Deviation for all carriers and stages.
+                <p className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2">
+                  <span>Full statistical breakdown: Average, Minimum, Maximum, and Standard Deviation for all carriers and stages.</span>
+                  {Array.isArray(analyticsData?.excludedOutliers) && analyticsData.excludedOutliers.length > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+                      title={analyticsData.excludedOutliers.map((o) => `${o.container}: ${o.rawDays}d (${o.loadingDate} → ${o.deliveryDate})`).join(', ')}
+                    >
+                      {analyticsData.excludedOutliers.length} manual entries excluded (may have wrong dates)
+                    </span>
+                  )}
                 </p>
               </div>
 
