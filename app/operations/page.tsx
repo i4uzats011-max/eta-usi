@@ -898,12 +898,20 @@ export default function OperationsPortalPage() {
     const seaShort = portInfo.seaPort.replace(/\s*Port\s*/i, '').trim() || 'Sea Port';
     const dryShort = portInfo.finalDest.replace(/^Dry Port\s*\(|\)$/gi, '').replace(/\(Neemrana\)/i, '').trim() || 'Dry Port';
 
+    const fmtDmy = (raw?: string) => {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (iso) return `${iso[3]}/${iso[2]}/${iso[1]}`;
+      return s;
+    };
+
     // If Stage 3 date is missing or was an invalid pre-port date, show estimated post-port date
-    let stage3DateText = validRailOutYmd || validDestYmd || '';
+    let stage3DateText = validRailOutYmd ? fmtDmy(validRailOutYmd) : validDestYmd ? fmtDmy(validDestYmd) : '';
     if (!stage3DateText && rawPortYmd) {
       const pMs = new Date(rawPortYmd).getTime();
       if (!isNaN(pMs)) {
-        stage3DateText = `Est. ${new Date(pMs + 5 * 86400000).toISOString().slice(0, 10)}`;
+        stage3DateText = `Est. ${fmtDmy(new Date(pMs + 5 * 86400000).toISOString().slice(0, 10))}`;
       }
     }
 
@@ -912,13 +920,13 @@ export default function OperationsPortalPage() {
         key: 'china',
         label: '1. China Cleared',
         done: stage1Done,
-        dateText: loadYmd || (stage1Done ? 'Sailed' : 'Pending'),
+        dateText: fmtDmy(loadYmd) || (stage1Done ? 'Sailed' : 'Pending'),
       },
       {
         key: 'sea_port',
         label: `2. ${seaShort}${boe.portCode ? ` (${boe.portCode})` : ''}`,
         done: stage2Done,
-        dateText: rawPortYmd || (c.portDate && c.portDate !== '—' ? c.portDate : 'Pending'),
+        dateText: fmtDmy(rawPortYmd) || (c.portDate && c.portDate !== '—' ? fmtDmy(c.portDate) : 'Pending'),
       },
       {
         key: 'dry_port',
@@ -930,13 +938,13 @@ export default function OperationsPortalPage() {
         key: 'duty_paid',
         label: '4. Duty Paid',
         done: stage4Done,
-        dateText: dutyPaidYmd || (stage4Done ? 'Paid' : boe.boeNumber ? `BOE #${boe.boeNumber}` : 'Pending'),
+        dateText: fmtDmy(dutyPaidYmd) || (stage4Done ? 'Paid' : boe.boeNumber ? `BOE #${boe.boeNumber}` : 'Pending'),
       },
       {
         key: 'cleared',
         label: isDeliv ? '5. Cleared & Deliv.' : '5. Customs Cleared',
         done: stage5Done,
-        dateText: clearedOocYmd || (c.eta && c.eta !== 'Pending' ? `ETA ${c.eta}` : 'Pending'),
+        dateText: fmtDmy(clearedOocYmd) || (c.eta && c.eta !== 'Pending' ? `ETA ${fmtDmy(c.eta)}` : 'Pending'),
       },
     ];
   };
