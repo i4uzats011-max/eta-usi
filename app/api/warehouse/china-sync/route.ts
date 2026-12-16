@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
-import { isAdminAuthenticated } from '@/lib/auth';
+import { isAdminAuthenticated, isSalesHeadAuthenticated } from '@/lib/auth';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
 import { runChinaWarehouseSync, fetchSingleReceiptFromChina, SyncMode } from '@/lib/chinaSyncEngine';
@@ -8,7 +8,7 @@ import { runChinaWarehouseSync, fetchSingleReceiptFromChina, SyncMode } from '@/
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  if (!isAdminAuthenticated(req)) {
+  if (!isAdminAuthenticated(req) && !isSalesHeadAuthenticated(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -82,7 +82,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAdminAuthenticated(req)) {
+  if (!isAdminAuthenticated(req) && !isSalesHeadAuthenticated(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
