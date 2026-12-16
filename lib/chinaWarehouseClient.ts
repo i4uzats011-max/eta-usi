@@ -6,7 +6,7 @@
 
 import { CONFIG } from '@/lib/config';
 
-export type ChinaWarehouseKey = 'GZ' | 'YW' | 'YW-55' | string;
+export type ChinaWarehouseKey = 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'GZ-SEA' | string;
 
 export interface ChinaWarehouseRecord {
   id: string; // China portal record ID
@@ -42,6 +42,7 @@ export function toCanonicalWarehouse(wh: string): string {
   if (clean === 'RS-21' || clean === 'GZ' || clean === 'GUANGZHOU' || norm === 'RS21' || norm === 'GZ') return 'RS-21';
   if (clean === 'AS-14' || clean === 'YW' || clean === 'YIWU' || norm === 'AS14' || norm === 'YW') return 'AS-14';
   if (clean === 'YW-55' || clean === 'YW55' || norm === 'YW55') return 'YW-55';
+  if (clean === 'KS-29' || clean === 'KS29' || clean === 'GZ-SEA' || clean === 'GZSEA' || norm === 'KS29' || norm === 'GZSEA') return 'KS-29';
   return 'RS-21';
 }
 
@@ -67,6 +68,13 @@ export function getWarehouseCreds(wh: string): { UID: string; PASSWORD: string; 
       CODE: 'YW-55',
       UID: process.env.CHINA_WH_YW55_UID || 'YW-55',
       PASSWORD: process.env.CHINA_WH_YW55_PWD || '157243',
+    };
+  }
+  if (canonical === 'KS-29') {
+    return {
+      CODE: 'KS-29',
+      UID: process.env.CHINA_WH_KS29_UID || 'KS-29',
+      PASSWORD: process.env.CHINA_WH_KS29_PWD || '123456',
     };
   }
   return {
@@ -195,8 +203,9 @@ export class ChinaWarehouseClient {
       throw new Error(`Invalid response from /search for ${wh}: ${JSON.stringify(data).slice(0, 200)}`);
     }
 
+    const canonWh = toCanonicalWarehouse(wh);
     const defaultEntryCode =
-      wh === 'GZ' || wh === 'RS-21' ? 'RS-21' : (wh === 'YW-55' || wh === 'YW55') ? 'YW-55' : 'AS-14';
+      canonWh === 'RS-21' ? 'RS-21' : canonWh === 'YW-55' ? 'YW-55' : canonWh === 'KS-29' ? 'KS-29' : 'AS-14';
 
     const records: ChinaWarehouseRecord[] = data.data.map((row: any) => {
       const rawDate = String(row.date || '').trim();

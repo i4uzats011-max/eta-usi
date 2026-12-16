@@ -33,6 +33,12 @@ import ContainerRateDownloadModal from '@/components/ContainerRateDownloadModal'
 import BulkContainerUpdateModal from '@/components/BulkContainerUpdateModal';
 import CustomerQueriesManager from '@/components/CustomerQueriesManager';
 import ApiTelemetryManager from '@/components/ApiTelemetryManager';
+import {
+  StatusConfirmPopup,
+  StatusSuccessAnimatedPopup,
+  type StatusConfirmPayload,
+  type StatusSuccessPayload,
+} from '@/components/StatusUpdateAnimatedPopup';
 import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
 import { downloadContainerWiseRateExcel, downloadReceiptWiseRateExcel } from '@/lib/containerRateExport';
 import { ReduxProvider } from '@/store/ReduxProvider';
@@ -314,6 +320,9 @@ export default function AdminDashboardPage() {
   const [mlNewsRiskScore, setMlNewsRiskScore] = useState<number | null>(null);
   const [manualBufferDays, setManualBufferDays] = useState(7);
   const [manualStatusInput, setManualStatusInput] = useState('In Transit');
+  const [originalStatusInput, setOriginalStatusInput] = useState('In Transit');
+  const [statusConfirmModal, setStatusConfirmModal] = useState<StatusConfirmPayload | null>(null);
+  const [statusSuccessModal, setStatusSuccessModal] = useState<StatusSuccessPayload | null>(null);
   const [manualDeliveryDate, setManualDeliveryDate] = useState('');
   const [manualShippedFrom, setManualShippedFrom] = useState('Ningbo / Shanghai, China');
   const [manualShippedTo, setManualShippedTo] = useState('India Port');
@@ -597,7 +606,10 @@ export default function AdminDashboardPage() {
         if (data.shippedFrom) setManualShippedFrom(data.shippedFrom);
         if (data.shippedTo) setManualShippedTo(data.shippedTo);
         if (data.shippingLine) setManualShippingCompany(data.shippingLine);
-        if (data.status) setManualStatusInput(data.status);
+        if (data.status) {
+          setManualStatusInput(data.status);
+          setOriginalStatusInput(data.status);
+        }
         if (data.deliveryDate) setManualDeliveryDate(data.deliveryDate);
         else setManualDeliveryDate('');
         if (data.etaBufferDays !== undefined) setManualBufferDays(data.etaBufferDays);
@@ -881,6 +893,24 @@ export default function AdminDashboardPage() {
       setManualEtaStatus({
         type: 'success',
         message: data.message || `Successfully updated dates & details for container '${savedAlias}'!`,
+      });
+      setOriginalStatusInput(manualStatusInput);
+      setStatusSuccessModal({
+        targetLabel: `Container ${savedAlias}`,
+        status: manualStatusInput || 'Updated',
+        dateLabel: manualStatusInput.toLowerCase().includes('deliver')
+          ? 'Delivery Date'
+          : manualStatusInput.toLowerCase().includes('arriv') || manualStatusInput.toLowerCase().includes('clearance')
+          ? 'Port Arrival Date'
+          : manualLoadingDate
+          ? 'Departure Date'
+          : undefined,
+        dateValue: manualStatusInput.toLowerCase().includes('deliver')
+          ? effectiveDeliveryDate
+          : manualStatusInput.toLowerCase().includes('arriv') || manualStatusInput.toLowerCase().includes('clearance')
+          ? manualActualEtaDate
+          : manualLoadingDate || undefined,
+        message: data.message || `Container '${savedAlias}' status updated to ${manualStatusInput}.`,
       });
 
       if (isNewContainerMode) {
@@ -2950,10 +2980,98 @@ export default function AdminDashboardPage() {
                         key={st}
                         type="button"
                         onClick={() => {
-                          setManualStatusInput(st);
-                          if (st === 'Delivered' && !manualDeliveryDate) {
-                            setManualDeliveryDate(new Date().toISOString().slice(0, 10));
-                          }
+                          const todayStr = new Date().toISOString().slice(0, 10);
+                          const isDeliv = st === 'Delivered';
+                          const isArrivOrClear = st === 'Arrived' || st === 'Processing for Clearance';
+                          const isTransit = st === 'In Transit';
+                          const requiresDate = isDeliv || isArrivOrClear || isTransit;
+                          const dateLabel = isDeliv
+                            ? 'Actual Delivery Date *'
+                            : isArrivOrClear
+                            ? 'Port Arrival / Clearance Date *'
+                            : isTransit
+                            ? 'Departure from China Date *'
+                            : '';
+                          const initialDate = isDeliv
+                            ? (manualDeliveryDate || todayStr)
+                            : isArrivOrClear
+                            ? (manualActualEtaDate || todayStr)
+                            : isTransit
+                            ? (manualLoadingDate || todayStr)
+                            : '';
+
+                          const openConfirm = (chosenDate: string) => {
+                            const effContainer = isNewContainerMode
+                              ? newContainerInput.trim()
+                              : (manualEtaContainer || selectedContainer || containerSearchInput.trim());
+                            setStatusConfirmModal({
+                              title: 'Confirm Container Status Update',
+                              targetLabel: effContainer ? `Container ${effContainer}` : 'Selected Container',
+                              oldStatus: originalStatusInput || manualStatusInput || 'Pending',
+                              newStatus: st,
+                              dateLabel,
+                              dateValue: chosenDate,
+                              requiresDate,
+                              onDateChange: (val) => {
+                                openConfirm(val);
+                              },
+                              onCancel: () => setStatusConfirmModal(null),
+                              onConfirm: async () => {
+                                setManualStatusInput(st);
+                                if (isDeliv) setManualDeliveryDate(chosenDate);
+                                if (isArrivOrClear && chosenDate) setManualActualEtaDate(chosenDate);
+                                if (isTransit && chosenDate) setManualLoadingDate(chosenDate);
+
+                                if (!effContainer) {
+                                  setStatusConfirmModal(null);
+                                  return;
+                                }
+                                setStatusConfirmModal((prev) => (prev ? { ...prev, isSubmitting: true } : null));
+                                try {
+                                  const res = await fetch('/api/containers/manual-eta', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                      container: effContainer,
+                                      containerNumber: manualActualContainerNo.trim(),
+                                      blNumber: manualBlNumber.trim(),
+                                      loadingDate: isTransit ? chosenDate : manualLoadingDate,
+                                      startDate: isTransit ? chosenDate : manualLoadingDate,
+                                      rawEta: isArrivOrClear ? chosenDate : manualActualEtaDate,
+                                      portDate: isArrivOrClear ? chosenDate : manualActualEtaDate,
+                                      manualEta: manualGraceEtaDate,
+                                      eta: manualGraceEtaDate,
+                                      etaBufferDays: manualBufferDays,
+                                      status: st,
+                                      deliveryDate: isDeliv ? chosenDate : manualDeliveryDate,
+                                      isDelivered: isDeliv,
+                                      shippedFrom: manualShippedFrom,
+                                      shippedTo: manualShippedTo,
+                                      shippingLine: manualShippingCompany,
+                                      applyFilingBuffer,
+                                    }),
+                                  });
+                                  const d = await res.json();
+                                  if (!res.ok) throw new Error(d.error || 'Failed to update status');
+                                  setOriginalStatusInput(st);
+                                  setStatusConfirmModal(null);
+                                  setStatusSuccessModal({
+                                    targetLabel: `Container ${d.container || effContainer}`,
+                                    status: st,
+                                    dateLabel: dateLabel.replace(/\s*\*$/, ''),
+                                    dateValue: requiresDate ? chosenDate : undefined,
+                                    message: d.message || `Container '${d.container || effContainer}' updated to ${st}.`,
+                                  });
+                                  fetchContainerFleet();
+                                  fetchDistinctContainers();
+                                } catch (err: any) {
+                                  setStatusConfirmModal(null);
+                                  setManualEtaStatus({ type: 'error', message: err?.message || 'Status update failed' });
+                                }
+                              },
+                            });
+                          };
+                          openConfirm(initialDate);
                         }}
                         className={`px-2 py-0.5 rounded text-[10px] font-bold border transition ${
                           manualStatusInput.toLowerCase() === st.toLowerCase()
@@ -4393,6 +4511,13 @@ export default function AdminDashboardPage() {
         onSuccess={() => {
           fetchContainerFleet();
         }}
+      />
+
+      {/* Container Status Confirmation & Animated Success Popups */}
+      <StatusConfirmPopup payload={statusConfirmModal} />
+      <StatusSuccessAnimatedPopup
+        payload={statusSuccessModal}
+        onClose={() => setStatusSuccessModal(null)}
       />
     </div>
   );

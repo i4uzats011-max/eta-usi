@@ -25,7 +25,7 @@ import {
 interface MismatchItem {
   _id: string;
   receipt: string;
-  warehouse: 'GZ' | 'YW' | 'YW-55' | string;
+  warehouse: 'GZ' | 'YW' | 'YW-55' | 'KS-29' | string;
   mismatchType: string;
   diffSummary: string;
   dbData?: {
@@ -57,6 +57,7 @@ interface SyncStats {
   gz: { total: number; verified: number; unverified: number };
   yw: { total: number; verified: number; unverified: number };
   yw55?: { total: number; verified: number; unverified: number };
+  ks29?: { total: number; verified: number; unverified: number };
   pendingMismatchesCount: number;
   lastChinaSyncAt: string | null;
 }
@@ -70,19 +71,19 @@ export default function ChinaWarehouseSyncManager() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters for Mismatch List
-  const [selectedWarehouse, setSelectedWarehouse] = useState<'ALL' | 'RS-21' | 'AS-14' | 'YW-55'>('ALL');
+  const [selectedWarehouse, setSelectedWarehouse] = useState<'ALL' | 'RS-21' | 'AS-14' | 'YW-55' | 'KS-29'>('ALL');
   const [selectedStatus, setSelectedStatus] = useState<'PENDING' | 'RESOLVED' | 'IGNORED' | 'ALL'>('PENDING');
   const [selectedPeriod, setSelectedPeriod] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
   // 1-Click Single Receipt Fetch state
   const [fetchReceiptInput, setFetchReceiptInput] = useState('');
-  const [fetchWhInput, setFetchWhInput] = useState<'ALL' | 'RS-21' | 'AS-14' | 'YW-55'>('ALL');
+  const [fetchWhInput, setFetchWhInput] = useState<'ALL' | 'RS-21' | 'AS-14' | 'YW-55' | 'KS-29'>('ALL');
   const [isFetchingSingle, setIsFetchingSingle] = useState(false);
   const [singleFetchResult, setSingleFetchResult] = useState<any | null>(null);
 
   // 1-Click Single Receipt Fetch handler
-  const handleFetchSingleReceipt = async (codeToFetch?: string, whToFetch?: 'GZ' | 'YW' | 'YW-55' | 'ALL' | string) => {
+  const handleFetchSingleReceipt = async (codeToFetch?: string, whToFetch?: 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'ALL' | string) => {
     const code = (codeToFetch || fetchReceiptInput).trim();
     const wh = whToFetch || fetchWhInput;
     if (!code) {
@@ -336,6 +337,30 @@ export default function ChinaWarehouseSyncManager() {
             </div>
           </div>
 
+          {/* KS-29 (GZ-SEA Air) Card */}
+          <div className="bg-slate-50 rounded-lg p-4 border border-slate-200/80">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                KS-29 (Air Warehouse)
+              </span>
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" title="Connected" />
+            </div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="text-2xl font-bold text-slate-900">
+                {stats?.ks29?.total.toLocaleString() ?? '—'}
+              </span>
+              <span className="text-xs text-slate-500">receipts</span>
+            </div>
+            <div className="mt-2 text-xs text-slate-600 flex items-center justify-between">
+              <span className="text-emerald-700 font-medium">
+                ✓ {stats?.ks29?.verified.toLocaleString() ?? 0} Verified
+              </span>
+              <span className="text-amber-700 font-medium">
+                {stats?.ks29?.unverified.toLocaleString() ?? 0} Pending
+              </span>
+            </div>
+          </div>
+
           {/* Pending Mismatches Card */}
           <div className={`rounded-lg p-4 border ${
             (stats?.pendingMismatchesCount || 0) > 0
@@ -415,6 +440,7 @@ export default function ChinaWarehouseSyncManager() {
                 <option value="RS-21">RS-21 (Guangzhou)</option>
                 <option value="AS-14">AS-14 (Yiwu)</option>
                 <option value="YW-55">Yiwu 55 (YW-55)</option>
+                <option value="KS-29">KS-29 (Air Warehouse)</option>
               </select>
 
               <div className="flex items-center gap-1.5">
@@ -472,7 +498,7 @@ export default function ChinaWarehouseSyncManager() {
           <div className="flex items-center gap-2">
             <span className="text-xs font-semibold text-slate-600 uppercase">Target:</span>
             <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
-              {(['ALL', 'RS-21', 'AS-14', 'YW-55'] as const).map((wh) => (
+              {(['ALL', 'RS-21', 'AS-14', 'YW-55', 'KS-29'] as const).map((wh) => (
                 <button
                   key={wh}
                   onClick={() => setSelectedWarehouse(wh)}

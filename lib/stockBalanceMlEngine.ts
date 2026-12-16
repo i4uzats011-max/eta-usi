@@ -205,7 +205,7 @@ function canonicalWarehouse(raw: string): string {
   const clean = String(raw || '').trim();
   if (!clean) return 'RS-21';
   const upper = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (['RS21', 'GZ', 'GUANGZHOU', 'AS14', 'YW', 'YIWU', 'YW55', 'YIWU55'].includes(upper)) {
+  if (['RS21', 'GZ', 'GUANGZHOU', 'AS14', 'YW', 'YIWU', 'YW55', 'YIWU55', 'KS29', 'GZSEA'].includes(upper)) {
     return toCanonicalWarehouse(clean);
   }
   return clean.toUpperCase();

@@ -19,9 +19,11 @@ export async function GET(req: NextRequest) {
       gzTotal,
       ywTotal,
       yw55Total,
+      ks29Total,
       gzVerified,
       ywVerified,
       yw55Verified,
+      ks29Verified,
       pendingMismatchesCount,
       recentMismatches,
       lastSyncedReceipt,
@@ -29,9 +31,11 @@ export async function GET(req: NextRequest) {
       WarehouseReceipt.countDocuments({ warehouse: { $in: ['RS-21', 'GZ'] } }),
       WarehouseReceipt.countDocuments({ warehouse: { $in: ['AS-14', 'YW'] } }),
       WarehouseReceipt.countDocuments({ warehouse: { $in: ['YW-55', 'YW55'] } }),
+      WarehouseReceipt.countDocuments({ warehouse: { $in: ['KS-29', 'KS29', 'GZ-SEA'] } }),
       WarehouseReceipt.countDocuments({ warehouse: { $in: ['RS-21', 'GZ'] }, isVerified: true }),
       WarehouseReceipt.countDocuments({ warehouse: { $in: ['AS-14', 'YW'] }, isVerified: true }),
       WarehouseReceipt.countDocuments({ warehouse: { $in: ['YW-55', 'YW55'] }, isVerified: true }),
+      WarehouseReceipt.countDocuments({ warehouse: { $in: ['KS-29', 'KS29', 'GZ-SEA'] }, isVerified: true }),
       ChinaSyncMismatch.countDocuments({ status: 'PENDING' }),
       ChinaSyncMismatch.find({ status: 'PENDING' })
         .sort({ detectedAt: -1 })
@@ -61,6 +65,11 @@ export async function GET(req: NextRequest) {
           verified: yw55Verified,
           unverified: yw55Total - yw55Verified,
         },
+        ks29: {
+          total: ks29Total,
+          verified: ks29Verified,
+          unverified: ks29Total - ks29Verified,
+        },
         pendingMismatchesCount,
         lastChinaSyncAt: (lastSyncedReceipt as any)?.lastChinaSyncAt || null,
       },
@@ -83,7 +92,7 @@ export async function POST(req: NextRequest) {
     // 1-Click Single Receipt Fetch from China Portal
     if (body.action === 'fetch_receipt' || (body.receipt && !body.mode)) {
       const receiptCode = String(body.receipt || '').trim();
-      const warehouse = (body.warehouse as 'GZ' | 'YW' | 'YW-55' | 'ALL' | string) || 'ALL';
+      const warehouse = (body.warehouse as 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'ALL' | string) || 'ALL';
       const singleRes = await fetchSingleReceiptFromChina(receiptCode, warehouse);
       if (!singleRes.success) {
         return NextResponse.json({ success: false, error: singleRes.message }, { status: 404 });
@@ -92,7 +101,7 @@ export async function POST(req: NextRequest) {
     }
 
     const mode = (body.mode as SyncMode) || 'sync';
-    const warehouse = (body.warehouse as 'GZ' | 'YW' | 'YW-55' | 'ALL' | string) || 'ALL';
+    const warehouse = (body.warehouse as 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'ALL' | string) || 'ALL';
     const daysBack = body.daysBack !== undefined ? parseInt(String(body.daysBack), 10) : undefined;
     const startDate = body.startDate ? String(body.startDate).trim() : undefined;
     const endDate = body.endDate ? String(body.endDate).trim() : undefined;

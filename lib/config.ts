@@ -44,6 +44,16 @@ export const CONFIG = {
       UID: process.env.CHINA_WH_YW55_UID || 'YW-55',
       PASSWORD: process.env.CHINA_WH_YW55_PWD || '157243',
     },
+    KS29: {
+      CODE: 'KS-29',
+      UID: process.env.CHINA_WH_KS29_UID || 'KS-29',
+      PASSWORD: process.env.CHINA_WH_KS29_PWD || '123456',
+    },
+    'KS-29': {
+      CODE: 'KS-29',
+      UID: process.env.CHINA_WH_KS29_UID || 'KS-29',
+      PASSWORD: process.env.CHINA_WH_KS29_PWD || '123456',
+    },
   },
 
   // Security & Cron secrets

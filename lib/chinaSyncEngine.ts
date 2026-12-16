@@ -45,7 +45,7 @@ export interface SyncEngineResult {
 export async function runChinaWarehouseSync(
   options: {
     mode?: SyncMode;
-    warehouse?: 'GZ' | 'YW' | 'YW-55' | 'ALL' | string;
+    warehouse?: 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'ALL' | string;
     daysBack?: number;
     startDate?: string;
     endDate?: string;
@@ -71,7 +71,7 @@ export async function runChinaWarehouseSync(
 
   const client = new ChinaWarehouseClient();
   const whList: string[] =
-    targetWh === 'ALL' ? ['RS-21', 'AS-14', 'YW-55'] : [toCanonicalWarehouse(targetWh)];
+    targetWh === 'ALL' ? ['RS-21', 'AS-14', 'YW-55', 'KS-29'] : [toCanonicalWarehouse(targetWh)];
 
   const overall = {
     totalChecked: 0,
@@ -164,8 +164,9 @@ export async function runChinaWarehouseSync(
       // 3. Query existing WarehouseReceipt records in DB for this warehouse (matching canonical and legacy)
       const canonicalWh = toCanonicalWarehouse(wh);
       const portalCodes = portalRecords.map((r) => r.code).filter(Boolean);
+      const legacyAlias = canonicalWh === 'RS-21' ? 'GZ' : canonicalWh === 'AS-14' ? 'YW' : canonicalWh === 'KS-29' ? 'GZ-SEA' : 'YW-55';
       const existingInDb = await WarehouseReceipt.find({
-        warehouse: { $in: [canonicalWh, wh, canonicalWh === 'RS-21' ? 'GZ' : canonicalWh === 'AS-14' ? 'YW' : 'YW-55'] },
+        warehouse: { $in: [canonicalWh, wh, legacyAlias] },
         receipt: { $in: portalCodes },
       }).lean();
 
@@ -731,7 +732,7 @@ export async function syncRecentChinaUpdatesIfStale(maxAgeMs: number = 120_000):
  */
 export async function fetchSingleReceiptFromChina(
   receiptCode: string,
-  targetWh: 'GZ' | 'YW' | 'YW-55' | 'ALL' | string = 'ALL'
+  targetWh: 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'ALL' | string = 'ALL'
 ): Promise<{
   success: boolean;
   message: string;
@@ -747,7 +748,7 @@ export async function fetchSingleReceiptFromChina(
   }
 
   const client = new ChinaWarehouseClient();
-  const whsToCheck: string[] = targetWh === 'ALL' ? ['RS-21', 'AS-14', 'YW-55'] : [toCanonicalWarehouse(targetWh)];
+  const whsToCheck: string[] = targetWh === 'ALL' ? ['RS-21', 'AS-14', 'YW-55', 'KS-29'] : [toCanonicalWarehouse(targetWh)];
 
   let foundRecord: ChinaWarehouseRecord | null = null;
   let foundWh: string | null = null;
@@ -791,7 +792,7 @@ export async function fetchSingleReceiptFromChina(
 
   const canonicalFoundWh = toCanonicalWarehouse(foundWh || '');
   const whAliasList = Array.from(
-    new Set([foundWh, canonicalFoundWh, canonicalFoundWh === 'RS-21' ? 'GZ' : canonicalFoundWh === 'AS-14' ? 'YW' : 'YW-55'])
+    new Set([foundWh, canonicalFoundWh, canonicalFoundWh === 'RS-21' ? 'GZ' : canonicalFoundWh === 'AS-14' ? 'YW' : canonicalFoundWh === 'KS-29' ? 'GZ-SEA' : 'YW-55'])
   );
 
   // Compute In-Stock + Dispatched (stockState=1 e.g. 261202025 where actualQuantity=0 & shipQuantity=92)

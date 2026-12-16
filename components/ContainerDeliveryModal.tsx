@@ -2,6 +2,10 @@
 
 import React, { useEffect, useState } from 'react';
 import { PackageCheck, AlertCircle, X, CheckCircle2, Clock } from 'lucide-react';
+import {
+  StatusSuccessAnimatedPopup,
+  type StatusSuccessPayload,
+} from '@/components/StatusUpdateAnimatedPopup';
 
 interface ContainerDeliveryModalProps {
   isOpen: boolean;
@@ -21,6 +25,7 @@ export default function ContainerDeliveryModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deliveryDate, setDeliveryDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [successPayload, setSuccessPayload] = useState<StatusSuccessPayload | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -28,6 +33,18 @@ export default function ContainerDeliveryModal({
       setError(null);
     }
   }, [isOpen, container]);
+
+  if (successPayload) {
+    return (
+      <StatusSuccessAnimatedPopup
+        payload={successPayload}
+        onClose={() => {
+          setSuccessPayload(null);
+          onClose();
+        }}
+      />
+    );
+  }
 
   if (!isOpen || !container) return null;
 
@@ -61,7 +78,13 @@ export default function ContainerDeliveryModal({
       if (onDeliveredSuccess) {
         onDeliveredSuccess(container.trim());
       }
-      onClose();
+      setSuccessPayload({
+        targetLabel: `Container ${container.trim()}`,
+        status: 'Delivered',
+        dateLabel: 'Delivery Date',
+        dateValue: deliveryDate,
+        message: `Container '${container.trim()}' marked as Delivered.`,
+      });
     } catch (err: any) {
       console.error('Error marking container delivered:', err);
       setError(err?.message || 'Error updating container status');
