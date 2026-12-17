@@ -815,15 +815,21 @@ export function isMidRouteRailJunction(text?: string): boolean {
 }
 
 export function detectSeaPortKey(text: string): SeaPortKey | null {
-  if (isMidRouteRailJunction(text)) return null;
-  if (/\bMUNDRA\b|\bINMUN\b|\bACMTPL\b|\bCT2\b|\bAMCT\b/i.test(text)) return 'MUNDRA';
-  if (/\bPIPAVAV\b|\bINPAV\b|\bAPMT\s*PIPAVAV\b/i.test(text)) return 'PIPAVAV';
-  if (/NHAVA\s*SHEVA|\bJNPT\b|\bINNSA\b|\bNSFT\b|\bNSICT\b|\bNSIGT\b|\bBMCT\b|\bGTI\b|\bMUMBAI\b/i.test(text)) return 'NHAVA_SHEVA';
-  if (/\bHAZIRA\b|\bINHZA\b/i.test(text)) return 'HAZIRA';
-  if (/\bKOLKATA\b|\bHALDIA\b|\bINCCU\b|\bINHLD\b/i.test(text)) return 'KOLKATA';
-  if (/\bCHENNAI\b|\bCITPL\b|\bENNORE\b|\bKATTUPALLI\b|\bINMAA\b|\bINKAT\b|\bINENR\b/i.test(text)) return 'CHENNAI';
-  if (/\bVIZAG\b|\bVISAKHAPATNAM\b|\bINVTZ\b/i.test(text)) return 'VIZAG';
-  if (/\bCOCHIN\b|\bKOCHI\b|\bVALLARPADAM\b|\bINCOK\b|\bIGTPL\b/i.test(text)) return 'COCHIN';
+  if (!text || isMidRouteRailJunction(text)) return null;
+  // Strip generic multi-port placeholder strings ("Nhava Sheva / Mundra, India") so they never falsely force MUNDRA
+  const cleaned = String(text)
+    .replace(/Gateway\s+Sea\s+Port\s*\(?\s*Nhava\s*Sheva\s*\/\s*Mundra\s*\)?/gi, '')
+    .replace(/Nhava\s*Sheva\s*\/\s*Mundra(?:\s*,\s*India)?/gi, '')
+    .trim();
+  if (!cleaned) return null;
+  if (/\bMUNDRA\b|\bINMUN1?\b|\bACMTPL\b|\bCT2\b|\bAMCT\b/i.test(cleaned)) return 'MUNDRA';
+  if (/\bPIPAVAV\b|\bINPAV1?\b|\bAPMT\s*PIPAVAV\b|\bGUJARAT\s*PIPAVAV\b/i.test(cleaned)) return 'PIPAVAV';
+  if (/NHAVA\s*SHEVA|\bJNPT\b|\bINNSA1?\b|\bNSFT\b|\bNSICT\b|\bNSIGT\b|\bBMCT\b|\bBHARAT\s*MUMBAI\b|\bGTI\b|\bMUMBAI\b/i.test(cleaned)) return 'NHAVA_SHEVA';
+  if (/\bHAZIRA\b|\bINHZA1?\b/i.test(cleaned)) return 'HAZIRA';
+  if (/\bKOLKATA\b|\bHALDIA\b|\bINCCU1?\b|\bINHLD1?\b/i.test(cleaned)) return 'KOLKATA';
+  if (/\bCHENNAI\b|\bCITPL\b|\bENNORE\b|\bKATTUPALLI\b|\bINMAA1?\b|\bINKAT1?\b|\bINENR1?\b/i.test(cleaned)) return 'CHENNAI';
+  if (/\bVIZAG\b|\bVISAKHAPATNAM\b|\bINVTZ1?\b/i.test(cleaned)) return 'VIZAG';
+  if (/\bCOCHIN\b|\bKOCHI\b|\bVALLARPADAM\b|\bINCOK1?\b|\bIGTPL\b/i.test(cleaned)) return 'COCHIN';
   return null;
 }
 
@@ -873,12 +879,15 @@ export function calculateRailTransitInfo(
   railTransitDays: number;
   totalPortToDryPortDays: number;
 } {
-  const destPart = String(destinationStr || '').replace(/Gateway Sea Port \(Nhava Sheva \/ Mundra\)/gi, '');
+  const destPart = String(destinationStr || '')
+    .replace(/Gateway\s+Sea\s+Port\s*\(?\s*Nhava\s*Sheva\s*\/\s*Mundra\s*\)?/gi, '')
+    .replace(/Nhava\s*Sheva\s*\/\s*Mundra(?:\s*,\s*India)?/gi, '');
   const remarksText = Array.isArray(remarks)
     ? remarks
         .map((r: any) => (typeof r === 'string' ? r : r?.remarks || ''))
         .join(' ')
-        .replace(/Gateway Sea Port \(Nhava Sheva \/ Mundra\)/gi, '')
+        .replace(/Gateway\s+Sea\s+Port\s*\(?\s*Nhava\s*Sheva\s*\/\s*Mundra\s*\)?/gi, '')
+        .replace(/Nhava\s*Sheva\s*\/\s*Mundra(?:\s*,\s*India)?/gi, '')
     : '';
   const ldbPart = String(ldbData?.orgName || '');
 

@@ -9,6 +9,7 @@ import { computeContainerStatus } from '@/lib/containerStatus';
 import { evaluateItemCustomsRisk, FORTY_FT_SPECS } from '@/lib/customsRulesEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { formatBoeClearanceRecord, runBoeClearanceTrackingAgent } from '@/lib/boeClearanceAgent';
+import { hydrateDynamicPortRegistry } from '@/lib/dynamicPortRegistry';
 import { runContainerTrackingAgent } from '@/lib/containerTrackingAgent';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 
@@ -45,6 +46,7 @@ export async function GET(req: NextRequest) {
 
   try {
     await connectToDatabase();
+    await hydrateDynamicPortRegistry();
     const { searchParams } = new URL(req.url);
     const rawContainers = searchParams.get('containers') || searchParams.get('container')?.trim();
 
@@ -396,13 +398,15 @@ export async function GET(req: NextRequest) {
       const daysRemaining = calculateDaysRemaining(effectiveEta || c.rawEta || '');
       const etaBucket = getEtaBucket(daysRemaining, isDelivered);
 
-      // Total Taking Time (Days from Loading Date to ETA Date)
-      const rawLoadStr =
-        c.loadingDate && c.loadingDate !== '—' && !/pending|n\/a/i.test(c.loadingDate)
+      // Total Taking Time (Days from Actual Loading Date to ETA Date)
+      const resolvedLoadDate =
+        boeDetails.loadingDate ||
+        (c.loadingDate && c.loadingDate !== '—' && !/pending|n\/a/i.test(c.loadingDate)
           ? c.loadingDate
           : c.startDate && c.startDate !== '—' && !/pending|n\/a/i.test(c.startDate)
           ? c.startDate
-          : '';
+          : '');
+      const rawLoadStr = resolvedLoadDate;
       const rawEtaForTaking = effectiveEta || c.rawEta || '';
       let totalTakingDays: number | null = null;
       let elapsedDays: number | null = null;
@@ -517,7 +521,8 @@ export async function GET(req: NextRequest) {
         rawDestinationDate: resolvedDestYmd || c.destinationDate || '',
         eta: etaDisplay,
         rawEta: c.rawEta || '',
-        loadingDate: c.loadingDate || c.startDate || '—',
+        loadingDate: resolvedLoadDate || '—',
+        chinaClearanceDate: boeDetails.chinaClearanceDate || resolvedLoadDate || '—',
         totalTakingDays,
         elapsedDays,
         deliveryDate: c.deliveryDate || '',
@@ -608,6 +613,7 @@ export async function POST(req: NextRequest) {
 
   try {
     await connectToDatabase();
+    await hydrateDynamicPortRegistry();
     const nowMs = Date.now();
     const cooldownUntilMs = lastOpsAgentRunAtMs + OPS_AGENT_COOLDOWN_MS;
     if (lastOpsAgentRunAtMs > 0 && nowMs < cooldownUntilMs) {

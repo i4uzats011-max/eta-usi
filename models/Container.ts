@@ -40,7 +40,8 @@ export interface IContainer extends Document {
   // Loading Plan & Multi-Warehouse Workflow Fields
   planNumber?: string;          // Loading Plan identifier (defaults to container alias)
   warehouse?: string;           // China origin loading warehouse (e.g. 'Guangzhou', 'Yiwu')
-  loadingDate?: string;         // Loading / departure date from warehouse
+  loadingDate?: string;         // Stage 1: Loading / dispatch date from warehouse / origin
+  chinaClearanceDate?: string;  // Stage 2: China port customs clearance & vessel departure date (ATD/ETD)
   planStatus?: 'Draft' | 'Planning' | 'Finalized' | 'In Transit' | 'Delivered'; // Loading plan status
   isFinalized?: boolean;        // Whether the loading plan has been finalized by loader
   finalizedAt?: Date | null;    // Timestamp when plan was finalized
@@ -150,6 +151,7 @@ const ContainerSchema = new Schema<IContainer>(
     planNumber: { type: String, default: '' },
     warehouse: { type: String, default: 'China Warehouse' },
     loadingDate: { type: String, default: '' },
+    chinaClearanceDate: { type: String, default: '' },
     planStatus: {
       type: String,
       enum: ['Draft', 'Planning', 'Finalized', 'In Transit', 'Delivered'],

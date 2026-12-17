@@ -266,7 +266,264 @@ export interface ILiveFindTeuResult {
   fetchedAtIso: string;
 }
 
+export interface ILiveHmmScheduleResult {
+  found: boolean;
+  containerNumber: string;
+  blNumber?: string;
+  originLocation?: string;
+  originTerminal?: string;
+  originDepartureYmd?: string;
+  originDepartureActual?: boolean;
+  loadingPortLocation?: string;
+  loadingPortTerminal?: string;
+  loadingPortArrivalYmd?: string;
+  loadingPortArrivalActual?: boolean;
+  loadingPortDepartureYmd?: string;
+  loadingPortDepartureActual?: boolean;
+  vesselName?: string;
+  dischargingPortLocation?: string;
+  dischargingPortTerminal?: string;
+  dischargingPortArrivalYmd?: string;
+  dischargingPortArrivalActual?: boolean;
+  dischargingPortDepartureYmd?: string;
+  dischargingPortDepartureActual?: boolean;
+  destinationLocation?: string;
+  destinationTerminal?: string;
+  destinationArrivalYmd?: string;
+  destinationArrivalActual?: boolean;
+  lastMoveDateYmd?: string;
+  lastMoveLocation?: string;
+  lastMoveDescription?: string;
+  fetchedAtIso: string;
+}
+
 const findTeuLiveCache = new Map<string, { expiresAt: number; data: ILiveFindTeuResult }>();
+const hmmLiveCache = new Map<string, { expiresAt: number; data: ILiveHmmScheduleResult }>();
+let hmmSessionCache: { cookies: string; csrf: string; expiresAt: number } | null = null;
+
+async function getHmmTrackingSession(timeoutMs = 8000): Promise<{ cookies: string; csrf: string } | null> {
+  if (hmmSessionCache && Date.now() < hmmSessionCache.expiresAt) {
+    return { cookies: hmmSessionCache.cookies, csrf: hmmSessionCache.csrf };
+  }
+  const host = 'www.hmm21.com';
+  if (Date.now() < (blockedHostCooldownUntil.get(host) || 0)) return null;
+  try {
+    const ua = USER_AGENTS[0];
+    const pageRes = await fetch('https://www.hmm21.com/e-service/general/trackNTrace/TrackNTrace.do', {
+      headers: { 'User-Agent': ua, Accept: 'text/html,application/xhtml+xml' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (pageRes.status === 403 || pageRes.status === 429 || pageRes.status === 503) {
+      blockedHostCooldownUntil.set(host, Date.now() + 15 * 60 * 1000);
+      return null;
+    }
+    if (!pageRes.ok) return null;
+    const rawCookies: string[] =
+      typeof (pageRes.headers as any).getSetCookie === 'function'
+        ? (pageRes.headers as any).getSetCookie()
+        : [pageRes.headers.get('set-cookie') || ''];
+    const cookies = rawCookies
+      .map((c) => String(c || '').split(';')[0].trim())
+      .filter(Boolean)
+      .join('; ');
+    const html = await pageRes.text().catch(() => '');
+    const csrf =
+      html.match(/name="_csrf"\s+content="([^"]+)"/i)?.[1] ||
+      html.match(/globalToken\s*=\s*['"]([^'"]+)['"]/i)?.[1] ||
+      html.match(/name="_csrf"\s+value="([^"]+)"/i)?.[1] ||
+      '';
+    if (!cookies || !csrf) return null;
+    hmmSessionCache = { cookies, csrf, expiresAt: Date.now() + 10 * 60 * 1000 };
+    return { cookies, csrf };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches structured 6-stage Shipment Schedule directly from HMM's official Track & Trace API
+ * (`selectTrackNTrace.do`), distinguishing RED (Actual) vs BLUE (Estimated) dates across:
+ *   1. Origin Departure (Actual Container Loading / Origin Dispatch Date, e.g. 2026-12-15 RED)
+ *   2. Loading Port Departure (China Port Clearance / Vessel Sailing Date, e.g. 2026-12-26 BLUE)
+ *   3. Discharging Port Arrival (Indian Sea Port Arrival, e.g. Nhava Sheva 2027-01-11 / Pipavav 2027-01-10)
+ *   4. Discharging Port Departure (Scheduled CONCOR Rail-Out from Sea Port, e.g. 2027-01-14)
+ *   5. Destination Arrival (Dry Port / ICD Reach Date, e.g. ICD Kathuwas 2027-01-16)
+ */
+export async function fetchLiveHmmContainerSchedule(
+  containerNumber: string,
+  timeoutMs = 10000,
+  bypassCache = false
+): Promise<ILiveHmmScheduleResult | null> {
+  const rawNumber = String(containerNumber || '').trim().toUpperCase();
+  if (!/^[A-Z]{4}\d{7}$/.test(rawNumber)) return null;
+
+  if (bypassCache) {
+    hmmLiveCache.delete(rawNumber);
+  } else {
+    const cached = hmmLiveCache.get(rawNumber);
+    if (cached && Date.now() < cached.expiresAt) return cached.data;
+  }
+
+  const sess = await getHmmTrackingSession(timeoutMs);
+  if (!sess) return null;
+
+  try {
+    const res = await fetch('https://www.hmm21.com/e-service/general/trackNTrace/selectTrackNTrace.do', {
+      method: 'POST',
+      headers: {
+        'User-Agent': USER_AGENTS[0],
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-CSRF-TOKEN': sess.csrf,
+        'X-Requested-With': 'XMLHttpRequest',
+        Referer: 'https://www.hmm21.com/e-service/general/trackNTrace/TrackNTrace.do',
+        Cookie: sess.cookies,
+      },
+      body: JSON.stringify({ type: 'cntr', listBl: [], listCntr: [rawNumber], listBkg: [], listPo: [] }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      hmmSessionCache = null;
+      return null;
+    }
+    const html = await res.text().catch(() => '');
+    if (!html || !html.toUpperCase().includes(rawNumber)) {
+      const miss: ILiveHmmScheduleResult = {
+        found: false,
+        containerNumber: rawNumber,
+        fetchedAtIso: new Date().toISOString(),
+      };
+      hmmLiveCache.set(rawNumber, { expiresAt: Date.now() + 20 * 60 * 1000, data: miss });
+      return miss;
+    }
+
+    const stripTags = (s?: string) =>
+      String(s || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;|&#39;|&amp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const extractYmd = (s?: string) => String(s || '').match(/\b(202[5-9]-\d{2}-\d{2})\b/)?.[1] || '';
+
+    const blNumber = html.match(/id="thisBl"\s+value="([^"]*)"/i)?.[1]?.trim() || '';
+
+    // Parse latest Shipment History move row (`<tr class="clsMoves">`)
+    let lastMoveDateYmd = '';
+    let lastMoveLocation = '';
+    let lastMoveDescription = '';
+    const moveRows = Array.from(html.matchAll(/<tr[^>]*class="[^"]*clsMoves[^"]*"[^>]*>([\s\S]*?)<\/tr>/gi));
+    if (moveRows.length > 0) {
+      const lastRow = moveRows[moveRows.length - 1][1];
+      const tds = Array.from(lastRow.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)).map((m) => stripTags(m[1]));
+      if (tds.length >= 4) {
+        lastMoveDateYmd = extractYmd(tds[0]);
+        lastMoveLocation = tds[2];
+        lastMoveDescription = tds[3];
+      }
+    }
+
+    // Parse `#cntrChangeArea` Shipment Schedule table
+    const schedIdx = html.indexOf('id="cntrChangeArea"');
+    const schedChunk = schedIdx >= 0 ? html.slice(schedIdx, schedIdx + 12000) : '';
+    const tableMatch = schedChunk.match(/<table[^>]*>([\s\S]*?)<\/table>/i);
+    const tableHtml = tableMatch ? tableMatch[1] : '';
+
+    const trMatches = Array.from(tableHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)).map((m) => m[1]);
+    let originIdx = -1;
+    let loadPortIdx = -1;
+    let discPortIdx = -1;
+    let destIdx = -1;
+
+    const parseCells = (rowHtml: string) =>
+      Array.from(rowHtml.matchAll(/<(th|td)([^>]*)>([\s\S]*?)<\/\1>/gi)).map((m) => {
+        const inner = m[3];
+        const text = stripTags(inner);
+        const isRed = /\bclass="[^"]*\bred\b[^"]*"/i.test(inner) || /\bclass="[^"]*\bred\b[^"]*"/i.test(m[2]);
+        const isBlue = /\bclass="[^"]*\bblue\b[^"]*"/i.test(inner) || /\bclass="[^"]*\bblue\b[^"]*"/i.test(m[2]);
+        return { tag: m[1].toLowerCase(), text, isRed, isBlue };
+      });
+
+    const rowMap: Record<string, Array<{ text: string; isRed: boolean; isBlue: boolean }>> = {};
+    for (const tr of trMatches) {
+      const cells = parseCells(tr);
+      if (cells.length < 2) continue;
+      const headerLabel = cells[0].text.toUpperCase();
+      if (cells.some((c) => /^ORIGIN$/i.test(c.text)) && cells.some((c) => /LOADING\s*PORT/i.test(c.text))) {
+        cells.forEach((c, idx) => {
+          if (/^ORIGIN$/i.test(c.text)) originIdx = idx;
+          else if (/^LOADING\s*PORT$/i.test(c.text)) loadPortIdx = idx;
+          else if (/^DISCHARGING\s*PORT$/i.test(c.text)) discPortIdx = idx;
+          else if (/^DESTINATION$/i.test(c.text)) destIdx = idx;
+        });
+      } else if (headerLabel.includes('LOCATION')) {
+        rowMap.LOCATION = cells;
+      } else if (headerLabel.includes('TERMINAL')) {
+        rowMap.TERMINAL = cells;
+      } else if (headerLabel.includes('VESSEL')) {
+        rowMap.VESSEL = cells;
+      } else if (headerLabel.includes('ARRIVAL')) {
+        rowMap.ARRIVAL = cells;
+      } else if (headerLabel.includes('DEPARTURE')) {
+        rowMap.DEPARTURE = cells;
+      }
+    }
+
+    const pick = (rowKey: string, colIdx: number) =>
+      colIdx >= 0 && rowMap[rowKey] && rowMap[rowKey][colIdx] ? rowMap[rowKey][colIdx] : null;
+
+    const origDep = pick('DEPARTURE', originIdx);
+    const loadArr = pick('ARRIVAL', loadPortIdx);
+    const loadDep = pick('DEPARTURE', loadPortIdx);
+    const discArr = pick('ARRIVAL', discPortIdx);
+    const discDep = pick('DEPARTURE', discPortIdx);
+    const destArr = pick('ARRIVAL', destIdx);
+
+    // Vessel row may have fewer cells when empty trailing cells are omitted
+    const vesselCell =
+      pick('VESSEL', loadPortIdx) ||
+      (rowMap.VESSEL ? rowMap.VESSEL.slice(1).find((c) => Boolean(c.text)) || null : null);
+
+    const parsed: ILiveHmmScheduleResult = {
+      found: Boolean(
+        extractYmd(origDep?.text) ||
+          extractYmd(loadDep?.text) ||
+          extractYmd(discArr?.text) ||
+          extractYmd(destArr?.text)
+      ),
+      containerNumber: rawNumber,
+      blNumber: blNumber || undefined,
+      originLocation: pick('LOCATION', originIdx)?.text || undefined,
+      originTerminal: pick('TERMINAL', originIdx)?.text || undefined,
+      originDepartureYmd: extractYmd(origDep?.text) || undefined,
+      originDepartureActual: origDep ? Boolean(origDep.isRed && !origDep.isBlue) : undefined,
+      loadingPortLocation: pick('LOCATION', loadPortIdx)?.text || undefined,
+      loadingPortTerminal: pick('TERMINAL', loadPortIdx)?.text || undefined,
+      loadingPortArrivalYmd: extractYmd(loadArr?.text) || undefined,
+      loadingPortArrivalActual: loadArr ? Boolean(loadArr.isRed && !loadArr.isBlue) : undefined,
+      loadingPortDepartureYmd: extractYmd(loadDep?.text) || undefined,
+      loadingPortDepartureActual: loadDep ? Boolean(loadDep.isRed && !loadDep.isBlue) : undefined,
+      vesselName: vesselCell?.text || undefined,
+      dischargingPortLocation: pick('LOCATION', discPortIdx)?.text || undefined,
+      dischargingPortTerminal: pick('TERMINAL', discPortIdx)?.text || undefined,
+      dischargingPortArrivalYmd: extractYmd(discArr?.text) || undefined,
+      dischargingPortArrivalActual: discArr ? Boolean(discArr.isRed && !discArr.isBlue) : undefined,
+      dischargingPortDepartureYmd: extractYmd(discDep?.text) || undefined,
+      dischargingPortDepartureActual: discDep ? Boolean(discDep.isRed && !discDep.isBlue) : undefined,
+      destinationLocation: pick('LOCATION', destIdx)?.text || undefined,
+      destinationTerminal: pick('TERMINAL', destIdx)?.text || undefined,
+      destinationArrivalYmd: extractYmd(destArr?.text) || undefined,
+      destinationArrivalActual: destArr ? Boolean(destArr.isRed && !destArr.isBlue) : undefined,
+      lastMoveDateYmd: lastMoveDateYmd || undefined,
+      lastMoveLocation: lastMoveLocation || undefined,
+      lastMoveDescription: lastMoveDescription || undefined,
+      fetchedAtIso: new Date().toISOString(),
+    };
+
+    hmmLiveCache.set(rawNumber, { expiresAt: Date.now() + 20 * 60 * 1000, data: parsed });
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Fetches structured live ocean container telemetry from FindTEU's public tracking endpoint
@@ -316,6 +573,11 @@ export async function fetchLiveFindTeuContainerData(
     if (!res.ok) return null;
 
     const html = await res.text().catch(() => '');
+    if (/reached\s+your\s+tracking\s+limit|try\s+again\s+later/i.test(html)) {
+      // Rate-limited by FindTEU: return null (do NOT cache found:false) so existing DB findTeuSnapshot stays intact!
+      blockedHostCooldownUntil.set(host, Date.now() + 20 * 60 * 1000);
+      return null;
+    }
     if (!html || !html.toUpperCase().includes(rawNumber)) {
       const miss: ILiveFindTeuResult = {
         found: false,
@@ -478,6 +740,7 @@ export async function resolveMultiSiteEtaWithMl(params: {
   probeWebsites?: boolean;
   bypassCache?: boolean;
   cachedFindTeuData?: ILiveFindTeuResult | null;
+  cachedHmmData?: ILiveHmmScheduleResult | null;
 }) {
   const state = await getMultiSiteEtaTrackingMlState().catch(() => null);
   const rawNumber = String(params.containerNumber || '').trim().toUpperCase();
@@ -576,12 +839,30 @@ export async function resolveMultiSiteEtaWithMl(params: {
   let checkedAtIso = new Date().toISOString();
   const shouldProbe = params.probeWebsites !== false;
   let liveFindTeuData: ILiveFindTeuResult | null = null;
+  let liveHmmData: ILiveHmmScheduleResult | null = null;
+  const isHmmCandidate =
+    inferredCarrier === 'HMM' || /^(HMMU|HDMU|KOCU)/.test(rawNumber);
 
   if (shouldProbe && rawNumber.length >= 8) {
     if (params.bypassCache) {
       tripleWebsiteProbeCache.delete(rawNumber);
     }
-    // Reuse fresh (<20m) DB FindTEU snapshot unless bypassCache is true; otherwise query live FindTEU endpoint
+    if (isHmmCandidate) {
+      const hmmSnap = !params.bypassCache ? params.cachedHmmData : null;
+      const hmmSnapAgeMs =
+        hmmSnap?.fetchedAtIso && !isNaN(new Date(hmmSnap.fetchedAtIso).getTime())
+          ? Date.now() - new Date(hmmSnap.fetchedAtIso).getTime()
+          : Infinity;
+      if (hmmSnap && hmmSnap.found && hmmSnapAgeMs >= 0 && hmmSnapAgeMs < 20 * 60 * 1000) {
+        liveHmmData = hmmSnap;
+      } else {
+        liveHmmData =
+          (await fetchLiveHmmContainerSchedule(rawNumber, 10000, Boolean(params.bypassCache)).catch(() => null)) ||
+          (params.cachedHmmData?.found ? params.cachedHmmData : null);
+      }
+    }
+
+    // Reuse fresh (<20m) DB FindTEU snapshot unless bypassCache is true; fallback to saved snapshot if rate-limited!
     const snap = !params.bypassCache ? params.cachedFindTeuData : null;
     const snapAgeMs =
       snap?.fetchedAtIso && !isNaN(new Date(snap.fetchedAtIso).getTime())
@@ -590,7 +871,9 @@ export async function resolveMultiSiteEtaWithMl(params: {
     if (snap && snap.found && snapAgeMs >= 0 && snapAgeMs < 20 * 60 * 1000) {
       liveFindTeuData = snap;
     } else {
-      liveFindTeuData = await fetchLiveFindTeuContainerData(rawNumber, 10000, Boolean(params.bypassCache)).catch(() => null);
+      liveFindTeuData =
+        (await fetchLiveFindTeuContainerData(rawNumber, 10000, Boolean(params.bypassCache)).catch(() => null)) ||
+        (params.cachedFindTeuData?.found ? params.cachedFindTeuData : null);
     }
 
     const cached = tripleWebsiteProbeCache.get(rawNumber);
@@ -619,6 +902,18 @@ export async function resolveMultiSiteEtaWithMl(params: {
       const firstThreeExternal = externalCandidateWebsites.slice(0, 3);
       const firstBatch = await Promise.all(
         firstThreeExternal.map(async (site) => {
+          if (site.sourceKey === 'HMM' && liveHmmData?.found) {
+            return {
+              sourceKey: site.sourceKey,
+              host: site.host,
+              url: site.url,
+              reachable: true,
+              status: 200,
+              weight: 1.42,
+              extractedDates: liveHmmData.dischargingPortArrivalYmd ? [liveHmmData.dischargingPortArrivalYmd] : [],
+              phase: 'EXTERNAL_PRE_LDB' as const,
+            };
+          }
           if (site.sourceKey === 'FINDTEU_GLOBAL' && liveFindTeuData) {
             return {
               sourceKey: site.sourceKey,
@@ -728,6 +1023,13 @@ export async function resolveMultiSiteEtaWithMl(params: {
       weight: 1.45,
     });
   }
+  if (liveHmmData?.found && liveHmmData.dischargingPortArrivalYmd) {
+    portalDateVotes.push({
+      sourceKey: 'HMM',
+      dateYmd: liveHmmData.dischargingPortArrivalYmd.slice(0, 10),
+      weight: 1.42,
+    });
+  }
   if (liveFindTeuData?.found && liveFindTeuData.toPortDateYmd) {
     // Live verified Sea Port ETA/ATA from FindTEU container schedule (`To: Mundra, India 2026-12-25`)
     portalDateVotes.push({
@@ -769,12 +1071,14 @@ export async function resolveMultiSiteEtaWithMl(params: {
     });
   }
 
-  const effectiveLoadingForConsensus = liveFindTeuData?.fromDateYmd || params.loadingDate;
+  const effectiveLoadingForConsensus =
+    liveHmmData?.loadingPortDepartureYmd || liveFindTeuData?.fromDateYmd || params.loadingDate;
 
   const fallbackAnchorYmd =
     (params.actualLdbSeaPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.actualLdbSeaPortDate)
       ? params.actualLdbSeaPortDate.slice(0, 10)
       : '') ||
+    (liveHmmData?.dischargingPortArrivalYmd ? liveHmmData.dischargingPortArrivalYmd.slice(0, 10) : '') ||
     (liveFindTeuData?.toPortDateYmd ? liveFindTeuData.toPortDateYmd.slice(0, 10) : '') ||
     (params.jsonCargoPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.jsonCargoPortDate)
       ? params.jsonCargoPortDate.slice(0, 10)
@@ -835,6 +1139,7 @@ export async function resolveMultiSiteEtaWithMl(params: {
     needsRecovery,
     canAdaptBaseline,
     checkedAtIso,
+    liveHmmData,
     liveFindTeuData,
     recoveredPortDateYmd: recoveredPortDate || '',
     recoveredPortDate: recoveredPortDate ? formatGlobalDate(recoveredPortDate) : 'Pending',

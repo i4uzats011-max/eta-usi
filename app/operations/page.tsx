@@ -852,9 +852,18 @@ export default function OperationsPortalPage() {
   // ----------------------------------------------------
   // HELPER: Compact Port & Destination (Sea Port + Unloading ICD)
   // ----------------------------------------------------
-  const getCompactPortDisplay = (portName?: string, destination?: string, shippedTo?: string) => {
-    const raw = (shippedTo || destination || portName || '').trim();
+  const getCompactPortDisplay = (portName?: string, destination?: string, shippedTo?: string, boeDetails?: any) => {
+    const stripMultiPortPlaceholder = (v?: string) =>
+      String(v || '')
+        .replace(/Gateway\s+Sea\s+Port\s*\(?\s*Nhava\s*Sheva\s*\/\s*Mundra\s*\)?/gi, '')
+        .replace(/Nhava\s*Sheva\s*\/\s*Mundra(?:\s*,\s*India)?/gi, '')
+        .trim();
+
+    const raw = stripMultiPortPlaceholder(shippedTo) || stripMultiPortPlaceholder(destination) || stripMultiPortPlaceholder(portName);
     const parts = raw.split(/➔|->/).map((s) => s.trim()).filter(Boolean);
+    const seaCodeHint = String(boeDetails?.seaPortCode || boeDetails?.portCode || '').toUpperCase();
+    const dryLabelHint = String(boeDetails?.dryPortLabel || '').trim();
+    const seaLabelHint = String(boeDetails?.seaPortLabel || '').trim();
 
     let seaPort = '';
     let finalDest = '';
@@ -862,39 +871,72 @@ export default function OperationsPortalPage() {
     if (parts.length >= 2) {
       seaPort = parts[0];
       finalDest = parts[parts.length - 1];
-    } else {
-      const s = raw;
-      if (/kathuwas|khatuwas|garhi|neemrana|tughlakabad|dadri|patparganj|moradabad|loni/i.test(s)) {
-        finalDest = s;
-        seaPort = (portName || '').includes('Nhava') ? 'Nhava Sheva (JNPT)' : 'Mundra Port';
+    } else if (raw) {
+      if (/kathuwas|khatuwas|garhi|neemrana|tughlakabad|dadri|patparganj|moradabad|loni|faridabad|palwal|sonipat|sanand|ludhiana/i.test(raw)) {
+        finalDest = raw;
+        seaPort = seaLabelHint || '';
       } else {
-        seaPort = s || portName || 'Mundra Port';
-        finalDest = 'ICD Kathuwas (Neemrana)';
+        seaPort = raw;
+        finalDest = dryLabelHint || 'ICD Kathuwas';
       }
+    } else {
+      seaPort = seaLabelHint || '';
+      finalDest = dryLabelHint || 'ICD Kathuwas';
     }
 
-    // Clean Sea Port
-    if (/mundra/i.test(seaPort)) seaPort = 'Mundra Port';
-    else if (/nhava|jnpt/i.test(seaPort)) seaPort = 'Nhava Sheva (JNPT)';
-    else if (/pipavav/i.test(seaPort)) seaPort = 'Pipavav Port';
-    else if (/chennai/i.test(seaPort)) seaPort = 'Chennai Port';
-    else seaPort = seaPort.replace(/, India/gi, '').replace(/\(Gujarat\)/gi, '').replace(/Gateway Sea Port/gi, '').trim() || 'Mundra Port';
+    // Clean Sea Port (prioritize verified seaLabelHint / seaCodeHint when raw string had no explicit single port)
+    const combinedSea = `${seaPort} ${seaLabelHint} ${seaCodeHint}`;
+    if (/nhava|jnpt|\bINNSA1?\b|\bBMCT\b|\bNSICT\b|\bGTI\b/i.test(combinedSea) && !/\bmundra\b/i.test(seaPort)) {
+      seaPort = 'Nhava Sheva';
+    } else if (/pipavav|\bINPAV1?\b/i.test(combinedSea) && !/\bmundra\b/i.test(seaPort)) {
+      seaPort = 'Pipavav';
+    } else if (/hazira|\bINHZA1?\b/i.test(combinedSea) && !/\bmundra\b/i.test(seaPort)) {
+      seaPort = 'Hazira';
+    } else if (/chennai|\bINMAA1?\b/i.test(combinedSea) && !/\bmundra\b/i.test(seaPort)) {
+      seaPort = 'Chennai';
+    } else if (/kolkata|haldia|\bINCCU1?\b/i.test(combinedSea) && !/\bmundra\b/i.test(seaPort)) {
+      seaPort = 'Kolkata';
+    } else if (/mundra|\bINMUN1?\b/i.test(combinedSea)) {
+      seaPort = 'Mundra';
+    } else {
+      seaPort =
+        seaPort
+          .replace(/, India/gi, '')
+          .replace(/\(Gujarat\)/gi, '')
+          .replace(/\(JNPT,?\s*Mumbai\)/gi, '')
+          .replace(/Gateway Sea Port/gi, '')
+          .replace(/\s*Port\s*$/i, '')
+          .trim() || 'Mundra';
+    }
 
-    // Clean Final Destination (कंटेनर लगेगा कहां)
+    // Clean Final Destination (Dry Port / ICD)
     finalDest = finalDest
+      .replace(/^Dry\s*Port\s*\((.*)\)$/i, '$1')
       .replace(/Gateway Sea Port/gi, '')
-      .replace(/\(PFT CONCOR, RJ\)/gi, '(Neemrana)')
-      .replace(/\(CONCOR PFT, RJ\)/gi, '(Neemrana)')
+      .replace(/\(PFT CONCOR,?\s*RJ\)/gi, '')
+      .replace(/\(CONCOR PFT,?\s*RJ\)/gi, '')
+      .replace(/\(Neemrana(?:\s*\/\s*RJ)?\)/gi, '')
+      .replace(/\/\s*Neemrana/gi, '')
       .replace(/, RJ/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
 
-    if (/kathuwas|khatuwas/i.test(finalDest) && !/neemrana/i.test(finalDest)) {
-      finalDest = 'ICD Kathuwas (Neemrana)';
-    } else if (/pending/i.test(finalDest)) {
+    if (/kathuwas|khatuwas|neemrana/i.test(finalDest)) {
       finalDest = 'ICD Kathuwas';
-    } else if (!finalDest || finalDest === seaPort) {
-      finalDest = 'ICD Kathuwas (Neemrana)';
+    } else if (/tughlakabad|\bTKD\b/i.test(finalDest)) {
+      finalDest = 'ICD Tughlakabad';
+    } else if (/dadri/i.test(finalDest)) {
+      finalDest = 'ICD Dadri';
+    } else if (/patparganj|\bPPG\b/i.test(finalDest)) {
+      finalDest = 'ICD Patparganj';
+    } else if (/garhi|harsaru/i.test(finalDest)) {
+      finalDest = 'ICD Garhi Harsaru';
+    } else if (/loni|ghaziabad/i.test(finalDest)) {
+      finalDest = 'ICD Loni';
+    } else if (/actl|faridabad|palwal/i.test(finalDest)) {
+      finalDest = 'ICD Faridabad';
+    } else if (/pending|delhi\s*\/\s*ncr/i.test(finalDest) || !finalDest || finalDest === seaPort) {
+      finalDest = 'ICD Kathuwas';
     }
 
     return {
@@ -905,8 +947,8 @@ export default function OperationsPortalPage() {
   };
 
   // ----------------------------------------------------
-  // HELPER: 6-Stage Route & Customs Clearance Green-Tick Stepper (Strictly Operation Head Only)
-  // 1. China Cleared -> 2. Sea Port (IN...1) -> 3. Rail Out (1-3d Ship Unload & Train Load) -> 4. Dry Port / ICD (IN...6) -> 5. Duty Paid -> 6. Customs Cleared / Delivered
+  // HELPER: Universal 6-Stage Container Timeline (For ALL Containers)
+  // 1. Loading Date -> 2. China Clearance -> 3. Sea Port Arrival -> 4. Rail Out Date -> 5. Dry Port Reach Date -> 6. Clearance & Duty Date
   // ----------------------------------------------------
   const getRouteFiveStages = (c: any, portInfo: { seaPort: string; finalDest: string }) => {
     const todayYmd = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
@@ -924,7 +966,8 @@ export default function OperationsPortalPage() {
       return new Date(d.getTime() + days * 86400000).toISOString().slice(0, 10);
     };
 
-    const loadYmd = toCleanYmd(c.loadingDate);
+    const loadYmd = toCleanYmd(boe.loadingDate || c.loadingDate);
+    const chinaClearYmd = toCleanYmd(boe.chinaClearanceDate || (c as any).chinaClearanceDate) || loadYmd;
     const rawPortYmd = toCleanYmd((c as any).rawPortDate || boe.portDate || c.rawEta);
     const rawRailOutYmd = toCleanYmd(boe.railOutDate);
     const estRailOutFromBoe = toCleanYmd(boe.estimatedRailOutDate);
@@ -932,9 +975,8 @@ export default function OperationsPortalPage() {
     const dutyPaidYmd = toCleanYmd(boe.dutyPaidDate);
     const clearedOocYmd = toCleanYmd(boe.oocDate) || toCleanYmd(c.deliveryDate) || toCleanYmd(boe.gateOutDate);
 
-    // Stage 3: Ship Unload + CONCOR Train Load (1–3 days after Sea Port arrival)
-    const shipUnloadDays = Math.max(1, Math.min(3, Number(boe.shipUnloadToRailDays) || 3));
-    const railTransitDays = Math.max(4, Number(boe.railTransitDays) || 5);
+    const shipUnloadDays = Math.max(1, Math.min(4, Number(boe.shipUnloadToRailDays) || 3));
+    const railTransitDays = Math.max(2, Number(boe.railTransitDays) || 5);
 
     const confirmedRailOutYmd =
       rawRailOutYmd && (!rawPortYmd || rawRailOutYmd >= rawPortYmd) ? rawRailOutYmd : '';
@@ -946,55 +988,60 @@ export default function OperationsPortalPage() {
         ? addDaysIso(rawPortYmd, shipUnloadDays)
         : '');
 
-    // Stage 4: Dry Port Arrival = Rail-Out Date + Indian Freight Train Transit Days (~24.5 km/h / 250 km/d)
-    const minExpectedDryYmd = effectiveRailOutYmd
+    const fallbackDryYmd = effectiveRailOutYmd
       ? addDaysIso(effectiveRailOutYmd, railTransitDays)
       : rawPortYmd
       ? addDaysIso(rawPortYmd, shipUnloadDays + railTransitDays)
       : '';
 
-    const isActualDryConfirmed = Boolean(
-      boe.stageSources?.dry_port?.isConfirmedActual || (rawDestYmd && rawDestYmd <= todayYmd && rawPortYmd && rawPortYmd <= todayYmd)
-    );
     const validDestYmd =
-      rawDestYmd && (!rawPortYmd || rawDestYmd >= rawPortYmd)
-        ? !isActualDryConfirmed && minExpectedDryYmd && rawDestYmd < minExpectedDryYmd && !isDeliv && !clearedOocYmd
-          ? minExpectedDryYmd
-          : rawDestYmd
-        : minExpectedDryYmd;
+      rawDestYmd && (!rawPortYmd || rawDestYmd >= (effectiveRailOutYmd || rawPortYmd))
+        ? rawDestYmd
+        : rawDestYmd && (!rawPortYmd || rawDestYmd >= rawPortYmd)
+        ? rawDestYmd
+        : fallbackDryYmd;
 
     const hasIso = Boolean(c.containerNumber && c.containerNumber !== '—');
-    const stage1Done = Boolean((loadYmd && loadYmd <= todayYmd) || (hasIso && !loadYmd) || isDeliv);
-    // Stage 2 (Sea Port): ONLY ticked if Sea Port arrival <= todayYmd
-    const stage2Done = Boolean(isDeliv || (rawPortYmd && rawPortYmd <= todayYmd));
-    // Stage 3 (Rail Out): ONLY ticked if confirmed Rail-Out <= todayYmd (or container already reached Dry Port / Delivered)
-    const stage4Done = Boolean(
+    // 1. Loading Date: ticked once container is loaded/dispatched at warehouse or origin (<= todayYmd)
+    const stage1LoadingDone = Boolean((loadYmd && loadYmd <= todayYmd) || (hasIso && !loadYmd) || isDeliv);
+    // 2. China Clearance: ticked ONLY once China port clearance / vessel departure is actual & <= todayYmd
+    const stage2ChinaDone = Boolean(
+      isDeliv ||
+        (boe.chinaClearanceActual !== undefined
+          ? boe.chinaClearanceActual && chinaClearYmd && chinaClearYmd <= todayYmd
+          : chinaClearYmd && chinaClearYmd <= todayYmd)
+    );
+    // 3. Sea Port Arrival: ticked ONLY once Sea Port arrival <= todayYmd
+    const stage3SeaDone = Boolean(isDeliv || (rawPortYmd && rawPortYmd <= todayYmd));
+    // 5. Dry Port Reach Date: ticked once container reached Dry Port / ICD <= todayYmd (and after Sea Port arrived)
+    const stage5DryDone = Boolean(
       isDeliv ||
         (clearedOocYmd && clearedOocYmd <= todayYmd) ||
-        (stage2Done && validDestYmd && validDestYmd <= todayYmd)
+        (stage3SeaDone && validDestYmd && validDestYmd <= todayYmd)
     );
-    const stage3Done = Boolean(
+    // 4. Rail Out Date: ticked once confirmed Rail-Out <= todayYmd or Dry Port reached
+    const stage4RailDone = Boolean(
       isDeliv ||
-        stage4Done ||
-        (stage2Done && confirmedRailOutYmd && confirmedRailOutYmd <= todayYmd) ||
-        (stage2Done && effectiveRailOutYmd && effectiveRailOutYmd <= todayYmd)
+        stage5DryDone ||
+        (stage3SeaDone && confirmedRailOutYmd && confirmedRailOutYmd <= todayYmd) ||
+        (stage3SeaDone && effectiveRailOutYmd && effectiveRailOutYmd <= todayYmd)
     );
-    const stage5Done = Boolean(
-      (boe.dutyPaidStatus && /paid/i.test(boe.dutyPaidStatus)) ||
+    // 6. Clearance Time & Duty Date
+    const dutyPaidDone = Boolean(
+      (boe.dutyPaidStatus && /paid|cleared/i.test(boe.dutyPaidStatus)) ||
         (dutyPaidYmd && dutyPaidYmd <= todayYmd) ||
         (clearedOocYmd && clearedOocYmd <= todayYmd) ||
         isDeliv
     );
-    const stage6Done = Boolean(
+    const stage6ClearedDone = Boolean(
       (clearedOocYmd && clearedOocYmd <= todayYmd) ||
         isDeliv ||
-        (boe.boeStatus && /ooc|cleared/i.test(boe.boeStatus))
+        (boe.boeStatus && /\booc\b|cleared/i.test(boe.boeStatus) && !/awaiting|pending/i.test(boe.boeStatus))
     );
 
     const seaShort = portInfo.seaPort.replace(/\s*Port\s*/i, '').trim() || 'Sea Port';
-    const dryShort = portInfo.finalDest.replace(/^Dry Port\s*\(|\)$/gi, '').replace(/\(Neemrana\)/i, '').trim() || 'Dry Port';
+    const dryShort = portInfo.finalDest.trim() || 'Dry Port';
 
-    // Strict Port Code Separation: Sea Port codes end in '1' (INMUN1, INPAV1, INNSA1); Dry Port / ICD codes end in '6' (INCML6, INTKD6, INDER6)
     const seaCode =
       boe.seaPortCode ||
       (typeof boe.portCode === 'string' && /1$/.test(boe.portCode) ? boe.portCode : '');
@@ -1010,68 +1057,101 @@ export default function OperationsPortalPage() {
       return s;
     };
 
-    const stage2DateText = rawPortYmd
-      ? stage2Done
+    const stage1LoadingText = loadYmd
+      ? stage1LoadingDone
+        ? fmtDmy(loadYmd)
+        : `Est. ${fmtDmy(loadYmd)}`
+      : stage1LoadingDone
+      ? 'Loaded'
+      : 'Pending';
+
+    const stage2ChinaText = chinaClearYmd
+      ? stage2ChinaDone
+        ? fmtDmy(chinaClearYmd)
+        : `Est. ${fmtDmy(chinaClearYmd)}`
+      : stage2ChinaDone
+      ? 'Cleared'
+      : 'Pending';
+
+    const stage3SeaDateText = rawPortYmd
+      ? stage3SeaDone
         ? fmtDmy(rawPortYmd)
         : `Est. ${fmtDmy(rawPortYmd)}`
       : c.portDate && c.portDate !== '—'
       ? fmtDmy(c.portDate)
       : 'Pending';
 
-    const stage3RailDateText = confirmedRailOutYmd
+    const stage4RailDateText = confirmedRailOutYmd
       ? fmtDmy(confirmedRailOutYmd)
       : effectiveRailOutYmd
-      ? stage3Done
+      ? stage4RailDone
         ? fmtDmy(effectiveRailOutYmd)
         : `Est. ${fmtDmy(effectiveRailOutYmd)}`
       : 'Pending';
 
-    const stage4DryDateText = validDestYmd
-      ? stage4Done
+    const stage5DryDateText = validDestYmd
+      ? stage5DryDone
         ? fmtDmy(validDestYmd)
         : `Est. ${fmtDmy(validDestYmd)}`
       : 'Pending';
 
     const finalEtaYmd = toCleanYmd(boe.mlPostRailEta) || toCleanYmd(c.eta);
+    const etaPart = clearedOocYmd
+      ? fmtDmy(clearedOocYmd)
+      : finalEtaYmd
+      ? `ETA ${fmtDmy(finalEtaYmd)}`
+      : c.eta && c.eta !== 'Pending'
+      ? `ETA ${fmtDmy(c.eta)}`
+      : 'Pending';
+    const dutyPart = dutyPaidYmd
+      ? `Duty ${fmtDmy(dutyPaidYmd)}`
+      : dutyPaidDone
+      ? 'Duty✓'
+      : boe.boeNumber
+      ? `BOE#${boe.boeNumber}`
+      : 'Duty Pend';
+    const stage6Text = stage6ClearedDone
+      ? dutyPaidYmd && dutyPaidYmd !== clearedOocYmd
+        ? `${dutyPart} · ${etaPart}`
+        : `${etaPart} (Duty✓)`
+      : `${dutyPart} · ${etaPart}`;
 
     return [
       {
-        key: 'china',
-        label: '1. China Cleared',
-        done: stage1Done,
-        dateText: fmtDmy(loadYmd) || (stage1Done ? 'Sailed' : 'Pending'),
+        key: 'loading',
+        label: '1. Loading Date',
+        done: stage1LoadingDone,
+        dateText: stage1LoadingText,
+      },
+      {
+        key: 'china_clearance',
+        label: '2. China Clearance',
+        done: stage2ChinaDone,
+        dateText: stage2ChinaText,
       },
       {
         key: 'sea_port',
-        label: `2. ${seaShort}${seaCode ? ` (${seaCode})` : ''}`,
-        done: stage2Done,
-        dateText: stage2DateText,
+        label: `3. ${seaShort}${seaCode ? ` (${seaCode})` : ''}`,
+        done: stage3SeaDone,
+        dateText: stage3SeaDateText,
       },
       {
         key: 'rail_out',
-        label: `3. Rail Out (+${shipUnloadDays}d)`,
-        done: stage3Done,
-        dateText: stage3RailDateText,
+        label: '4. Rail Out Date',
+        done: stage4RailDone,
+        dateText: stage4RailDateText,
       },
       {
         key: 'dry_port',
-        label: `4. ${dryShort}${dryCode && !dryShort.includes(dryCode) ? ` (${dryCode})` : ''}`,
-        done: stage4Done,
-        dateText: stage4DryDateText,
-      },
-      {
-        key: 'duty_paid',
-        label: '5. Duty Paid',
-        done: stage5Done,
-        dateText: fmtDmy(dutyPaidYmd) || (stage5Done ? 'Paid' : boe.boeNumber ? `BOE #${boe.boeNumber}` : 'Pending'),
+        label: `5. ${dryShort}${dryCode && !dryShort.includes(dryCode) ? ` (${dryCode})` : ''}`,
+        done: stage5DryDone,
+        dateText: stage5DryDateText,
       },
       {
         key: 'cleared',
-        label: isDeliv ? '6. Cleared & Deliv.' : '6. Customs Cleared',
-        done: stage6Done,
-        dateText:
-          fmtDmy(clearedOocYmd) ||
-          (finalEtaYmd ? `ETA ${fmtDmy(finalEtaYmd)}` : c.eta && c.eta !== 'Pending' ? `ETA ${fmtDmy(c.eta)}` : 'Pending'),
+        label: isDeliv ? '6. Cleared & Duty' : '6. Clearance & Duty',
+        done: stage6ClearedDone,
+        dateText: stage6Text,
       },
     ];
   };
@@ -1812,7 +1892,7 @@ export default function OperationsPortalPage() {
                     const remarksCount = Array.isArray(c.remarks) ? c.remarks.length : 0;
                     const milestones = getContainerMilestones(c);
                     const simplified = getSimplifiedRemark(c.latestRemark);
-                    const portInfo = getCompactPortDisplay(c.portName, c.destination, c.shippedTo);
+                    const portInfo = getCompactPortDisplay(c.portName, c.destination, c.shippedTo, (c as any).boeDetails);
 
                     return (
                       <div
@@ -2012,7 +2092,7 @@ export default function OperationsPortalPage() {
                               <span className="text-[10px] text-orange-900 font-bold block">ETA</span>
                               <button
                                 type="button"
-                                onClick={(e) => openStageDateInspector(e, c, 'cleared', '6. Customs Cleared (Final ETA)', c.eta, Boolean(c.isDelivered))}
+                                onClick={(e) => openStageDateInspector(e, c, 'cleared', '6. Clearance Time & Duty Date', c.eta, Boolean(c.isDelivered))}
                                 title="Click to view ETA Source, Last Checked, Last Updated & Last Changed Date"
                                 className="text-xs font-mono font-black text-orange-800 hover:text-orange-950 underline decoration-dotted underline-offset-2 cursor-pointer block mx-auto"
                               >
@@ -2036,7 +2116,7 @@ export default function OperationsPortalPage() {
                               <span className="text-[10px] text-slate-500 block font-medium">Port Date</span>
                               <button
                                 type="button"
-                                onClick={(e) => openStageDateInspector(e, c, 'sea_port', `2. ${portInfo.seaPort}`, c.portDate || '—', true)}
+                                onClick={(e) => openStageDateInspector(e, c, 'sea_port', `3. ${portInfo.seaPort}`, c.portDate || '—', true)}
                                 title="Click to view Port Date Source, Last Checked, Last Updated & Last Changed Date"
                                 className="text-xs font-mono text-slate-800 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer block mx-auto font-semibold"
                               >
@@ -2047,7 +2127,7 @@ export default function OperationsPortalPage() {
                               <span className="text-[10px] text-slate-500 block font-medium">Loading Date</span>
                               <button
                                 type="button"
-                                onClick={(e) => openStageDateInspector(e, c, 'china', '1. China Cleared & Loaded', c.loadingDate || '—', true)}
+                                onClick={(e) => openStageDateInspector(e, c, 'loading', '1. Loading Date (Warehouse / Origin)', c.loadingDate || '—', true)}
                                 title="Click to view Loading Date Source, Last Checked, Last Updated & Last Changed Date"
                                 className="text-xs font-mono text-slate-800 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer block mx-auto font-semibold"
                               >
@@ -2322,7 +2402,7 @@ export default function OperationsPortalPage() {
                         const remarksCount = Array.isArray(c.remarks) ? c.remarks.length : 0;
                         const milestones = getContainerMilestones(c);
                         const simplified = getSimplifiedRemark(c.latestRemark);
-                        const portInfo = getCompactPortDisplay(c.portName, c.destination, c.shippedTo);
+                        const portInfo = getCompactPortDisplay(c.portName, c.destination, c.shippedTo, (c as any).boeDetails);
 
                         return (
                           <tr
@@ -2476,7 +2556,7 @@ export default function OperationsPortalPage() {
                                     <span className="text-[10px] font-black uppercase text-orange-800 bg-orange-100/90 px-1 py-0.2 rounded shrink-0">ETA:</span>
                                     <button
                                       type="button"
-                                      onClick={(e) => openStageDateInspector(e, c, 'cleared', '6. Customs Cleared (Final ETA)', c.eta, Boolean(c.isDelivered))}
+                                      onClick={(e) => openStageDateInspector(e, c, 'cleared', '6. Clearance Time & Duty Date', c.eta, Boolean(c.isDelivered))}
                                       className="text-orange-950 hover:text-orange-700 underline decoration-dotted underline-offset-2 cursor-pointer font-black text-xs truncate"
                                       title="Click to inspect ETA Source, Last Checked, Last Updated & Last Changed Date"
                                     >
@@ -2489,7 +2569,7 @@ export default function OperationsPortalPage() {
                                   <span className="text-[9.5px] font-bold text-slate-500 uppercase shrink-0">Port:</span>
                                   <button
                                     type="button"
-                                    onClick={(e) => openStageDateInspector(e, c, 'sea_port', `2. ${portInfo.seaPort}`, c.portDate || '—', true)}
+                                    onClick={(e) => openStageDateInspector(e, c, 'sea_port', `3. ${portInfo.seaPort}`, c.portDate || '—', true)}
                                     className="font-semibold text-slate-800 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer truncate"
                                     title="Click to inspect Port Date Source, Last Checked, Last Updated & Last Changed Date"
                                   >
@@ -2501,7 +2581,7 @@ export default function OperationsPortalPage() {
                                   <span className="text-[9.5px] font-bold text-slate-500 uppercase shrink-0">Load:</span>
                                   <button
                                     type="button"
-                                    onClick={(e) => openStageDateInspector(e, c, 'china', '1. China Cleared & Loaded', c.loadingDate || '—', true)}
+                                    onClick={(e) => openStageDateInspector(e, c, 'loading', '1. Loading Date (Warehouse / Origin)', c.loadingDate || '—', true)}
                                     className="font-medium text-slate-700 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer truncate"
                                     title="Click to inspect Loading Date Source, Last Checked, Last Updated & Last Changed Date"
                                   >
