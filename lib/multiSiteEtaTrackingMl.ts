@@ -168,7 +168,7 @@ export function resolveTriplePortalDateConsensus(params: {
     if (!v.dateYmd || !/^\d{4}-\d{2}-\d{2}$/.test(v.dateYmd)) return false;
     if (loadYmd) {
       const transit = diffDaysIsoSimple(v.dateYmd, loadYmd);
-      if (transit < 10 || transit > 65) return false;
+      if (transit < 6 || transit > 65) return false;
     }
     return true;
   });
@@ -276,14 +276,19 @@ const findTeuLiveCache = new Map<string, { expiresAt: number; data: ILiveFindTeu
  */
 export async function fetchLiveFindTeuContainerData(
   containerNumber: string,
-  timeoutMs = 12000
+  timeoutMs = 12000,
+  bypassCache = false
 ): Promise<ILiveFindTeuResult | null> {
   const rawNumber = String(containerNumber || '').trim().toUpperCase();
   if (!/^[A-Z]{4}\d{7}$/.test(rawNumber)) return null;
 
-  const cached = findTeuLiveCache.get(rawNumber);
-  if (cached && Date.now() < cached.expiresAt) {
-    return cached.data;
+  if (bypassCache) {
+    findTeuLiveCache.delete(rawNumber);
+  } else {
+    const cached = findTeuLiveCache.get(rawNumber);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.data;
+    }
   }
 
   const host = 'www.findteu.com';
@@ -383,8 +388,8 @@ export async function fetchLiveFindTeuContainerData(
       fetchedAtIso: new Date().toISOString(),
     };
 
-    // Cache live result for 2 hours in memory so repeated UI refreshes are instant
-    findTeuLiveCache.set(rawNumber, { expiresAt: Date.now() + 2 * 60 * 60 * 1000, data: parsed });
+    // Cache live result for 20 minutes (short TTL so portal schedule updates appear fast without stale 6h lag)
+    findTeuLiveCache.set(rawNumber, { expiresAt: Date.now() + 20 * 60 * 1000, data: parsed });
     return parsed;
   } catch {
     return null;
@@ -471,6 +476,7 @@ export async function resolveMultiSiteEtaWithMl(params: {
   mlPredictedPortDate?: string;
   mlPredictedEta?: string;
   probeWebsites?: boolean;
+  bypassCache?: boolean;
   cachedFindTeuData?: ILiveFindTeuResult | null;
 }) {
   const state = await getMultiSiteEtaTrackingMlState().catch(() => null);
@@ -572,16 +578,19 @@ export async function resolveMultiSiteEtaWithMl(params: {
   let liveFindTeuData: ILiveFindTeuResult | null = null;
 
   if (shouldProbe && rawNumber.length >= 8) {
-    // Reuse fresh (<6h) DB FindTEU snapshot if provided; otherwise query FindTEU's structured `/index.php?route=api/track` endpoint
-    const snap = params.cachedFindTeuData;
+    if (params.bypassCache) {
+      tripleWebsiteProbeCache.delete(rawNumber);
+    }
+    // Reuse fresh (<20m) DB FindTEU snapshot unless bypassCache is true; otherwise query live FindTEU endpoint
+    const snap = !params.bypassCache ? params.cachedFindTeuData : null;
     const snapAgeMs =
       snap?.fetchedAtIso && !isNaN(new Date(snap.fetchedAtIso).getTime())
         ? Date.now() - new Date(snap.fetchedAtIso).getTime()
         : Infinity;
-    if (snap && snap.found && snapAgeMs >= 0 && snapAgeMs < 6 * 60 * 60 * 1000) {
+    if (snap && snap.found && snapAgeMs >= 0 && snapAgeMs < 20 * 60 * 1000) {
       liveFindTeuData = snap;
     } else {
-      liveFindTeuData = await fetchLiveFindTeuContainerData(rawNumber, 10000).catch(() => null);
+      liveFindTeuData = await fetchLiveFindTeuContainerData(rawNumber, 10000, Boolean(params.bypassCache)).catch(() => null);
     }
 
     const cached = tripleWebsiteProbeCache.get(rawNumber);

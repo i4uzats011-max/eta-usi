@@ -1351,7 +1351,7 @@ async function processSingleContainerTracking(params: {
       const portParsed = parseReceiptDate(resolvedPortDate);
       const portTime = portParsed && !isNaN(portParsed.getTime()) ? portParsed.getTime() : NaN;
       const transitDays = !isNaN(portTime) ? Math.round((portTime - loadTime) / 86400000) : NaN;
-      if (isNaN(portTime) || transitDays < 10) {
+      if (isNaN(portTime) || transitDays < 6) {
         resolvedPortDate = '';
       }
     }
@@ -1373,6 +1373,7 @@ async function processSingleContainerTracking(params: {
       jsonCargoPortDate: jcPortYmd,
       isLessorBox: isLessor,
       probeWebsites: true,
+      bypassCache: Boolean(bypassLdbCache),
       cachedFindTeuData: !bypassLdbCache ? c.stageTrackingMeta?.findTeuSnapshot || null : null,
     }).catch(() => null);
 
@@ -1497,6 +1498,8 @@ async function processSingleContainerTracking(params: {
       }
     }
 
+    const isPortalVerifiedPort = Boolean(liveFt?.toPortDateYmd || reconstructed.actualSeaPortDate);
+
     // Run ML Audit & Prediction BEFORE finalizing Agent ETA so Agent updates its method if ML detects an error
     const preMlPred = predictProperEta(
       {
@@ -1505,13 +1508,15 @@ async function processSingleContainerTracking(params: {
         shippingLine: agentCarrier,
         portDate: resolvedPortDate || c.portDate,
         rawEta: resolvedPortDate || c.rawEta,
+        railOutDate: isStillAtSeaByLiveOcean ? '' : c.railOutDate,
       },
       histStats,
       newsCtx,
       {
         ldbStatusType: ldbData?.statusType,
         ldbOrgName: ldbData?.orgName,
-      }
+        portalVerifiedPortDate: isPortalVerifiedPort,
+      } as any
     );
 
     // Strictly follow user's clearance formula on top of search result:
@@ -1573,6 +1578,21 @@ async function processSingleContainerTracking(params: {
     }
 
     // Recompute ML buffer prediction using the resolved anchor dates (Sea Port / Dry Port)
+    // Sanitize railOutDate before passing to ML & selectPrecisionMlEta so an old pre-port railOutDate NEVER triggers post-rail bumps!
+    const preValidatedCandidateRail = !isStillAtSeaByLiveOcean
+      ? reconstructed.actualRailOutDate ||
+        detectActualRailOutDate(c.remarks, ldbData, c.railOutDate) ||
+        ''
+      : '';
+    const sanitizedLiveRailOut =
+      preValidatedCandidateRail &&
+      resolvedPortDate &&
+      resolvedPortDate.slice(0, 10) <= getTodayIstYmd() &&
+      preValidatedCandidateRail <= getTodayIstYmd() &&
+      preValidatedCandidateRail >= resolvedPortDate.slice(0, 10)
+        ? preValidatedCandidateRail
+        : '';
+
     const anchoredMlPred = predictProperEta(
       {
         ...c,
@@ -1580,6 +1600,7 @@ async function processSingleContainerTracking(params: {
         shippingLine: agentCarrier,
         portDate: resolvedPortDate,
         rawEta: resolvedPortDate,
+        railOutDate: sanitizedLiveRailOut,
         destinationDate: suggestedDestDate,
         eta: suggestedEta,
       },
@@ -1588,11 +1609,12 @@ async function processSingleContainerTracking(params: {
       {
         ldbStatusType: ldbData?.statusType,
         ldbOrgName: ldbData?.orgName,
-      }
+        portalVerifiedPortDate: isPortalVerifiedPort,
+      } as any
     );
 
     // Unified Precision ML + Operational Formula Selection (Sea Port + 15d & Dry Port + 7d)
-    const actualRailConfirmed = Boolean(detectActualRailOutDate(c.remarks, ldbData, c.railOutDate));
+    const actualRailConfirmed = Boolean(sanitizedLiveRailOut);
     const etaDecision = selectPrecisionMlEta({
       isRail: isRailRoute,
       seaPortDate: resolvedPortDate,

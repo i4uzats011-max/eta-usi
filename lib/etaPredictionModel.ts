@@ -1453,6 +1453,7 @@ export function predictProperEta(
     earliestReceiptDate?: string;
     ldbStatusType?: 'RAIL_OUT' | 'SEA_PORT' | 'PENDING' | 'NOT_FOUND';
     ldbOrgName?: string;
+    portalVerifiedPortDate?: boolean;
   }
 ): IEtaModelPrediction {
   const remarks = Array.isArray(containerDoc.remarks) ? containerDoc.remarks : [];
@@ -1477,19 +1478,32 @@ export function predictProperEta(
   const rawDbPortDate =
     toYmdFlexible(containerDoc.portDate) || toYmdFlexible(containerDoc.rawEta);
   const rawStoredDestDate = toYmdFlexible(containerDoc.destinationDate);
-  const reconstructedMilestones = reconstructActualVoyageMilestones({
-    loadingDate: loadDate,
-    shippedTo,
-    remarks,
-    ldbData: ldbData ? { found: ldbData.statusType === 'RAIL_OUT' || ldbData.statusType === 'SEA_PORT', ...ldbData } : undefined,
-    existingPortDate: rawDbPortDate,
-    existingRailOutDate: toYmdFlexible(containerDoc.railOutDate),
-    existingDestDate: rawStoredDestDate,
-  });
+  const todayForInit = getIstDateString();
+  const isFuturePortalPort = Boolean(rawDbPortDate && rawDbPortDate > todayForInit && options?.portalVerifiedPortDate);
+  const reconstructedMilestones = isFuturePortalPort
+    ? {
+        actualSeaPortDate: '',
+        actualSeaPortTerminal: '',
+        actualRailOutDate: '',
+        actualRailOutLocation: '',
+        actualDryPortDate: '',
+        actualDryPortTerminal: '',
+        hasOperatorVerifiedPortLock: true,
+      }
+    : reconstructActualVoyageMilestones({
+        loadingDate: loadDate,
+        shippedTo,
+        remarks,
+        ldbData: ldbData ? { found: ldbData.statusType === 'RAIL_OUT' || ldbData.statusType === 'SEA_PORT', ...ldbData } : undefined,
+        existingPortDate: rawDbPortDate,
+        existingRailOutDate: toYmdFlexible(containerDoc.railOutDate),
+        existingDestDate: rawStoredDestDate,
+      });
   const confirmedPortDate =
     reconstructedMilestones.actualSeaPortDate || rawDbPortDate;
   const storedDestDate =
-    reconstructedMilestones.actualDryPortDate || rawStoredDestDate;
+    reconstructedMilestones.actualDryPortDate ||
+    (rawStoredDestDate && (!confirmedPortDate || rawStoredDestDate >= confirmedPortDate) ? rawStoredDestDate : '');
   const storedEta = toYmdFlexible(containerDoc.eta);
   const deliveryYmd = toYmdFlexible(containerDoc.deliveryDate);
 
@@ -1999,10 +2013,13 @@ export function predictProperEta(
   const isDeliv = Boolean(containerDoc.isDelivered || deliveryYmd);
 
   // Error Check 1: Loading Date vs Port Date / Receipts sanity
+  // IMPORTANT: Never overwrite a live portal-verified or LDB-confirmed Sea Port Date (`options?.portalVerifiedPortDate`) with historical +22d ML baseline!
+  // Also allow fast 6–9d South-China / transshipment direct sailings (floor = 6d instead of 10d).
+  const isPortalLockedPort = Boolean(options?.portalVerifiedPortDate);
   const actualOcean = loadDate && confirmedPortDate ? diffDaysYmd(confirmedPortDate, loadDate) : null;
-  if (actualOcean !== null && (actualOcean < 10 || actualOcean > 55)) {
+  if (!isPortalLockedPort && actualOcean !== null && (actualOcean < 6 || actualOcean > 60)) {
     mlErrors.push(
-      `Ocean transit anomaly (${actualOcean}d from load ${loadDate} to port ${confirmedPortDate}; expected 10-55d).`
+      `Ocean transit anomaly (${actualOcean}d from load ${loadDate} to port ${confirmedPortDate}; expected 6-60d).`
     );
     if (mlPredictedPortDate && mlPredictedPortDate !== 'Pending') {
       mlCorrectedPortDate = mlPredictedPortDate;
@@ -2199,7 +2216,8 @@ export function predictProperEta(
       }
     }
   }
-  if (pairwiseAnomalyCount > 0 && mlRecommendedMethod === 'STANDARD_RULE_MATCHED') {
+  // Never let historical pairwise statistics overwrite a confirmed/portal-verified Sea Port or Dry Port anchor!
+  if (pairwiseAnomalyCount > 0 && mlRecommendedMethod === 'STANDARD_RULE_MATCHED' && !confirmedPortDate && !isPortalLockedPort) {
     mlRecommendedMethod = 'GRADIENT_PAIRWISE_RECALIBRATION';
     if (modelPredictedEta && modelPredictedEta !== 'Pending') {
       mlCorrectedEta = modelPredictedEta;
