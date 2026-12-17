@@ -355,33 +355,31 @@ export async function GET(req: NextRequest) {
       views: [{ state: 'frozen', xSplit: 3, ySplit: 1 }],
     });
 
-    // Redesigned Single Clean Table: ALL fields & ALL dates PRE-FILLED for direct editing!
+    // Redesigned Simple 6-Column Pre-Filled Format requested by User:
+    // 1. Container No. (Internal Container Code, e.g. USSI-362)
+    // 2. Actual Container No. (ISO Carrier Container No., e.g. SLPU5013309)
+    // 3. Shipping Line Name (e.g. CMA CGM, COSCO, MSC)
+    // 4. Port Name (e.g. Mundra -> ICD Kathuwas)
+    // 5. Port Date (Pre-filled YYYY-MM-DD)
+    // 6. ETA Date (Pre-filled YYYY-MM-DD)
     worksheet.columns = [
-      { header: 'Container No.', key: 'sr', width: 14 },
-      { header: 'Internal Container', key: 'internal', width: 19 },
-      { header: 'Actual Container No.', key: 'actual', width: 22 },
-      { header: 'Container Shipping Line Name', key: 'shippingLine', width: 26 },
-      { header: 'BL No.', key: 'blNumber', width: 22 },
-      { header: 'Port Name', key: 'portName', width: 28 },
-      { header: 'Loading Date', key: 'loadingDate', width: 16 },
-      { header: 'Port Date', key: 'portDate', width: 16 },
-      { header: 'Rail Out Date', key: 'railOutDate', width: 16 },
-      { header: 'Dry Port Date', key: 'dryPortDate', width: 16 },
-      { header: 'ETA', key: 'eta', width: 16 },
-      { header: 'Remarks', key: 'remarks', width: 38 },
-      { header: 'Tracking Portal Link', key: 'trackingLink', width: 26 },
+      { header: 'Container No.', key: 'internal', width: 20 },
+      { header: 'Actual Container No.', key: 'actual', width: 24 },
+      { header: 'Shipping Line Name', key: 'shippingLine', width: 26 },
+      { header: 'Port Name', key: 'portName', width: 34 },
+      { header: 'Port Date', key: 'portDate', width: 18 },
+      { header: 'ETA Date', key: 'eta', width: 18 },
     ];
 
     const headerRow = worksheet.getRow(1);
-    headerRow.height = 32;
+    headerRow.height = 30;
     headerRow.eachCell((cell, colNumber) => {
       cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
       cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-      const isDateOrEditCol = colNumber >= 6 && colNumber <= 12;
       cell.fill = {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: isDateOrEditCol ? 'FF047857' : colNumber === 4 ? 'FF1D4ED8' : 'FF1E3A8A' },
+        fgColor: { argb: colNumber >= 4 ? 'FF047857' : colNumber === 3 ? 'FF1D4ED8' : 'FF1E3A8A' },
       };
       cell.border = {
         top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
@@ -391,84 +389,44 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    undeliveredContainers.forEach((c, idx) => {
+    undeliveredContainers.forEach((c) => {
       const actualIso = String(c.containerNumber || '').trim().toUpperCase();
       const shippingLineName = resolveReadableShippingLine(actualIso, c.shippingLine);
-      const cleanBl =
-        c.blNumber && c.blNumber !== 'N/A' && c.blNumber !== 'Pending' && c.blNumber !== '-'
-          ? String(c.blNumber).trim().toUpperCase()
-          : '';
-      const loadingDate = cleanDisplayYmd(c.loadingDate || c.startDate);
       const portDate = cleanDisplayYmd(c.portDate || c.rawEta);
-      const rawRail = cleanDisplayYmd(c.railOutDate);
-      const railOutDate =
-        rawRail && rawRail <= todayIst && (!portDate || (portDate <= todayIst && rawRail >= portDate))
-          ? rawRail
-          : '';
-      const dryPortDate = cleanDisplayYmd(c.destinationDate);
       const etaDate = cleanDisplayYmd(c.eta);
-      const portName = String(c.shippedTo || 'Mundra -> ICD Delhi NCR').trim();
-      const latestRemark = extractLatestHumanOrTimelineRemark(c.remarks);
-      const trackUrl = actualIso
-        ? getCarrierTrackingUrl(shippingLineName, actualIso)
-        : 'https://www.findteu.com/';
+      const portName = String(c.shippedTo || 'Mundra Port').trim();
 
       const row = worksheet.addRow({
-        sr: idx + 1,
         internal: String(c.container || '').trim(),
         actual: actualIso,
         shippingLine: shippingLineName,
-        blNumber: cleanBl,
         portName,
-        loadingDate,
         portDate,
-        railOutDate,
-        dryPortDate,
         eta: etaDate,
-        remarks: latestRemark,
-        trackingLink: actualIso ? `Track ${actualIso}` : 'Open FindTEU',
       });
 
-      if (trackUrl) {
-        const linkCell = row.getCell(13);
-        linkCell.value = {
-          text: actualIso ? `Track on ${shippingLineName}` : 'Open Tracker',
-          hyperlink: trackUrl,
-        };
-      }
-
       row.height = 24;
-      const blGroupCount = cleanBl ? blCountMap.get(cleanBl) || 1 : 0;
-
       row.eachCell((cell, colNumber) => {
         cell.font =
-          colNumber === 13
-            ? { name: 'Calibri', size: 10, underline: true, color: { argb: 'FF1D4ED8' } }
-            : colNumber === 2 || colNumber === 3 || colNumber === 4
+          colNumber <= 3
             ? { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } }
             : { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
         cell.alignment = {
           vertical: 'middle',
-          horizontal: [1, 7, 8, 9, 10, 11, 13].includes(colNumber) ? 'center' : 'left',
+          horizontal: colNumber === 5 || colNumber === 6 ? 'center' : 'left',
         };
 
-        if (colNumber >= 7 && colNumber <= 11) {
+        if (colNumber === 5 || colNumber === 6) {
           cell.fill = {
             type: 'pattern',
             pattern: 'solid',
-            fgColor: { argb: 'FFF0FDF4' }, // Soft mint highlight for pre-filled editable date cells
+            fgColor: { argb: 'FFF0FDF4' },
           };
-        } else if (colNumber === 4) {
+        } else if (colNumber === 3) {
           cell.fill = {
             type: 'pattern',
             pattern: 'solid',
-            fgColor: { argb: 'FFEFF6FF' }, // Soft blue highlight for Container Shipping Line Name
-          };
-        } else if (blGroupCount > 1 && colNumber === 5) {
-          cell.fill = {
-            type: 'pattern',
-            pattern: 'solid',
-            fgColor: { argb: 'FFFEF3C7' },
+            fgColor: { argb: 'FFEFF6FF' },
           };
         }
 
@@ -592,7 +550,16 @@ export async function POST(req: NextRequest) {
       const rowNum = i + 2;
 
       const internalContainerVal = String(
-        getRowVal(row, ['internal container', 'internal', 'container alias', 'alias']) || ''
+        getRowVal(row, [
+          'internal container',
+          'container no.',
+          'container no',
+          'containerno',
+          'container number',
+          'internal',
+          'container alias',
+          'alias',
+        ]) || ''
       ).trim();
 
       const actualContainerVal = String(
@@ -845,8 +812,8 @@ export async function POST(req: NextRequest) {
       }
 
       const containerSetFields: Record<string, any> = {
-        lastModifiedBy: `${username} (User Excel Verified)`,
-        lastModifiedByRole: 'user_excel_verified',
+        lastModifiedBy: `${username} (User Anchor Priority)`,
+        lastModifiedByRole: 'user_anchor_verified',
         etaUpdatedAt: now,
       };
 
@@ -893,7 +860,12 @@ export async function POST(req: NextRequest) {
 
       containerSetFields.stageTrackingMeta = {
         ...prevMeta,
-        pipelineOrder: 'USER_VERIFIED_EXCEL_GROUND_TRUTH_PLUS_ML_TRAINING',
+        pipelineOrder: 'USER_ANCHOR_PRIORITY_GROUND_TRUTH_PLUS_ML_WEIGHT_RETRAIN',
+        userAnchorLocked: true,
+        userAnchorPortDate: finalPortDate || prevMeta.userAnchorPortDate || '',
+        userAnchorEtaDate: finalEta || prevMeta.userAnchorEtaDate || '',
+        userAnchorUpdatedAt: nowIso,
+        userAnchorUpdatedBy: username,
         lastCheckedAt: nowIso,
         lastUpdatedAt: nowIso,
         stages: {
@@ -927,9 +899,9 @@ export async function POST(req: NextRequest) {
         ].filter(Boolean);
         remarksToPush.push({
           date: todayIst,
-          remarks: `[Operator Verified Ground-Truth] Excel Update by ${username}: ${summaryParts.join(' | ')} (${resolvedShippingLine} • ${finalPortName})`,
+          remarks: `[Operator Verified Ground-Truth] [User Anchor Priority] Excel Update by ${username}: ${summaryParts.join(' | ')} (${resolvedShippingLine} • ${finalPortName})`,
           createdAt: now,
-          createdBy: `${username} (Excel Ground-Truth)`,
+          createdBy: `${username} (User Anchor)`,
         });
       }
       if (isRemarkChanged) {

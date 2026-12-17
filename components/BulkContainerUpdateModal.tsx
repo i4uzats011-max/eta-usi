@@ -272,8 +272,8 @@ export default function BulkContainerUpdateModal({
                 🎯 100% Pre-Filled Excel + Auto-Diff Detection + Continuous ML Ground-Truth Training:
               </p>
               <p>
-                <strong>All Fields &amp; Dates Pre-Filled:</strong> Internal Container, Actual Container No., <strong>Container Shipping Line Name</strong> (+ 1-click Tracking Link), BL No., Port Name, <strong>Loading Date</strong>, <strong>Port Date</strong>, <strong>Rail Out Date</strong>, <strong>Dry Port Date</strong>, <strong>ETA</strong> &amp; <strong>Remarks</strong> are all pre-filled from DB.<br />
-                <strong>Smart Auto-Detect &amp; ML Learning:</strong> Simply edit whichever Port Date, ETA, or detail changed and upload the sheet back — untouched rows are skipped automatically, downstream ETA updates cleanly, and our <strong>Machine Learning Model learns directly from your verified inputs (3.0x ground-truth weight)</strong>!
+                <strong>Simple 6-Column Pre-Filled Format:</strong> <strong>Container No.</strong>, <strong>Actual Container No.</strong>, <strong>Shipping Line Name</strong>, <strong>Port Name</strong>, <strong>Port Date</strong> &amp; <strong>ETA Date</strong> — all pre-filled with current DB values.<br />
+                <strong>User Anchor Priority &amp; ML Weight Learning:</strong> Edit only the dates you want to change and upload — the system updates changed dates automatically, locks your input as a <strong>User Anchor</strong>, and recalculates <strong>Machine Learning weights (4.5x User Anchor priority)</strong> for next-time predictions!
               </p>
             </div>
           </div>
@@ -324,47 +324,26 @@ export default function BulkContainerUpdateModal({
             <div className="pt-2 border-t border-slate-200/80">
               <div className="text-[11px] font-bold text-slate-600 mb-1.5 flex items-center space-x-1">
                 <Info className="w-3.5 h-3.5 text-blue-600" />
-                <span>Redesigned Pre-Filled Columns in Downloaded Excel:</span>
+                <span>Simple 6 Pre-Filled Columns in Downloaded Excel:</span>
               </div>
               <div className="flex flex-wrap gap-1.5 text-[10px]">
-                <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-bold border border-blue-200">
-                  Container No.
+                <span className="px-2.5 py-0.5 rounded bg-blue-100 text-blue-900 font-black border border-blue-300">
+                  1. Container No. [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-bold border border-blue-200">
-                  Internal Container
+                <span className="px-2.5 py-0.5 rounded bg-blue-100 text-blue-900 font-black border border-blue-300">
+                  2. Actual Container No. [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-bold border border-blue-200">
-                  Actual Container No.
+                <span className="px-2.5 py-0.5 rounded bg-indigo-100 text-indigo-900 font-black border border-indigo-300">
+                  3. Shipping Line Name [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 font-black border border-indigo-300">
-                  🚢 Container Shipping Line Name [Pre-filled]
+                <span className="px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  4. Port Name [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 font-bold border border-indigo-200">
-                  BL No.
+                <span className="px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  5. Port Date [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ Port Name [Pre-filled]
-                </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ Loading Date [Pre-filled]
-                </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ Port Date [Pre-filled]
-                </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ Rail Out Date [Pre-filled]
-                </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ Dry Port Date [Pre-filled]
-                </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ ETA [Pre-filled]
-                </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ Remarks [Pre-filled]
-                </span>
-                <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-900 font-bold border border-sky-300">
-                  🔗 Tracking Portal Link
+                <span className="px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  6. ETA Date [Pre-filled]
                 </span>
               </div>
             </div>

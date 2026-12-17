@@ -906,10 +906,18 @@ export async function buildHistoricalCarrierStats(options?: {
     const ageDays = load ? diffDaysYmd(todayIst, load) : null;
     const modByUpper = String(d.lastModifiedBy || '').toUpperCase();
     const modRoleUpper = String((d as any).lastModifiedByRole || '').toUpperCase();
+    const hasUserAnchorLock = Boolean(
+      (d as any).stageTrackingMeta?.userAnchorLocked ||
+        modRoleUpper.includes('ANCHOR') ||
+        modByUpper.includes('USER ANCHOR') ||
+        (Array.isArray(d.remarks) &&
+          d.remarks.some((r: any) => /\[User Anchor Priority\]/i.test(String(r?.remarks || ''))))
+    );
     const hasVerifiedGroundTruthRemark = Array.isArray(d.remarks)
       ? d.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
       : false;
     const isSupervisorConfirmed =
+      hasUserAnchorLock ||
       hasVerifiedGroundTruthRemark ||
       modRoleUpper.includes('VERIFIED') ||
       modByUpper.includes('EXCEL') ||
@@ -918,7 +926,9 @@ export async function buildHistoricalCarrierStats(options?: {
       modByUpper.includes('CONFIRMED') ||
       modByUpper.includes('MANUAL') ||
       modByUpper.includes('ADMIN');
-    const recencyWeight = computeRecencyWeight(ageDays, 65) * (isSupervisorConfirmed ? 3.0 : 1.0);
+    // User Anchor Priority carries top 4.5x ML sample weight so next-time predictions prioritize user-anchored ground truth!
+    const anchorMultiplier = hasUserAnchorLock ? 4.5 : isSupervisorConfirmed ? 3.0 : 1.0;
+    const recencyWeight = computeRecencyWeight(ageDays, 65) * anchorMultiplier;
 
     const cr2lVal = earliestRec && load ? diffDaysYmd(load, earliestRec) : null;
     const validR2L = cr2lVal !== null && cr2lVal >= 0 && cr2lVal <= 90 ? cr2lVal : null;

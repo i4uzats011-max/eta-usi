@@ -1380,9 +1380,17 @@ async function processSingleContainerTracking(params: {
     // Apply live FindTEU Ocean Schedule (`From:` Origin Departure & `To:` Sea Port Arrival) BEFORE LDB check!
     // Fixes wrong heuristic dates (e.g. SLPU5013309: From Nansha 2026-12-09 -> Mundra 2026-12-25; TCKU6247977: From Nansha 2026-11-27 -> Mundra 2026-12-25)!
     const liveFt = preLdbExternalCheck?.liveFindTeuData || null;
-    const hasOperatorLockPre = Array.isArray(c.remarks)
-      ? c.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
-      : false;
+    const hasUserAnchorMeta = Boolean(c.stageTrackingMeta?.userAnchorLocked);
+    const userAnchorPortYmd = normalizeDateToYmd(c.stageTrackingMeta?.userAnchorPortDate);
+    const userAnchorEtaYmd = normalizeDateToYmd(c.stageTrackingMeta?.userAnchorEtaDate);
+    const hasOperatorLockPre =
+      hasUserAnchorMeta ||
+      (Array.isArray(c.remarks)
+        ? c.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]|\[User Anchor Priority\]/i.test(String(r?.remarks || '')))
+        : false);
+    if (hasUserAnchorMeta && userAnchorPortYmd) {
+      resolvedPortDate = userAnchorPortYmd;
+    }
     const isStillAtSeaByLiveOcean = Boolean(
       liveFt?.found &&
         ((liveFt.toPortDateYmd && diffCalendarDays(liveFt.toPortDateYmd, getTodayIstYmd()) >= 2) ||
@@ -1651,6 +1659,13 @@ async function processSingleContainerTracking(params: {
       suggestedEta = anchoredMlPred.mlCorrectedEta;
       etaMethodUsed = anchoredMlPred.mlRecommendedMethod;
       reconciliationNote = `${reconciliationNote} | ${anchoredMlPred.mlRecommendedMethod} -> ${suggestedEta}`.trim();
+    }
+
+    // Honor User Anchor Priority ETA when user explicitly anchored the container's ETA via Excel/Admin
+    if (hasUserAnchorMeta && userAnchorEtaYmd && !milestoneCalc.actualDryPortDate && !actualRailConfirmed) {
+      suggestedEta = userAnchorEtaYmd;
+      etaMethodUsed = 'USER_ANCHOR_PRIORITY_LOCKED';
+      reconciliationNote = `[User Anchor Priority] Anchored to user-verified Port Date (${resolvedPortDate}) & ETA (${userAnchorEtaYmd})`.trim();
     }
 
     // Strict Chronological Invariant:
