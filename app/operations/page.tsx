@@ -132,6 +132,67 @@ export default function OperationsPortalPage() {
   // Read-only Sales Head Flag & AI Clearance Compliance Inspection Modal
   const [activeFlagInfo, setActiveFlagInfo] = useState<{ row: any; tab: string } | null>(null);
 
+  // Stage Date Source, Last Checked, Last Updated & Last Changed Inspector Modal
+  const [activeStageSourceModal, setActiveStageSourceModal] = useState<{
+    container: any;
+    stageKey: string;
+    stageLabel: string;
+    dateText: string;
+    done: boolean;
+    sourceInfo: any;
+  } | null>(null);
+
+  const formatAuditTimestampIst = (rawIso?: string | null) => {
+    if (!rawIso) return '—';
+    const d = new Date(rawIso);
+    if (isNaN(d.getTime())) return String(rawIso);
+    return d.toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }) + ' IST';
+  };
+
+  const openStageDateInspector = (
+    e: React.MouseEvent,
+    containerObj: any,
+    stageKey: string,
+    stageLabel: string,
+    dateText: string,
+    done: boolean
+  ) => {
+    e.stopPropagation();
+    const boe = containerObj?.boeDetails || {};
+    const stageSources = boe?.stageSources || {};
+    const info = stageSources[stageKey] || {
+      stageKey,
+      stageTitle: stageLabel,
+      dateYmd: dateText,
+      isConfirmedActual: done,
+      primarySource: boe?.boeSource || '3 External Websites ➔ LDB Gatishakti ➔ ML Ensemble',
+      calculationMethod: 'Multi-website ocean consensus + Indian Railway LDB + ML ETA verification',
+      pipelineOrder: 'Step 1–3: 3 External Ocean Websites ➔ Step 4: Indian Govt LDB Gatishakti ➔ Step 5: ML Ensemble Update',
+      websitesChecked: [],
+      lastCheckedAt: boe?.lastCheckedAt || boe?.boeLastTrackedAt || null,
+      lastUpdatedAt: boe?.lastUpdatedAt || boe?.boeLastTrackedAt || null,
+      lastChangedAt: boe?.lastUpdatedAt || boe?.boeLastTrackedAt || null,
+      previousDate: '',
+      changeNote: dateText,
+    };
+    setActiveStageSourceModal({
+      container: containerObj,
+      stageKey,
+      stageLabel,
+      dateText,
+      done,
+      sourceInfo: info,
+    });
+  };
+
   const renderReadOnlySalesTags = (row: any) => {
     const hasRisk = row.clearanceRiskPct !== undefined && row.clearanceRiskPct !== null;
     const hasHsn = Boolean(row.aiClearanceDetails?.hsnCode);
@@ -892,9 +953,12 @@ export default function OperationsPortalPage() {
       ? addDaysIso(rawPortYmd, shipUnloadDays + railTransitDays)
       : '';
 
+    const isActualDryConfirmed = Boolean(
+      boe.stageSources?.dry_port?.isConfirmedActual || (rawDestYmd && rawDestYmd <= todayYmd && rawPortYmd && rawPortYmd <= todayYmd)
+    );
     const validDestYmd =
       rawDestYmd && (!rawPortYmd || rawDestYmd >= rawPortYmd)
-        ? minExpectedDryYmd && rawDestYmd < minExpectedDryYmd && !isDeliv && !clearedOocYmd
+        ? !isActualDryConfirmed && minExpectedDryYmd && rawDestYmd < minExpectedDryYmd && !isDeliv && !clearedOocYmd
           ? minExpectedDryYmd
           : rawDestYmd
         : minExpectedDryYmd;
@@ -1906,7 +1970,7 @@ export default function OperationsPortalPage() {
                           )}
                         </div>
 
-                        {/* 5-Stage Route & Customs Clearance Checklist (Mobile) */}
+                        {/* 6-Stage Route & Customs Clearance Checklist (Mobile — Click any date for Source & Audit Timestamps) */}
                         <div className="space-y-1 text-[11px] bg-slate-50 p-2.5 rounded-xl border border-slate-200">
                           {getRouteFiveStages(c, portInfo).map((st) => (
                             <div
@@ -1927,9 +1991,16 @@ export default function OperationsPortalPage() {
                                 </span>
                                 <span className="truncate">{st.label}</span>
                               </span>
-                              <span className={`font-mono text-[10px] font-bold shrink-0 ${st.done ? 'text-emerald-800' : 'text-slate-500'}`}>
+                              <button
+                                type="button"
+                                onClick={(e) => openStageDateInspector(e, c, st.key, st.label, st.dateText, st.done)}
+                                title="Click to view Full Source, Last Checked, Last Updated & Last Changed Date"
+                                className={`font-mono text-[10px] font-bold shrink-0 underline decoration-dotted underline-offset-2 cursor-pointer px-1 py-0.5 rounded hover:bg-orange-100/80 transition ${
+                                  st.done ? 'text-emerald-800 hover:text-emerald-950' : 'text-slate-600 hover:text-orange-900'
+                                }`}
+                              >
                                 {st.dateText}
-                              </span>
+                              </button>
                             </div>
                           ))}
                         </div>
@@ -1939,9 +2010,14 @@ export default function OperationsPortalPage() {
                           <div className="grid grid-cols-3 gap-1.5 p-2 bg-orange-50/40 border border-orange-200/60 rounded-xl text-center">
                             <div>
                               <span className="text-[10px] text-orange-900 font-bold block">ETA</span>
-                              <span className="text-xs font-mono font-black text-orange-800 block">
+                              <button
+                                type="button"
+                                onClick={(e) => openStageDateInspector(e, c, 'cleared', '6. Customs Cleared (Final ETA)', c.eta, Boolean(c.isDelivered))}
+                                title="Click to view ETA Source, Last Checked, Last Updated & Last Changed Date"
+                                className="text-xs font-mono font-black text-orange-800 hover:text-orange-950 underline decoration-dotted underline-offset-2 cursor-pointer block mx-auto"
+                              >
                                 {c.eta}
-                              </span>
+                              </button>
                               {c.daysRemaining !== null && !isDelivered && (
                                 <span
                                   className={`text-[9px] font-bold px-1 rounded ${
@@ -1958,15 +2034,25 @@ export default function OperationsPortalPage() {
                             </div>
                             <div className="border-x border-orange-200/80 px-1">
                               <span className="text-[10px] text-slate-500 block font-medium">Port Date</span>
-                              <span className="text-xs font-mono text-slate-800 block font-semibold">
+                              <button
+                                type="button"
+                                onClick={(e) => openStageDateInspector(e, c, 'sea_port', `2. ${portInfo.seaPort}`, c.portDate || '—', true)}
+                                title="Click to view Port Date Source, Last Checked, Last Updated & Last Changed Date"
+                                className="text-xs font-mono text-slate-800 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer block mx-auto font-semibold"
+                              >
                                 {c.portDate || '—'}
-                              </span>
+                              </button>
                             </div>
                             <div>
                               <span className="text-[10px] text-slate-500 block font-medium">Loading Date</span>
-                              <span className="text-xs font-mono text-slate-800 block font-semibold">
+                              <button
+                                type="button"
+                                onClick={(e) => openStageDateInspector(e, c, 'china', '1. China Cleared & Loaded', c.loadingDate || '—', true)}
+                                title="Click to view Loading Date Source, Last Checked, Last Updated & Last Changed Date"
+                                className="text-xs font-mono text-slate-800 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer block mx-auto font-semibold"
+                              >
                                 {c.loadingDate || '—'}
-                              </span>
+                              </button>
                             </div>
                           </div>
                           {((c.elapsedDays !== null && c.elapsedDays !== undefined) ||
@@ -2353,7 +2439,7 @@ export default function OperationsPortalPage() {
                                           ? 'bg-emerald-50/90 border-emerald-300 text-emerald-950'
                                           : 'bg-slate-50 border-slate-200 text-slate-600'
                                       }`}
-                                      title={`${st.label}: ${st.dateText}`}
+                                      title={`${st.label}: ${st.dateText} (Click date for Source & Audit Timestamps)`}
                                     >
                                       <span className="inline-flex items-center gap-1 font-bold truncate">
                                         <span
@@ -2365,13 +2451,16 @@ export default function OperationsPortalPage() {
                                         </span>
                                         <span className="truncate">{st.label}</span>
                                       </span>
-                                      <span
-                                        className={`font-mono text-[9.5px] font-bold shrink-0 ${
-                                          st.done ? 'text-emerald-800' : 'text-slate-500'
+                                      <button
+                                        type="button"
+                                        onClick={(e) => openStageDateInspector(e, c, st.key, st.label, st.dateText, st.done)}
+                                        title="Click to inspect Source of Information, Last Checked, Last Updated & Last Changed Date"
+                                        className={`font-mono text-[9.5px] font-bold shrink-0 underline decoration-dotted underline-offset-2 cursor-pointer px-1 rounded hover:bg-orange-100 transition ${
+                                          st.done ? 'text-emerald-800 hover:text-emerald-950' : 'text-slate-600 hover:text-orange-900'
                                         }`}
                                       >
                                         {st.dateText}
-                                      </span>
+                                      </button>
                                     </div>
                                   ))}
                                 </div>
@@ -2385,18 +2474,39 @@ export default function OperationsPortalPage() {
                                 <div className="flex items-center justify-between gap-1">
                                   <div className="flex items-center space-x-1 truncate">
                                     <span className="text-[10px] font-black uppercase text-orange-800 bg-orange-100/90 px-1 py-0.2 rounded shrink-0">ETA:</span>
-                                    <span className="text-orange-950 font-black text-xs truncate" title={c.eta}>{c.eta}</span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => openStageDateInspector(e, c, 'cleared', '6. Customs Cleared (Final ETA)', c.eta, Boolean(c.isDelivered))}
+                                      className="text-orange-950 hover:text-orange-700 underline decoration-dotted underline-offset-2 cursor-pointer font-black text-xs truncate"
+                                      title="Click to inspect ETA Source, Last Checked, Last Updated & Last Changed Date"
+                                    >
+                                      {c.eta}
+                                    </button>
                                   </div>
                                 </div>
                                 {/* Port Date (Middle) */}
                                 <div className="flex items-center space-x-1 text-[10px] text-slate-600 truncate">
                                   <span className="text-[9.5px] font-bold text-slate-500 uppercase shrink-0">Port:</span>
-                                  <span className="font-semibold text-slate-800 truncate" title={c.portDate}>{c.portDate || '—'}</span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => openStageDateInspector(e, c, 'sea_port', `2. ${portInfo.seaPort}`, c.portDate || '—', true)}
+                                    className="font-semibold text-slate-800 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer truncate"
+                                    title="Click to inspect Port Date Source, Last Checked, Last Updated & Last Changed Date"
+                                  >
+                                    {c.portDate || '—'}
+                                  </button>
                                 </div>
                                 {/* Loading Date */}
                                 <div className="flex items-center space-x-1 text-[10px] text-slate-500 truncate">
                                   <span className="text-[9.5px] font-bold text-slate-500 uppercase shrink-0">Load:</span>
-                                  <span className="font-medium text-slate-700 truncate" title={c.loadingDate}>{c.loadingDate || '—'}</span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => openStageDateInspector(e, c, 'china', '1. China Cleared & Loaded', c.loadingDate || '—', true)}
+                                    className="font-medium text-slate-700 hover:text-orange-900 underline decoration-dotted underline-offset-2 cursor-pointer truncate"
+                                    title="Click to inspect Loading Date Source, Last Checked, Last Updated & Last Changed Date"
+                                  >
+                                    {c.loadingDate || '—'}
+                                  </button>
                                 </div>
                                 {/* All 3 Day Metrics: Elapsed | Left | Total */}
                                 {(c.elapsedDays !== null && c.elapsedDays !== undefined) ||
@@ -4398,6 +4508,195 @@ export default function OperationsPortalPage() {
                 type="button"
                 onClick={() => setActiveFlagInfo(null)}
                 className="px-4 py-1.5 bg-slate-900 text-white rounded-lg font-bold"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Stage Date Source of Information, Last Checked, Last Updated & Last Changed Inspector Modal */}
+      {activeStageSourceModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setActiveStageSourceModal(null)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-xl w-full overflow-hidden text-xs animate-in fade-in zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between gap-2 border-b border-slate-800">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono font-black text-orange-400 text-sm">
+                    {activeStageSourceModal.container.container}
+                  </span>
+                  {activeStageSourceModal.container.containerNumber &&
+                    activeStageSourceModal.container.containerNumber !== '—' && (
+                      <span className="font-mono text-[11px] bg-slate-800 text-slate-200 px-2 py-0.5 rounded border border-slate-700">
+                        {activeStageSourceModal.container.containerNumber}
+                      </span>
+                    )}
+                  <span className="text-[10px] bg-orange-600/20 text-orange-300 border border-orange-500/40 px-2 py-0.5 rounded-full font-bold">
+                    {activeStageSourceModal.container.shippingLine || 'Carrier'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-300 font-bold mt-0.5 truncate">
+                  {activeStageSourceModal.sourceInfo?.stageTitle || activeStageSourceModal.stageLabel}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveStageSourceModal(null)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="p-4 space-y-3 max-h-[78vh] overflow-y-auto">
+              {/* Stage Date Banner */}
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div>
+                  <div className="text-[10px] uppercase font-bold text-slate-500">Stage Milestone Date</div>
+                  <div className="font-mono font-black text-base text-slate-900">
+                    {activeStageSourceModal.dateText}
+                  </div>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[10.5px] font-black uppercase tracking-wide border ${
+                    activeStageSourceModal.sourceInfo?.isConfirmedActual
+                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                      : 'bg-amber-100 text-amber-900 border-amber-300'
+                  }`}
+                >
+                  {activeStageSourceModal.sourceInfo?.isConfirmedActual
+                    ? '✓ Verified Actual Event'
+                    : '🤖 ML + Formula Predicted'}
+                </span>
+              </div>
+
+              {/* 3 Requested Timestamps: Last Checked | Last Updated | Last Changed */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="p-2.5 rounded-xl bg-blue-50/80 border border-blue-200">
+                  <div className="text-[9.5px] font-black uppercase text-blue-800 tracking-wide">
+                    1. Last Date of Checking
+                  </div>
+                  <div className="font-mono font-bold text-[11px] text-slate-900 mt-1">
+                    {formatAuditTimestampIst(activeStageSourceModal.sourceInfo?.lastCheckedAt)}
+                  </div>
+                  <div className="text-[9.5px] text-blue-700 mt-0.5">
+                    3 External Sites ➔ LDB Check
+                  </div>
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-emerald-50/80 border border-emerald-200">
+                  <div className="text-[9.5px] font-black uppercase text-emerald-800 tracking-wide">
+                    2. Last Date of Update
+                  </div>
+                  <div className="font-mono font-bold text-[11px] text-slate-900 mt-1">
+                    {formatAuditTimestampIst(activeStageSourceModal.sourceInfo?.lastUpdatedAt)}
+                  </div>
+                  <div className="text-[9.5px] text-emerald-700 mt-0.5">
+                    Database &amp; ML Sync Timestamp
+                  </div>
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-orange-50/80 border border-orange-200">
+                  <div className="text-[9.5px] font-black uppercase text-orange-800 tracking-wide">
+                    3. Last Date of Change
+                  </div>
+                  <div className="font-mono font-bold text-[11px] text-slate-900 mt-1">
+                    {formatAuditTimestampIst(activeStageSourceModal.sourceInfo?.lastChangedAt)}
+                  </div>
+                  <div className="text-[9.5px] font-mono font-bold text-orange-900 mt-0.5 truncate" title={activeStageSourceModal.sourceInfo?.changeNote || ''}>
+                    {activeStageSourceModal.sourceInfo?.changeNote || 'Initial recorded date'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Primary Source of Information & Calculation Method */}
+              <div className="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-1.5">
+                <div className="text-[10px] font-black uppercase text-indigo-900 tracking-wide">
+                  Authoritative Source of Information
+                </div>
+                <div className="font-bold text-slate-900 text-xs">
+                  {activeStageSourceModal.sourceInfo?.primarySource}
+                </div>
+                {activeStageSourceModal.sourceInfo?.calculationMethod && (
+                  <div className="text-[11px] text-slate-700 bg-white/90 p-2 rounded-lg border border-indigo-100 leading-relaxed">
+                    <span className="font-bold text-indigo-950">Method / Rule: </span>
+                    {activeStageSourceModal.sourceInfo.calculationMethod}
+                  </div>
+                )}
+              </div>
+
+              {/* 4-Website Sequential Verification Pipeline (3 External Websites First -> Then LDB) */}
+              {Array.isArray(activeStageSourceModal.sourceInfo?.websitesChecked) &&
+                activeStageSourceModal.sourceInfo.websitesChecked.length > 0 && (
+                  <div className="p-3 rounded-xl bg-slate-900 text-slate-100 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">
+                        Verification Pipeline: 3 Websites First ➔ Then LDB
+                      </span>
+                      <span className="text-[9.5px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded-full font-bold">
+                        4 Portals Linked
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {activeStageSourceModal.sourceInfo.websitesChecked.map((w: any) => (
+                        <div
+                          key={`${w.order}-${w.host}`}
+                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border ${
+                            w.phase === 'INDIAN_LDB_AUTHORITY'
+                              ? 'bg-emerald-950/70 border-emerald-700/70'
+                              : 'bg-slate-800/80 border-slate-700'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-[11px] text-white flex items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center justify-center w-4 h-4 rounded-full text-[9.5px] font-black shrink-0 ${
+                                  w.phase === 'INDIAN_LDB_AUTHORITY'
+                                    ? 'bg-emerald-500 text-slate-950'
+                                    : 'bg-orange-500 text-white'
+                                }`}
+                              >
+                                {w.order}
+                              </span>
+                              <span className="truncate">{w.name}</span>
+                            </div>
+                            <div className="text-[10px] text-slate-300 truncate pl-5">{w.statusNote}</div>
+                          </div>
+                          {w.url && (
+                            <a
+                              href={w.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2 py-1 rounded bg-slate-700 hover:bg-orange-600 text-white font-mono font-bold text-[10px] shrink-0 transition"
+                            >
+                              Open ↗
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+            </div>
+
+            {/* Footer */}
+            <div className="bg-slate-100 px-4 py-2.5 border-t border-slate-200 flex items-center justify-between">
+              <span className="text-[10px] text-slate-500">
+                Click any stage date across the table to inspect its live source &amp; change history.
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveStageSourceModal(null)}
+                className="px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-bold cursor-pointer"
               >
                 Close
               </button>

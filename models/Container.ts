@@ -73,6 +73,7 @@ export interface IContainer extends Document {
   examinationRemarks?: string;  // RMS / First Check / Second Check / BOE clearance notes
   boeSource?: string;           // Manual | Auto-Agent (Remarks/Docs) | ULIP-ICEGATE | LDB+Docs
   boeLastTrackedAt?: Date | null; // Timestamp when BOE Tracking Agent last synced this container
+  stageTrackingMeta?: Record<string, any> | null; // Per-stage source, 3-website+LDB check, lastCheckedAt, lastUpdatedAt, lastChangedAt
   lastModifiedBy?: string;      // Username of the user who last changed/updated data
   lastModifiedByRole?: string;  // Role of the user who last changed/updated data
   modifiedHistory?: Array<{ timestamp: Date; username: string; action: string; details?: any }>; // Change audit trail
@@ -128,6 +129,7 @@ const ContainerSchema = new Schema<IContainer>(
     examinationRemarks: { type: String, default: '', trim: true },
     boeSource: { type: String, default: '', trim: true },
     boeLastTrackedAt: { type: Date, default: null },
+    stageTrackingMeta: { type: Schema.Types.Mixed, default: null },
     lastModifiedBy: { type: String, default: '', index: true, trim: true },
     lastModifiedByRole: { type: String, default: '', trim: true },
     modifiedHistory: { type: [Schema.Types.Mixed], default: [] },

@@ -14,6 +14,7 @@ import {
   isRailOutDestination,
   parseFlexibleDate,
   parseReceiptDate,
+  reconstructActualVoyageMilestones,
   SEA_PORT_CLEARANCE_FORMULA_DAYS,
 } from '@/lib/dateUtils';
 import { computeContainerStatus } from '@/lib/containerStatus';
@@ -1473,9 +1474,22 @@ export function predictProperEta(
   const rawLoadDate = toYmdFlexible(containerDoc.loadingDate) || toYmdFlexible(containerDoc.startDate);
   const fallbackCreatedYmd = toYmdFlexible(containerDoc.allottedActualAt || containerDoc.createdAt);
   const loadDate = rawLoadDate || (fallbackCreatedYmd ? addFilingBufferDays(fallbackCreatedYmd, -2) : '');
-  const confirmedPortDate =
+  const rawDbPortDate =
     toYmdFlexible(containerDoc.portDate) || toYmdFlexible(containerDoc.rawEta);
-  const storedDestDate = toYmdFlexible(containerDoc.destinationDate);
+  const rawStoredDestDate = toYmdFlexible(containerDoc.destinationDate);
+  const reconstructedMilestones = reconstructActualVoyageMilestones({
+    loadingDate: loadDate,
+    shippedTo,
+    remarks,
+    ldbData: ldbData ? { found: ldbData.statusType === 'RAIL_OUT' || ldbData.statusType === 'SEA_PORT', ...ldbData } : undefined,
+    existingPortDate: rawDbPortDate,
+    existingRailOutDate: toYmdFlexible(containerDoc.railOutDate),
+    existingDestDate: rawStoredDestDate,
+  });
+  const confirmedPortDate =
+    reconstructedMilestones.actualSeaPortDate || rawDbPortDate;
+  const storedDestDate =
+    reconstructedMilestones.actualDryPortDate || rawStoredDestDate;
   const storedEta = toYmdFlexible(containerDoc.eta);
   const deliveryYmd = toYmdFlexible(containerDoc.deliveryDate);
 
@@ -1488,7 +1502,9 @@ export function predictProperEta(
   const pairwiseIntervals = computeDynamicTimestampPermutations(containerDoc, histStats, earliestReceiptYmd);
   const pairwiseDeviationScore = computePairwiseDeviationScore(pairwiseIntervals);
 
-  const rawDetectedRailOut = detectActualRailOutDate(remarks, ldbData, containerDoc.railOutDate);
+  const rawDetectedRailOut =
+    reconstructedMilestones.actualRailOutDate ||
+    detectActualRailOutDate(remarks, ldbData, containerDoc.railOutDate);
   const railOutRemarkYmd =
     rawDetectedRailOut && (!confirmedPortDate || rawDetectedRailOut >= confirmedPortDate)
       ? rawDetectedRailOut
@@ -1729,49 +1745,51 @@ export function predictProperEta(
     );
   }
   const mlEstimatedBufferDays = Math.max(
-    isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS,
-    Math.min(isRail ? 10 : 30, mlLearnedBaseBuffer + effectiveNewsAdj)
+    isRail ? 5 : 12,
+    Math.min(isRail ? 9 : 25, mlLearnedBaseBuffer + effectiveNewsAdj)
   );
   const mlBufferRangeMinDays = ensBufferPred
-    ? Math.max(isRail ? 4 : 4, Math.min(isRail ? 7 : 30, Math.round(ensBufferPred.p10Days + effectiveNewsAdj)))
-    : Math.max(isRail ? 4 : 4, mlEstimatedBufferDays - (isRail ? 1 : 3));
+    ? Math.max(isRail ? 5 : 10, Math.min(isRail ? 8 : 25, Math.round(ensBufferPred.p10Days + effectiveNewsAdj)))
+    : Math.max(isRail ? 5 : 10, mlEstimatedBufferDays - (isRail ? 1 : 2));
   const mlBufferRangeMaxDays = ensBufferPred
-    ? Math.max(isRail ? 4 : 4, Math.min(isRail ? 7 : 35, Math.round(ensBufferPred.p90Days + effectiveNewsAdj)))
-    : Math.min(isRail ? 7 : 35, mlEstimatedBufferDays + (isRail ? 1 : 4));
+    ? Math.max(isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS, Math.min(isRail ? 10 : 30, Math.round(ensBufferPred.p90Days + effectiveNewsAdj)))
+    : Math.min(isRail ? 9 : 28, Math.max(isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS, mlEstimatedBufferDays + (isRail ? 1 : 3)));
 
-  // Risk-Priced All-Events Customer Stability Buffer (~P75 quantile + item/entry/holiday/weather cushion)
-  // For Rail-Out -> Derail -> Dry Port, strictly enforce Dry Port Date + 4 to 7 days!
-  const entryComplexityExtra = entryCountPred >= 10 || uniqueItemCountPred >= 5 ? 1 : 0;
-  const cargoTypeExtra = cargoTypePred === 'battery' || cargoTypePred === 'copy' ? 1 : 0;
-  const quantileSpreadExtra = Math.max(1, Math.round((mlBufferRangeMaxDays - mlEstimatedBufferDays) * 0.6));
+  // Risk-Priced All-Events Customer Stability Buffer (Dry Port + 7d floor / Sea Port + 15d floor + ML risk/holiday calibration)
+  const entryComplexityExtra = entryCountPred >= 12 || uniqueItemCountPred >= 6 ? 1 : 0;
+  const cargoTypeExtra = cargoTypePred === 'battery' || cargoTypePred === 'copy' || isHighRiskItem ? 1 : 0;
+  const quantileSpreadExtra = Math.max(0, Math.round((mlBufferRangeMaxDays - mlEstimatedBufferDays) * 0.5));
   const mlCustomerBufferDays = isRail
     ? Math.max(
-        4,
+        DRY_PORT_CLEARANCE_FORMULA_DAYS,
         Math.min(
-          7,
-          mlEstimatedBufferDays + (entryComplexityExtra || cargoTypeExtra || holidayRiskDays > 0 ? 1 : 0)
+          9,
+          Math.max(DRY_PORT_CLEARANCE_FORMULA_DAYS, mlEstimatedBufferDays) +
+            (entryComplexityExtra + cargoTypeExtra >= 2 || holidayRiskDays >= 2 ? 1 : 0)
         )
       )
     : Math.max(
-        mlEstimatedBufferDays + 1,
+        SEA_PORT_CLEARANCE_FORMULA_DAYS,
         Math.min(
-          34,
-          mlEstimatedBufferDays + quantileSpreadExtra + entryComplexityExtra + cargoTypeExtra + (holidayRiskDays > 0 ? 1 : 0)
+          24,
+          Math.max(SEA_PORT_CLEARANCE_FORMULA_DAYS, mlEstimatedBufferDays) +
+            quantileSpreadExtra +
+            (entryComplexityExtra || cargoTypeExtra || holidayRiskDays > 0 ? 1 : 0)
         )
       );
 
-  // Explicit Internal Precision ML ETA (P50) vs Customer-Facing Stable ETA (P75-P80, Sunday/Holiday safe)
-  // Post-Rail-Out 4..7 Day Holiday-Aware ML Buffer: anchored directly from the day AFTER Rail-Out when recorded!
+  // Explicit Internal Precision ML ETA (P50) vs Customer-Facing ML-Calibrated ETA (Sunday/Holiday + Cargo/Port risk safe)
+  // IMPORTANT: For Rail -> Dry Port routes, clearance buffer anchors on Dry Port Arrival Date (NOT Sea Port Rail-Out Date)!
   const effectiveAnchorPort = estimatedPortDate || (mlPredictedPortDate !== 'Pending' ? mlPredictedPortDate : '');
   const anchorDryForFormula = storedDestDate || (baseDestDate !== 'Pending' ? baseDestDate : '');
   const postRailOutAnchor = isRail
-    ? (railOutRemarkYmd || anchorDryForFormula || (mlPredictedPortDate !== 'Pending' ? calculateContainerEtaDates(mlPredictedPortDate, isRail, undefined, shippedTo, remarks, ldbData).destinationDate : ''))
+    ? (anchorDryForFormula || (mlPredictedPortDate !== 'Pending' ? calculateContainerEtaDates(mlPredictedPortDate, isRail, undefined, shippedTo, remarks, ldbData, railOutRemarkYmd || undefined).destinationDate : ''))
     : '';
   const mlPostRailResult =
     isRail && postRailOutAnchor && postRailOutAnchor !== 'Pending'
       ? computeMlPostRailOutBufferEta({
           anchorDate: postRailOutAnchor,
-          learnedBaseDays: mlEstimatedBufferDays,
+          learnedBaseDays: Math.max(DRY_PORT_CLEARANCE_FORMULA_DAYS, mlEstimatedBufferDays),
           newsDelayDays: effectiveNewsAdj,
           entryCount: entryCountPred,
           uniqueItemCount: uniqueItemCountPred,
@@ -1845,14 +1863,14 @@ export function predictProperEta(
   }
 
   const internalEta = modelPredictedEta;
-  const rawCustomerAnchor = isRail ? (railOutRemarkYmd || anchorDryForFormula || mlPredDestFromOcean) : (effectiveAnchorPort || mlPredictedPortDate);
+  const rawCustomerAnchor = isRail ? (anchorDryForFormula || mlPredDestFromOcean) : (effectiveAnchorPort || mlPredictedPortDate);
   const customerStableEta = stageRefinedCustomerEta
     ? stageRefinedCustomerEta
-    : isRail && mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
+    : isRail && rawCustomerAnchor && rawCustomerAnchor !== 'Pending'
     ? skipHolidayOrSunday(
         addFilingBufferDays(
           rawCustomerAnchor,
-          Math.max(4, Math.min(7, Math.max(mlPostRailResult.bufferDays, mlCustomerBufferDays)))
+          Math.max(DRY_PORT_CLEARANCE_FORMULA_DAYS, Math.min(9, mlCustomerBufferDays))
         )
       )
     : rawCustomerAnchor && rawCustomerAnchor !== 'Pending'
@@ -2118,21 +2136,24 @@ export function predictProperEta(
   }
 
   // Error Check 6: LDB shows RAIL_OUT at inland ICD while DB destinationDate is still in future
-  if (!isDeliv && options?.ldbStatusType === 'RAIL_OUT' && storedDestDate && storedDestDate > addFilingBufferDays(todayStr, 1)) {
-    mlErrors.push(`LDB confirms container already railed out (${options.ldbOrgName || 'ICD'}), while DB Dry Port date is future (${storedDestDate}).`);
+  if (!isDeliv && options?.ldbStatusType === 'RAIL_OUT' && rawStoredDestDate && rawStoredDestDate > addFilingBufferDays(todayStr, 1)) {
+    const anchoredIcdYmd = reconstructedMilestones.actualDryPortDate || todayStr;
+    mlErrors.push(
+      `LDB confirms container already at/railed to ${options.ldbOrgName || 'ICD'} (${anchoredIcdYmd}), while DB Dry Port date was future (${rawStoredDestDate}).`
+    );
     if (mlRecommendedMethod === 'STANDARD_RULE_MATCHED') {
       mlRecommendedMethod = 'ANCHOR_ACTUAL_LDB_ICD';
-      mlCorrectedDestDate = todayStr;
-      mlCorrectedEta = addFilingBufferDays(todayStr, 10);
+      mlCorrectedDestDate = anchoredIcdYmd;
+      mlCorrectedEta = skipHolidayOrSunday(addFilingBufferDays(anchoredIcdYmd, DRY_PORT_CLEARANCE_FORMULA_DAYS));
     }
   }
 
   if (isRail) {
     modelFactors.push(
-      `Rail (${railInfo.seaPort} -> ${railInfo.dryPort}: ${railInfo.distanceKm} km @ 250 km/d = ${railTransitDays}d) + 10d ICD clearance`
+      `Rail (${railInfo.seaPort} -> ${railInfo.dryPort}: ${railInfo.distanceKm} km @ 24.5 km/h avg = ${railTransitDays}d) + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d Dry Port clearance`
     );
   } else {
-    modelFactors.push(`Sea Port Final (${railInfo.seaPort}) + 15d clearance`);
+    modelFactors.push(`Sea Port Final (${railInfo.seaPort}) + ${SEA_PORT_CLEARANCE_FORMULA_DAYS}d clearance`);
   }
   modelFactors.push(
     `Point-by-Point Avg: Receipt->Load ${r2lBucket.avgDays}d (±${r2lBucket.maeDays}d) | Load->Port ${l2pBucket.avgDays}d (±${l2pBucket.maeDays}d) | Clearance->Deliv ${d2delBucket.avgDays}d (±${d2delBucket.maeDays}d)`

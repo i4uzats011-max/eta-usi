@@ -809,10 +809,13 @@ const RAIL_DISTANCE_KM: Record<SeaPortKey, Record<DryPortKey, number>> = {
 
 export function isMidRouteRailJunction(text?: string): boolean {
   if (!text) return false;
-  return /\b(CHITROD|PALANPUR|VIRAMGAM|PHULERA|PIPRALA|MARWAR|AJMER|MAHESANA|REENGUS|ATELI)\b/i.test(text);
+  return /\b(CHITROD|PALANPUR|VIRAMGAM|PHULERA|PIPRALA|MARWAR|AJMER|MAHESANA|REENGUS|RINGAS|ATELI|DISA|BHILDI|SAMAKHIALI|RADHANPUR|KISHANGARH|MANDHOPUR|MADHOPUR|SIROHI|FALNA|BEAWAR|BANDIKUI|NARNAUL|NIM\s*KA\s*THANA)\b/i.test(
+    text
+  );
 }
 
 export function detectSeaPortKey(text: string): SeaPortKey | null {
+  if (isMidRouteRailJunction(text)) return null;
   if (/\bMUNDRA\b|\bINMUN\b|\bACMTPL\b|\bCT2\b|\bAMCT\b/i.test(text)) return 'MUNDRA';
   if (/\bPIPAVAV\b|\bINPAV\b|\bAPMT\s*PIPAVAV\b/i.test(text)) return 'PIPAVAV';
   if (/NHAVA\s*SHEVA|\bJNPT\b|\bINNSA\b|\bNSFT\b|\bNSICT\b|\bNSIGT\b|\bBMCT\b|\bGTI\b|\bMUMBAI\b/i.test(text)) return 'NHAVA_SHEVA';
@@ -825,7 +828,7 @@ export function detectSeaPortKey(text: string): SeaPortKey | null {
 }
 
 export function detectDryPortKey(text: string): DryPortKey | null {
-  if (!text) return null;
+  if (!text || isMidRouteRailJunction(text)) return null;
   if (/KATHUWAS|KHATUWAS|NEEMRANA|\bCMLK\b|\bINCML6?\b/i.test(text)) return 'KATHUWAS';
   if (/TUGHLAKABAD|\bTKD\b|\bINTKD6?\b/i.test(text)) return 'TUGHLAKABAD';
   if (/\bDADRI\b|\bDER\b|\bINDER6?\b|\bSTAR\s*TRACK\b|\bALBATROSS\b/i.test(text)) return 'DADRI';
@@ -836,8 +839,8 @@ export function detectDryPortKey(text: string): DryPortKey | null {
   if (/\bSONIPAT\b|\bBARHI\b|\bINSON6?\b/i.test(text)) return 'SONIPAT';
   if (/\bREWARI\b|\bBAWAL\b|\bPALI\b|\bINREW6?\b/i.test(text)) return 'REWARI_BAWAL';
   if (/\bPANIPAT\b|\bJATTIPUR\b|\bINPNP6?\b/i.test(text)) return 'PANIPAT';
-  // Note: CHITROD / PALANPUR are mid-route rail junctions in Gujarat, NOT Dry Ports!
-  if (/\bSANAND\b|AHMEDABAD|\bINSND6?\b/i.test(text) && !isMidRouteRailJunction(text)) return 'SANAND';
+  // Require ICD Sanand / Thar / INSND6 (do not match bare "Ahmedabad Division" railway division string!)
+  if ((/\bSANAND\b|ICD\s*AHMEDABAD|\bTHAR\s*DRY|\bINSND6?\b/i.test(text)) && !isMidRouteRailJunction(text)) return 'SANAND';
   if (/LUDHIANA|DHANDE|\bDDL\b|\bSNL\b|\bINLDH6?\b/i.test(text)) return 'LUDHIANA';
   if (/\bKANPUR\b|\bJHI\b|\bCPC\b|\bINKNU6?\b/i.test(text)) return 'KANPUR';
   return null;
@@ -926,8 +929,216 @@ export function calculateRailTransitInfo(
 
 import { getEventsForDate } from '@/lib/calendarData';
 
+function toIstYmdFromTimestamp(rawTs?: string | Date | null): string {
+  if (!rawTs) return '';
+  const dt = rawTs instanceof Date ? rawTs : new Date(rawTs);
+  if (isNaN(dt.getTime())) return '';
+  return new Date(dt.getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
 /**
- * Detects an actual recorded Rail-Out date (YYYY-MM-DD) from explicit field, container remarks, or live LDB RAIL_OUT status.
+ * Reconstructs verified actual Indian voyage milestone dates (`actualSeaPortDate`, `actualRailOutDate`, `actualDryPortDate`)
+ * from timestamped LDB Gatishakti remark observations (`createdAt` in IST) + live LDB status so early vessel arrivals
+ * (e.g. CMAU7817342 arriving at Adani CMA Mundra Terminal in 12d on 09 Dec, railing out via Disa on 11 Dec, and reaching
+ * CONCOR Neemrana / Kathuwas on 13 Dec) are never clobbered by stale initial +23d heuristic portDate guesses!
+ */
+export function reconstructActualVoyageMilestones(params: {
+  loadingDate?: string;
+  shippedTo?: string;
+  remarks?: any[];
+  ldbData?: { found?: boolean; statusType?: string; orgName?: string; staleVoyageFiltered?: boolean };
+  existingPortDate?: string;
+  existingRailOutDate?: string;
+  existingDestDate?: string;
+}): {
+  hasOperatorVerifiedPortLock: boolean;
+  operatorVerifiedPortDate: string;
+  actualSeaPortDate: string;
+  actualSeaPortTerminal: string;
+  actualSeaPortObservedAt: string;
+  actualRailOutDate: string;
+  actualRailOutLocation: string;
+  actualRailOutObservedAt: string;
+  actualDryPortDate: string;
+  actualDryPortTerminal: string;
+  actualDryPortObservedAt: string;
+} {
+  const todayIstYmd = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+  const loadDt = params.loadingDate ? parseReceiptDate(params.loadingDate) : null;
+  const loadYmd = loadDt && !isNaN(loadDt.getTime()) ? loadDt.toISOString().slice(0, 10) : '';
+  const minValidIndiaYmd = loadYmd ? addFilingBufferDays(loadYmd, 10) : '2020-01-01';
+
+  const bookedText = String(params.shippedTo || '');
+  const bookedSea = detectSeaPortKey(bookedText);
+  const bookedDry = detectDryPortKey(bookedText);
+  const isWestCoastDelhiCorridor =
+    (bookedSea ? SEA_PORT_DEFINITIONS[bookedSea].isDelhiWestCoastGateway : true) ||
+    (bookedDry ? DRY_PORT_DEFINITIONS[bookedDry].isDelhiNcrCluster : false) ||
+    /MUNDRA|PIPAVAV|NHAVA|DELHI|KATHUWAS|NEEMRANA|TKD|DADRI|LONI|GARHI|ACTL|PPG|SONIPAT/i.test(bookedText);
+
+  let hasOperatorVerifiedPortLock = false;
+  let operatorVerifiedPortDate = '';
+  let actualSeaPortDate = '';
+  let actualSeaPortTerminal = '';
+  let actualSeaPortObservedAt = '';
+  let actualRailOutDate = '';
+  let actualRailOutLocation = '';
+  let actualRailOutObservedAt = '';
+  let actualDryPortDate = '';
+  let actualDryPortTerminal = '';
+  let actualDryPortObservedAt = '';
+
+  const remarks = Array.isArray(params.remarks) ? params.remarks : [];
+  // Sort chronologically by actual observation timestamp (`createdAt`) first, falling back to `date`
+  const sortedByObserved = [...remarks].sort((a: any, b: any) => {
+    const ta = a?.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tb = b?.createdAt ? new Date(b.createdAt).getTime() : 0;
+    if (ta && tb && ta !== tb) return ta - tb;
+    return String(a?.date || '').localeCompare(String(b?.date || ''));
+  });
+
+  for (const r of sortedByObserved) {
+    const txt = String(typeof r === 'string' ? r : r?.remarks || '').trim();
+    if (!txt) continue;
+
+    // Detect explicit operator ground-truth port date lock (e.g. USSI-357 = 2026-12-25)
+    if (/\[Operator Verified Ground-Truth\]/i.test(txt)) {
+      const mIso = txt.match(/\b(202\d-\d{2}-\d{2})\b/);
+      if (mIso) {
+        hasOperatorVerifiedPortLock = true;
+        operatorVerifiedPortDate = mIso[1];
+      }
+      continue;
+    }
+
+    if (!/Indian Railway LDB Track|LDB Gatishakti/i.test(txt)) continue;
+
+    const observedIstYmd =
+      toIstYmdFromTimestamp(r?.createdAt) ||
+      (/^\d{4}-\d{2}-\d{2}/.test(String(r?.date || '')) ? String(r.date).slice(0, 10) : '');
+    if (!observedIstYmd || observedIstYmd < minValidIndiaYmd || observedIstYmd > todayIstYmd) continue;
+
+    // Extract terminal / station name after colon
+    const locMatch = txt.match(/(?:terminal|located at)\s*:\s*([^.]+(?:\.[A-Z]+)?)/i);
+    const locStr = (locMatch ? locMatch[1] : txt).trim();
+
+    // Reject far-south non-corridor stale LDB hits (e.g. Chennai CITPL on a West-Coast -> Delhi container)
+    const seaKey = detectSeaPortKey(locStr);
+    if (isWestCoastDelhiCorridor && seaKey && !SEA_PORT_DEFINITIONS[seaKey].isDelhiWestCoastGateway && SEA_PORT_DEFINITIONS[seaKey].distanceFromDelhiKm >= 1700) {
+      continue;
+    }
+
+    const isJunction = isMidRouteRailJunction(locStr);
+    const dryKey = !isJunction ? detectDryPortKey(locStr) : null;
+
+    if (seaKey && !isJunction && !dryKey) {
+      if (!actualSeaPortDate || observedIstYmd < actualSeaPortDate) {
+        actualSeaPortDate = observedIstYmd;
+        actualSeaPortTerminal = locStr;
+        actualSeaPortObservedAt = r?.createdAt ? new Date(r.createdAt).toISOString() : `${observedIstYmd}T00:00:00.000Z`;
+      }
+    } else if (isJunction) {
+      if (!actualRailOutDate || observedIstYmd < actualRailOutDate) {
+        actualRailOutDate = observedIstYmd;
+        actualRailOutLocation = locStr;
+        actualRailOutObservedAt = r?.createdAt ? new Date(r.createdAt).toISOString() : `${observedIstYmd}T00:00:00.000Z`;
+      }
+    } else if (dryKey || /\bICD\b|\bPFT\b|CONCOR/i.test(locStr)) {
+      if (!actualDryPortDate || observedIstYmd < actualDryPortDate) {
+        actualDryPortDate = observedIstYmd;
+        actualDryPortTerminal = locStr;
+        actualDryPortObservedAt = r?.createdAt ? new Date(r.createdAt).toISOString() : `${observedIstYmd}T00:00:00.000Z`;
+      }
+    }
+  }
+
+  // If operator explicitly locked a future Sea Port date (> today + 1), ignore any historical stale LDB traces
+  if (hasOperatorVerifiedPortLock && operatorVerifiedPortDate > addFilingBufferDays(todayIstYmd, 1)) {
+    return {
+      hasOperatorVerifiedPortLock,
+      operatorVerifiedPortDate,
+      actualSeaPortDate: '',
+      actualSeaPortTerminal: '',
+      actualSeaPortObservedAt: '',
+      actualRailOutDate: '',
+      actualRailOutLocation: '',
+      actualRailOutObservedAt: '',
+      actualDryPortDate: '',
+      actualDryPortTerminal: '',
+      actualDryPortObservedAt: '',
+    };
+  }
+
+  // Supplement from live LDB response if no historical remark existed yet
+  if (params.ldbData?.found && !params.ldbData.staleVoyageFiltered && params.ldbData.orgName) {
+    const liveLoc = params.ldbData.orgName;
+    const liveSea = detectSeaPortKey(liveLoc);
+    const liveJunc = isMidRouteRailJunction(liveLoc);
+    const liveDry = !liveJunc ? detectDryPortKey(liveLoc) : null;
+
+    if (liveSea && !liveJunc && !liveDry && !actualSeaPortDate) {
+      const exPort = String(params.existingPortDate || '').slice(0, 10);
+      actualSeaPortDate = exPort && exPort >= minValidIndiaYmd && exPort <= todayIstYmd ? exPort : todayIstYmd;
+      actualSeaPortTerminal = liveLoc;
+      actualSeaPortObservedAt = new Date().toISOString();
+    } else if (liveJunc && !actualRailOutDate) {
+      actualRailOutDate = todayIstYmd;
+      actualRailOutLocation = liveLoc;
+      actualRailOutObservedAt = new Date().toISOString();
+    } else if ((liveDry || /\bICD\b|\bPFT\b/i.test(liveLoc)) && !actualDryPortDate) {
+      const exDest = String(params.existingDestDate || '').slice(0, 10);
+      actualDryPortDate = exDest && exDest >= minValidIndiaYmd && exDest <= todayIstYmd ? exDest : todayIstYmd;
+      actualDryPortTerminal = liveLoc;
+      actualDryPortObservedAt = new Date().toISOString();
+    }
+  }
+
+  // Ensure monotonic chronological chain: Sea Port <= Rail Out <= Dry Port
+  if (actualDryPortDate && !actualRailOutDate) {
+    const exRail = String(params.existingRailOutDate || '').slice(0, 10);
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(exRail) &&
+      exRail >= (actualSeaPortDate || minValidIndiaYmd) &&
+      exRail <= actualDryPortDate
+    ) {
+      actualRailOutDate = exRail;
+      actualRailOutLocation = 'CONCOR Rail Out';
+    } else if (actualSeaPortDate && actualSeaPortDate < actualDryPortDate) {
+      const candidateRail = addFilingBufferDays(actualSeaPortDate, 2);
+      actualRailOutDate = candidateRail <= actualDryPortDate ? candidateRail : actualSeaPortDate;
+      actualRailOutLocation = 'CONCOR Rail Out (Reconciled)';
+    }
+  }
+
+  if ((actualRailOutDate || actualDryPortDate) && !actualSeaPortDate) {
+    const anchorInland = actualRailOutDate || actualDryPortDate;
+    const exPort = String(params.existingPortDate || '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(exPort) && exPort >= minValidIndiaYmd && exPort <= anchorInland) {
+      actualSeaPortDate = exPort;
+    } else {
+      const backDays = actualRailOutDate ? -2 : -6;
+      const backPort = addFilingBufferDays(anchorInland, backDays);
+      actualSeaPortDate = backPort >= minValidIndiaYmd ? backPort : minValidIndiaYmd;
+    }
+  }
+
+  return {
+    hasOperatorVerifiedPortLock,
+    operatorVerifiedPortDate,
+    actualSeaPortDate,
+    actualSeaPortTerminal,
+    actualSeaPortObservedAt,
+    actualRailOutDate,
+    actualRailOutLocation,
+    actualRailOutObservedAt,
+    actualDryPortDate,
+    actualDryPortTerminal,
+    actualDryPortObservedAt,
+  };
+}
+
+/**
+ * Detects an actual recorded Rail-Out date (YYYY-MM-DD) from explicit field, container remarks (including IST createdAt LDB junction scans), or live LDB RAIL_OUT status.
  */
 export function detectActualRailOutDate(
   remarks?: any[],
@@ -936,6 +1147,18 @@ export function detectActualRailOutDate(
 ): string {
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayIstYmd = nowIst.toISOString().slice(0, 10);
+
+  // 1. Prioritize LDB timestamped mid-route rail junction scan (`Disa`, `Marwar`, `Kishangarh`, `Chitrod`, `Palanpur`, etc.) if present in remarks
+  if (Array.isArray(remarks) && remarks.length > 0) {
+    const reconstructed = reconstructActualVoyageMilestones({
+      remarks,
+      ldbData,
+      existingRailOutDate: explicitRailOutDate,
+    });
+    if (reconstructed.actualRailOutDate && reconstructed.actualRailOutDate <= todayIstYmd) {
+      return reconstructed.actualRailOutDate;
+    }
+  }
 
   const cleanExplicit =
     explicitRailOutDate &&
@@ -1130,6 +1353,13 @@ export function calculateContainerEtaDates(
   postRailBufferDays?: number;
   postRailReason?: string;
 } {
+  const portDateInput =
+    typeof portDate === 'string'
+      ? portDate
+      : portDate && typeof portDate === 'object'
+      ? String((portDate as any).portDate || (portDate as any).rawEta || '')
+      : '';
+
   const railInfo = calculateRailTransitInfo(destinationStr, remarks, ldbData, overrideUnloadToRailDays);
   const actualRailOut = isRailOut ? detectActualRailOutDate(remarks, ldbData, explicitRailOutDate) : '';
   const cleanExplicitDry =
@@ -1140,7 +1370,7 @@ export function calculateContainerEtaDates(
       ? explicitDryPortDate.slice(0, 10)
       : '';
 
-  if (!portDate || portDate === 'Pending' || portDate === 'N/A' || portDate === '—') {
+  if (!portDateInput || portDateInput === 'Pending' || portDateInput === 'N/A' || portDateInput === '—') {
     if (isRailOut && (cleanExplicitDry || actualRailOut)) {
       const destDate =
         cleanExplicitDry || addFilingBufferDays(actualRailOut, railInfo.railTransitDays);
@@ -1177,7 +1407,7 @@ export function calculateContainerEtaDates(
     };
   }
 
-  const cleanPort = portDate.slice(0, 10);
+  const cleanPort = portDateInput.slice(0, 10);
   const seaPortEtaFormula = addFilingBufferDays(cleanPort, SEA_PORT_CLEARANCE_FORMULA_DAYS);
 
   if (isRailOut) {

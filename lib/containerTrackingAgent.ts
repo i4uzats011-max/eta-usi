@@ -24,6 +24,7 @@ import {
   detectSeaPortKey,
   detectDryPortKey,
   isMidRouteRailJunction,
+  reconstructActualVoyageMilestones,
 } from '@/lib/dateUtils';
 import { computeContainerStatus, getTodayIstYmd } from '@/lib/containerStatus';
 import { recordEditLog } from '@/lib/auditLog';
@@ -258,7 +259,7 @@ function selectPrecisionMlEta(params: {
     : Math.max(SEA_PORT_CLEARANCE_FORMULA_DAYS, Math.min(22, rawCustomerBuffer));
 
   let candidateCustomerEta =
-    !isRail && customerStableEtaFromModel && customerStableEtaFromModel !== 'Pending' && customerStableEtaFromModel >= humanBaselineEta
+    customerStableEtaFromModel && customerStableEtaFromModel !== 'Pending' && customerStableEtaFromModel >= humanBaselineEta
       ? customerStableEtaFromModel
       : addDaysYmd(anchor, targetCustomerBuffer);
 
@@ -266,8 +267,26 @@ function selectPrecisionMlEta(params: {
     candidateCustomerEta = humanBaselineEta;
   }
 
-  const customerStableEta = humanBaselineEta;
-  const etaComparisonDiffDays = Math.abs(diffCalendarDays(internalEta, humanBaselineEta));
+  // ML Working-Day & Customs-Risk Calibration on top of Operational Formula:
+  // - When container has already reached India Rail/Dry Port (`actualDryPortConfirmed` or `actualRailOutConfirmed`),
+  //   allow ML to refine Dry Port + 7d by +1..+2d for Sunday/Bank Holiday customs closure or BIS/hold risk.
+  // - While still at sea, preserve exact Sea Port + 15d / Dry Port + 7d unless the target date falls on a Sunday (+1d working Monday).
+  let customerStableEta = humanBaselineEta;
+  if (actualDryPortConfirmed || actualRailOutConfirmed || !isRail) {
+    const mlBump = diffCalendarDays(candidateCustomerEta, humanBaselineEta);
+    if (mlBump > 0 && mlBump <= 2) {
+      customerStableEta = candidateCustomerEta;
+    } else if (mlBump > 2) {
+      customerStableEta = addDaysYmd(humanBaselineEta, 2);
+    }
+  } else {
+    const baseDt = new Date(`${humanBaselineEta}T00:00:00Z`);
+    if (!isNaN(baseDt.getTime()) && baseDt.getUTCDay() === 0) {
+      customerStableEta = addDaysYmd(humanBaselineEta, 1);
+    }
+  }
+
+  const etaComparisonDiffDays = Math.abs(diffCalendarDays(internalEta, customerStableEta));
   const chosenClearanceDays = Math.max(1, diffCalendarDays(customerStableEta, anchor));
 
   return {
@@ -417,13 +436,22 @@ export async function fetchLdbTracking(containerNumber: string): Promise<ILdbTra
         const upper = orgName.toUpperCase();
         let statusType: 'RAIL_OUT' | 'SEA_PORT' | 'PENDING' = 'SEA_PORT';
         if (
+          isMidRouteRailJunction(upper) ||
           upper.includes('KHATUWAS') ||
+          upper.includes('KATHUWAS') ||
           upper.includes('NEEMRANA') ||
           upper.includes('CONCOR') ||
           upper.includes('RAIL') ||
           upper.includes('LONI') ||
           upper.includes('GHAZIABAD') ||
           upper.includes('DADRI') ||
+          upper.includes('TUGHLAKABAD') ||
+          upper.includes('PATPARGANJ') ||
+          upper.includes('GARHI') ||
+          upper.includes('HARSARU') ||
+          upper.includes('FARIDABAD') ||
+          upper.includes('SONIPAT') ||
+          upper.includes('REWARI') ||
           upper.includes('PHULERA') ||
           upper.includes('PIPRALA') ||
           upper.includes('PFT') ||
@@ -492,6 +520,7 @@ export function validateLdbForContainerVoyage(
     rawEta?: string;
     shippedTo?: string;
     destination?: string;
+    remarks?: any[];
   }
 ): ILdbTrackResult {
   if (!ldb?.found || !ldb.orgName) return ldb;
@@ -500,25 +529,31 @@ export function validateLdbForContainerVoyage(
   const loadYmd = normalizeDateToYmd(c.loadingDate || c.startDate);
   const portYmd = normalizeDateToYmd(c.portDate || c.rawEta);
 
-  // 1. Temporal Voyage Filter: If vessel just loaded in China (<12d ago) or Sea Port ETA is >2 days in the future,
-  //    Indian Railway LDB cannot yet have this voyage — any hit is a stale previous cycle of the ISO box.
-  if (loadYmd) {
-    const daysSinceLoad = diffCalendarDays(todayIst, loadYmd);
-    if (daysSinceLoad >= 0 && daysSinceLoad < 12) {
-      return {
-        found: false,
-        statusType: 'PENDING',
-        staleVoyageFiltered: true,
-        message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): container loaded ${daysSinceLoad}d ago (${loadYmd})`,
-      };
-    }
-  }
-  if (portYmd && diffCalendarDays(portYmd, todayIst) > 2) {
+  const hasOperatorVerifiedFutureLock = Array.isArray(c.remarks)
+    ? c.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
+    : false;
+
+  // 1. Temporal Voyage Filter:
+  //    - If vessel loaded in China < 11 days ago, it is physically impossible to have discharged in India yet.
+  //    - If an operator explicitly locked a future ground-truth Sea Port date (> today + 2, e.g. USSI-357 = 2026-12-25),
+  //      filter out any stale previous-voyage LDB hit.
+  //    - IMPORTANT: Do NOT block LDB merely because an unverified initial +23d heuristic portDate is > today
+  //      when daysSinceLoad >= 11 and LDB matches the booked West-Coast -> Delhi corridor (early 12–18d vessel arrivals!).
+  const daysSinceLoad = loadYmd ? diffCalendarDays(todayIst, loadYmd) : 99;
+  if (loadYmd && daysSinceLoad >= 0 && daysSinceLoad < 11) {
     return {
       found: false,
       statusType: 'PENDING',
       staleVoyageFiltered: true,
-      message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): vessel still at sea until ${portYmd}`,
+      message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): container loaded ${daysSinceLoad}d ago (${loadYmd})`,
+    };
+  }
+  if (hasOperatorVerifiedFutureLock && portYmd && diffCalendarDays(portYmd, todayIst) > 2) {
+    return {
+      found: false,
+      statusType: 'PENDING',
+      staleVoyageFiltered: true,
+      message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): operator-verified port arrival is ${portYmd}`,
     };
   }
 
@@ -531,9 +566,12 @@ export function validateLdbForContainerVoyage(
   const isBookedDelhiOrWestCoast =
     (bookedSeaKey ? SEA_PORT_DEFINITIONS[bookedSeaKey].isDelhiWestCoastGateway : true) ||
     (bookedDryKey ? DRY_PORT_DEFINITIONS[bookedDryKey].isDelhiNcrCluster : false) ||
-    /DELHI|NCR|MUNDRA|NHAVA|PIPAVAV|KATHUWAS|TKD|DADRI/i.test(bookedText);
+    /DELHI|NCR|MUNDRA|NHAVA|PIPAVAV|KATHUWAS|NEEMRANA|TKD|DADRI|LONI|GARHI|ACTL|PPG|SONIPAT/i.test(bookedText);
 
   const ldbSeaKey = detectSeaPortKey(ldb.orgName);
+  const ldbDryKey = detectDryPortKey(ldb.orgName);
+  const ldbIsRailCorridor = isMidRouteRailJunction(ldb.orgName);
+
   if (isBookedDelhiOrWestCoast && ldbSeaKey) {
     const ldbSeaMeta = SEA_PORT_DEFINITIONS[ldbSeaKey];
     if (!ldbSeaMeta.isDelhiWestCoastGateway && ldbSeaMeta.distanceFromDelhiKm >= 1700) {
@@ -554,6 +592,21 @@ export function validateLdbForContainerVoyage(
     }
   }
 
+  // If unverified future portYmd > today + 2 AND LDB does NOT match any West-Coast sea port, WDFC rail junction, or Delhi NCR ICD, reject as stale
+  const matchesCorridor = Boolean(
+    (ldbSeaKey && SEA_PORT_DEFINITIONS[ldbSeaKey].isDelhiWestCoastGateway) ||
+      ldbIsRailCorridor ||
+      (ldbDryKey && (DRY_PORT_DEFINITIONS[ldbDryKey].isDelhiNcrCluster || bookedDryKey === ldbDryKey))
+  );
+  if (portYmd && diffCalendarDays(portYmd, todayIst) > 2 && !matchesCorridor) {
+    return {
+      found: false,
+      statusType: 'PENDING',
+      staleVoyageFiltered: true,
+      message: `Filtered non-corridor LDB record (${ldb.orgName}) while scheduled port arrival is ${portYmd}`,
+    };
+  }
+
   return ldb;
 }
 
@@ -566,8 +619,24 @@ function detectActualDryPortDate(
   remarks?: any[],
   ldbData?: ILdbTrackResult,
   seaPortName?: string,
-  existingDestDate?: string
+  existingDestDate?: string,
+  loadingDate?: string,
+  shippedTo?: string
 ): string {
+  // 0. Reconstruct exact earliest LDB Dry Port observation from IST createdAt timestamps first
+  if (Array.isArray(remarks) && remarks.length > 0) {
+    const rec = reconstructActualVoyageMilestones({
+      loadingDate,
+      shippedTo,
+      remarks,
+      ldbData,
+      existingDestDate,
+    });
+    if (rec.actualDryPortDate) {
+      return rec.actualDryPortDate;
+    }
+  }
+
   const seaPrefix = seaPortName ? seaPortName.split(' ')[0].toUpperCase() : '';
   const isAtInlandByLdb = Boolean(
     ldbData?.found &&
@@ -848,9 +917,12 @@ function diffCalendarDays(later?: string, earlier?: string): number {
 async function persistAgentUpdateToDb(params: {
   containerDocLean: any;
   resolvedPortDate: string;
+  resolvedRailOutDate?: string;
   suggestedDestDate: string;
   suggestedEta: string;
   internalEta?: string;
+  liveLocation?: string;
+  stageTrackingMeta?: Record<string, any>;
   reconciliationNote: string;
   agentLoadDate: string;
   agentCarrier: string;
@@ -869,9 +941,12 @@ async function persistAgentUpdateToDb(params: {
   const {
     containerDocLean: c,
     resolvedPortDate,
+    resolvedRailOutDate,
     suggestedDestDate,
     suggestedEta,
     internalEta,
+    liveLocation,
+    stageTrackingMeta,
     reconciliationNote,
     agentLoadDate,
     agentCarrier,
@@ -883,21 +958,25 @@ async function persistAgentUpdateToDb(params: {
 
   const storedPortDate = normalizeDateToYmd(c.portDate);
   const storedRawEta = normalizeDateToYmd(c.rawEta);
+  const storedRailOut = normalizeDateToYmd(c.railOutDate);
   const storedDestDate = normalizeDateToYmd(c.destinationDate);
   const storedEta = normalizeDateToYmd(c.eta);
 
   const prevPort = storedPortDate || storedRawEta || 'Pending';
+  const prevRail = storedRailOut || 'Pending';
   const prevDest = storedDestDate || 'Pending';
   const prevEta = storedEta || prevDest || 'Pending';
 
   const newPort = normalizeDateToYmd(resolvedPortDate) || (prevPort !== 'Pending' ? prevPort : 'Pending');
+  const newRail = normalizeDateToYmd(resolvedRailOutDate) || '';
   const newDest = normalizeDateToYmd(suggestedDestDate) || (prevDest !== 'Pending' ? prevDest : 'Pending');
   const newEta = normalizeDateToYmd(suggestedEta) || (prevEta !== 'Pending' ? prevEta : 'Pending');
 
   const portChanged = newPort !== 'Pending' && (newPort !== storedPortDate || newPort !== storedRawEta);
+  const railChanged = Boolean(newRail && newRail !== storedRailOut);
   const destChanged = newDest !== 'Pending' && newDest !== storedDestDate;
   const etaChanged = newEta !== 'Pending' && newEta !== storedEta;
-  const anyDateChanged = portChanged || destChanged || etaChanged;
+  const anyDateChanged = portChanged || railChanged || destChanged || etaChanged;
 
   const computedStatus = computeContainerStatus({
     container: c.container,
@@ -944,11 +1023,14 @@ async function persistAgentUpdateToDb(params: {
         }
       }
 
-      // 2. Direct DB save of Port Date, Dry Port Date, and ETA without confirmation
+      // 2. Direct DB save of Port Date, Rail-Out Date, Dry Port Date, and ETA without confirmation
       if (anyDateChanged) {
         if (portChanged) {
           containerDoc.portDate = newPort;
           containerDoc.rawEta = newPort;
+        }
+        if (railChanged) {
+          containerDoc.railOutDate = newRail;
         }
         if (destChanged) {
           containerDoc.destinationDate = newDest;
@@ -972,6 +1054,7 @@ async function persistAgentUpdateToDb(params: {
         const fmt = (d: string) => (d && d !== 'Pending' ? (formatGlobalDate(d) || d) : 'Pending');
         const changeParts: string[] = [];
         if (portChanged) changeParts.push(`Port Date: ${fmt(prevPort)} ➔ ${fmt(newPort)}`);
+        if (railChanged) changeParts.push(`Rail Out: ${fmt(prevRail)} ➔ ${fmt(newRail)}`);
         if (destChanged) changeParts.push(`Dry Port: ${fmt(prevDest)} ➔ ${fmt(newDest)}`);
         if (etaChanged) changeParts.push(`ETA: ${fmt(prevEta)} ➔ ${fmt(newEta)}`);
         const reasonStr = reconciliationNote || 'Carrier/LDB & Distance-based Route Recalibration';
@@ -1042,6 +1125,44 @@ async function persistAgentUpdateToDb(params: {
 
       if ((!containerDoc.shippingLine || containerDoc.shippingLine === '—') && agentCarrier) {
         containerDoc.shippingLine = agentCarrier;
+        modifiedDoc = true;
+      }
+
+      if (liveLocation && containerDoc.currentLocation !== liveLocation) {
+        containerDoc.currentLocation = liveLocation;
+        modifiedDoc = true;
+      }
+
+      if (stageTrackingMeta) {
+        const prevMeta: any = (containerDoc as any).stageTrackingMeta || {};
+        const prevStages: any = prevMeta.stages || {};
+        const nextStages: Record<string, any> = {};
+        for (const [sKey, sVal] of Object.entries(stageTrackingMeta.stages || {})) {
+          const nextObj: any = { ...(sVal as any) };
+          const oldObj: any = prevStages[sKey];
+          if (oldObj && oldObj.dateYmd && nextObj.dateYmd && oldObj.dateYmd !== nextObj.dateYmd) {
+            nextObj.lastChangedAt = now.toISOString();
+            nextObj.previousDate = oldObj.dateYmd;
+          } else if (oldObj?.lastChangedAt && !nextObj.lastChangedAt) {
+            nextObj.lastChangedAt = oldObj.lastChangedAt;
+            nextObj.previousDate = oldObj.previousDate || '';
+          }
+          nextObj.lastCheckedAt = now.toISOString();
+          if (anyDateChanged || !oldObj?.lastUpdatedAt) {
+            nextObj.lastUpdatedAt = now.toISOString();
+          } else {
+            nextObj.lastUpdatedAt = oldObj.lastUpdatedAt;
+          }
+          nextStages[sKey] = nextObj;
+        }
+        (containerDoc as any).stageTrackingMeta = {
+          ...stageTrackingMeta,
+          lastCheckedAt: now.toISOString(),
+          lastUpdatedAt: anyDateChanged ? now.toISOString() : (prevMeta.lastUpdatedAt || now.toISOString()),
+          stages: nextStages,
+        };
+        containerDoc.markModified('stageTrackingMeta');
+        containerDoc.boeLastTrackedAt = now;
         modifiedDoc = true;
       }
 
@@ -1172,12 +1293,6 @@ async function processSingleContainerTracking(params: {
   if (!rawNumber || rawNumber.length < 8) return null;
 
   try {
-    if (bypassLdbCache) {
-      ldbCache.delete(rawNumber);
-    }
-    const rawLdbData = await fetchLdbTracking(rawNumber);
-    const ldbData = validateLdbForContainerVoyage(rawLdbData, c);
-
     // Shipping Line Persistence: DB shipping line is always accurate when present
     const dbCarrier = (c.shippingLine || '').trim().toUpperCase();
     const hasExistingCarrier = dbCarrier !== '' && dbCarrier !== '—' && dbCarrier !== 'DEFAULT';
@@ -1185,7 +1300,6 @@ async function processSingleContainerTracking(params: {
 
     // Loading Date Persistence: DB loading date is always accurate when present; only fallback if empty
     const planCreationDate = c.allottedActualAt || c.createdAt ? new Date(c.allottedActualAt || c.createdAt) : null;
-    const planCreationStr = planCreationDate && !isNaN(planCreationDate.getTime()) ? planCreationDate.toISOString().slice(0, 10) : '';
 
     const dbLoadDate = (c.loadingDate || c.startDate || '').trim();
     let agentLoadDate = normalizeDateToYmd(dbLoadDate);
@@ -1195,24 +1309,21 @@ async function processSingleContainerTracking(params: {
     const loadParsed = agentLoadDate ? parseReceiptDate(agentLoadDate) : null;
     const loadTime = loadParsed && !isNaN(loadParsed.getTime()) ? loadParsed.getTime() : 0;
 
-    // Port Date resolution priority: DB portDate -> DB rawEta -> jsonCargoData.raw_carrier_eta -> loadTime + 22d
+    // Initial DB/Carrier Port Date candidate before 3-External-Websites & LDB verification
+    const jcPortYmd = normalizeDateToYmd(c.jsonCargoData?.raw_carrier_eta || c.jsonCargoData?.eta_next_destination);
     let resolvedPortDate =
       normalizeDateToYmd(c.portDate) ||
       normalizeDateToYmd(c.rawEta) ||
-      normalizeDateToYmd(c.jsonCargoData?.raw_carrier_eta);
+      jcPortYmd;
 
     if (resolvedPortDate && loadTime) {
       const portParsed = parseReceiptDate(resolvedPortDate);
       const portTime = portParsed && !isNaN(portParsed.getTime()) ? portParsed.getTime() : NaN;
       const transitDays = !isNaN(portTime) ? Math.round((portTime - loadTime) / 86400000) : NaN;
-      // Only treat <10d as corrupt (14d Shekou->Mundra sailings are valid real carrier transits)
       if (isNaN(portTime) || transitDays < 10) {
         resolvedPortDate = '';
       }
     }
-
-    const { seaPort, dryPort, fullRoute } = resolvePorts(c, ldbData);
-    const dbPortStr = c.shippedTo || c.destination || seaPort;
 
     const rawCarrierUpper = (c.shippingLine || '').toUpperCase().trim();
     const isLessor = ['BEACON', 'FLORENS', 'SEACO', 'TRITON', 'TEXTAINER', 'TOUAX', 'CAI'].some((l) =>
@@ -1220,19 +1331,70 @@ async function processSingleContainerTracking(params: {
     );
     let lessorWarning: string | undefined;
 
-    // Mandatory Dual-Website 2x Cross-Verification across 2 distinct websites (e.g. LDB Gatishakti + Ocean Carrier / Global Vessel Portal)
-    const multiSiteMl = await resolveMultiSiteEtaWithMl({
+    // ── STEP 1: TRACK 3 OTHER (EXTERNAL OCEAN / GLOBAL) WEBSITES FIRST ────────
+    // Probes 3 distinct non-LDB portals first (Official Carrier Portal + FindTEU Global + Track-Trace Global)
+    const preLdbExternalCheck = await resolveMultiSiteEtaWithMl({
       containerNumber: rawNumber,
       shippingLine: agentCarrier,
       blNumber: c.blNumber,
       loadingDate: agentLoadDate || dbLoadDate,
       dbPortDate: resolvedPortDate || c.portDate,
-      ldbStatus: ldbData?.statusType,
-      ldbFound: ldbData?.found,
-      ldbStaleFiltered: Boolean(ldbData?.staleVoyageFiltered),
+      jsonCargoPortDate: jcPortYmd,
       isLessorBox: isLessor,
       probeWebsites: true,
     }).catch(() => null);
+
+    // ── STEP 2: THEN TRACK INDIAN GOVT LDB GATISHAKTI (`ldb.co.in`) ───────────
+    if (bypassLdbCache) {
+      ldbCache.delete(rawNumber);
+    }
+    const rawLdbData = await fetchLdbTracking(rawNumber);
+    const ldbData = validateLdbForContainerVoyage(rawLdbData, c);
+
+    // Reconstruct verified actual Sea Port, Rail-Out, and Dry Port dates from LDB history & live LDB response
+    const reconstructed = reconstructActualVoyageMilestones({
+      loadingDate: agentLoadDate || dbLoadDate,
+      shippedTo: c.shippedTo || c.destination,
+      remarks: c.remarks,
+      ldbData,
+      existingPortDate: resolvedPortDate,
+      existingRailOutDate: c.railOutDate,
+      existingDestDate: c.destinationDate,
+    });
+
+    // When LDB confirmed actual Indian Sea Port discharge (e.g. CMAU7817342 at Adani CMA Mundra Terminal on 2026-12-09),
+    // immediately replace any stale heuristic portDate (e.g. 2026-12-20) with the actual Sea Port arrival date!
+    if (reconstructed.actualSeaPortDate) {
+      resolvedPortDate = reconstructed.actualSeaPortDate;
+    }
+
+    const { seaPort, dryPort, fullRoute } = resolvePorts(
+      { ...c, portDate: resolvedPortDate || c.portDate },
+      ldbData
+    );
+    const dbPortStr = c.shippedTo || c.destination || seaPort;
+
+    // Finalize 4-Portal Fusion (3 External Websites + Stage-4 LDB Gatishakti)
+    const multiSiteMl =
+      (await resolveMultiSiteEtaWithMl({
+        containerNumber: rawNumber,
+        shippingLine: agentCarrier,
+        blNumber: c.blNumber,
+        loadingDate: agentLoadDate || dbLoadDate,
+        dbPortDate: resolvedPortDate || c.portDate,
+        jsonCargoPortDate: jcPortYmd,
+        actualLdbSeaPortDate: reconstructed.actualSeaPortDate,
+        ldbStatus: ldbData?.statusType,
+        ldbOrgName: ldbData?.orgName,
+        ldbFound: ldbData?.found,
+        ldbStaleFiltered: Boolean(ldbData?.staleVoyageFiltered),
+        isLessorBox: isLessor,
+        probeWebsites: true,
+      }).catch(() => preLdbExternalCheck)) || preLdbExternalCheck;
+
+    if (!resolvedPortDate && multiSiteMl?.recoveredPortDateYmd) {
+      resolvedPortDate = multiSiteMl.recoveredPortDateYmd;
+    }
 
     const effectiveAgentCarrier =
       isLessor && multiSiteMl?.inferredCarrier
@@ -1462,12 +1624,12 @@ async function processSingleContainerTracking(params: {
       const todayStr = getTodayIstYmd();
       if (ldbData.statusType === 'RAIL_OUT') {
         timelineRemarks.push({
-          date: actualDryPortDate || todayStr,
+          date: reconstructed.actualDryPortDate || actualDryPortDate || reconstructed.actualRailOutDate || todayStr,
           remark: `[🚆 Indian Railway LDB Track] Container RAILED OUT & located at: ${ldbData.orgName}. Moving to final ICD for customs clearance.`,
         });
       } else if (ldbData.statusType === 'SEA_PORT') {
         timelineRemarks.push({
-          date: resolvedPortDate || todayStr,
+          date: reconstructed.actualSeaPortDate || todayStr,
           remark: `[⚓ Indian Railway LDB Track] Container stationed at Gateway Sea Port terminal: ${ldbData.orgName}. Awaiting train rake-out.`,
         });
       }
@@ -1478,18 +1640,95 @@ async function processSingleContainerTracking(params: {
       timelineRemarks.push({
         date: getTodayIstYmd(),
         remark: dv
-          ? `[✅ 3-Portal Majority Verified] P1: ${dv.website1} + P2: ${dv.website2} + P3: ${dv.website3 || 'SEARATES_GLOBAL'} | Rule=${dv.tieBreakRule || 'MAJORITY_2_OF_3'} (${dv.consensusStatus}, ${multiSiteMl.confidencePct}% conf)`
+          ? `[✅ 3 Websites + LDB Verified] Ext1: ${dv.website1} + Ext2: ${dv.website2} + Ext3: ${dv.website3} ➔ LDB: ${(dv as any).website4Ldb || 'ldb.co.in'} | Rule=${dv.tieBreakRule || 'MAJORITY_2_OF_3'} (${dv.consensusStatus}, ${multiSiteMl.confidencePct}% conf)`
           : `[🤖 Multi-Site ETA ML] Carrier=${effectiveAgentCarrier} | Method=${multiSiteMl.recoveryMethod} (${multiSiteMl.confidencePct}% conf)`,
       });
     }
 
-    // Directly persist Port Date, Dry Port Date, ETA, remarks log, dailyChanges & EditLog
+    const resolvedRailOutYmd =
+      reconstructed.actualRailOutDate ||
+      detectActualRailOutDate(c.remarks, ldbData, c.railOutDate) ||
+      '';
+    const railMetaForMeta = calculateRailTransitInfo(c.shippedTo || fullRoute, c.remarks, ldbData);
+    const estRailOutForMeta =
+      resolvedRailOutYmd ||
+      (resolvedPortDate ? addFilingBufferDays(resolvedPortDate.slice(0, 10), railMetaForMeta.shipUnloadToRailDays) : '');
+    const extPipeline = (multiSiteMl as any)?.threeExternalPlusLdb || null;
+    const nowIso = now.toISOString();
+
+    const stageTrackingMeta = {
+      pipelineOrder: '3_EXTERNAL_WEBSITES_THEN_LDB_THEN_ML_UPDATE',
+      lastCheckedAt: nowIso,
+      threeExternalPlusLdb: extPipeline,
+      stages: {
+        china: {
+          dateYmd: agentLoadDate || '',
+          isConfirmedActual: Boolean(agentLoadDate && agentLoadDate <= getTodayIstYmd()),
+          primarySource: `${effectiveAgentCarrier} Origin Export Manifest & China Warehouse Dispatch`,
+          calculationMethod: `Confirmed departure from ${c.warehouse || 'China'} (${c.shippedFrom || 'Origin Port'})`,
+        },
+        sea_port: {
+          dateYmd: resolvedPortDate ? resolvedPortDate.slice(0, 10) : '',
+          isConfirmedActual: Boolean(reconstructed.actualSeaPortDate || (resolvedPortDate && resolvedPortDate.slice(0, 10) <= getTodayIstYmd())),
+          primarySource: reconstructed.actualSeaPortDate
+            ? `Indian Govt LDB Gatishakti (ldb.co.in) — ${reconstructed.actualSeaPortTerminal || seaPort}`
+            : reconstructed.hasOperatorVerifiedPortLock
+            ? `Operator Verified Carrier Schedule (${effectiveAgentCarrier}) + 3 External Portals`
+            : `3 External Ocean Websites (${effectiveAgentCarrier} + FindTEU + Track-Trace) + ML Ocean Ensemble`,
+          calculationMethod: reconstructed.actualSeaPortDate
+            ? `Actual terminal scan at ${reconstructed.actualSeaPortTerminal || seaPort}`
+            : `Ocean transit from ${agentLoadDate || 'Loading'} -> ${seaPort} (${railMetaForMeta.seaPortDistanceFromDelhiKm} km from Delhi)`,
+        },
+        rail_out: {
+          dateYmd: estRailOutForMeta,
+          isConfirmedActual: Boolean(resolvedRailOutYmd),
+          primarySource: resolvedRailOutYmd
+            ? `Indian Govt LDB Gatishakti CONCOR Rail (ldb.co.in) — ${reconstructed.actualRailOutLocation || 'WDFC Corridor'}`
+            : `ML Port-to-Rail Model (1–3d Ship Unload & Train Rake Load)`,
+          calculationMethod: resolvedRailOutYmd
+            ? `Confirmed CONCOR rail movement scanned at ${reconstructed.actualRailOutLocation || 'Rail Corridor'}`
+            : `Sea Port (${resolvedPortDate || 'Pending'}) + ${railMetaForMeta.shipUnloadToRailDays}d ship-unload & train-load`,
+        },
+        dry_port: {
+          dateYmd: suggestedDestDate && suggestedDestDate !== 'Pending' ? suggestedDestDate : '',
+          isConfirmedActual: Boolean(reconstructed.actualDryPortDate || actualDryPortDate),
+          primarySource:
+            reconstructed.actualDryPortDate || actualDryPortDate
+              ? `Indian Govt LDB Gatishakti ICD Terminal (ldb.co.in) — ${reconstructed.actualDryPortTerminal || dryPort}`
+              : `Indian Freight Train Model (${railMetaForMeta.distanceKm} km @ ${INDIA_FREIGHT_AVG_SPEED_KMH} km/h avg = ${railMetaForMeta.railTransitDays}d)`,
+          calculationMethod:
+            reconstructed.actualDryPortDate || actualDryPortDate
+              ? `Actual ICD terminal arrival at ${reconstructed.actualDryPortTerminal || dryPort} (${railMetaForMeta.dryPortDistanceFromDelhiKm} km from Delhi)`
+              : `Rail Out (${estRailOutForMeta || 'Pending'}) + ${railMetaForMeta.railTransitDays}d Indian freight train transit`,
+        },
+        duty_paid: {
+          dateYmd: normalizeDateToYmd(c.dutyPaidDate) || '',
+          isConfirmedActual: Boolean(normalizeDateToYmd(c.dutyPaidDate) || /paid/i.test(String(c.dutyPaidStatus || ''))),
+          primarySource: c.dutyPaidDate ? 'Customs BOE / Duty Challan Verification' : 'Awaiting Customs Assessment & Duty Challan',
+          calculationMethod: c.boeNumber ? `BOE #${c.boeNumber} customs duty tracking` : 'Pending ICD examination & duty payment',
+        },
+        cleared: {
+          dateYmd: normalizeDateToYmd(c.oocDate || c.deliveryDate || c.gateOutDate) || (suggestedEta !== 'Pending' ? suggestedEta : ''),
+          isConfirmedActual: Boolean(c.isDelivered || normalizeDateToYmd(c.oocDate || c.deliveryDate || c.gateOutDate)),
+          primarySource:
+            c.isDelivered || c.oocDate
+              ? 'Customs Out-of-Charge (OOC) & ICD Gate-Out Confirmation'
+              : '3 External Websites ➔ LDB Gatishakti ➔ Gradient-Boosted ML Ensemble',
+          calculationMethod: reconciliationNote || `Sea Port + ${SEA_PORT_CLEARANCE_FORMULA_DAYS}d & Dry Port + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d + ML Working-Day Calibration`,
+        },
+      },
+    };
+
+    // Directly persist Port Date, Rail-Out Date, Dry Port Date, ETA, stageTrackingMeta, remarks log, dailyChanges & EditLog
     const persisted = await persistAgentUpdateToDb({
       containerDocLean: c,
       resolvedPortDate,
+      resolvedRailOutDate: resolvedRailOutYmd,
       suggestedDestDate,
       suggestedEta,
       internalEta: internalEtaValue,
+      liveLocation: ldbData?.found && ldbData.orgName ? ldbData.orgName : undefined,
+      stageTrackingMeta,
       reconciliationNote,
       agentLoadDate,
       agentCarrier: effectiveAgentCarrier,

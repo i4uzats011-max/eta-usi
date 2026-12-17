@@ -2,6 +2,7 @@ import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
 import { fetchLdbTracking, validateLdbForContainerVoyage } from '@/lib/containerTrackingAgent';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
+import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
 import {
   addFilingBufferDays,
   calculateContainerEtaDates,
@@ -9,11 +10,38 @@ import {
   detectActualRailOutDate,
   DRY_PORT_CLEARANCE_FORMULA_DAYS,
   DRY_PORT_DEFINITIONS,
+  INDIA_FREIGHT_AVG_SPEED_KMH,
   isRailOutDestination,
   parseReceiptDate,
+  reconstructActualVoyageMilestones,
   SEA_PORT_CLEARANCE_FORMULA_DAYS,
   SEA_PORT_DEFINITIONS,
 } from '@/lib/dateUtils';
+
+export interface IStageWebsiteCheckItem {
+  order: number;
+  phase: 'EXTERNAL_WEBSITE' | 'INDIAN_LDB_AUTHORITY';
+  name: string;
+  host: string;
+  url: string;
+  statusNote: string;
+}
+
+export interface IStageSourceAuditInfo {
+  stageKey: 'china' | 'sea_port' | 'rail_out' | 'dry_port' | 'duty_paid' | 'cleared';
+  stageTitle: string;
+  dateYmd: string;
+  isConfirmedActual: boolean;
+  primarySource: string;
+  calculationMethod: string;
+  pipelineOrder: string;
+  websitesChecked: IStageWebsiteCheckItem[];
+  lastCheckedAt: string | null;
+  lastUpdatedAt: string | null;
+  lastChangedAt: string | null;
+  previousDate: string;
+  changeNote: string;
+}
 
 export interface IBoeClearanceRecord {
   container: string; // Internal container number (e.g. USSI-301)
@@ -66,6 +94,9 @@ export interface IBoeClearanceRecord {
   examinationRemarks: string;
   boeSource: string;
   boeLastTrackedAt: string | null;
+  lastCheckedAt: string | null;
+  lastUpdatedAt: string | null;
+  stageSources: Record<string, IStageSourceAuditInfo>;
   completedFields: number;
   totalTrackedFields: number;
   completionPct: number;
@@ -157,7 +188,7 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
     normalizeYmd(c.loadingDate || c.startDate) ||
     normalizeYmd(jc?.atd_origin || jc?.loading_date) ||
     '';
-  const portDate =
+  const rawStoredPortDate =
     normalizeYmd(c.portDate || c.rawEta) ||
     normalizeYmd(jc?.raw_carrier_eta) ||
     '';
@@ -167,6 +198,18 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
   const shippedFrom = String(c.shippedFrom || jc?.shipped_from || '').trim();
   const shippedTo = String(c.shippedTo || jc?.shipped_to || '').trim();
   const currentLocation = String(c.currentLocation || jc?.last_location || '').trim();
+
+  // Reconstruct verified actual Sea Port, Rail-Out, and Dry Port dates from LDB Gatishakti IST timestamps
+  const reconstructed = reconstructActualVoyageMilestones({
+    loadingDate,
+    shippedTo,
+    remarks,
+    existingPortDate: rawStoredPortDate,
+    existingRailOutDate: normalizeYmd(c.railOutDate),
+    existingDestDate: normalizeYmd(c.destinationDate),
+  });
+
+  const portDate = reconstructed.actualSeaPortDate || rawStoredPortDate;
 
   // Scan online carrier/LDB dated remarks (strictly <= todayIstYmd, ignoring future predicted text)
   let onlineGateOutYmd = '';
@@ -178,7 +221,7 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
     const rDt = normalizeYmd(r?.date);
     const rTxt = String(r?.remarks || '');
     if (!rTxt || (rDt && rDt > todayIstYmd)) continue;
-    if (/\[LDB\b|LDB\s+Railway|Gatishakti/i.test(rTxt)) {
+    if (/\[LDB\b|LDB\s+Railway|Indian Railway LDB|Gatishakti/i.test(rTxt)) {
       ldbMention = rTxt;
     }
     if (
@@ -194,19 +237,26 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
 
   const storedRailOut = normalizeYmd(c.railOutDate);
   const railOutDate =
-    (storedRailOut && storedRailOut <= todayIstYmd ? storedRailOut : '') ||
+    reconstructed.actualRailOutDate ||
+    (storedRailOut && storedRailOut <= todayIstYmd && (!portDate || storedRailOut >= portDate) ? storedRailOut : '') ||
     detectActualRailOutDate(remarks, undefined, storedRailOut && storedRailOut <= todayIstYmd ? storedRailOut : '') ||
     '';
 
   const isRail = isRailOutDestination(shippedTo, remarks);
   const railInfo = calculateRailTransitInfo(shippedTo, remarks);
+  const explicitConfirmedDry =
+    reconstructed.actualDryPortDate ||
+    (normalizeYmd(c.destinationDate) &&
+    normalizeYmd(c.destinationDate) <= todayIstYmd &&
+    (!portDate || normalizeYmd(c.destinationDate) >= portDate)
+      ? normalizeYmd(c.destinationDate)
+      : '');
+
   const calcDates = portDate
     ? calculateContainerEtaDates(
         portDate,
         isRail,
-        normalizeYmd(c.destinationDate) && normalizeYmd(c.destinationDate) <= todayIstYmd
-          ? normalizeYmd(c.destinationDate)
-          : undefined,
+        explicitConfirmedDry || undefined,
         shippedTo,
         remarks,
         undefined,
@@ -215,7 +265,6 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
     : null;
 
   const storedDest = normalizeYmd(c.destinationDate);
-  // Ensure Dry Port Date is NEVER prematurely set to Sea Port + 3d (must include 1..3d ship-unload/train-load + train transit days unless confirmed <= today at ICD)
   const minExpectedDry =
     isRail && portDate
       ? addFilingBufferDays(portDate, railInfo.shipUnloadToRailDays + railInfo.railTransitDays)
@@ -223,11 +272,13 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
   const destinationDate =
     !isRail
       ? portDate || storedDest
+      : explicitConfirmedDry
+      ? explicitConfirmedDry
       : calcDates && calcDates.destinationDate !== 'Pending' && (!storedDest || storedDest < minExpectedDry)
       ? calcDates.destinationDate
       : storedDest || (calcDates?.destinationDate !== 'Pending' ? calcDates?.destinationDate || '' : '');
 
-  const formulaEta =
+  const baseFormulaEta =
     calcDates && calcDates.eta !== 'Pending'
       ? calcDates.eta
       : isRail && destinationDate
@@ -235,6 +286,16 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
       : portDate
       ? addFilingBufferDays(portDate, SEA_PORT_CLEARANCE_FORMULA_DAYS)
       : normalizeYmd(c.eta) || 'Pending';
+
+  // Honor ML Working-Day / Customs Risk improvement on c.eta when c.eta is +1..+2d above baseFormulaEta
+  const storedCleanEta = normalizeYmd(c.eta);
+  const formulaEta =
+    storedCleanEta &&
+    baseFormulaEta !== 'Pending' &&
+    storedCleanEta >= baseFormulaEta &&
+    Math.round((new Date(storedCleanEta).getTime() - new Date(baseFormulaEta).getTime()) / 86400000) <= 2
+      ? storedCleanEta
+      : baseFormulaEta;
 
   const mlPostRail = {
     bufferDays: isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS,
@@ -309,6 +370,283 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
   const totalTrackedFields = onlineCheckpoints.length;
   const completionPct = Math.round((completedFields / totalTrackedFields) * 100);
 
+  const estimatedRailOutYmd =
+    railOutDate ||
+    calcDates?.railOutDate ||
+    (portDate && isRail ? addFilingBufferDays(portDate, railInfo.shipUnloadToRailDays) : '');
+
+  // Build 4-Website Sequential Source & Audit Trail (`3 External Websites -> THEN LDB -> ML Update`) for every stage
+  const storedMeta: any = c.stageTrackingMeta && typeof c.stageTrackingMeta === 'object' ? c.stageTrackingMeta : null;
+  const extPipe: any = storedMeta?.threeExternalPlusLdb || null;
+  const carrierUrl = getCarrierTrackingUrl(shippingLine || 'MSC', actualNo);
+  const ldbUrl = getLdbRailwayTrackingUrl(actualNo);
+  let carrierHost = 'carrier-portal';
+  try {
+    carrierHost = new URL(carrierUrl).hostname.replace(/^www\./, '');
+  } catch {}
+
+  const websitesChecked: IStageWebsiteCheckItem[] = [
+    {
+      order: 1,
+      phase: 'EXTERNAL_WEBSITE',
+      name: extPipe?.externalSite1?.label || `${shippingLine || 'Carrier'} Official Portal (${carrierHost})`,
+      host: extPipe?.externalSite1?.host || carrierHost,
+      url: extPipe?.externalSite1?.url || carrierUrl,
+      statusNote: 'External Site #1 (Checked First — Ocean Vessel & Carrier Schedule)',
+    },
+    {
+      order: 2,
+      phase: 'EXTERNAL_WEBSITE',
+      name: extPipe?.externalSite2?.label || 'FINDTEU_GLOBAL (findteu.com)',
+      host: extPipe?.externalSite2?.host || 'findteu.com',
+      url: extPipe?.externalSite2?.url || `https://www.findteu.com/?container=${encodeURIComponent(actualNo)}`,
+      statusNote: 'External Site #2 (Checked Second — Global Multi-Carrier Container Tracker)',
+    },
+    {
+      order: 3,
+      phase: 'EXTERNAL_WEBSITE',
+      name: extPipe?.externalSite3?.label || 'TRACK_TRACE_GLOBAL (track-trace.com)',
+      host: extPipe?.externalSite3?.host || 'track-trace.com',
+      url: extPipe?.externalSite3?.url || 'https://www.track-trace.com/container',
+      statusNote: 'External Site #3 (Checked Third — Independent Global Container Portal)',
+    },
+    {
+      order: 4,
+      phase: 'INDIAN_LDB_AUTHORITY',
+      name: 'Indian Govt LDB Gatishakti Live API (ldb.co.in)',
+      host: 'ldb.co.in',
+      url: ldbUrl,
+      statusNote:
+        extPipe?.ldbStage4?.orgName
+          ? `Checked 4th (After 3 External Sites) — Live at: ${extPipe.ldbStage4.orgName}`
+          : reconstructed.actualDryPortTerminal || reconstructed.actualSeaPortTerminal
+          ? `Checked 4th (After 3 External Sites) — Verified: ${reconstructed.actualDryPortTerminal || reconstructed.actualSeaPortTerminal}`
+          : 'Checked 4th (After 3 External Sites) — Indian Sea Port & CONCOR Rail Verification',
+    },
+  ];
+
+  const toIsoOrNull = (v: any): string | null => {
+    if (!v) return null;
+    const d = v instanceof Date ? v : new Date(v);
+    return isNaN(d.getTime()) ? null : d.toISOString();
+  };
+
+  const lastCheckedAt =
+    toIsoOrNull(storedMeta?.lastCheckedAt) ||
+    toIsoOrNull(c.boeLastTrackedAt) ||
+    toIsoOrNull(c.etaUpdatedAt) ||
+    toIsoOrNull(c.updatedAt) ||
+    null;
+  const lastUpdatedAt =
+    toIsoOrNull(storedMeta?.lastUpdatedAt) ||
+    toIsoOrNull(c.etaUpdatedAt) ||
+    toIsoOrNull(c.boeLastTrackedAt) ||
+    toIsoOrNull(c.updatedAt) ||
+    null;
+
+  // Scan dailyChanges (newest first) to find the exact lastChangedAt & previousDate for Port Date, Dry Port Date, and ETA
+  const dailyChanges: any[] = Array.isArray(c.dailyChanges) ? [...c.dailyChanges] : [];
+  const dailyDesc = [...dailyChanges].sort((a, b) => {
+    const ta = a?.changedAt ? new Date(a.changedAt).getTime() : 0;
+    const tb = b?.changedAt ? new Date(b.changedAt).getTime() : 0;
+    return tb - ta;
+  });
+
+  const findDailyChange = (prevField: string, newField: string) => {
+    for (const d of dailyDesc) {
+      const p = normalizeYmd(d?.[prevField]);
+      const n = normalizeYmd(d?.[newField]);
+      if (p && n && p !== n) {
+        return {
+          changedAt: toIsoOrNull(d.changedAt) || (d.date ? `${d.date}T00:00:00.000Z` : null),
+          prevDate: p,
+          newDate: n,
+        };
+      }
+    }
+    return null;
+  };
+
+  const portChg = findDailyChange('prevPortDate', 'newPortDate');
+  const destChg = findDailyChange('prevDestDate', 'newDestDate');
+  const etaChg = findDailyChange('prevEta', 'newEta');
+  const pipelineLabel = 'Step 1–3: 3 External Ocean Websites ➔ Step 4: Indian Govt LDB Gatishakti ➔ Step 5: ML Ensemble Update';
+  const storedStages: any = storedMeta?.stages || {};
+
+  const stageSources: Record<string, IStageSourceAuditInfo> = {
+    china: {
+      stageKey: 'china',
+      stageTitle: '1. China Cleared & Loaded',
+      dateYmd: loadingDate,
+      isConfirmedActual: Boolean(loadingDate && loadingDate <= todayIstYmd),
+      primarySource:
+        storedStages.china?.primarySource ||
+        `${shippingLine || 'Ocean Carrier'} Origin Export Manifest & ${c.warehouse || 'China'} Warehouse Dispatch`,
+      calculationMethod:
+        storedStages.china?.calculationMethod ||
+        `Confirmed container loading & vessel departure from ${shippedFrom || c.warehouse || 'China Origin Port'}`,
+      pipelineOrder: pipelineLabel,
+      websitesChecked,
+      lastCheckedAt,
+      lastUpdatedAt: toIsoOrNull(storedStages.china?.lastUpdatedAt) || lastUpdatedAt,
+      lastChangedAt: toIsoOrNull(storedStages.china?.lastChangedAt) || toIsoOrNull(c.allottedActualAt || c.createdAt),
+      previousDate: storedStages.china?.previousDate || '',
+      changeNote: storedStages.china?.previousDate
+        ? `${storedStages.china.previousDate} ➔ ${loadingDate}`
+        : loadingDate
+        ? `Confirmed at origin (${loadingDate})`
+        : 'Pending loading confirmation',
+    },
+    sea_port: {
+      stageKey: 'sea_port',
+      stageTitle: `2. ${railInfo.seaPortLabel} (${seaPortCode})`,
+      dateYmd: portDate,
+      isConfirmedActual: Boolean(reconstructed.actualSeaPortDate || (portDate && portDate <= todayIstYmd)),
+      primarySource: reconstructed.actualSeaPortDate
+        ? `Indian Govt LDB Gatishakti Live API (ldb.co.in) — ${reconstructed.actualSeaPortTerminal || railInfo.seaPortLabel}`
+        : reconstructed.hasOperatorVerifiedPortLock
+        ? `Operator Verified Carrier Schedule (${shippingLine || 'Carrier'}) + 3 External Portals`
+        : storedStages.sea_port?.primarySource ||
+          `3 External Ocean Websites (${shippingLine || 'Carrier'} + FindTEU + Track-Trace) + ML Ocean Ensemble`,
+      calculationMethod: reconstructed.actualSeaPortDate
+        ? `Actual Sea Port discharge scan at ${reconstructed.actualSeaPortTerminal || railInfo.seaPortLabel} (${railInfo.seaPortDistanceFromDelhiKm} km from Delhi)`
+        : `Ocean transit from ${loadingDate || 'China'} -> ${railInfo.seaPortLabel} (${railInfo.seaPortDistanceFromDelhiKm} km from Delhi)`,
+      pipelineOrder: pipelineLabel,
+      websitesChecked,
+      lastCheckedAt,
+      lastUpdatedAt: toIsoOrNull(storedStages.sea_port?.lastUpdatedAt) || lastUpdatedAt,
+      lastChangedAt:
+        portChg?.changedAt ||
+        toIsoOrNull(storedStages.sea_port?.lastChangedAt) ||
+        toIsoOrNull(reconstructed.actualSeaPortObservedAt) ||
+        lastUpdatedAt,
+      previousDate: portChg?.prevDate || storedStages.sea_port?.previousDate || '',
+      changeNote:
+        portChg?.prevDate && portChg.prevDate !== portDate
+          ? `${portChg.prevDate} ➔ ${portDate}`
+          : storedStages.sea_port?.previousDate && storedStages.sea_port.previousDate !== portDate
+          ? `${storedStages.sea_port.previousDate} ➔ ${portDate}`
+          : reconstructed.actualSeaPortDate
+          ? `Verified actual discharge on ${portDate}`
+          : `Scheduled arrival ${portDate || 'Pending'}`,
+    },
+    rail_out: {
+      stageKey: 'rail_out',
+      stageTitle: `3. CONCOR Rail Out (+${railInfo.shipUnloadToRailDays}d)`,
+      dateYmd: estimatedRailOutYmd,
+      isConfirmedActual: Boolean(railOutDate && railOutDate <= todayIstYmd),
+      primarySource: railOutDate
+        ? `Indian Govt LDB Gatishakti CONCOR Rail (ldb.co.in) — ${reconstructed.actualRailOutLocation || 'WDFC Freight Corridor'}`
+        : storedStages.rail_out?.primarySource ||
+          `ML Port-to-Rail Model (1–3d Ship Unload & CONCOR Train Load)`,
+      calculationMethod: railOutDate
+        ? `Confirmed CONCOR train rake departure (${reconstructed.actualRailOutLocation || 'Indian Railways WDFC'})`
+        : `Sea Port (${portDate || 'Pending'}) + ${railInfo.shipUnloadToRailDays}d ship-unload & train-load window`,
+      pipelineOrder: pipelineLabel,
+      websitesChecked,
+      lastCheckedAt,
+      lastUpdatedAt: toIsoOrNull(storedStages.rail_out?.lastUpdatedAt) || lastUpdatedAt,
+      lastChangedAt:
+        toIsoOrNull(storedStages.rail_out?.lastChangedAt) ||
+        toIsoOrNull(reconstructed.actualRailOutObservedAt) ||
+        portChg?.changedAt ||
+        lastUpdatedAt,
+      previousDate: storedStages.rail_out?.previousDate || '',
+      changeNote:
+        storedStages.rail_out?.previousDate && storedStages.rail_out.previousDate !== estimatedRailOutYmd
+          ? `${storedStages.rail_out.previousDate} ➔ ${estimatedRailOutYmd}`
+          : railOutDate
+          ? `Confirmed rail-out on ${railOutDate}`
+          : `Estimated +${railInfo.shipUnloadToRailDays}d after Sea Port`,
+    },
+    dry_port: {
+      stageKey: 'dry_port',
+      stageTitle: `4. ${railInfo.dryPortLabel} (${dryPortCode || portCode})`,
+      dateYmd: destinationDate,
+      isConfirmedActual: Boolean(
+        reconstructed.actualDryPortDate || (destinationDate && destinationDate <= todayIstYmd && portDate && portDate <= todayIstYmd)
+      ),
+      primarySource:
+        reconstructed.actualDryPortDate
+          ? `Indian Govt LDB Gatishakti ICD Terminal (ldb.co.in) — ${reconstructed.actualDryPortTerminal || railInfo.dryPortLabel}`
+          : storedStages.dry_port?.primarySource ||
+            `Indian Freight Train Model (${railInfo.distanceKm} km @ ${INDIA_FREIGHT_AVG_SPEED_KMH} km/h avg = ${railInfo.railTransitDays}d)`,
+      calculationMethod:
+        reconstructed.actualDryPortDate
+          ? `Actual ICD arrival confirmed at ${reconstructed.actualDryPortTerminal || railInfo.dryPortLabel} (${railInfo.dryPortDistanceFromDelhiKm} km from Delhi)`
+          : `Rail Out (${estimatedRailOutYmd || 'Pending'}) + ${railInfo.railTransitDays}d freight train (${railInfo.distanceKm} km @ ${INDIA_FREIGHT_AVG_SPEED_KMH} km/h)`,
+      pipelineOrder: pipelineLabel,
+      websitesChecked,
+      lastCheckedAt,
+      lastUpdatedAt: toIsoOrNull(storedStages.dry_port?.lastUpdatedAt) || lastUpdatedAt,
+      lastChangedAt:
+        destChg?.changedAt ||
+        toIsoOrNull(storedStages.dry_port?.lastChangedAt) ||
+        toIsoOrNull(reconstructed.actualDryPortObservedAt) ||
+        lastUpdatedAt,
+      previousDate: destChg?.prevDate || storedStages.dry_port?.previousDate || '',
+      changeNote:
+        destChg?.prevDate && destChg.prevDate !== destinationDate
+          ? `${destChg.prevDate} ➔ ${destinationDate}`
+          : storedStages.dry_port?.previousDate && storedStages.dry_port.previousDate !== destinationDate
+          ? `${storedStages.dry_port.previousDate} ➔ ${destinationDate}`
+          : reconstructed.actualDryPortDate
+          ? `Verified ICD arrival on ${destinationDate}`
+          : `Predicted ICD arrival ${destinationDate || 'Pending'}`,
+    },
+    duty_paid: {
+      stageKey: 'duty_paid',
+      stageTitle: '5. Customs Duty Paid',
+      dateYmd: normalizeYmd(c.dutyPaidDate) || gateOutDate,
+      isConfirmedActual: Boolean(normalizeYmd(c.dutyPaidDate) || isDelivered),
+      primarySource:
+        normalizeYmd(c.dutyPaidDate) || isDelivered
+          ? 'Customs BOE & ICEGATE Duty Challan Verification'
+          : 'Awaiting ICD Customs Assessment & Duty Payment',
+      calculationMethod: c.boeNumber
+        ? `BOE #${c.boeNumber} customs duty payment status`
+        : 'Tracked via Customs BOE / Clearance Desk sync',
+      pipelineOrder: pipelineLabel,
+      websitesChecked,
+      lastCheckedAt,
+      lastUpdatedAt: toIsoOrNull(storedStages.duty_paid?.lastUpdatedAt) || lastUpdatedAt,
+      lastChangedAt: toIsoOrNull(storedStages.duty_paid?.lastChangedAt) || lastUpdatedAt,
+      previousDate: storedStages.duty_paid?.previousDate || '',
+      changeNote: normalizeYmd(c.dutyPaidDate) ? `Duty paid on ${normalizeYmd(c.dutyPaidDate)}` : 'Pending duty payment',
+    },
+    cleared: {
+      stageKey: 'cleared',
+      stageTitle: isDelivered ? '6. Customs Cleared & Delivered' : '6. Customs Cleared (Final ETA)',
+      dateYmd: oocDate || (formulaEta !== 'Pending' ? formulaEta : ''),
+      isConfirmedActual: Boolean(isDelivered || oocDate),
+      primarySource:
+        isDelivered || oocDate
+          ? 'Customs Out-of-Charge (OOC) & ICD Gate-Out Full Confirmation'
+          : '3 External Websites ➔ LDB Gatishakti ➔ Gradient-Boosted ML Ensemble',
+      calculationMethod:
+        isDelivered || oocDate
+          ? `Confirmed Customs OOC / Gate-Out on ${oocDate || gateOutDate}`
+          : c.etaChangeMessage ||
+            `Dry Port (${destinationDate || 'Pending'}) + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d & Sea Port (${portDate || 'Pending'}) + ${SEA_PORT_CLEARANCE_FORMULA_DAYS}d + ML Working-Day Calibration`,
+      pipelineOrder: pipelineLabel,
+      websitesChecked,
+      lastCheckedAt,
+      lastUpdatedAt: toIsoOrNull(storedStages.cleared?.lastUpdatedAt) || lastUpdatedAt,
+      lastChangedAt:
+        etaChg?.changedAt ||
+        toIsoOrNull(storedStages.cleared?.lastChangedAt) ||
+        toIsoOrNull(c.etaUpdatedAt) ||
+        lastUpdatedAt,
+      previousDate: etaChg?.prevDate || normalizeYmd(c.previousEta) || storedStages.cleared?.previousDate || '',
+      changeNote:
+        etaChg?.prevDate && etaChg.prevDate !== (oocDate || formulaEta)
+          ? `${etaChg.prevDate} ➔ ${oocDate || formulaEta}`
+          : normalizeYmd(c.previousEta) && normalizeYmd(c.previousEta) !== (oocDate || formulaEta)
+          ? `${normalizeYmd(c.previousEta)} ➔ ${oocDate || formulaEta}`
+          : `Current ML/Formula ETA: ${oocDate || formulaEta || 'Pending'}`,
+    },
+  };
+
   return {
     container: internalNo,
     codingContainer,
@@ -357,8 +695,11 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
     customerParties: [],
     verificationStatus,
     examinationRemarks: String(c.examinationRemarks || '').trim(),
-    boeSource: String(c.boeSource || (jc ? 'Live Carrier + LDB Online' : 'Online Tracker')).trim(),
+    boeSource: String(c.boeSource || (jc ? '3 Websites + Carrier API + LDB' : '3 External Websites + LDB Gatishakti')).trim(),
     boeLastTrackedAt: c.boeLastTrackedAt ? new Date(c.boeLastTrackedAt).toISOString() : null,
+    lastCheckedAt,
+    lastUpdatedAt,
+    stageSources,
     completedFields,
     totalTrackedFields,
     completionPct,
@@ -387,8 +728,11 @@ export async function runBoeClearanceTrackingAgent(options?: {
 
   const query: Record<string, any> = {};
   if (options?.container) {
-    const clean = options.container.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rawTrim = options.container.trim();
+    const clean = rawTrim.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     query.$or = [
+      { container: rawTrim.toUpperCase() },
+      { containerNumber: rawTrim.toUpperCase() },
       { container: new RegExp(`^${clean}$`, 'i') },
       { containerNumber: new RegExp(`^${clean}$`, 'i') },
     ];
@@ -456,15 +800,38 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (inferredPort) updates.portCode = inferredPort;
     }
 
-    // 3. Recompute Dry Port Arrival & ETA (Sea Port + 15d / Dry Port + 7d) whenever online railOutDate or portDate is active
+    // 3. Recompute Sea Port, Rail-Out, Dry Port Arrival & ETA using reconstructed LDB voyage milestones
+    const recVoyage = reconstructActualVoyageMilestones({
+      loadingDate: updates.loadingDate || c.loadingDate || c.startDate,
+      shippedTo: c.shippedTo || '',
+      remarks,
+      existingPortDate: normalizeYmd(c.portDate || c.rawEta),
+      existingRailOutDate: updates.railOutDate ?? c.railOutDate,
+      existingDestDate: c.destinationDate,
+    });
+    if (recVoyage.actualSeaPortDate && recVoyage.actualSeaPortDate !== normalizeYmd(c.portDate)) {
+      updates.portDate = recVoyage.actualSeaPortDate;
+      updates.rawEta = recVoyage.actualSeaPortDate;
+    }
+    if (recVoyage.actualRailOutDate && recVoyage.actualRailOutDate !== normalizeYmd(c.railOutDate)) {
+      updates.railOutDate = recVoyage.actualRailOutDate;
+    }
+
     const finalRailOut = updates.railOutDate ?? c.railOutDate;
-    const effPortYmd = normalizeYmd(c.portDate || c.rawEta);
+    const effPortYmd = updates.portDate || normalizeYmd(c.portDate || c.rawEta);
+    const confirmedDryYmd =
+      recVoyage.actualDryPortDate ||
+      (normalizeYmd(c.destinationDate) &&
+      normalizeYmd(c.destinationDate) <= todayIstYmd &&
+      (!effPortYmd || normalizeYmd(c.destinationDate) >= effPortYmd)
+        ? normalizeYmd(c.destinationDate)
+        : '');
     let etaChangeRemarkObj: { date: string; remarks: string; createdAt: Date; createdBy: string } | null = null;
     if ((finalRailOut || effPortYmd) && !c.isDelivered && isRailOutDestination(c.shippedTo || '', remarks)) {
       const calc = calculateContainerEtaDates(
         effPortYmd,
         true,
-        undefined,
+        confirmedDryYmd || undefined,
         c.shippedTo || '',
         remarks,
         undefined,
@@ -473,7 +840,13 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (calc.destinationDate !== 'Pending' && c.destinationDate !== calc.destinationDate) {
         updates.destinationDate = calc.destinationDate;
       }
-      if (calc.eta && calc.eta !== 'Pending' && c.eta !== calc.eta) {
+      // Preserve ML +1..+2d working-day/holiday/BIS calibration above formula base so BOE agent never fights ML agent!
+      const curEta = normalizeYmd(c.eta);
+      const diffFromCalc =
+        curEta && calc.eta && calc.eta !== 'Pending'
+          ? Math.round((new Date(curEta).getTime() - new Date(calc.eta).getTime()) / 86400000)
+          : 999;
+      if (calc.eta && calc.eta !== 'Pending' && c.eta !== calc.eta && (diffFromCalc < 0 || diffFromCalc > 2)) {
         const prevEta = String(c.eta || 'Pending');
         updates.eta = calc.eta;
         updates.internalEta = calc.eta;

@@ -56,18 +56,29 @@ export async function GET(req: NextRequest) {
         .filter(Boolean);
 
       if (containerList.length > 0) {
+        const upperList = containerList.map((c) => c.toUpperCase());
         const regexes = containerList.map(
           (c) => new RegExp(`^${c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')
         );
 
         const [containerDocs, shipments]: [any[], any[]] = await Promise.all([
           Container.find({
-            $or: [{ container: { $in: regexes } }, { containerNumber: { $in: regexes } }],
+            $or: [
+              { container: { $in: upperList } },
+              { containerNumber: { $in: upperList } },
+              { container: { $in: regexes } },
+              { containerNumber: { $in: regexes } },
+            ],
           })
             .select('-jsonCargoData -apiCallHistory')
             .lean(),
           Shipment.find({
-            $or: [{ container: { $in: regexes } }, { containerNumber: { $in: regexes } }],
+            $or: [
+              { container: { $in: upperList } },
+              { containerNumber: { $in: upperList } },
+              { container: { $in: regexes } },
+              { containerNumber: { $in: regexes } },
+            ],
           })
             .select('receipt container containerNumber date warehouse mainMarka subMarka party english commodity chinese quantity weight volume status salesRemarks salesRemarksLockedBySalesHead clearanceRiskPct bisRequired clearanceMovementStatus cargoLocationStatus aiClearanceSummary aiClearanceDetails costTag costTagDetails partyProfileTag partyProfileDetails')
             .sort({ date: -1 })
@@ -344,21 +355,36 @@ export async function GET(req: NextRequest) {
     }
 
     const containers = Array.from(containerMap.values()).map((c) => {
-      const rawPortDate = (c.rawEta && c.rawEta !== 'N/A' && c.rawEta !== 'Pending' && c.rawEta !== '—')
-        ? c.rawEta
-        : (c.portDate || '');
+      const boeDetails = formatBoeClearanceRecord(c);
+
+      const rawPortDate =
+        boeDetails.portDate ||
+        ((c.rawEta && c.rawEta !== 'N/A' && c.rawEta !== 'Pending' && c.rawEta !== '—')
+          ? c.rawEta
+          : (c.portDate || ''));
       const portDate = rawPortDate ? (formatGlobalDate(rawPortDate) || rawPortDate) : '—';
 
-      // ETA must reflect the true customs clearance ETA (c.eta), with fallback to destinationDate or portDate
-      const effectiveEta = (c.eta && c.eta !== 'Pending' && c.eta !== 'N/A' && c.eta !== '—')
-        ? c.eta
-        : (c.destinationDate && c.destinationDate !== 'Pending' && c.destinationDate !== 'N/A' && c.destinationDate !== '—' ? c.destinationDate : '');
+      const resolvedDestYmd =
+        boeDetails.destinationDate ||
+        (c.destinationDate && c.destinationDate !== 'Pending' && c.destinationDate !== 'N/A' && c.destinationDate !== '—'
+          ? c.destinationDate
+          : '');
+
+      // ETA must reflect the true customs clearance ETA (boeDetails.mlPostRailEta / c.eta)
+      const effectiveEta =
+        (c.eta && c.eta !== 'Pending' && c.eta !== 'N/A' && c.eta !== '—' && (!boeDetails.mlPostRailEta || c.eta === boeDetails.mlPostRailEta))
+          ? c.eta
+          : boeDetails.mlPostRailEta && boeDetails.mlPostRailEta !== 'Pending'
+          ? boeDetails.mlPostRailEta
+          : (c.eta && c.eta !== 'Pending' && c.eta !== 'N/A' && c.eta !== '—')
+          ? c.eta
+          : resolvedDestYmd;
       const etaDisplay = effectiveEta
         ? (formatGlobalDate(effectiveEta) || effectiveEta)
         : (rawPortDate ? (formatGlobalDate(rawPortDate) || rawPortDate) : 'Pending');
 
-      const destinationDateDisplay = c.destinationDate && c.destinationDate !== 'Pending' && c.destinationDate !== 'N/A' && c.destinationDate !== '—'
-        ? (formatGlobalDate(c.destinationDate) || c.destinationDate)
+      const destinationDateDisplay = resolvedDestYmd
+        ? (formatGlobalDate(resolvedDestYmd) || resolvedDestYmd)
         : '';
 
       const isDelivered = Boolean(
@@ -464,16 +490,14 @@ export async function GET(req: NextRequest) {
         isDelivered,
         deliveryDate: c.deliveryDate,
         status: c.status,
-        destinationDate: c.destinationDate,
+        destinationDate: resolvedDestYmd || c.destinationDate,
         eta: effectiveEta,
-        rawEta: c.rawEta,
-        portDate: c.portDate,
+        rawEta: rawPortDate || c.rawEta,
+        portDate: rawPortDate || c.portDate,
         shippedTo: c.shippedTo,
         remarks: rawRemarks,
       });
       const computedStatus = statusResult.status;
-
-      const boeDetails = formatBoeClearanceRecord(c);
 
       return {
         container: c.container,
@@ -490,7 +514,7 @@ export async function GET(req: NextRequest) {
         portDate: portDate,
         rawPortDate: rawPortDate || '',
         destinationDate: destinationDateDisplay,
-        rawDestinationDate: c.destinationDate || '',
+        rawDestinationDate: resolvedDestYmd || c.destinationDate || '',
         eta: etaDisplay,
         rawEta: c.rawEta || '',
         loadingDate: c.loadingDate || c.startDate || '—',
