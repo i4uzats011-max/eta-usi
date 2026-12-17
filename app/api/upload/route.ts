@@ -31,6 +31,7 @@ import { detectCarrierWithGemini, ensureShippingLineExists } from '@/lib/carrier
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { evaluateMetricsMismatch } from '@/lib/exceptionReport';
 
+import { computeReceiptUniqueKey } from '@/lib/receiptUniqueKey';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
@@ -390,6 +391,8 @@ export async function POST(req: NextRequest) {
         receiptVal: string;
         dateVal: string;
         warehouseVal: string;
+        marksVal: string;
+        uniqueKey: string;
         extraRows: Array<{ row: Record<string, any>; index: number }>;
       }
       const candidateMap = new Map<string, ValidCandidate>();
@@ -420,38 +423,60 @@ export async function POST(req: NextRequest) {
           continue;
         }
 
-        // 3. Check for multiple items under the same receipt within the file
-        const fileKey = `${rawReceipt.toLowerCase()}___${fWh.toLowerCase()}`;
-        if (candidateMap.has(fileKey)) {
-          candidateMap.get(fileKey)!.extraRows.push({ row, index });
+        // 3. Check for multiple items under the same unique receipt (Warehouse Name + Receipt No. + Date + Marks) within the file
+        const rowMainMark = translateMark(mainMarkHeader && row[mainMarkHeader] !== undefined ? String(row[mainMarkHeader]).trim() : '');
+        const rowSubMark = translateMark(subMarkHeader && row[subMarkHeader] !== undefined ? String(row[subMarkHeader]).trim() : '');
+        const fileUniqueKey = computeReceiptUniqueKey({
+          warehouse: fWh,
+          receipt: rawReceipt,
+          date: formattedDate,
+          mainMarka: rowMainMark,
+          subMarka: rowSubMark,
+        });
+        if (candidateMap.has(fileUniqueKey)) {
+          candidateMap.get(fileUniqueKey)!.extraRows.push({ row, index });
           continue;
         }
 
-        candidateMap.set(fileKey, {
+        candidateMap.set(fileUniqueKey, {
           row,
           index,
           receiptVal: rawReceipt,
           dateVal: formattedDate,
           warehouseVal: fWh,
+          marksVal: rowMainMark || rowSubMark || '',
+          uniqueKey: fileUniqueKey,
           extraRows: [],
         });
       }
 
       const candidateRows = Array.from(candidateMap.values());
 
-      // Check candidate records against Database for duplicates in the same warehouse
+      // Safely drop legacy 2-field unique index (receipt_1_warehouse_1) if still present in MongoDB
+      await WarehouseReceipt.collection.dropIndex('receipt_1_warehouse_1').catch(() => null);
+
+      // Check candidate records against Database using 4-part Unique Definition (Warehouse Name + Receipt No. + Date + Marks)
       const pairsToCheck = candidateRows.map((c) => ({
         receipt: new RegExp(`^${c.receiptVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
         warehouse: new RegExp(`^${c.warehouseVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
       }));
 
       const existingInDb = pairsToCheck.length > 0
-        ? await WarehouseReceipt.find({ $or: pairsToCheck }).select('receipt warehouse').lean()
+        ? await WarehouseReceipt.find({ $or: pairsToCheck }).select('receipt warehouse date mainMarka subMarka receiptUniqueKey').lean()
         : [];
 
       const existingDbSet = new Set<string>();
       existingInDb.forEach((d: any) => {
-        existingDbSet.add(`${String(d.receipt).toLowerCase().trim()}___${String(d.warehouse).toLowerCase().trim()}`);
+        const k =
+          d.receiptUniqueKey ||
+          computeReceiptUniqueKey({
+            warehouse: d.warehouse,
+            receipt: d.receipt,
+            date: d.date,
+            mainMarka: d.mainMarka,
+            subMarka: d.subMarka,
+          });
+        if (k) existingDbSet.add(k);
       });
 
       const whBulkOps = [];
@@ -459,13 +484,12 @@ export async function POST(req: NextRequest) {
       const savedReceiptDocs: any[] = [];
 
       for (const item of candidateRows) {
-        const dbKey = `${item.receiptVal.toLowerCase()}___${item.warehouseVal.toLowerCase()}`;
-        if (existingDbSet.has(dbKey)) {
+        if (existingDbSet.has(item.uniqueKey)) {
           duplicatesList.push({
             receipt: item.receiptVal,
             warehouse: item.warehouseVal,
             row: item.index + 2,
-            reason: `Already exists in ${item.warehouseVal} warehouse stock.`,
+            reason: `Duplicate (Warehouse: ${item.warehouseVal} + Receipt: ${item.receiptVal} + Date: ${item.dateVal} + Marks: ${(item as any).marksVal || 'NO-MARK'}) already exists.`,
           });
           continue;
         }
@@ -567,6 +591,7 @@ export async function POST(req: NextRequest) {
         const primaryWt = weightHeader && primaryRow[weightHeader] !== undefined ? String(primaryRow[weightHeader]).trim() : '';
 
         const receiptDoc = {
+          receiptUniqueKey: (item as any).uniqueKey,
           receipt: item.receiptVal,
           party: partyVal,
           warehouse: item.warehouseVal,

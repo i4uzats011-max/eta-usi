@@ -314,27 +314,39 @@ export function encryptDeep(
 /**
  * Recursively decrypt any `enc:v1:...` values anywhere inside an object or array.
  */
-export function decryptDeep(obj: any): any {
+export function decryptDeep(obj: any, seen: WeakSet<object> = new WeakSet()): any {
   if (obj === null || obj === undefined) return obj;
   if (typeof obj === 'string') {
     return isEncryptedValue(obj) ? decryptValue(obj) : obj;
   }
   if (typeof obj !== 'object') return obj;
   if (obj instanceof Date || Buffer.isBuffer(obj) || obj instanceof RegExp) return obj;
-  if (obj._bsontype === 'ObjectId' || obj._bsontype === 'ObjectID') return obj;
+  if (obj._bsontype === 'ObjectId' || obj._bsontype === 'ObjectID' || typeof obj.toHexString === 'function') {
+    return obj;
+  }
+  if (seen.has(obj)) return obj;
+  seen.add(obj);
 
   if (Array.isArray(obj)) {
-    return obj.map((item) => decryptDeep(item));
+    const arr = Array.from(obj);
+    return arr.map((item) => decryptDeep(item, seen));
+  }
+
+  // Unwrap Mongoose Subdocuments cleanly so internal `$__` parent pointers never recurse infinitely
+  if (typeof obj.toObject === 'function' && obj.$__) {
+    const plain = obj.toObject({ depopulate: true });
+    return decryptDeep(plain, seen);
   }
 
   for (const k of Object.keys(obj)) {
+    if (k.startsWith('$') || k === '__parentArray' || k === '__index') continue;
     const v = obj[k];
     if (typeof v === 'string') {
       if (isEncryptedValue(v)) {
         obj[k] = decryptValue(v);
       }
     } else if (v && typeof v === 'object') {
-      obj[k] = decryptDeep(v);
+      obj[k] = decryptDeep(v, seen);
     }
   }
   return obj;

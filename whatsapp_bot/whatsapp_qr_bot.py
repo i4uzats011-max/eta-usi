@@ -720,20 +720,40 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
             continue
         if float(job.get("notBeforeTs", 0)) <= now:
             target_chat = str(job.get("chatKey") or "").strip()
+            target_phone = re.sub(r"\D", "", str(job.get("phone") or ""))
             msg_text = str(job.get("messageText") or "").strip()
-            if target_chat and msg_text and _open_chat_by_name(page, target_chat):
+            job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
+            job_kind = str(job.get("kind") or "PARTY_RATE_NOTIFIED")
+
+            chat_opened = False
+            if target_chat and msg_text:
+                chat_opened = _open_chat_by_name(page, target_chat)
+            if not chat_opened and target_phone and msg_text:
+                chat_opened = _open_chat_by_name(page, target_phone[-10:])
+
+            if chat_opened and msg_text:
                 time.sleep(random.uniform(2.0, 4.5))
                 if _human_type_and_send(page, msg_text):
                     _record_sent_timestamp(state)
                     state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
+                    event_kind = (
+                        f"ACCOUNTING_{job_kind}"
+                        if job_source == "ACCOUNTING_AUTOMATION"
+                        else "PARTY_RATE_NOTIFIED"
+                    )
+                    event_label = (
+                        f"Accounting ({job_kind}) -> {target_phone or target_chat}"
+                        if job_source == "ACCOUNTING_AUTOMATION"
+                        else f"Receipt #{job.get('receipt', '')} Rate Update"
+                    )
                     events = _append_event(
                         events,
-                        "PARTY_RATE_NOTIFIED",
-                        target_chat,
-                        f"Receipt #{job.get('receipt', '')} Rate Update",
+                        event_kind,
+                        target_chat or target_phone,
+                        event_label,
                         msg_text,
                         1.0,
-                        "SALES_HEAD_100PCT_PARTY_MATCH",
+                        job_source,
                     )
                     sent_idx = i
                     _save_bot_state(state)

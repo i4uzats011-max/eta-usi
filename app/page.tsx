@@ -87,6 +87,8 @@ export default function PublicTrackerPage() {
           router.replace('/operations');
         } else if (sess.role === 'clearance_user') {
           router.replace('/clearance');
+        } else if (sess.role === 'accountant') {
+          router.replace('/accounting');
         } else if (sess.role === 'dispatcher') {
           router.replace('/dispatcher');
         } else if (sess.role === 'biller') {

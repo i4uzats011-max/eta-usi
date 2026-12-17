@@ -1,12 +1,18 @@
 import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
-import { fetchLdbTracking } from '@/lib/containerTrackingAgent';
+import { fetchLdbTracking, validateLdbForContainerVoyage } from '@/lib/containerTrackingAgent';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import {
-  computeMlPostRailOutBufferEta,
+  addFilingBufferDays,
+  calculateContainerEtaDates,
+  calculateRailTransitInfo,
   detectActualRailOutDate,
+  DRY_PORT_CLEARANCE_FORMULA_DAYS,
+  DRY_PORT_DEFINITIONS,
   isRailOutDestination,
   parseReceiptDate,
+  SEA_PORT_CLEARANCE_FORMULA_DAYS,
+  SEA_PORT_DEFINITIONS,
 } from '@/lib/dateUtils';
 
 export interface IBoeClearanceRecord {
@@ -25,8 +31,15 @@ export interface IBoeClearanceRecord {
   destinationDate: string; // Dry Port / ICD Arrival Date
   warehouse: string;
   status: string;
-  portCode: string; // Indian Customs Port / ICD Code (INMUN1, INNSA1, INTKD6, INKTW6, etc.)
-  railOutDate: string; // Stage 3: Live LDB Gatishakti CONCOR Rail-Out Date (Online ldb.co.in)
+  portCode: string; // Indian Customs Port / ICD Code (INMUN1, INNSA1, INTKD6, INCML6, etc.)
+  seaPortCode: string; // Strictly Sea Port Customs Code (ending in 1: INMUN1, INPAV1, INNSA1)
+  dryPortCode: string; // Strictly Dry Port / ICD Customs Code (ending in 6: INCML6, INTKD6, INDER6)
+  seaPortDistanceFromDelhiKm: number;
+  dryPortDistanceFromDelhiKm: number;
+  shipUnloadToRailDays: number;
+  railTransitDays: number;
+  railOutDate: string; // Confirmed LDB Gatishakti CONCOR Rail-Out Date (Online ldb.co.in)
+  estimatedRailOutDate: string; // Sea Port + 1..3d ship-unload & train-load
   ldbStatusLabel: string;
   mlPostRailEta: string; // Stage 4: ML Post-Rail-Out 4..7d Holiday-Aware Clearance ETA
   mlPostRailBufferDays: number;
@@ -186,19 +199,62 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
     '';
 
   const isRail = isRailOutDestination(shippedTo, remarks);
-  const destinationDate = normalizeYmd(c.destinationDate);
-  const postRailAnchor = railOutDate || destinationDate || portDate || '';
-  const mlPostRail =
-    isRail && postRailAnchor
-      ? computeMlPostRailOutBufferEta({ anchorDate: postRailAnchor })
-      : {
-          bufferDays: isRail ? 5 : 0,
-          eta: normalizeYmd(c.eta) || 'Pending',
-          reason: isRail ? 'Awaiting online LDB Rail-Out date' : 'Direct Sea Port clearance',
-        };
+  const railInfo = calculateRailTransitInfo(shippedTo, remarks);
+  const calcDates = portDate
+    ? calculateContainerEtaDates(
+        portDate,
+        isRail,
+        normalizeYmd(c.destinationDate) && normalizeYmd(c.destinationDate) <= todayIstYmd
+          ? normalizeYmd(c.destinationDate)
+          : undefined,
+        shippedTo,
+        remarks,
+        undefined,
+        railOutDate || undefined
+      )
+    : null;
 
+  const storedDest = normalizeYmd(c.destinationDate);
+  // Ensure Dry Port Date is NEVER prematurely set to Sea Port + 3d (must include 1..3d ship-unload/train-load + train transit days unless confirmed <= today at ICD)
+  const minExpectedDry =
+    isRail && portDate
+      ? addFilingBufferDays(portDate, railInfo.shipUnloadToRailDays + railInfo.railTransitDays)
+      : portDate;
+  const destinationDate =
+    !isRail
+      ? portDate || storedDest
+      : calcDates && calcDates.destinationDate !== 'Pending' && (!storedDest || storedDest < minExpectedDry)
+      ? calcDates.destinationDate
+      : storedDest || (calcDates?.destinationDate !== 'Pending' ? calcDates?.destinationDate || '' : '');
+
+  const formulaEta =
+    calcDates && calcDates.eta !== 'Pending'
+      ? calcDates.eta
+      : isRail && destinationDate
+      ? addFilingBufferDays(destinationDate, DRY_PORT_CLEARANCE_FORMULA_DAYS)
+      : portDate
+      ? addFilingBufferDays(portDate, SEA_PORT_CLEARANCE_FORMULA_DAYS)
+      : normalizeYmd(c.eta) || 'Pending';
+
+  const mlPostRail = {
+    bufferDays: isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS,
+    eta: formulaEta,
+    reason: isRail
+      ? `Ship Unload & Train Load ${railInfo.shipUnloadToRailDays}d + Rail ${railInfo.distanceKm}km (${railInfo.railTransitDays}d) -> Dry Port (${destinationDate || 'Pending'}) + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d`
+      : `Sea Port (${portDate || 'Pending'}) + ${SEA_PORT_CLEARANCE_FORMULA_DAYS}d`,
+  };
+
+  const seaPortCode = SEA_PORT_DEFINITIONS[railInfo.seaPort]?.customsCode || 'INMUN1';
+  const dryPortCode = isRail ? (DRY_PORT_DEFINITIONS[railInfo.dryPort]?.customsCode || 'INTKD6') : '';
+  const rawStoredCode = String(c.portCode || '').trim().toUpperCase();
+  // Never keep a stale far-south INMAA1 code on a West-Coast Mundra/Pipavav/Nhava Sheva container
+  const sanitizedStoredCode =
+    rawStoredCode === 'INMAA1' && SEA_PORT_DEFINITIONS[railInfo.seaPort]?.isDelhiWestCoastGateway
+      ? ''
+      : rawStoredCode;
   const portCode =
-    String(c.portCode || '').trim() ||
+    sanitizedStoredCode ||
+    (isRail ? dryPortCode : seaPortCode) ||
     inferCustomsPortCode(`${shippedTo} ${currentLocation} ${ldbMention}`);
 
   const jcStatus = String(jc?.container_status || '').trim();
@@ -270,7 +326,14 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
     warehouse: String(c.warehouse || '').trim(),
     status: isDelivered ? 'Delivered' : String(c.status || 'In Transit').trim(),
     portCode,
+    seaPortCode,
+    dryPortCode,
+    seaPortDistanceFromDelhiKm: railInfo.seaPortDistanceFromDelhiKm,
+    dryPortDistanceFromDelhiKm: railInfo.dryPortDistanceFromDelhiKm,
+    shipUnloadToRailDays: railInfo.shipUnloadToRailDays,
+    railTransitDays: railInfo.railTransitDays,
     railOutDate,
+    estimatedRailOutDate: calcDates?.railOutDate || (portDate && isRail ? addFilingBufferDays(portDate, railInfo.shipUnloadToRailDays) : ''),
     ldbStatusLabel,
     mlPostRailEta: mlPostRail.eta,
     mlPostRailBufferDays: mlPostRail.bufferDays,
@@ -358,10 +421,11 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (!c.blNumber && jcBl) updates.blNumber = jcBl;
     }
 
-    // 2. Live Free Indian Government LDB Gatishakti online check
+    // 2. Live Free Indian Government LDB Gatishakti online check (filtered against stale previous voyages & non-corridor ports!)
     const isoNo = String(c.containerNumber || '').trim().toUpperCase();
     if (idx < limitLiveLdb && /^[A-Z]{4}\d{7}$/.test(isoNo) && !c.isDelivered) {
-      const ldb = await fetchLdbTracking(isoNo);
+      const rawLdb = await fetchLdbTracking(isoNo);
+      const ldb = validateLdbForContainerVoyage(rawLdb, c);
       if (ldb.found) {
         sourceTag = 'LDB Gatishakti Online';
         if (ldb.orgName) {
@@ -373,6 +437,9 @@ export async function runBoeClearanceTrackingAgent(options?: {
         if (detectedRailOut && (!c.railOutDate || normalizeYmd(c.railOutDate) > todayIstYmd)) {
           updates.railOutDate = detectedRailOut;
         }
+      } else if (ldb.staleVoyageFiltered && /CHENNAI|CITPL/i.test(String(c.currentLocation || ''))) {
+        updates.currentLocation = 'In Transit to Sea Port';
+        if (c.portCode === 'INMAA1') updates.portCode = 'INMUN1';
       }
     }
 
@@ -389,19 +456,31 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (inferredPort) updates.portCode = inferredPort;
     }
 
-    // 3. Recompute ML Post-Rail-Out 4..7d Holiday-Aware ETA whenever online railOutDate is confirmed
+    // 3. Recompute Dry Port Arrival & ETA (Sea Port + 15d / Dry Port + 7d) whenever online railOutDate or portDate is active
     const finalRailOut = updates.railOutDate ?? c.railOutDate;
+    const effPortYmd = normalizeYmd(c.portDate || c.rawEta);
     let etaChangeRemarkObj: { date: string; remarks: string; createdAt: Date; createdBy: string } | null = null;
-    if (finalRailOut && finalRailOut <= todayIstYmd && !c.isDelivered && isRailOutDestination(c.shippedTo || '', remarks)) {
-      const mlPost = computeMlPostRailOutBufferEta({ anchorDate: finalRailOut });
-      if (mlPost.eta && mlPost.eta !== 'Pending' && c.eta !== mlPost.eta) {
+    if ((finalRailOut || effPortYmd) && !c.isDelivered && isRailOutDestination(c.shippedTo || '', remarks)) {
+      const calc = calculateContainerEtaDates(
+        effPortYmd,
+        true,
+        undefined,
+        c.shippedTo || '',
+        remarks,
+        undefined,
+        finalRailOut && finalRailOut <= todayIstYmd ? finalRailOut : undefined
+      );
+      if (calc.destinationDate !== 'Pending' && c.destinationDate !== calc.destinationDate) {
+        updates.destinationDate = calc.destinationDate;
+      }
+      if (calc.eta && calc.eta !== 'Pending' && c.eta !== calc.eta) {
         const prevEta = String(c.eta || 'Pending');
-        updates.eta = mlPost.eta;
-        updates.internalEta = mlPost.eta;
-        updates.etaBufferDays = mlPost.bufferDays;
+        updates.eta = calc.eta;
+        updates.internalEta = calc.eta;
+        updates.etaBufferDays = DRY_PORT_CLEARANCE_FORMULA_DAYS;
         etaChangeRemarkObj = {
           date: todayIstYmd,
-          remarks: `[Tracking Agent Auto-Update] ETA: ${prevEta} ➔ ${mlPost.eta} | Reason: Rail-Out ${finalRailOut} + ${mlPost.bufferDays}d ML Post-Rail-Out buffer (${mlPost.reason})`,
+          remarks: `[Tracking Agent Auto-Update] ETA: ${prevEta} ➔ ${calc.eta} | Reason: ${calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d'}`,
           createdAt: new Date(),
           createdBy: 'Tracking Agent (Auto-Update)',
         };

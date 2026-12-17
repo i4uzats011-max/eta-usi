@@ -43,6 +43,8 @@ export default function AdminLoginPage() {
           router.replace('/sales');
         } else if (sess.role === 'operations_head') {
           router.replace('/operations');
+        } else if (sess.role === 'accountant') {
+          router.replace('/accounting');
         } else if (sess.role === 'dispatcher') {
           router.replace('/dispatcher');
         } else if (sess.role === 'biller') {

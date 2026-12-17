@@ -29,6 +29,7 @@ import {
   Briefcase,
   TrendingUp,
   Boxes,
+  Calculator,
 } from 'lucide-react';
 import { UserRole } from '@/lib/auth';
 
@@ -184,6 +185,7 @@ export default function UserManager() {
       sales_person: 0,
       operations_head: 0,
       clearance_user: 0,
+      accountant: 0,
       biller: 0,
       dispatcher: 0,
       staff: 0,
@@ -261,6 +263,13 @@ export default function UserManager() {
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-sky-500/10 text-sky-400 border border-sky-500/30">
             <FileText className="w-3.5 h-3.5" />
             Clearance User
+          </span>
+        );
+      case 'accountant':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
+            <Calculator className="w-3.5 h-3.5" />
+            Accountant
           </span>
         );
       case 'biller':
@@ -668,6 +677,14 @@ export default function UserManager() {
           <span className="text-[10px] text-slate-400">Assigned accounts</span>
         </div>
 
+        <div className="bg-slate-900/70 border border-indigo-800/40 rounded-2xl p-3.5">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-indigo-400 block flex items-center gap-1">
+            <Calculator className="w-3 h-3" /> Accountants
+          </span>
+          <span className="text-xl font-black font-mono text-indigo-300 mt-1 block">{roleStats.accountant}</span>
+          <span className="text-[10px] text-slate-400">Ledgers &amp; receipts</span>
+        </div>
+
         <div className="bg-slate-900/70 border border-amber-800/40 rounded-2xl p-3.5">
           <span className="text-[10px] font-mono uppercase tracking-wider text-amber-400 block flex items-center gap-1">
             <FileText className="w-3 h-3" /> Billers
@@ -720,6 +737,7 @@ export default function UserManager() {
             <option value="sales_person">Sales Person</option>
             <option value="operations_head">Operations Head</option>
             <option value="clearance_user">Clearance User (PL/CI)</option>
+            <option value="accountant">Accountant (Ledgers)</option>
             <option value="biller">Biller</option>
             <option value="dispatcher">Dispatcher</option>
             <option value="staff">Staff / Employee</option>
@@ -1050,6 +1068,13 @@ export default function UserManager() {
                       icon: <FileText className="w-4 h-4 text-sky-400" />,
                     },
                     {
+                      role: 'accountant' as UserRole,
+                      title: 'Accountant (Accounting Profile)',
+                      desc: 'Mobile-Primary Party Ledgers, Unique Receipt Mapping & WhatsApp Alerts',
+                      color: 'border-indigo-800/80 bg-indigo-950/20 text-indigo-300',
+                      icon: <Calculator className="w-4 h-4 text-indigo-400" />,
+                    },
+                    {
                       role: 'biller' as UserRole,
                       title: 'Biller',
                       desc: 'HSN, IGST, Pcs, KG & Bill generation',
@@ -1207,6 +1232,7 @@ export default function UserManager() {
                     { role: 'sales_person' as UserRole, title: 'Sales Person', icon: <TrendingUp className="w-4 h-4 text-teal-400" /> },
                     { role: 'operations_head' as UserRole, title: 'Operations Head', icon: <Boxes className="w-4 h-4 text-orange-400" /> },
                     { role: 'clearance_user' as UserRole, title: 'Clearance User (PL/CI)', icon: <FileText className="w-4 h-4 text-sky-400" /> },
+                    { role: 'accountant' as UserRole, title: 'Accountant (Ledgers)', icon: <Calculator className="w-4 h-4 text-indigo-400" /> },
                     { role: 'biller' as UserRole, title: 'Biller', icon: <FileText className="w-4 h-4 text-amber-400" /> },
                     { role: 'dispatcher' as UserRole, title: 'Dispatcher', icon: <Truck className="w-4 h-4 text-emerald-400" /> },
                     { role: 'staff' as UserRole, title: 'Staff / Employee', icon: <Users className="w-4 h-4 text-blue-400" /> },

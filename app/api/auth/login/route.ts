@@ -83,6 +83,8 @@ export async function POST(req: NextRequest) {
         clear: 'clearance_user',
         saleshead: 'sales_head',
         operationshead: 'operations_head',
+        accounting: 'accountant',
+        accounts: 'accountant',
       };
       const matchedRole =
         aliasRoleMap[cleanUsername] || ALL_ROLES.find((r) => r === cleanUsername);
@@ -157,6 +159,9 @@ export async function POST(req: NextRequest) {
     } else if (authenticatedRole === 'clearance_user') {
       redirectTo = '/clearance';
       roleName = 'Clearance User';
+    } else if (authenticatedRole === 'accountant') {
+      redirectTo = '/accounting';
+      roleName = 'Accountant';
     }
 
     const response = NextResponse.json({

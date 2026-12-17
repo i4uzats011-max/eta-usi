@@ -10,9 +10,11 @@ import {
   calculateRailTransitInfo,
   computeMlPostRailOutBufferEta,
   detectActualRailOutDate,
+  DRY_PORT_CLEARANCE_FORMULA_DAYS,
   isRailOutDestination,
   parseFlexibleDate,
   parseReceiptDate,
+  SEA_PORT_CLEARANCE_FORMULA_DAYS,
 } from '@/lib/dateUtils';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import { FIXED_HOLIDAYS_AND_FESTIVALS } from '@/lib/calendarData';
@@ -100,6 +102,7 @@ export interface IHistoricalCarrierStats {
   ensembleModels?: {
     receiptToLoad: ITrainedEnsembleModel | null;
     loadToPort: ITrainedEnsembleModel | null;
+    portToRail?: ITrainedEnsembleModel | null;
     portToDryPort: ITrainedEnsembleModel | null;
     dryPortToDelivery: ITrainedEnsembleModel | null;
     seaClearanceBuffer: ITrainedEnsembleModel | null;
@@ -198,16 +201,16 @@ export function createEmptyHistoricalStats(): IHistoricalCarrierStats {
     stageByKey: new Map(),
     globalAvgReceiptToLoadDays: 7,
     globalAvgOceanDays: 22,
-    globalAvgPortToDryPortDays: 5,
-    globalAvgDryPortToDeliveryDays: 10,
+    globalAvgPortToDryPortDays: 8,
+    globalAvgDryPortToDeliveryDays: 7,
     globalAvgSeaClearanceBufferDays: 15,
-    globalAvgDryClearanceBufferDays: 6,
+    globalAvgDryClearanceBufferDays: 7,
     globalAvgReceiptToDeliveryDays: 44,
     globalStageStats: {
       receiptToLoad: emptyBucket(7),
       loadToPort: emptyBucket(22),
-      portToDryPort: emptyBucket(5),
-      dryPortToDelivery: emptyBucket(10),
+      portToDryPort: emptyBucket(8),
+      dryPortToDelivery: emptyBucket(7),
       receiptToDelivery: emptyBucket(44),
     },
     globalDeliveredCount: 0,
@@ -250,9 +253,16 @@ export function computeDynamicTimestampPermutations(
     if (!rd || seenRemarkDates.has(rd)) return;
     seenRemarkDates.add(rd);
     const txt = String(r?.remarks || '').toUpperCase();
-    const tag = txt.includes('LDB')
+    if (
+      txt.includes('[🤖 MULTI-SITE') ||
+      txt.includes('[TRACKING AGENT AUTO-UPDATE]') ||
+      txt.includes('[PREDICTED')
+    ) {
+      return;
+    }
+    const tag = txt.includes('INDIAN RAILWAY LDB TRACK')
       ? 'ldb_track'
-      : txt.includes('RAIL')
+      : txt.includes('RAILED OUT')
       ? 'rail_out'
       : txt.includes('DELIVER')
       ? 'remark_delivery'
@@ -647,12 +657,20 @@ export async function buildHistoricalCarrierStats(options?: {
     }
     retrainReason = driftTriggered ? 'drift_detected_auto_retrain' : 'new_delivered_data_detected';
   }
-  const [deliveredDocsRaw, shipmentDates, labeledSnapshots, whReceiptsRaw]: [any[], any[], any[], any[]] = await Promise.all([
+  const [deliveredDocsRaw, activeConfirmedDocsRaw, shipmentDates, labeledSnapshots, whReceiptsRaw]: [any[], any[], any[], any[], any[]] = await Promise.all([
     Container.find({
       isDelivered: true,
       loadingDate: { $exists: true, $ne: '' },
     })
-      .select('container shippingLine warehouse shippedFrom shippedTo vesselName shipmentCount totalQuantity totalWeight totalVolume loadingDate startDate portDate rawEta railOutDate destinationDate boeDate dutyPaidDate oocDate gateOutDate eta deliveryDate remarks')
+      .select('container isDelivered lastModifiedBy shippingLine warehouse shippedFrom shippedTo vesselName shipmentCount totalQuantity totalWeight totalVolume loadingDate startDate portDate rawEta railOutDate destinationDate boeDate dutyPaidDate oocDate gateOutDate eta deliveryDate remarks')
+      .lean(),
+    // Also train Ocean (load->port) & Ship-to-Rail (port->rail) learners on active in-transit containers with confirmed/arrived portDate!
+    Container.find({
+      isDelivered: { $ne: true },
+      loadingDate: { $exists: true, $ne: '' },
+      portDate: { $exists: true, $nin: ['', 'Pending', 'N/A', '—'] },
+    })
+      .select('container isDelivered lastModifiedBy shippingLine warehouse shippedFrom shippedTo vesselName shipmentCount totalQuantity totalWeight totalVolume loadingDate startDate portDate rawEta railOutDate destinationDate boeDate dutyPaidDate oocDate gateOutDate eta deliveryDate remarks')
       .lean(),
     Shipment.find({
       date: { $exists: true, $nin: ['', null, '—', 'N/A'] },
@@ -675,8 +693,22 @@ export async function buildHistoricalCarrierStats(options?: {
       .lean(),
   ]);
 
-  // Sort delivered containers chronologically so rolling lane congestion has zero future leakage
-  const deliveredDocs = [...deliveredDocsRaw].sort((a, b) => {
+  const todayForFilter = getIstDateString();
+  const activeOceanEligible = activeConfirmedDocsRaw.filter((doc) => {
+    const pYmd = toYmdFlexible(doc.portDate || doc.rawEta);
+    const modBy = String(doc.lastModifiedBy || '').toUpperCase();
+    const isOperatorVerified =
+      modBy.includes('PORT SAVE') ||
+      modBy.includes('CONFIRMED') ||
+      modBy.includes('MANUAL') ||
+      modBy.includes('ADMIN') ||
+      modBy.includes('DEVELOPER') ||
+      modBy.includes('OPERATIONS');
+    return Boolean(pYmd && (pYmd <= todayForFilter || isOperatorVerified));
+  });
+
+  // Sort training containers chronologically so rolling lane congestion has zero future leakage
+  const deliveredDocs = [...deliveredDocsRaw, ...activeOceanEligible].sort((a, b) => {
     const la = toYmdFlexible(a.loadingDate || a.startDate) || '2020-01-01';
     const lb = toYmdFlexible(b.loadingDate || b.startDate) || '2020-01-01';
     return la.localeCompare(lb);
@@ -819,6 +851,9 @@ export async function buildHistoricalCarrierStats(options?: {
   const l2pRows: IContainerMlFeatures[] = [];
   const l2pTargets: number[] = [];
   const l2pWeights: number[] = [];
+  const p2rRows: IContainerMlFeatures[] = [];
+  const p2rTargets: number[] = [];
+  const p2rWeights: number[] = [];
   const p2dRows: IContainerMlFeatures[] = [];
   const p2dTargets: number[] = [];
   const p2dWeights: number[] = [];
@@ -860,7 +895,12 @@ export async function buildHistoricalCarrierStats(options?: {
     const loadingMonth = loadDateObj && !isNaN(loadDateObj.getTime()) ? loadDateObj.getUTCMonth() + 1 : 6;
     const loadingDow = loadDateObj && !isNaN(loadDateObj.getTime()) ? loadDateObj.getUTCDay() : 3;
     const ageDays = load ? diffDaysYmd(todayIst, load) : null;
-    const recencyWeight = computeRecencyWeight(ageDays, 65);
+    const modByUpper = String(d.lastModifiedBy || '').toUpperCase();
+    const isSupervisorConfirmed =
+      modByUpper.includes('PORT SAVE') ||
+      modByUpper.includes('CONFIRMED') ||
+      modByUpper.includes('MANUAL');
+    const recencyWeight = computeRecencyWeight(ageDays, 65) * (isSupervisorConfirmed ? 2.5 : 1.0);
 
     const cr2lVal = earliestRec && load ? diffDaysYmd(load, earliestRec) : null;
     const validR2L = cr2lVal !== null && cr2lVal >= 0 && cr2lVal <= 90 ? cr2lVal : null;
@@ -942,6 +982,10 @@ export async function buildHistoricalCarrierStats(options?: {
       isRail: isRail ? 1 : 0,
       hasLabblerGoods,
       railDistanceKm: isRail ? railInfo.distanceKm : 0,
+      seaPortDistanceFromDelhiKm: railInfo.seaPortDistanceFromDelhiKm,
+      dryPortDistanceFromDelhiKm: isRail ? railInfo.dryPortDistanceFromDelhiKm : 0,
+      shipUnloadToRailDays: isRail ? railInfo.shipUnloadToRailDays : 0,
+      expectedTrainTransitDays: isRail ? railInfo.railTransitDays : 0,
       loadingMonth,
       loadingDow,
       shipmentCount: entryCount,
@@ -956,6 +1000,15 @@ export async function buildHistoricalCarrierStats(options?: {
       portToRailDays: validPortToRail,
       pairwiseDeviationScore: null,
     };
+
+    if (isRail && validPortToRail !== null && validPortToRail >= 1 && validPortToRail <= 5) {
+      const clampedP2R = Math.max(1, Math.min(3, validPortToRail));
+      p2rRows.push(featRow);
+      p2rTargets.push(clampedP2R);
+      p2rWeights.push(recencyWeight);
+      pushStageVal(`p2r|${seaPort}|${carrier}`, clampedP2R);
+      pushStageVal(`p2r|${seaPort}`, clampedP2R);
+    }
 
     if (validR2L !== null) {
       r2lRows.push(featRow);
@@ -1105,10 +1158,10 @@ export async function buildHistoricalCarrierStats(options?: {
 
   const r2lStats = summarizeValues(receiptToLoadAll, 7);
   const l2pStats = summarizeValues(loadToPortAll, 22);
-  const p2dStats = summarizeValues(portToDryAll, 5);
-  const d2delStats = summarizeValues(dryToDelAll, 10);
+  const p2dStats = summarizeValues(portToDryAll, 8);
+  const d2delStats = summarizeValues(dryToDelAll, 7);
   const seaBufStats = summarizeValues(seaClearanceBufferAll, 15);
-  const dryBufStats = summarizeValues(dryClearanceBufferAll, 6);
+  const dryBufStats = summarizeValues(dryClearanceBufferAll, 7);
   const r2dStats = summarizeValues(receiptToDelAll, 44);
 
   // Closed-loop residual learning from delivered EtaTrainingSnapshots (etaErrorDays)
@@ -1160,12 +1213,14 @@ export async function buildHistoricalCarrierStats(options?: {
   // item type, cargo type (normal/copy/battery/custom), entries/items count, CBM, weight, origin->port->route drive predictions.
   const oceanFeatures: Array<keyof IContainerMlFeatures> = [
     'shippingLine', 'warehouse', 'originPort', 'vesselGroup', 'seaPort', 'dryPort', 'routeLane',
-    'isRail', 'loadingMonth', 'loadingDow', 'holidayRiskDays', 'rollingLaneOceanDays',
+    'isRail', 'seaPortDistanceFromDelhiKm', 'dryPortDistanceFromDelhiKm',
+    'loadingMonth', 'loadingDow', 'holidayRiskDays', 'rollingLaneOceanDays',
     'shipmentCount', 'uniqueItemCount', 'totalQuantity', 'totalWeightKg', 'totalVolumeCbm',
   ];
   const clearanceFeatures: Array<keyof IContainerMlFeatures> = [
     'shippingLine', 'originPort', 'seaPort', 'dryPort', 'routeLane', 'itemCategory', 'cargoType', 'packagingProfile',
-    'isRail', 'hasLabblerGoods', 'railDistanceKm', 'loadingMonth', 'loadingDow',
+    'isRail', 'hasLabblerGoods', 'railDistanceKm', 'seaPortDistanceFromDelhiKm', 'dryPortDistanceFromDelhiKm',
+    'shipUnloadToRailDays', 'expectedTrainTransitDays', 'loadingMonth', 'loadingDow',
     'shipmentCount', 'uniqueItemCount', 'totalQuantity', 'totalWeightKg', 'totalVolumeCbm',
     'holidayRiskDays', 'loadToPortDays', 'portToRailDays',
   ];
@@ -1235,6 +1290,13 @@ export async function buildHistoricalCarrierStats(options?: {
       maxDepth: 3,
       sampleWeights: l2pWeights,
       featureKeys: oceanFeatures,
+    }),
+    portToRail: trainEnsembleStageModel('portToRail', p2rRows, p2rTargets, {
+      nEstimators: 35,
+      learningRate: 0.07,
+      maxDepth: 2,
+      sampleWeights: p2rWeights,
+      featureKeys: ['shippingLine', 'seaPort', 'dryPort', 'seaPortDistanceFromDelhiKm', 'loadingMonth', 'holidayRiskDays', 'shipmentCount'],
     }),
     portToDryPort: trainEnsembleStageModel('portToDryPort', p2dRows, p2dTargets, {
       nEstimators: 45,
@@ -1397,7 +1459,7 @@ export function predictProperEta(
   const ldbData = options?.ldbStatusType ? { statusType: options.ldbStatusType, orgName: options.ldbOrgName } : undefined;
   const isRail = isRailOutDestination(shippedTo, remarks, ldbData);
   const railInfo = calculateRailTransitInfo(shippedTo, remarks, ldbData);
-  const clearanceDays = isRail ? 6 : 15;
+  const clearanceDays = isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS;
   const railTransitDays = isRail ? railInfo.railTransitDays : 0;
 
   const carrier = normalizeCarrierName(containerDoc.shippingLine);
@@ -1426,16 +1488,11 @@ export function predictProperEta(
   const pairwiseIntervals = computeDynamicTimestampPermutations(containerDoc, histStats, earliestReceiptYmd);
   const pairwiseDeviationScore = computePairwiseDeviationScore(pairwiseIntervals);
 
-  let railOutRemarkYmd = detectActualRailOutDate(remarks, ldbData, containerDoc.railOutDate);
-  if (!railOutRemarkYmd) {
-    for (const r of remarks) {
-      const rd = toYmdFlexible(r?.date);
-      if (rd && /RAIL/i.test(String(r?.remarks || ''))) {
-        railOutRemarkYmd = rd;
-        break;
-      }
-    }
-  }
+  const rawDetectedRailOut = detectActualRailOutDate(remarks, ldbData, containerDoc.railOutDate);
+  const railOutRemarkYmd =
+    rawDetectedRailOut && (!confirmedPortDate || rawDetectedRailOut >= confirmedPortDate)
+      ? rawDetectedRailOut
+      : '';
   const actualPortToRail = confirmedPortDate && railOutRemarkYmd ? diffDaysYmd(railOutRemarkYmd, confirmedPortDate) : null;
   const rollingLaneOceanDays =
     histStats.recentLaneOceanMap?.get(`${carrier}|${railInfo.seaPort}`) ??
@@ -1490,6 +1547,10 @@ export function predictProperEta(
     isRail: isRail ? 1 : 0,
     hasLabblerGoods: containerDoc.isLabblerGoods ? 1 : 0,
     railDistanceKm: isRail ? railInfo.distanceKm : 0,
+    seaPortDistanceFromDelhiKm: railInfo.seaPortDistanceFromDelhiKm,
+    dryPortDistanceFromDelhiKm: isRail ? railInfo.dryPortDistanceFromDelhiKm : 0,
+    shipUnloadToRailDays: isRail ? railInfo.shipUnloadToRailDays : 0,
+    expectedTrainTransitDays: isRail ? railInfo.railTransitDays : 0,
     loadingMonth,
     loadingDow,
     shipmentCount: entryCountPred,
@@ -1573,10 +1634,40 @@ export function predictProperEta(
     modelFactors.push(`Carrier/DB Port Date ${estimatedPortDate} vs GBDT Port Est ${mlPredictedPortDate}`);
   }
 
+  // Predict 1-3d Ship Unload -> Train Rake Load window via ML portToRail ensemble
+  const ensPortToRail = isRail ? predictEnsembleDays(ensModels?.portToRail, containerFeatureRow) : null;
+  const learnedShipUnloadToRailDays = isRail
+    ? Math.max(
+        1,
+        Math.min(
+          3,
+          Math.round(
+            ensPortToRail?.predictedDays ??
+              histStats.stageByKey.get(`p2r|${railInfo.seaPort}|${carrier}`)?.avgDays ??
+              railInfo.shipUnloadToRailDays
+          )
+        )
+      )
+    : 0;
+  if (isRail) {
+    modelFactors.push(
+      `Port-to-Rail Ship Unload & Train Load: ${learnedShipUnloadToRailDays}d [1–3d] + Indian Freight Train ${railInfo.distanceKm}km @ ${railInfo.avgTrainSpeedKmh}km/h (${railTransitDays}d) | Delhi Dist: Sea=${railInfo.seaPortDistanceFromDelhiKm}km -> Dry=${railInfo.dryPortDistanceFromDelhiKm}km`
+    );
+  }
+
   let baseDestDate = 'Pending';
   let baseEta = 'Pending';
   if (estimatedPortDate) {
-    const calc = calculateContainerEtaDates(estimatedPortDate, isRail, undefined, shippedTo, remarks, ldbData);
+    const calc = calculateContainerEtaDates(
+      estimatedPortDate,
+      isRail,
+      undefined,
+      shippedTo,
+      remarks,
+      ldbData,
+      undefined,
+      learnedShipUnloadToRailDays
+    );
     baseDestDate = calc.destinationDate;
     baseEta = calc.eta;
   }
@@ -1638,8 +1729,8 @@ export function predictProperEta(
     );
   }
   const mlEstimatedBufferDays = Math.max(
-    isRail ? 4 : 5,
-    Math.min(isRail ? 7 : 30, mlLearnedBaseBuffer + effectiveNewsAdj)
+    isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS,
+    Math.min(isRail ? 10 : 30, mlLearnedBaseBuffer + effectiveNewsAdj)
   );
   const mlBufferRangeMinDays = ensBufferPred
     ? Math.max(isRail ? 4 : 4, Math.min(isRail ? 7 : 30, Math.round(ensBufferPred.p10Days + effectiveNewsAdj)))
@@ -1693,18 +1784,14 @@ export function predictProperEta(
     );
   }
   const myEta = isRail
-    ? (mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
-        ? mlPostRailResult.eta
-        : anchorDryForFormula
-        ? addFilingBufferDays(anchorDryForFormula, 6)
+    ? (anchorDryForFormula
+        ? addFilingBufferDays(anchorDryForFormula, DRY_PORT_CLEARANCE_FORMULA_DAYS)
         : baseEta)
-    : (effectiveAnchorPort ? addFilingBufferDays(effectiveAnchorPort, 15) : baseEta);
+    : (effectiveAnchorPort ? addFilingBufferDays(effectiveAnchorPort, SEA_PORT_CLEARANCE_FORMULA_DAYS) : baseEta);
   const mlEtaFromAnchor = isRail
-    ? (mlPostRailResult?.eta && mlPostRailResult.eta !== 'Pending'
-        ? mlPostRailResult.eta
-        : anchorDryForFormula
+    ? (anchorDryForFormula
         ? addFilingBufferDays(anchorDryForFormula, mlEstimatedBufferDays)
-        : 'Pending')
+        : baseEta)
     : (effectiveAnchorPort ? addFilingBufferDays(effectiveAnchorPort, mlEstimatedBufferDays) : 'Pending');
 
   const mlPredDestFromOcean =
@@ -1779,8 +1866,8 @@ export function predictProperEta(
     loadDate && (confirmedPortDate || mlPredictedPortDate !== 'Pending')
       ? (diffDaysYmd(confirmedPortDate || mlPredictedPortDate, loadDate) ?? mlOceanDaysRounded)
       : mlOceanDaysRounded;
-  const step3PortToRailDays = isRail ? Math.min(3, Math.max(1, Math.round(railTransitDays * 0.4))) : 0;
-  const step4RailToDryPortDays = isRail ? Math.max(1, railTransitDays - step3PortToRailDays) : 0;
+  const step3PortToRailDays = isRail ? learnedShipUnloadToRailDays : 0;
+  const step4RailToDryPortDays = isRail ? railTransitDays : 0;
   const step5DryPortToEtaDays = clearanceDays;
   const step6EtaToDeliveryDays = Math.max(0, Math.round(d2delBucket.avgDays - clearanceDays));
 

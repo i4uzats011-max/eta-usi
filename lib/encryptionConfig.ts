@@ -15,6 +15,43 @@ import type { MongooseEncryptPluginOptions } from './mongooseEncryptPlugin';
  *   for fast exact-match queries on encrypted fields.
  */
 export const MODEL_ENCRYPTION_CONFIG: Record<string, MongooseEncryptPluginOptions> = {
+  AccountingLedger: {
+    fields: [
+      'ledgerName',
+      'partyName',
+      'mobileNo',
+      'alternateMobileNo',
+      'secondaryMobileNos',
+      'defaultMarkas',
+      'gstin',
+      'address',
+      'notes',
+      'preferredWhatsappChatKey',
+    ],
+    blindIndexFields: ['ledgerName', 'mobileNo', 'gstin'],
+  },
+
+  AccountingReceiptMapping: {
+    fields: [
+      'marks',
+      'ledgerName',
+      'mobileNo',
+      'commodity',
+      'remarks',
+    ],
+    blindIndexFields: ['marks', 'mobileNo'],
+  },
+
+  AccountingVoucher: {
+    fields: [
+      'ledgerName',
+      'mobileNo',
+      'referenceNo',
+      'narration',
+    ],
+    blindIndexFields: ['mobileNo', 'referenceNo'],
+  },
+
   AiCommodityBisCache: {
     fields: ['sampleName', 'bisStandard', 'reasonSimple', 'chinaRuleSimple', 'indiaRuleSimple'],
   },

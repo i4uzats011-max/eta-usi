@@ -60,6 +60,12 @@ async function ensureDefaultUsers() {
       name: 'Clearance User',
       defaultPass: process.env.CLEARANCE_USER_PASSWORD || 'clearance123',
     },
+    {
+      role: 'accountant',
+      username: 'accountant',
+      name: 'Accountant',
+      defaultPass: process.env.ACCOUNTANT_PASSWORD || 'account123',
+    },
   ];
 
   for (const acc of defaultAccounts) {
@@ -151,7 +157,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const allowedRoles: UserRole[] = ['admin', 'staff', 'biller', 'dispatcher', 'developer', 'sales_head', 'sales_person', 'operations_head', 'clearance_user'];
+    const allowedRoles: UserRole[] = ['admin', 'staff', 'biller', 'dispatcher', 'developer', 'sales_head', 'sales_person', 'operations_head', 'clearance_user', 'accountant'];
     if (!role || !allowedRoles.includes(role)) {
       return NextResponse.json(
         { error: `Invalid role "${role}". Must be one of: ${allowedRoles.join(', ')}` },
@@ -256,7 +262,7 @@ export async function PUT(req: NextRequest) {
 
     // Role assignment
     if (role !== undefined) {
-      const allowedRoles: UserRole[] = ['admin', 'staff', 'biller', 'dispatcher', 'developer', 'sales_head', 'sales_person', 'operations_head', 'clearance_user'];
+      const allowedRoles: UserRole[] = ['admin', 'staff', 'biller', 'dispatcher', 'developer', 'sales_head', 'sales_person', 'operations_head', 'clearance_user', 'accountant'];
       if (!allowedRoles.includes(role)) {
         return NextResponse.json(
           { error: `Invalid role "${role}". Must be one of: ${allowedRoles.join(', ')}` },

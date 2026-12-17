@@ -27,6 +27,7 @@ import {
 } from '@/lib/chinaSyncEngine';
 import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
+import { computeReceiptUniqueKey, formatReceiptUniqueLabel } from '@/lib/receiptUniqueKey';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -413,27 +414,66 @@ export async function POST(req: NextRequest) {
 
     const targetId = rest.id || rest._id || body.id || body._id;
     const isEditMode = Boolean(targetId);
-
-    // Check if receipt already exists in this warehouse (Receipt numbers must be unique warehouse-wise)
-    const existingInSameWarehouse = await WarehouseReceipt.findOne({
-      receipt: new RegExp(`^${cleanReceipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-      warehouse: new RegExp(`^${cleanWarehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+    const cleanDateStr = String(body.date || '').trim().slice(0, 10);
+    const candidateUniqueKey = computeReceiptUniqueKey({
+      warehouse: cleanWarehouse,
+      receipt: cleanReceipt,
+      date: cleanDateStr,
+      mainMarka: finalMainMark,
+      subMarka: finalSubMark,
     });
+
+    // Safely drop legacy 2-field unique index (receipt_1_warehouse_1) if still present in MongoDB
+    await WarehouseReceipt.collection.dropIndex('receipt_1_warehouse_1').catch(() => null);
+
+    // Enforce 4-part unique definition: Warehouse Name + Receipt No. + Date + Marks = ALWAYS UNIQUE
+    let existingInSameWarehouse = candidateUniqueKey
+      ? await WarehouseReceipt.findOne({ receiptUniqueKey: candidateUniqueKey })
+      : null;
+
+    if (!existingInSameWarehouse) {
+      const sameRecWhCandidates = await WarehouseReceipt.find({
+        receipt: new RegExp(`^${cleanReceipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+        warehouse: new RegExp(`^${cleanWarehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+      });
+      existingInSameWarehouse =
+        sameRecWhCandidates.find(
+          (cand) =>
+            computeReceiptUniqueKey({
+              warehouse: cand.warehouse,
+              receipt: cand.receipt,
+              date: cand.date,
+              mainMarka: cand.mainMarka,
+              subMarka: cand.subMarka,
+            }) === candidateUniqueKey
+        ) || null;
+    }
 
     const isExistingDifferentDoc = Boolean(existingInSameWarehouse && (!isEditMode || String(existingInSameWarehouse._id) !== String(targetId)));
     const shouldAppendStock = Boolean(existingInSameWarehouse && (body.appendStock || body.addFoundStock || body.allowAppend));
 
     if (isExistingDifferentDoc && !shouldAppendStock) {
+      const uniqueDesc = formatReceiptUniqueLabel({
+        warehouse: cleanWarehouse,
+        receipt: cleanReceipt,
+        date: cleanDateStr,
+        mainMarka: finalMainMark,
+        subMarka: finalSubMark,
+      });
       return NextResponse.json(
         {
-          error: `Duplicate Receipt Error: Receipt #${cleanReceipt} already exists in ${cleanWarehouse}. Every warehouse must have strictly unique receipt numbers.`,
+          error: `Duplicate Receipt Error: (${uniqueDesc}) already exists. Warehouse Name + Receipt No. + Date + Marks must always be unique.`,
           isDuplicate: true,
           receipt: cleanReceipt,
           warehouse: cleanWarehouse,
+          date: cleanDateStr,
+          marks: finalMainMark || finalSubMark || '',
           existingReceipt: {
             _id: existingInSameWarehouse!._id,
             receipt: existingInSameWarehouse!.receipt,
             warehouse: existingInSameWarehouse!.warehouse,
+            date: existingInSameWarehouse!.date,
+            mainMarka: existingInSameWarehouse!.mainMarka,
             quantity: existingInSameWarehouse!.quantity,
             loadedQuantity: existingInSameWarehouse!.loadedQuantity || 0,
             remainingQuantity: existingInSameWarehouse!.remainingQuantity || 0,

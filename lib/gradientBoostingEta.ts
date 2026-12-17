@@ -20,6 +20,10 @@ export interface IContainerMlFeatures {
   isRail: number;
   hasLabblerGoods: number;
   railDistanceKm: number;
+  seaPortDistanceFromDelhiKm?: number;
+  dryPortDistanceFromDelhiKm?: number;
+  shipUnloadToRailDays?: number;
+  expectedTrainTransitDays?: number;
   loadingMonth: number;
   loadingDow: number;
   shipmentCount: number;
@@ -41,6 +45,10 @@ const NUMERIC_KEYS: FeatureKey[] = [
   'isRail',
   'hasLabblerGoods',
   'railDistanceKm',
+  'seaPortDistanceFromDelhiKm',
+  'dryPortDistanceFromDelhiKm',
+  'shipUnloadToRailDays',
+  'expectedTrainTransitDays',
   'loadingMonth',
   'loadingDow',
   'shipmentCount',

@@ -150,34 +150,38 @@ export default function BoeHoverQuestionBadge({
                     ok: chinaDeparted,
                   },
                   {
-                    label: '2. Customs Port / ICD Code',
-                    val: rec.portCode,
-                    ok: Boolean(rec.portCode),
-                  },
-                  {
-                    label: seaArrived ? '2b. Sea Port Arrival (ATA)' : '2b. Sea Port ETA',
-                    val: rec.portDate,
+                    label: seaArrived ? '2. Sea Port Arrival (ATA)' : '2. Sea Port ETA',
+                    val: rec.portDate
+                      ? `${rec.portDate}${rec.seaPortCode ? ` (${rec.seaPortCode})` : ''}${rec.seaPortDistanceFromDelhiKm ? ` · ${rec.seaPortDistanceFromDelhiKm}km to Delhi` : ''}`
+                      : '',
                     ok: seaArrived,
                   },
                   {
-                    label: '3. Live Location (Carrier/LDB)',
-                    val: rec.currentLocation || rec.shippedTo,
-                    ok: Boolean(rec.currentLocation),
-                  },
-                  {
-                    label: '3b. LDB Rail-Out / Dry Port',
-                    val: rec.railOutDate || (rec.destinationDate && rec.destinationDate <= todayYmd ? rec.destinationDate : rec.ldbStatusLabel),
+                    label: `3. Rail Out (+${rec.shipUnloadToRailDays || 3}d Ship->Train)`,
+                    val: rec.railOutDate || (rec.estimatedRailOutDate ? `Est. ${rec.estimatedRailOutDate}` : 'Pending'),
                     ok: Boolean((rec.railOutDate && rec.railOutDate <= todayYmd) || isCleared),
                   },
                   {
-                    label: `4. ML Post-Rail ETA (+${rec.mlPostRailBufferDays || 5}d)`,
-                    val: rec.mlPostRailEta,
-                    ok: Boolean(rec.mlPostRailEta && rec.mlPostRailEta !== 'Pending'),
+                    label: '4. Dry Port / ICD Arrival',
+                    val: rec.destinationDate
+                      ? `${rec.destinationDate <= todayYmd ? rec.destinationDate : `Est. ${rec.destinationDate}`}${rec.dryPortCode ? ` (${rec.dryPortCode})` : ''}${rec.dryPortDistanceFromDelhiKm ? ` · ${rec.dryPortDistanceFromDelhiKm}km to Delhi` : ''}`
+                      : 'Pending',
+                    ok: Boolean((rec.destinationDate && rec.destinationDate <= todayYmd) || isCleared),
                   },
                   {
-                    label: '5. Clearance / Gate-Out Date',
-                    val: rec.gateOutDate ? `Cleared (${rec.gateOutDate})` : 'In Transit / Awaiting Gate-Out',
+                    label: '5. Duty Paid / BOE',
+                    val: rec.dutyPaidDate || (rec.boeNumber ? `BOE #${rec.boeNumber}` : 'Pending'),
+                    ok: Boolean(rec.dutyPaidDate || isCleared),
+                  },
+                  {
+                    label: `6. Customs Cleared ETA (Dry+${rec.mlPostRailBufferDays || 7}d / Sea+15d)`,
+                    val: rec.gateOutDate ? `Cleared (${rec.gateOutDate})` : rec.mlPostRailEta || 'Pending',
                     ok: isCleared,
+                  },
+                  {
+                    label: 'Live Location (3-Portal Consensus)',
+                    val: rec.currentLocation || rec.shippedTo,
+                    ok: Boolean(rec.currentLocation),
                   },
                 ].map((item) => (
                   <div key={item.label} className={`p-2.5 rounded-xl border ${pillClass(item.ok)}`}>
@@ -199,7 +203,7 @@ export default function BoeHoverQuestionBadge({
 
             <div className="px-4 py-3 bg-slate-100 border-t border-slate-200 flex items-center justify-between">
               <span className="text-[11px] text-slate-600 font-medium">
-                Source: <strong>100% Live Online (Carrier + LDB Gatishakti)</strong> • Auto-Sync 12:00 AM IST
+                Source: <strong>3-Portal Majority Verified (Carrier + LDB Gatishakti + Global Vessel Portal)</strong>
               </span>
               <div className="flex items-center gap-2">
                 <button

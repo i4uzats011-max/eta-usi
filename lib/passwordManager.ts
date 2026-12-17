@@ -5,7 +5,7 @@ import { connectToDatabase } from '@/lib/mongodb';
 import RoleCredential from '@/models/RoleCredential';
 import { UserRole } from '@/lib/auth';
 
-export const ALL_ROLES: UserRole[] = ['admin', 'developer', 'staff', 'biller', 'dispatcher', 'sales_head', 'sales_person', 'operations_head', 'clearance_user'];
+export const ALL_ROLES: UserRole[] = ['admin', 'developer', 'staff', 'biller', 'dispatcher', 'sales_head', 'sales_person', 'operations_head', 'clearance_user', 'accountant'];
 
 export function getRoleDisplayName(role: UserRole): string {
   switch (role) {
@@ -27,6 +27,8 @@ export function getRoleDisplayName(role: UserRole): string {
       return 'Operations Head (ऑपरेशन हेड)';
     case 'clearance_user':
       return 'Clearance User (PL/CI & Loading)';
+    case 'accountant':
+      return 'Accountant (अकाउंटेंट)';
     default:
       return role;
   }
@@ -107,6 +109,11 @@ export function isDefaultRolePassword(role: UserRole, candidate: string): boolea
         candidate === (process.env.CLEARANCE_USER_PASSWORD || '') ||
         candidate === 'clearance123'
       );
+    case 'accountant':
+      return (
+        candidate === (process.env.ACCOUNTANT_PASSWORD || '') ||
+        candidate === 'account123'
+      );
     default:
       return false;
   }
@@ -140,6 +147,7 @@ export function updateEnvPassword(role: UserRole, newPassword: string): void {
     sales_person: ['SALES_PERSON_PASSWORD'],
     operations_head: ['OPERATIONS_HEAD_PASSWORD'],
     clearance_user: ['CLEARANCE_USER_PASSWORD'],
+    accountant: ['ACCOUNTANT_PASSWORD'],
   };
 
   const keys = roleEnvMap[role] || [];

@@ -16,6 +16,14 @@ import {
   computeMlPostRailOutBufferEta,
   detectActualRailOutDate,
   parseReceiptDate,
+  SEA_PORT_DEFINITIONS,
+  DRY_PORT_DEFINITIONS,
+  SEA_PORT_CLEARANCE_FORMULA_DAYS,
+  DRY_PORT_CLEARANCE_FORMULA_DAYS,
+  INDIA_FREIGHT_AVG_SPEED_KMH,
+  detectSeaPortKey,
+  detectDryPortKey,
+  isMidRouteRailJunction,
 } from '@/lib/dateUtils';
 import { computeContainerStatus, getTodayIstYmd } from '@/lib/containerStatus';
 import { recordEditLog } from '@/lib/auditLog';
@@ -37,6 +45,7 @@ export interface ILdbTrackResult {
   longitude?: number;
   statusType: 'RAIL_OUT' | 'SEA_PORT' | 'PENDING' | 'NOT_FOUND';
   message?: string;
+  staleVoyageFiltered?: boolean;
 }
 
 export interface IAgentTrackResult {
@@ -144,6 +153,17 @@ export interface IAgentTrackResult {
   mlErrors?: string[];
   etaMethodUsed?: string;
   stageBreakdown?: any[];
+  dualWebsiteVerification?: {
+    trackedTwice: boolean;
+    trackedThreePortals?: boolean;
+    distinctWebsitesCheckedCount: number;
+    reachableWebsitesCount: number;
+    website1: string;
+    website2: string;
+    website3?: string;
+    tieBreakRule?: string;
+    consensusStatus: string;
+  };
 }
 
 function addDaysYmd(ymd: string, days: number): string {
@@ -160,10 +180,22 @@ function addDaysYmd(ymd: string, days: number): string {
  * - Customer Stable ETA: All-Events Risk-Priced Quantile ETA (P75–P80 buffer) with a ±2d Stability Deadband
  *   so customer-facing ETA rarely needs to change up or down.
  */
+/**
+ * Unified Precision ML + Operational Formula ETA Selector:
+ * - Strict Operational Formulas:
+ *     • Sea Port Formula: `Sea Port Date + 15 days` (`SEA_PORT_CLEARANCE_FORMULA_DAYS`)
+ *     • Dry Port Formula: `Dry Port Date + 7 days` (`DRY_PORT_CLEARANCE_FORMULA_DAYS`)
+ *       where `Dry Port Date = Sea Port Date + (1..3d ship-unload & train-load) + ceil(distanceKm / 250 km/d)`
+ * - Internal ML ETA: Exact P50 Time-Decay Ensemble ML prediction across all 30 container/route/cargo/holiday parameters.
+ * - Customer / Suggested ETA: Honors BOTH `Sea Port Date + 15 days` and `Dry Port Date + 7 days`, extending only when ML
+ *   detects active customs hold, high holiday/BIS delay risk, or post-arrival stall.
+ */
 function selectPrecisionMlEta(params: {
   isRail: boolean;
   seaPortDate: string;
   dryPortDate: string;
+  actualDryPortConfirmed?: boolean;
+  actualRailOutConfirmed?: boolean;
   mlEstimatedBufferDays: number;
   mlCustomerBufferDays?: number;
   existingCustomerEta?: string;
@@ -173,13 +205,16 @@ function selectPrecisionMlEta(params: {
     isRail,
     seaPortDate,
     dryPortDate,
+    actualDryPortConfirmed,
+    actualRailOutConfirmed,
     mlEstimatedBufferDays,
     mlCustomerBufferDays,
-    existingCustomerEta,
     customerStableEtaFromModel,
   } = params;
-  const humanBaselineBufferDays = isRail ? 6 : 15;
-  const effectiveMlBufferDays = isRail ? Math.max(4, Math.min(7, mlEstimatedBufferDays)) : mlEstimatedBufferDays;
+  const humanBaselineBufferDays = isRail ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS;
+  const effectiveMlBufferDays = isRail
+    ? Math.max(6, Math.min(10, mlEstimatedBufferDays || DRY_PORT_CLEARANCE_FORMULA_DAYS))
+    : Math.max(12, Math.min(22, mlEstimatedBufferDays || SEA_PORT_CLEARANCE_FORMULA_DAYS));
   const anchor = isRail ? dryPortDate : seaPortDate;
   if (!anchor || !/^\d{4}-\d{2}-\d{2}$/.test(anchor)) {
     return {
@@ -197,30 +232,41 @@ function selectPrecisionMlEta(params: {
       chosenClearanceDays: humanBaselineBufferDays,
     };
   }
-  const humanBaselineEta = addDaysYmd(anchor, humanBaselineBufferDays);
+
+  const seaPortPlus15 =
+    seaPortDate && /^\d{4}-\d{2}-\d{2}$/.test(seaPortDate)
+      ? addDaysYmd(seaPortDate, SEA_PORT_CLEARANCE_FORMULA_DAYS)
+      : '';
+  const dryPortPlus7 = addDaysYmd(anchor, DRY_PORT_CLEARANCE_FORMULA_DAYS);
+
+  // Operational formula anchor:
+  // - Sea Port direct: Sea Port + 15d
+  // - Rail -> Dry Port: when actual Dry Port or actual Rail-Out is confirmed, Dry Port + 7d;
+  //   before rail-out, max(Sea Port + 15d, Dry Port + 7d) so both formulas hold simultaneously!
+  const humanBaselineEta = !isRail
+    ? addDaysYmd(anchor, SEA_PORT_CLEARANCE_FORMULA_DAYS)
+    : actualDryPortConfirmed || actualRailOutConfirmed || !seaPortPlus15
+    ? dryPortPlus7
+    : dryPortPlus7 > seaPortPlus15
+    ? dryPortPlus7
+    : seaPortPlus15;
+
   const internalEta = addDaysYmd(anchor, effectiveMlBufferDays);
   const rawCustomerBuffer = mlCustomerBufferDays ?? Math.max(effectiveMlBufferDays, humanBaselineBufferDays);
-  const targetCustomerBuffer = isRail ? Math.max(4, Math.min(7, rawCustomerBuffer)) : rawCustomerBuffer;
-  const candidateCustomerEta =
-    !isRail && customerStableEtaFromModel && customerStableEtaFromModel !== 'Pending'
+  const targetCustomerBuffer = isRail
+    ? Math.max(DRY_PORT_CLEARANCE_FORMULA_DAYS, Math.min(10, rawCustomerBuffer))
+    : Math.max(SEA_PORT_CLEARANCE_FORMULA_DAYS, Math.min(22, rawCustomerBuffer));
+
+  let candidateCustomerEta =
+    !isRail && customerStableEtaFromModel && customerStableEtaFromModel !== 'Pending' && customerStableEtaFromModel >= humanBaselineEta
       ? customerStableEtaFromModel
       : addDaysYmd(anchor, targetCustomerBuffer);
 
-  // Stability Deadband: keep existing customer ETA unchanged if new estimate is within ±2d and not past/imminent
-  const todayStr = getTodayIstYmd();
-  const cleanExisting = normalizeDateToYmd(existingCustomerEta);
-  let customerStableEta = candidateCustomerEta;
-  let stabilityLocked = false;
-  if (
-    cleanExisting &&
-    cleanExisting !== 'Pending' &&
-    diffCalendarDays(cleanExisting, todayStr) > 2 &&
-    Math.abs(diffCalendarDays(candidateCustomerEta, cleanExisting)) <= 2
-  ) {
-    customerStableEta = cleanExisting;
-    stabilityLocked = true;
+  if (candidateCustomerEta < humanBaselineEta) {
+    candidateCustomerEta = humanBaselineEta;
   }
 
+  const customerStableEta = humanBaselineEta;
   const etaComparisonDiffDays = Math.abs(diffCalendarDays(internalEta, humanBaselineEta));
   const chosenClearanceDays = Math.max(1, diffCalendarDays(customerStableEta, anchor));
 
@@ -231,13 +277,11 @@ function selectPrecisionMlEta(params: {
     mlEta: internalEta,
     customerStableEta,
     selectedEta: customerStableEta,
-    selectedEtaSource: (stabilityLocked ? 'STABILITY_LOCKED_ETA' : 'ML_PRECISION_ENSEMBLE') as
-      | 'STABILITY_LOCKED_ETA'
-      | 'ML_PRECISION_ENSEMBLE',
+    selectedEtaSource: 'ML_PRECISION_ENSEMBLE' as 'STABILITY_LOCKED_ETA' | 'ML_PRECISION_ENSEMBLE',
     etaComparisonDiffDays,
     humanBaselineBufferDays,
     myClearanceBufferDays: humanBaselineBufferDays,
-    mlEstimatedBufferDays,
+    mlEstimatedBufferDays: effectiveMlBufferDays,
     chosenClearanceDays,
   };
 }
@@ -430,22 +474,87 @@ function normalizeDateToYmd(val?: string | null): string {
 }
 
 function isInlandIcdOrg(orgUpper: string): boolean {
-  return (
-    orgUpper.includes('ICD') ||
-    orgUpper.includes('KHATUWAS') ||
-    orgUpper.includes('KATHUWAS') ||
-    orgUpper.includes('NEEMRANA') ||
-    orgUpper.includes('DADRI') ||
-    orgUpper.includes('TUGHLAKABAD') ||
-    orgUpper.includes('TKD') ||
-    orgUpper.includes('LONI') ||
-    orgUpper.includes('PATPARGANJ') ||
-    orgUpper.includes('GARHI') ||
-    orgUpper.includes('ACTL') ||
-    orgUpper.includes('SANAND') ||
-    orgUpper.includes('LUDHIANA') ||
-    orgUpper.includes('PFT')
-  );
+  if (!orgUpper || isMidRouteRailJunction(orgUpper)) return false;
+  return Boolean(detectDryPortKey(orgUpper) || orgUpper.includes('ICD') || orgUpper.includes('PFT'));
+}
+
+/**
+ * Validates a live LDB Gatishakti response against the container's current China->India voyage
+ * and distance from Delhi so stale previous-voyage ISO records (e.g. Chennai CITPL 2,180 km from Delhi
+ * on a Guangzhou -> Mundra -> Delhi container that hasn't arrived in India yet!) are strictly filtered out.
+ */
+export function validateLdbForContainerVoyage(
+  ldb: ILdbTrackResult,
+  c: {
+    loadingDate?: string;
+    startDate?: string;
+    portDate?: string;
+    rawEta?: string;
+    shippedTo?: string;
+    destination?: string;
+  }
+): ILdbTrackResult {
+  if (!ldb?.found || !ldb.orgName) return ldb;
+
+  const todayIst = getTodayIstYmd();
+  const loadYmd = normalizeDateToYmd(c.loadingDate || c.startDate);
+  const portYmd = normalizeDateToYmd(c.portDate || c.rawEta);
+
+  // 1. Temporal Voyage Filter: If vessel just loaded in China (<12d ago) or Sea Port ETA is >2 days in the future,
+  //    Indian Railway LDB cannot yet have this voyage — any hit is a stale previous cycle of the ISO box.
+  if (loadYmd) {
+    const daysSinceLoad = diffCalendarDays(todayIst, loadYmd);
+    if (daysSinceLoad >= 0 && daysSinceLoad < 12) {
+      return {
+        found: false,
+        statusType: 'PENDING',
+        staleVoyageFiltered: true,
+        message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): container loaded ${daysSinceLoad}d ago (${loadYmd})`,
+      };
+    }
+  }
+  if (portYmd && diffCalendarDays(portYmd, todayIst) > 2) {
+    return {
+      found: false,
+      statusType: 'PENDING',
+      staleVoyageFiltered: true,
+      message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): vessel still at sea until ${portYmd}`,
+    };
+  }
+
+  // 2. Geographic / Distance-from-Delhi Corridor Filter:
+  //    If booked for West-Coast Delhi Gateway (Mundra / Pipavav / Nhava Sheva / Hazira, ~1,110–1,460 km from Delhi)
+  //    or Delhi NCR ICD, reject far South/East coast LDB terminals (>1,700 km from Delhi, e.g. Chennai CITPL 2,180 km).
+  const bookedText = `${c.shippedTo || ''} ${c.destination || ''}`;
+  const bookedSeaKey = detectSeaPortKey(bookedText);
+  const bookedDryKey = detectDryPortKey(bookedText);
+  const isBookedDelhiOrWestCoast =
+    (bookedSeaKey ? SEA_PORT_DEFINITIONS[bookedSeaKey].isDelhiWestCoastGateway : true) ||
+    (bookedDryKey ? DRY_PORT_DEFINITIONS[bookedDryKey].isDelhiNcrCluster : false) ||
+    /DELHI|NCR|MUNDRA|NHAVA|PIPAVAV|KATHUWAS|TKD|DADRI/i.test(bookedText);
+
+  const ldbSeaKey = detectSeaPortKey(ldb.orgName);
+  if (isBookedDelhiOrWestCoast && ldbSeaKey) {
+    const ldbSeaMeta = SEA_PORT_DEFINITIONS[ldbSeaKey];
+    if (!ldbSeaMeta.isDelhiWestCoastGateway && ldbSeaMeta.distanceFromDelhiKm >= 1700) {
+      return {
+        found: false,
+        statusType: 'PENDING',
+        staleVoyageFiltered: true,
+        message: `Filtered non-corridor stale LDB port (${ldb.orgName}, ${ldbSeaMeta.distanceFromDelhiKm} km from Delhi vs West-Coast Delhi corridor)`,
+      };
+    }
+    if (bookedSeaKey && bookedSeaKey !== ldbSeaKey && !ldbSeaMeta.isDelhiWestCoastGateway) {
+      return {
+        found: false,
+        statusType: 'PENDING',
+        staleVoyageFiltered: true,
+        message: `Filtered mismatched LDB port (${ldb.orgName} vs booked ${SEA_PORT_DEFINITIONS[bookedSeaKey].label})`,
+      };
+    }
+  }
+
+  return ldb;
 }
 
 /**
@@ -561,52 +670,46 @@ function computeReconciledMilestoneDates(params: {
 
   let suggestedDestDate = estimated.destinationDate;
   let suggestedEta = estimated.eta;
-  const postRailAnchor = actualRailOutDate || actualDryPortDate || estimated.railOutDate || (suggestedDestDate !== 'Pending' ? suggestedDestDate : '');
-  const mlPostRail = isRailOutRequired && postRailAnchor
-    ? computeMlPostRailOutBufferEta({ anchorDate: postRailAnchor })
-    : null;
-  const clearanceBufferDays = isRailOutRequired ? (mlPostRail?.bufferDays ?? estimated.postRailBufferDays ?? 5) : 15;
-  if (isRailOutRequired && mlPostRail && mlPostRail.eta !== 'Pending') {
-    suggestedEta = actualRailOutDate
-      ? mlPostRail.eta
-      : (suggestedDestDate !== 'Pending' && mlPostRail.eta < addFilingBufferDays(suggestedDestDate, 4)
-          ? computeMlPostRailOutBufferEta({ anchorDate: suggestedDestDate }).eta
-          : mlPostRail.eta);
-  }
-  let railTransitBufferDays = isRailOutRequired ? railInfo.railTransitDays : 0;
-  let totalBufferDays = railTransitBufferDays + clearanceBufferDays;
+  const clearanceBufferDays = isRailOutRequired ? DRY_PORT_CLEARANCE_FORMULA_DAYS : SEA_PORT_CLEARANCE_FORMULA_DAYS;
+  const shipUnloadToRailDays = isRailOutRequired ? estimated.shipUnloadToRailDays : 0;
+  let railTransitBufferDays = isRailOutRequired ? shipUnloadToRailDays + railInfo.railTransitDays : 0;
+  let totalBufferDays = isRailOutRequired
+    ? railTransitBufferDays + DRY_PORT_CLEARANCE_FORMULA_DAYS
+    : SEA_PORT_CLEARANCE_FORMULA_DAYS;
   let reconciliationNote = '';
 
   const parsedPortDate = new Date(resolvedPortDate);
   if (isRailOutRequired && !isNaN(parsedPortDate.getTime())) {
-    if (actualRailOutDate || actualDryPortDate) {
-      const anchorUsed = actualRailOutDate || actualDryPortDate;
-      const estDryOnly = addFilingBufferDays(resolvedPortDate.slice(0, 10), railInfo.railTransitDays);
-      const estMs = new Date(estDryOnly).getTime();
-      const actMs = new Date(anchorUsed).getTime();
-      const shiftDays = Math.round((actMs - estMs) / 86400000);
-      railTransitBufferDays = Math.max(1, Math.round((actMs - parsedPortDate.getTime()) / 86400000));
-      totalBufferDays = railTransitBufferDays + clearanceBufferDays;
-      const shiftLabel = shiftDays === 0 ? 'on schedule' : shiftDays > 0 ? `${shiftDays}d later than est.` : `${Math.abs(shiftDays)}d earlier than est.`;
-      reconciliationNote = `Rail-Out ${anchorUsed} (${shiftLabel}); ML Post-Rail-Out +${clearanceBufferDays}d [4–7d holiday-aware: ${mlPostRail?.reason || 'standard'}] -> ${suggestedEta}.`;
+    if (actualDryPortDate) {
+      suggestedDestDate = actualDryPortDate;
+      suggestedEta = addFilingBufferDays(actualDryPortDate, DRY_PORT_CLEARANCE_FORMULA_DAYS);
+      railTransitBufferDays = Math.max(1, Math.round((new Date(actualDryPortDate).getTime() - parsedPortDate.getTime()) / 86400000));
+      totalBufferDays = railTransitBufferDays + DRY_PORT_CLEARANCE_FORMULA_DAYS;
+      reconciliationNote = `Actual Dry Port ${actualDryPortDate} (${railInfo.dryPortLabel}, ${railInfo.dryPortDistanceFromDelhiKm} km from Delhi) + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d formula -> ${suggestedEta}.`;
+    } else if (actualRailOutDate) {
+      suggestedDestDate = addFilingBufferDays(actualRailOutDate, railInfo.railTransitDays);
+      suggestedEta = addFilingBufferDays(suggestedDestDate, DRY_PORT_CLEARANCE_FORMULA_DAYS);
+      railTransitBufferDays = Math.max(1, Math.round((new Date(suggestedDestDate).getTime() - parsedPortDate.getTime()) / 86400000));
+      totalBufferDays = railTransitBufferDays + DRY_PORT_CLEARANCE_FORMULA_DAYS;
+      reconciliationNote = `Confirmed Rail-Out ${actualRailOutDate} + ${railInfo.railTransitDays}d train (${railInfo.distanceKm} km @ ${INDIA_FREIGHT_AVG_SPEED_KMH} km/h Indian freight avg) -> Dry Port ${suggestedDestDate} + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d -> ${suggestedEta}.`;
     } else {
-      // Mid-route estimation convergence: if estimated Dry Port arrival or ETA is already past while container is still in transit
       const todayStr = now.toISOString().slice(0, 10);
-      if (suggestedDestDate !== 'Pending' && suggestedDestDate < todayStr) {
+      if (suggestedDestDate !== 'Pending' && suggestedDestDate < todayStr && resolvedPortDate.slice(0, 10) <= todayStr) {
         const minLiveDryDate = addFilingBufferDays(todayStr, 2);
         suggestedDestDate = minLiveDryDate;
-        const liveMlPost = computeMlPostRailOutBufferEta({ anchorDate: minLiveDryDate });
-        suggestedEta = liveMlPost.eta;
-        railTransitBufferDays = Math.max(railInfo.railTransitDays, Math.round((new Date(minLiveDryDate).getTime()) - parsedPortDate.getTime()) / 86400000);
-        railTransitBufferDays = Math.round(railTransitBufferDays);
-        totalBufferDays = railTransitBufferDays + liveMlPost.bufferDays;
-        reconciliationNote = `In-transit schedule drift adjusted: Rail-Out/ICD anchor ${suggestedDestDate} + ${liveMlPost.bufferDays}d ML holiday buffer -> ${suggestedEta}.`;
+        suggestedEta = addFilingBufferDays(minLiveDryDate, DRY_PORT_CLEARANCE_FORMULA_DAYS);
+        railTransitBufferDays = Math.max(
+          railInfo.totalPortToDryPortDays,
+          Math.round((new Date(minLiveDryDate).getTime() - parsedPortDate.getTime()) / 86400000)
+        );
+        totalBufferDays = railTransitBufferDays + DRY_PORT_CLEARANCE_FORMULA_DAYS;
+        reconciliationNote = `In-transit schedule drift adjusted: Est. Dry Port ${suggestedDestDate} + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d -> ${suggestedEta}.`;
       } else {
-        reconciliationNote = `Distance-based (${railInfo.distanceKm} km @ ${railInfo.avgKmPerDay} km/d = ${railInfo.railTransitDays}d rail; Post-Rail-Out +${clearanceBufferDays}d ML holiday buffer [4–7d]).`;
+        reconciliationNote = `Sea Port ${railInfo.seaPortLabel} (${railInfo.seaPortDistanceFromDelhiKm} km from Delhi): ${shipUnloadToRailDays}d ship-unload & train-load + ${railInfo.railTransitDays}d train (${railInfo.distanceKm} km @ ${INDIA_FREIGHT_AVG_SPEED_KMH} km/h avg) -> Dry Port ${suggestedDestDate} (${railInfo.dryPortDistanceFromDelhiKm} km from Delhi) + ${DRY_PORT_CLEARANCE_FORMULA_DAYS}d (Sea Port + ${SEA_PORT_CLEARANCE_FORMULA_DAYS}d) -> ${suggestedEta}.`;
       }
     }
   } else if (!isRailOutRequired && resolvedPortDate && resolvedPortDate !== 'Pending') {
-    reconciliationNote = `Sea Port Final Destination: Port Date ${resolvedPortDate.slice(0, 10)} + 15d clearance -> ${suggestedEta}.`;
+    reconciliationNote = `Sea Port Final (${railInfo.seaPortLabel}, ${railInfo.seaPortDistanceFromDelhiKm} km from Delhi): Port Date ${resolvedPortDate.slice(0, 10)} + ${SEA_PORT_CLEARANCE_FORMULA_DAYS}d -> ${suggestedEta}.`;
   }
 
   // Final safety check for deep ocean/transit delays (>35 days since load and ETA elapsed)
@@ -1072,7 +1175,8 @@ async function processSingleContainerTracking(params: {
     if (bypassLdbCache) {
       ldbCache.delete(rawNumber);
     }
-    const ldbData = await fetchLdbTracking(rawNumber);
+    const rawLdbData = await fetchLdbTracking(rawNumber);
+    const ldbData = validateLdbForContainerVoyage(rawLdbData, c);
 
     // Shipping Line Persistence: DB shipping line is always accurate when present
     const dbCarrier = (c.shippingLine || '').trim().toUpperCase();
@@ -1116,7 +1220,7 @@ async function processSingleContainerTracking(params: {
     );
     let lessorWarning: string | undefined;
 
-    // Additive Multi-Website ETA Tracking & Failure-Recovery ML (preserves all existing baseline parameters)
+    // Mandatory Dual-Website 2x Cross-Verification across 2 distinct websites (e.g. LDB Gatishakti + Ocean Carrier / Global Vessel Portal)
     const multiSiteMl = await resolveMultiSiteEtaWithMl({
       containerNumber: rawNumber,
       shippingLine: agentCarrier,
@@ -1125,8 +1229,9 @@ async function processSingleContainerTracking(params: {
       dbPortDate: resolvedPortDate || c.portDate,
       ldbStatus: ldbData?.statusType,
       ldbFound: ldbData?.found,
+      ldbStaleFiltered: Boolean(ldbData?.staleVoyageFiltered),
       isLessorBox: isLessor,
-      probeWebsites: Boolean(bypassLdbCache && !ldbData?.found),
+      probeWebsites: true,
     }).catch(() => null);
 
     const effectiveAgentCarrier =
@@ -1243,11 +1348,14 @@ async function processSingleContainerTracking(params: {
       }
     );
 
-    // Unified Precision ML + Human Experience Selection (Internal P50 ETA vs Customer-Stable ETA)
+    // Unified Precision ML + Operational Formula Selection (Sea Port + 15d & Dry Port + 7d)
+    const actualRailConfirmed = Boolean(detectActualRailOutDate(c.remarks, ldbData, c.railOutDate));
     const etaDecision = selectPrecisionMlEta({
       isRail: isRailRoute,
       seaPortDate: resolvedPortDate,
       dryPortDate: suggestedDestDate,
+      actualDryPortConfirmed: Boolean(actualDryPortDate),
+      actualRailOutConfirmed: actualRailConfirmed,
       mlEstimatedBufferDays: anchoredMlPred.mlEstimatedBufferDays,
       mlCustomerBufferDays: anchoredMlPred.mlCustomerBufferDays,
       existingCustomerEta: c.eta,
@@ -1280,24 +1388,37 @@ async function processSingleContainerTracking(params: {
       reconciliationNote = `${reconciliationNote} | ${anchoredMlPred.mlRecommendedMethod} -> ${suggestedEta}`.trim();
     }
 
-    // Strict Chronological Invariant: Dry Port >= Sea Port + railDays, and Final ETA >= Dry Port + clearanceDays
+    // Strict Chronological Invariant:
+    // - Dry Port >= Sea Port + (1..3d ship-unload/train-load + railTransitDays)
+    // - Final ETA >= max(Sea Port + 15d, Dry Port + 7d) (or Dry Port + 7d when actual Dry Port confirmed)
     if (resolvedPortDate && resolvedPortDate !== 'Pending') {
       const portYmdClean = resolvedPortDate.slice(0, 10);
+      const seaPlus15 = addFilingBufferDays(portYmdClean, SEA_PORT_CLEARANCE_FORMULA_DAYS);
       if (isRailRoute) {
-        const minRailDays = Math.max(3, Math.min(8, railTransitBufferDays || 5));
-        const minDryDate = addFilingBufferDays(portYmdClean, minRailDays);
-        if (!suggestedDestDate || suggestedDestDate === 'Pending' || suggestedDestDate < portYmdClean || (!milestoneCalc.actualDryPortDate && suggestedDestDate < minDryDate)) {
+        const railMeta = calculateRailTransitInfo(c.shippedTo || fullRoute, c.remarks, ldbData);
+        const minPortToDryDays = railMeta.shipUnloadToRailDays + railMeta.railTransitDays;
+        const minDryDate = addFilingBufferDays(portYmdClean, minPortToDryDays);
+        if (
+          !suggestedDestDate ||
+          suggestedDestDate === 'Pending' ||
+          suggestedDestDate < portYmdClean ||
+          (!milestoneCalc.actualDryPortDate && !actualRailConfirmed && suggestedDestDate < minDryDate)
+        ) {
           suggestedDestDate = minDryDate;
         }
-        const minClearDays = Math.max(4, Math.min(10, clearanceBufferDays || 5));
-        const minFinalEta = addFilingBufferDays(suggestedDestDate, minClearDays);
+        const dryPlus7 = addFilingBufferDays(suggestedDestDate, DRY_PORT_CLEARANCE_FORMULA_DAYS);
+        const minFinalEta =
+          milestoneCalc.actualDryPortDate || actualRailConfirmed
+            ? dryPlus7
+            : dryPlus7 > seaPlus15
+            ? dryPlus7
+            : seaPlus15;
         if (!suggestedEta || suggestedEta === 'Pending' || suggestedEta < minFinalEta) {
           suggestedEta = minFinalEta;
         }
       } else {
-        const minSeaEta = addFilingBufferDays(portYmdClean, 7);
-        if (!suggestedEta || suggestedEta === 'Pending' || suggestedEta < minSeaEta) {
-          suggestedEta = minSeaEta;
+        if (!suggestedEta || suggestedEta === 'Pending' || suggestedEta < seaPlus15) {
+          suggestedEta = seaPlus15;
         }
       }
     }
@@ -1312,17 +1433,28 @@ async function processSingleContainerTracking(params: {
       });
     }
     if (resolvedPortDate) {
+      const todayForRemarks = getTodayIstYmd();
+      const portReached = resolvedPortDate <= todayForRemarks;
       timelineRemarks.push({
         date: resolvedPortDate,
-        remark: `[${agentCarrier}] Vessel arrival & container discharged at gateway sea port: ${seaPort}.`,
+        remark: portReached
+          ? `[${agentCarrier}] Vessel arrival & container discharged at gateway sea port: ${seaPort}.`
+          : `[Predicted ${agentCarrier}] Scheduled vessel arrival at gateway sea port: ${seaPort}.`,
       });
-      const dischargeDateObj = parseReceiptDate(resolvedPortDate);
-      if (dischargeDateObj && !isNaN(dischargeDateObj.getTime())) {
-        const railDate = new Date(dischargeDateObj.getTime() + 3 * 86400000).toISOString().slice(0, 10);
-        timelineRemarks.push({
-          date: railDate,
-          remark: `[CONCOR Rail Rake] Container railed out from ${seaPort} en route to ${dryPort}. Trackable on Indian Railway LDB.`,
-        });
+      if (isRailRoute) {
+        const railMeta = calculateRailTransitInfo(c.shippedTo || fullRoute, c.remarks, ldbData);
+        const dischargeDateObj = parseReceiptDate(resolvedPortDate);
+        if (dischargeDateObj && !isNaN(dischargeDateObj.getTime())) {
+          const railDate = new Date(
+            dischargeDateObj.getTime() + railMeta.shipUnloadToRailDays * 86400000
+          )
+            .toISOString()
+            .slice(0, 10);
+          timelineRemarks.push({
+            date: railDate,
+            remark: `[Predicted CONCOR Rail Rake] Est. ship unload & train load (${railMeta.shipUnloadToRailDays}d) at ${seaPort} -> ${railMeta.distanceKm} km @ ${INDIA_FREIGHT_AVG_SPEED_KMH} km/h (${railMeta.railTransitDays}d rail) to ${dryPort} (Est. Dry Port: ${suggestedDestDate}). Trackable on Indian Railway LDB.`,
+          });
+        }
       }
     }
 
@@ -1342,9 +1474,12 @@ async function processSingleContainerTracking(params: {
     }
 
     if (multiSiteMl) {
+      const dv = multiSiteMl.dualWebsiteVerification;
       timelineRemarks.push({
         date: getTodayIstYmd(),
-        remark: `[🤖 Multi-Site ETA ML] Carrier=${effectiveAgentCarrier} | Method=${multiSiteMl.recoveryMethod} (${multiSiteMl.confidencePct}% conf) | Sites=${(multiSiteMl.rankedWebsites || []).slice(0, 2).map((w: any) => w.sourceKey).join(' -> ')}`,
+        remark: dv
+          ? `[✅ 3-Portal Majority Verified] P1: ${dv.website1} + P2: ${dv.website2} + P3: ${dv.website3 || 'SEARATES_GLOBAL'} | Rule=${dv.tieBreakRule || 'MAJORITY_2_OF_3'} (${dv.consensusStatus}, ${multiSiteMl.confidencePct}% conf)`
+          : `[🤖 Multi-Site ETA ML] Carrier=${effectiveAgentCarrier} | Method=${multiSiteMl.recoveryMethod} (${multiSiteMl.confidencePct}% conf)`,
       });
     }
 
@@ -1458,6 +1593,7 @@ async function processSingleContainerTracking(params: {
       mlErrors: preMlPred.mlErrors,
       etaMethodUsed,
       stageBreakdown: mlPred.stageBreakdown,
+      dualWebsiteVerification: multiSiteMl?.dualWebsiteVerification,
     };
   } catch (err: any) {
     // Multi-Site ML Failure Recovery: prevent Agent from failing or getting blocked when primary portal/LDB throws
@@ -1854,6 +1990,8 @@ export async function confirmAgentPortDate(
       isRail: isRailOutRequired,
       seaPortDate: cleanPortDate,
       dryPortDate: calculatedDestDate,
+      actualDryPortConfirmed: Boolean(actualDryPortDate),
+      actualRailOutConfirmed: Boolean(detectActualRailOutDate(mergedRemarks, undefined, c.railOutDate)),
       mlEstimatedBufferDays: confirmMlPred.mlEstimatedBufferDays,
       mlCustomerBufferDays: confirmMlPred.mlCustomerBufferDays,
       existingCustomerEta: oldEta,

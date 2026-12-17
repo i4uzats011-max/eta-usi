@@ -1,6 +1,8 @@
 import mongoose, { Schema, Document } from 'mongoose';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
+import { decryptValue, isEncryptedValue } from '@/lib/cryptoEngine';
+import { computeReceiptUniqueKey } from '@/lib/receiptUniqueKey';
 
 export interface IReceiptItem {
   _id?: any;
@@ -20,7 +22,8 @@ export interface IReceiptItem {
 }
 
 export interface IWarehouseReceipt extends Document {
-  receipt: string;              // Unique Bill / Receipt number (Enforced unique index)
+  receiptUniqueKey?: string;    // Strictly unique 4-part identity: Warehouse Name + Receipt No. + Date + Marks
+  receipt: string;              // Bill / Receipt number
   party?: string;               // Shipper / Party / Client name
   warehouse: string;            // Origin China warehouse (e.g. 'Guangzhou', 'Yiwu', 'Ningbo', 'Shenzhen')
   warehouseEntry?: string;      // Entry record number
@@ -198,6 +201,7 @@ const ReceiptItemSchema = new Schema(
 
 const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
   {
+    receiptUniqueKey: { type: String, trim: true },
     receipt: { type: String, required: true, index: true, trim: true },
     party: { type: String, default: '', index: true, trim: true },
     warehouse: { type: String, default: 'China Warehouse', index: true, trim: true },
@@ -343,8 +347,10 @@ const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
   }
 );
 
-// Enforce that receipt numbers are strictly unique warehouse-wise
-WarehouseReceiptSchema.index({ receipt: 1, warehouse: 1 }, { unique: true });
+// Enforce strict 4-part Receipt Uniqueness: Warehouse Name + Receipt No. + Date + Marks = ALWAYS UNIQUE
+WarehouseReceiptSchema.index({ receiptUniqueKey: 1 }, { unique: true, sparse: true });
+// Keep fast non-unique compound lookup index on receipt + warehouse
+WarehouseReceiptSchema.index({ receipt: 1, warehouse: 1 });
 
 // Fast search indexes for warehouse stock filtering, FIFO unloaded queries, date-wise notifications, and party lookups
 WarehouseReceiptSchema.index({ date: -1, createdAt: -1 });
@@ -356,8 +362,27 @@ WarehouseReceiptSchema.index({ warehouse: 1, status: 1 });
 WarehouseReceiptSchema.index({ warehouse: 1, remainingQuantity: 1, date: 1 });
 WarehouseReceiptSchema.index({ party: 1, warehouse: 1 });
 
-// Auto-calculate remainingQuantity, item totals, and status before save
+// Auto-calculate receiptUniqueKey (Warehouse Name + Receipt No. + Date + Marks), remainingQuantity, item totals, and status before save
 WarehouseReceiptSchema.pre('save', function (next) {
+  const plainMainMarka =
+    typeof this.mainMarka === 'string' && isEncryptedValue(this.mainMarka)
+      ? String(decryptValue(this.mainMarka) || '')
+      : String(this.mainMarka || '');
+  const plainSubMarka =
+    typeof this.subMarka === 'string' && isEncryptedValue(this.subMarka)
+      ? String(decryptValue(this.subMarka) || '')
+      : String(this.subMarka || '');
+  const computedUniqueKey = computeReceiptUniqueKey({
+    warehouse: this.warehouse,
+    receipt: this.receipt,
+    date: this.date,
+    mainMarka: plainMainMarka,
+    subMarka: plainSubMarka,
+  });
+  if (computedUniqueKey) {
+    this.receiptUniqueKey = computedUniqueKey;
+  }
+
   // If multiple items exist and have quantities, auto-calculate total quantity
   if (this.items && Array.isArray(this.items) && this.items.length > 0) {
     const calculatedQty = this.items.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);

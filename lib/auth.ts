@@ -4,7 +4,7 @@ import { NextRequest } from 'next/server';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_jwt_secret_key_12345';
 const COOKIE_NAME = 'admin_token';
 
-export type UserRole = 'admin' | 'staff' | 'biller' | 'dispatcher' | 'developer' | 'sales_head' | 'sales_person' | 'operations_head' | 'clearance_user';
+export type UserRole = 'admin' | 'staff' | 'biller' | 'dispatcher' | 'developer' | 'sales_head' | 'sales_person' | 'operations_head' | 'clearance_user' | 'accountant';
 
 export interface AdminPayload {
   role: UserRole;
@@ -223,6 +223,22 @@ export function isClearanceUserAuthenticated(req: NextRequest): boolean {
 }
 
 /**
+ * Accountant / Accounting Portal Authentication:
+ * Accessible by Developer, Accountant profile, and Developer-granted Super Admin.
+ */
+export function isAccountantAuthenticated(req: NextRequest): boolean {
+  const token = getAdminTokenFromRequest(req);
+  if (!token) return false;
+  const payload = verifyAdminToken(token);
+  if (!payload) return false;
+
+  if (payload.role === 'developer') return true;
+  if (payload.role === 'accountant') return true;
+  if (payload.role === 'admin' && payload.adminAccessGranted === true) return true;
+  return false;
+}
+
+/**
  * Customer Tracking Query Authentication:
  * Accessible by Developer, Admin, Staff, Sales Head, Sales Person, and Operations Head.
  */
@@ -239,6 +255,7 @@ export function isCustomerQueryAccessAuthorized(req: NextRequest): boolean {
     'sales_head',
     'sales_person',
     'operations_head',
+    'accountant',
   ];
   return allowedRoles.includes(payload.role);
 }

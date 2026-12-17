@@ -443,6 +443,16 @@ export default function VisitorLogsPage() {
               <span className="hidden md:inline">Cargo Admin</span>
             </Link>
 
+            {/* Link to Accounting Profile */}
+            <Link
+              href="/accounting"
+              className="px-3 py-1.5 rounded-xl bg-indigo-950/60 border border-indigo-800/60 hover:bg-indigo-900/50 text-indigo-300 font-medium transition flex items-center space-x-1.5 text-xs"
+              title="Open Accounting Profile (Party Ledgers, Mobile Primary & Receipt Mapping)"
+            >
+              <FileText className="w-3.5 h-3.5 text-indigo-400" />
+              <span className="hidden md:inline">Accounting</span>
+            </Link>
+
             {/* API Quota & Telemetry */}
             <button
               onClick={() => setActiveTab('api-telemetry')}

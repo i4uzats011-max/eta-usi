@@ -143,7 +143,7 @@ export function resolveAccessRoleTier(rawRole?: string | null): AccessRoleTier {
   if (r === 'developer') return 'DEVELOPER';
   if (r === 'sales_head') return 'SALES_HEAD';
   if (r === 'sales_person') return 'SALES_PERSON';
-  if (r === 'operations_head' || r === 'admin') return 'OPERATIONS';
+  if (r === 'operations_head' || r === 'admin' || r === 'accountant') return 'OPERATIONS';
   return 'PUBLIC';
 }
 
