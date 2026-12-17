@@ -2046,10 +2046,10 @@ export default function AdminDashboardPage() {
                 </div>
                 <div>
                   <h3 className="text-xs sm:text-sm font-black text-slate-900">
-                    Bulk Excel Update (ETA Date, Port Date &amp; Remarks)
+                    Pre-Filled Bulk Excel Update (Shipping Line, Port Date, ETA &amp; ML Learning)
                   </h3>
                   <p className="text-[11px] text-slate-600">
-                    Step 1: Download container Excel • Step 2: Fill updates &amp; upload • ⚡ Auto-generates .txt file for date changes
+                    Step 1: Download pre-filled Excel (with Shipping Line Name &amp; all dates) • Step 2: Edit dates &amp; re-upload • 🤖 Auto-detects changes &amp; trains ML
                   </p>
                 </div>
               </div>

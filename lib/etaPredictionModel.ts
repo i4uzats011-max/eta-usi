@@ -698,7 +698,15 @@ export async function buildHistoricalCarrierStats(options?: {
   const activeOceanEligible = activeConfirmedDocsRaw.filter((doc) => {
     const pYmd = toYmdFlexible(doc.portDate || doc.rawEta);
     const modBy = String(doc.lastModifiedBy || '').toUpperCase();
+    const modRole = String((doc as any).lastModifiedByRole || '').toUpperCase();
+    const hasVerifiedRemark = Array.isArray((doc as any).remarks)
+      ? (doc as any).remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
+      : false;
     const isOperatorVerified =
+      hasVerifiedRemark ||
+      modRole.includes('VERIFIED') ||
+      modBy.includes('EXCEL') ||
+      modBy.includes('USER') ||
       modBy.includes('PORT SAVE') ||
       modBy.includes('CONFIRMED') ||
       modBy.includes('MANUAL') ||
@@ -897,11 +905,20 @@ export async function buildHistoricalCarrierStats(options?: {
     const loadingDow = loadDateObj && !isNaN(loadDateObj.getTime()) ? loadDateObj.getUTCDay() : 3;
     const ageDays = load ? diffDaysYmd(todayIst, load) : null;
     const modByUpper = String(d.lastModifiedBy || '').toUpperCase();
+    const modRoleUpper = String((d as any).lastModifiedByRole || '').toUpperCase();
+    const hasVerifiedGroundTruthRemark = Array.isArray(d.remarks)
+      ? d.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
+      : false;
     const isSupervisorConfirmed =
+      hasVerifiedGroundTruthRemark ||
+      modRoleUpper.includes('VERIFIED') ||
+      modByUpper.includes('EXCEL') ||
+      modByUpper.includes('USER') ||
       modByUpper.includes('PORT SAVE') ||
       modByUpper.includes('CONFIRMED') ||
-      modByUpper.includes('MANUAL');
-    const recencyWeight = computeRecencyWeight(ageDays, 65) * (isSupervisorConfirmed ? 2.5 : 1.0);
+      modByUpper.includes('MANUAL') ||
+      modByUpper.includes('ADMIN');
+    const recencyWeight = computeRecencyWeight(ageDays, 65) * (isSupervisorConfirmed ? 3.0 : 1.0);
 
     const cr2lVal = earliestRec && load ? diffDaysYmd(load, earliestRec) : null;
     const validR2L = cr2lVal !== null && cr2lVal >= 0 && cr2lVal <= 90 ? cr2lVal : null;
@@ -1074,9 +1091,11 @@ export async function buildHistoricalCarrierStats(options?: {
     }
 
     // Separate route clearance buffer learning: Sea Port final vs Dry Port final
-    if (!isRail && port && deliv) {
-      const seaBuf = diffDaysYmd(deliv, port);
-      if (seaBuf !== null && seaBuf >= 0 && seaBuf <= 45) {
+    // Also learns from Supervisor / User Excel Verified ground-truth ETA (`etaYmd`) when container is not yet delivered!
+    const effectiveSupervisedTargetEnd = deliv || (isSupervisorConfirmed && etaYmd ? etaYmd : '');
+    if (!isRail && port && effectiveSupervisedTargetEnd) {
+      const seaBuf = diffDaysYmd(effectiveSupervisedTargetEnd, port);
+      if (seaBuf !== null && seaBuf >= 5 && seaBuf <= 45) {
         seaClearanceBufferAll.push(seaBuf);
         seaBufRows.push(featRow);
         seaBufTargets.push(seaBuf);
@@ -1086,10 +1105,10 @@ export async function buildHistoricalCarrierStats(options?: {
         pushStageVal(`buf|sea_port_final`, seaBuf);
         pushStageVal(`buf|item|${itemCategory}`, seaBuf);
       }
-    } else if (isRail && (dest || port) && deliv) {
+    } else if (isRail && (dest || port) && effectiveSupervisedTargetEnd) {
       const dryAnchor = dest || port;
-      const dryBuf = diffDaysYmd(deliv, dryAnchor);
-      if (dryBuf !== null && dryBuf >= 0 && dryBuf <= 45) {
+      const dryBuf = diffDaysYmd(effectiveSupervisedTargetEnd, dryAnchor);
+      if (dryBuf !== null && dryBuf >= 3 && dryBuf <= 45) {
         dryClearanceBufferAll.push(dryBuf);
         dryBufRows.push(featRow);
         dryBufTargets.push(dryBuf);
@@ -2490,5 +2509,141 @@ export async function recordDailyEtaTrainingSnapshots(options?: {
     mlErrorCount,
     newsRiskScore: newsCtx.newsRiskScore,
     trainedStageMetrics: histStats.globalStageStats,
+  };
+}
+
+/**
+ * Immediate Supervised Ground-Truth ML Learning Hook triggered whenever an Admin/Operator
+ * updates Port Date, Loading Date, Dry Port Date, ETA, Port Name, or Shipping Line via Excel or Admin UI.
+ * - Treats user-calculated dates as 3.0x-weighted ground-truth anchors
+ * - Retrains Time-Decay Gradient Boosted & Multi-Model Ensemble stage predictors (Ocean, Port->Dry, Clearance Buffer)
+ * - Records supervised ground-truth EtaTrainingSnapshots for every modified container
+ */
+export async function learnFromUserVerifiedContainerInputs(params: {
+  updatedContainerAliases: string[];
+  source?: string;
+}): Promise<{
+  retrained: boolean;
+  containersLearned: number;
+  snapshotsRecorded: number;
+  avgLoadToPortDays: number;
+  avgPortToDryDays: number;
+  avgDryClearanceDays: number;
+  oceanModelSamples: number;
+  clearanceModelSamples: number;
+}> {
+  await connectToDatabase();
+  const aliases = Array.from(
+    new Set(
+      (params.updatedContainerAliases || [])
+        .map((a) => String(a || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  );
+  const snapshotDate = getIstDateString();
+  const recordedSource = params.source || 'user_verified_ground_truth_excel';
+
+  // Force full ML retrain incorporating the newly saved user-verified ground-truth dates (3.0x weight)
+  const [newsCtx, histStats] = await Promise.all([
+    buildNewsFeatureContext(14),
+    buildHistoricalCarrierStats({ forceRetrain: true }),
+  ]);
+
+  let snapshotsRecorded = 0;
+  if (aliases.length > 0) {
+    const allDocs = await Container.find({}).lean();
+    const targetDocs = (allDocs as any[]).filter((d) =>
+      aliases.includes(String(d.container || '').trim().toUpperCase())
+    );
+
+    for (const c of targetDocs) {
+      const loadDateStr = toYmdFlexible(c.loadingDate || c.startDate);
+      const loadDateObj = parseReceiptDate(loadDateStr);
+      const loadingDayOfWeek = loadDateObj && !isNaN(loadDateObj.getTime()) ? loadDateObj.getUTCDay() : null;
+      const loadingMonth = loadDateObj && !isNaN(loadDateObj.getTime()) ? loadDateObj.getUTCMonth() + 1 : null;
+      const daysSinceLoading = loadDateStr ? diffDaysYmd(snapshotDate, loadDateStr) : null;
+      const remarks = Array.isArray(c.remarks) ? c.remarks : [];
+      const prediction = predictProperEta(c, histStats, newsCtx, { portalVerifiedPortDate: true });
+      const isRail = isRailOutDestination(c.shippedTo, remarks);
+
+      const portDt = toYmdFlexible(c.portDate || c.rawEta);
+      const dryDt = toYmdFlexible(c.destinationDate) || prediction.estimatedDestinationDate;
+      const etaDt = toYmdFlexible(c.eta) || prediction.baseEta;
+
+      await EtaTrainingSnapshot.findOneAndUpdate(
+        { container: c.container, snapshotDate },
+        {
+          $set: {
+            snapshotDate,
+            container: c.container,
+            containerNumber: c.containerNumber || '',
+            blNumber: c.blNumber || '',
+            shippingLine: c.shippingLine || '',
+            normalizedCarrier: normalizeCarrierName(c.shippingLine),
+            warehouse: c.warehouse || '',
+            shippedFrom: c.shippedFrom || '',
+            shippedTo: c.shippedTo || '',
+            destinationPort: prediction.seaPortKey,
+            transportMode: prediction.transportMode,
+            currentTransportMode: prediction.currentTransportMode,
+            transportModeTransitions: prediction.transportModeTransitions,
+            isRailOut: isRail,
+            seaPortKey: prediction.seaPortKey,
+            dryPortKey: prediction.dryPortKey,
+            railDistanceKm: prediction.railDistanceKm,
+            loadingDate: loadDateStr,
+            loadingDayOfWeek,
+            loadingMonth,
+            daysSinceLoading,
+            rawEta: portDt || '',
+            portDate: portDt || '',
+            railOutDate: toYmdFlexible(c.railOutDate) || prediction.predictedRailOutDate || '',
+            estimatedDestinationDate: dryDt || '',
+            predictedEta: etaDt || '',
+            previousEta: c.previousEta || '',
+            railTransitDays: prediction.railTransitDays,
+            clearanceDays: prediction.clearanceDays,
+            step1ReceiptToLoadDays: prediction.step1ReceiptToLoadDays,
+            step2LoadToPortDays: prediction.step2LoadToPortDays,
+            step3PortToRailDays: prediction.step3PortToRailDays,
+            step4RailToDryPortDays: prediction.step4RailToDryPortDays,
+            step5DryPortToEtaDays: prediction.step5DryPortToEtaDays,
+            step6EtaToDeliveryDays: prediction.step6EtaToDeliveryDays,
+            predictedRailOutDate: prediction.predictedRailOutDate,
+            predictedDeliveryDate: etaDt || prediction.predictedDeliveryDate,
+            oceanTransitDaysUsed:
+              loadDateStr && portDt ? (diffDaysYmd(portDt, loadDateStr) ?? prediction.oceanTransitDaysUsed) : prediction.oceanTransitDaysUsed,
+            historicalSampleCount: prediction.historicalSampleCount,
+            modelPredictedEta: etaDt || prediction.modelPredictedEta,
+            modelPredictedTotalDays:
+              loadDateStr && etaDt ? diffDaysYmd(etaDt, loadDateStr) : prediction.modelPredictedTotalDays,
+            modelConfidence: 0.96,
+            modelFactors: [`User Verified Ground-Truth (${recordedSource})`, ...prediction.modelFactors.slice(0, 5)],
+            mlErrorsDetected: false,
+            mlErrorReasons: [],
+            mlRecommendedMethod: 'USER_VERIFIED_GROUND_TRUTH',
+            etaMethodUsed: 'User Verified Ground-Truth -> ML Supervised Retrain (3.0x Weight)',
+            newsCount: newsCtx.newsCount,
+            newsRiskScore: newsCtx.newsRiskScore,
+            isDelivered: Boolean(c.isDelivered),
+            recordedSource,
+          },
+        },
+        { upsert: true, new: true }
+      );
+      snapshotsRecorded++;
+    }
+  }
+
+  return {
+    retrained: true,
+    containersLearned: aliases.length,
+    snapshotsRecorded,
+    avgLoadToPortDays: histStats.globalStageStats.loadToPort.avgDays,
+    avgPortToDryDays: histStats.globalStageStats.portToDryPort.avgDays,
+    avgDryClearanceDays: histStats.globalStageStats.dryPortToDelivery.avgDays,
+    oceanModelSamples: histStats.gradientModels?.loadToPort?.sampleCount || histStats.globalStageStats.loadToPort.count,
+    clearanceModelSamples:
+      histStats.gradientModels?.dryClearanceBuffer?.sampleCount || histStats.globalStageStats.dryPortToDelivery.count,
   };
 }

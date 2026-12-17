@@ -3,12 +3,21 @@ import { connectToDatabase } from '@/lib/mongodb';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import { isSuperAdminAuthenticated, getAuthenticatedUser } from '@/lib/auth';
-import { addFilingBufferDays, isRailOutDestination, calculateRailTransitInfo } from '@/lib/dateUtils';
+import {
+  addFilingBufferDays,
+  isRailOutDestination,
+  calculateRailTransitInfo,
+  calculateContainerEtaDates,
+  DRY_PORT_CLEARANCE_FORMULA_DAYS,
+  SEA_PORT_CLEARANCE_FORMULA_DAYS,
+} from '@/lib/dateUtils';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import { calculateDaysBetween, formatReceiptDate } from '@/lib/dateUtils';
 import { invalidateContainerCache } from '@/lib/redis';
 import { recordEditLog } from '@/lib/auditLog';
 import { detectCarrierWithGemini, ensureShippingLineExists } from '@/lib/carrierDetector';
+import { learnFromUserVerifiedContainerInputs } from '@/lib/etaPredictionModel';
+import { tuneMultiSiteEtaTrackingMlModel } from '@/lib/multiSiteEtaTrackingMl';
 import { notifyWebPushOfContainerUpdate, notifyWebPushOfDelivery } from '@/lib/webPushNotifier';
 import { notifySubscribersOfContainerUpdate, notifyTelegramOfDelivery } from '@/lib/telegramNotifier';
 
@@ -99,24 +108,29 @@ export async function POST(req: NextRequest) {
 
     if (isRail) {
       if (inputDestDate && !inputManualEta) {
-        // Explicit actual/confirmed Dry Port arrival date provided => continuously recalibrate ETA = Dry Port + 10d
         targetDestDate = inputDestDate;
-        targetEta = addFilingBufferDays(inputDestDate, 10);
+        targetEta = addFilingBufferDays(inputDestDate, DRY_PORT_CLEARANCE_FORMULA_DAYS);
       } else if (inputActualEta) {
+        const calc = calculateContainerEtaDates(
+          inputActualEta,
+          true,
+          targetDestDate && targetDestDate !== targetEta ? targetDestDate : undefined,
+          effectiveShippedTo,
+          []
+        );
         if (!targetDestDate || targetDestDate === targetEta) {
-          targetDestDate = addFilingBufferDays(inputActualEta, railInfo.railTransitDays);
+          targetDestDate = calc.destinationDate !== 'Pending' ? calc.destinationDate : addFilingBufferDays(inputActualEta, railInfo.shipUnloadToRailDays + railInfo.railTransitDays);
         }
         if (!targetEta) {
-          targetEta = addFilingBufferDays(targetDestDate, 10);
+          targetEta = calc.eta !== 'Pending' ? calc.eta : addFilingBufferDays(targetDestDate, DRY_PORT_CLEARANCE_FORMULA_DAYS);
         }
       } else if (targetEta && (!targetDestDate || targetDestDate === targetEta)) {
-        targetDestDate = addFilingBufferDays(targetEta, -10);
+        targetDestDate = addFilingBufferDays(targetEta, -DRY_PORT_CLEARANCE_FORMULA_DAYS);
       }
     } else {
-      // Direct Sea Port final destination (not required rail out)
       if (inputActualEta) {
         if (!targetDestDate) targetDestDate = inputActualEta;
-        if (!targetEta) targetEta = addFilingBufferDays(inputActualEta, 15);
+        if (!targetEta) targetEta = addFilingBufferDays(inputActualEta, SEA_PORT_CLEARANCE_FORMULA_DAYS);
       } else if (targetEta && !targetDestDate) {
         targetDestDate = targetEta;
       }
@@ -150,6 +164,11 @@ export async function POST(req: NextRequest) {
     if (inputActualEta) {
       updateFields.rawEta = inputActualEta;
       updateFields.portDate = inputActualEta;
+      const todayIstStr = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+      const prevRail = String(existingDocs[0]?.railOutDate || '').slice(0, 10);
+      if (inputActualEta > todayIstStr || (prevRail && prevRail < inputActualEta)) {
+        updateFields.railOutDate = '';
+      }
     }
     if (targetDestDate) {
       updateFields.destinationDate = targetDestDate;
@@ -440,6 +459,21 @@ export async function POST(req: NextRequest) {
         newEta: targetEta || targetDestDate,
         remarks: newRemark?.remarks || remarkText || '',
       }).catch((err) => console.error('[ManualETA] Telegram ETA error:', err));
+    }
+
+    // Continuous ML learning from user-verified manual Port Date / ETA inputs
+    const learnedAliases = Array.from(targetAliases).filter(Boolean);
+    if (learnedAliases.length > 0 && (inputActualEta || targetEta || inputLoading || targetDestDate)) {
+      Promise.all([
+        learnFromUserVerifiedContainerInputs({
+          updatedContainerAliases: learnedAliases,
+          source: `admin_manual_eta_by_${modifiedBy}`,
+        }),
+        tuneMultiSiteEtaTrackingMlModel({
+          iterations: 10,
+          trainedSource: `admin_manual_eta_by_${modifiedBy}`,
+        }),
+      ]).catch((err) => console.error('[ManualETA] ML learning hook error:', err));
     }
 
     return NextResponse.json({

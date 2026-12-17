@@ -26,14 +26,24 @@ interface DateChangeItem {
   blNumber?: string;
   shippingLine: string;
   portName: string;
+  isActualChanged?: boolean;
+  oldActualContainer?: string;
+  newActualContainer?: string;
   isEtaChanged: boolean;
   oldEta: string;
   newEta: string;
   etaDaysShift: number | null;
+  etaAutoCalculatedFromPort?: boolean;
   isPortDateChanged: boolean;
   oldPortDate: string;
   newPortDate: string;
   portDaysShift: number | null;
+  isRailOutDateChanged?: boolean;
+  oldRailOutDate?: string;
+  newRailOutDate?: string;
+  isDryPortDateChanged?: boolean;
+  oldDryPortDate?: string;
+  newDryPortDate?: string;
   isLoadingDateChanged?: boolean;
   oldLoadingDate?: string;
   newLoadingDate?: string;
@@ -54,10 +64,21 @@ interface UploadResponse {
   message: string;
   totalRows: number;
   totalUpdated: number;
+  unchangedCount?: number;
   skippedCount: number;
   hasDateChanges: boolean;
   dateChangesCount: number;
   dateChanges: DateChangeItem[];
+  mlTraining?: {
+    retrained: boolean;
+    containersLearned: number;
+    snapshotsRecorded: number;
+    avgLoadToPortDays: number | null;
+    avgPortToDryDays: number | null;
+    avgDryClearanceDays: number | null;
+    oceanModelSamples: number;
+    clearanceModelSamples: number;
+  } | null;
   dateChangeReportText: string;
   warnings?: string[];
   updatedContainers?: string[];
@@ -108,7 +129,7 @@ export default function BulkContainerUpdateModal({
       const a = document.createElement('a');
       a.href = url;
       const today = new Date().toISOString().slice(0, 10);
-      a.download = `Container_Update_Template_Undelivered_${today}.xlsx`;
+      a.download = `Container_PortDate_ETA_Prefilled_${today}.xlsx`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -220,14 +241,14 @@ export default function BulkContainerUpdateModal({
             <div>
               <div className="flex items-center space-x-2">
                 <h3 className="text-lg sm:text-xl font-black tracking-tight">
-                  Bulk Container Excel Update
+                  Pre-Filled Container Port Date &amp; ETA Excel Updater
                 </h3>
                 <span className="text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 px-2 py-0.5 rounded-full">
-                  Two-Step Workflow
+                  All Dates Pre-Filled + ML Learning
                 </span>
               </div>
               <p className="text-xs text-slate-300 mt-1">
-                Download pre-filled Excel template, inspect or correct dates/ports/carrier, and upload to sync all linked containers.
+                Download active containers with all dates &amp; Shipping Line Name pre-filled, edit any changed dates, and upload — system auto-detects edits &amp; trains ML!
               </p>
             </div>
           </div>
@@ -244,16 +265,15 @@ export default function BulkContainerUpdateModal({
         {/* Modal Body */}
         <div className="p-5 sm:p-7 overflow-y-auto space-y-6">
           {/* Focus Notification Banner */}
-          <div className="p-4 bg-amber-50 border-2 border-amber-300 rounded-2xl flex items-start space-x-3">
-            <Clock className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-            <div className="text-xs text-amber-950 space-y-1">
-              <p className="font-black text-[13px] text-amber-900">
-                🎯 Smart Pre-fill &amp; Time-to-Time Updates (B/L Group Sync):
+          <div className="p-4 bg-emerald-50 border-2 border-emerald-300 rounded-2xl flex items-start space-x-3">
+            <Clock className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div className="text-xs text-emerald-950 space-y-1">
+              <p className="font-black text-[13px] text-emerald-900">
+                🎯 100% Pre-Filled Excel + Auto-Diff Detection + Continuous ML Ground-Truth Training:
               </p>
               <p>
-                <strong>Pre-filled Info:</strong> Container No., Actual No., Internal Container, BL No., Shipping Line, <strong>Loading Date</strong> &amp; <strong>Port Name</strong> are pre-filled with DB values (you can edit them to fix mistakes in DB).<br />
-                <strong>Blank For Updates:</strong> <strong>Port Date</strong>, <strong>ETA Date</strong> &amp; <strong>Remarks</strong> are left blank so you can enter time-to-time changes without clearing old text.<br />
-                If <strong>ANY</strong> field is updated or corrected, all linked sibling containers sharing that B/L No. or Container No. are synchronized automatically.
+                <strong>All Fields &amp; Dates Pre-Filled:</strong> Internal Container, Actual Container No., <strong>Container Shipping Line Name</strong> (+ 1-click Tracking Link), BL No., Port Name, <strong>Loading Date</strong>, <strong>Port Date</strong>, <strong>Rail Out Date</strong>, <strong>Dry Port Date</strong>, <strong>ETA</strong> &amp; <strong>Remarks</strong> are all pre-filled from DB.<br />
+                <strong>Smart Auto-Detect &amp; ML Learning:</strong> Simply edit whichever Port Date, ETA, or detail changed and upload the sheet back — untouched rows are skipped automatically, downstream ETA updates cleanly, and our <strong>Machine Learning Model learns directly from your verified inputs (3.0x ground-truth weight)</strong>!
               </p>
             </div>
           </div>
@@ -268,14 +288,14 @@ export default function BulkContainerUpdateModal({
                 <div>
                   <div className="flex items-center space-x-2">
                     <h4 className="text-sm font-black text-slate-900">
-                      Download Undelivered Containers Template
+                      Download Pre-Filled Active Containers Excel
                     </h4>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-300">
-                      Grouped by B/L
+                      All Dates Pre-Filled
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Pre-filled with Loading Date &amp; Port Name; Port Date, ETA Date &amp; Remarks blank for fresh entries.
+                    Includes Container Shipping Line Name + direct tracking link + all current dates pre-filled for easy editing.
                   </p>
                 </div>
               </div>
@@ -294,7 +314,7 @@ export default function BulkContainerUpdateModal({
                 ) : (
                   <>
                     <Download className="w-4 h-4" />
-                    <span>Download Excel Template (.xlsx)</span>
+                    <span>Download Pre-Filled Excel (.xlsx)</span>
                   </>
                 )}
               </button>
@@ -304,53 +324,47 @@ export default function BulkContainerUpdateModal({
             <div className="pt-2 border-t border-slate-200/80">
               <div className="text-[11px] font-bold text-slate-600 mb-1.5 flex items-center space-x-1">
                 <Info className="w-3.5 h-3.5 text-blue-600" />
-                <span>Columns included in downloaded Excel:</span>
+                <span>Redesigned Pre-Filled Columns in Downloaded Excel:</span>
               </div>
               <div className="flex flex-wrap gap-1.5 text-[10px]">
                 <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-bold border border-blue-200">
                   Container No.
                 </span>
                 <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-bold border border-blue-200">
-                  Actual Container No.
-                </span>
-                <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-bold border border-blue-200">
                   Internal Container
                 </span>
-                <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 font-black border border-indigo-300">
-                  🔗 BL No. &amp; Group Info
-                </span>
                 <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-bold border border-blue-200">
-                  Shipping Line Company Name
+                  Actual Container No.
+                </span>
+                <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 font-black border border-indigo-300">
+                  🚢 Container Shipping Line Name [Pre-filled]
+                </span>
+                <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 font-bold border border-indigo-200">
+                  BL No.
+                </span>
+                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  ✏️ Port Name [Pre-filled]
                 </span>
                 <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
                   ✏️ Loading Date [Pre-filled]
                 </span>
                 <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
-                  ✏️ Port Name [Pre-filled]
+                  ✏️ Port Date [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-black border border-amber-300">
-                  👉 Port Date [BLANK]
+                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  ✏️ Rail Out Date [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-black border border-amber-300">
-                  👉 ETA Date [BLANK]
+                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  ✏️ Dry Port Date [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-black border border-amber-300">
-                  👉 Remarks [BLANK]
+                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  ✏️ ETA [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300">
-                  Current Loading Date (Ref)
+                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-black border border-emerald-300">
+                  ✏️ Remarks [Pre-filled]
                 </span>
-                <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300">
-                  Current Port Name (Ref)
-                </span>
-                <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300">
-                  Last Port Date (Ref)
-                </span>
-                <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300">
-                  Last ETA (Ref)
-                </span>
-                <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300">
-                  Latest Remark (Ref)
+                <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-900 font-bold border border-sky-300">
+                  🔗 Tracking Portal Link
                 </span>
               </div>
             </div>
@@ -371,10 +385,10 @@ export default function BulkContainerUpdateModal({
               </div>
               <div>
                 <h4 className="text-sm font-black text-slate-900">
-                  Upload Updated Excel File
+                  Upload Edited Excel File (Auto-Detects Changed Dates &amp; Trains ML)
                 </h4>
                 <p className="text-xs text-slate-500">
-                  Enter new Port Date, ETA Date, or Remarks in the blank columns (or edit Loading Date / Port Name to fix mistakes) and upload.
+                  Edit any pre-filled Port Date, ETA, Shipping Line Name, Port Name, or Remark and re-upload — system detects modified dates automatically.
                 </p>
               </div>
             </div>
@@ -475,8 +489,18 @@ export default function BulkContainerUpdateModal({
                       Total Rows: {uploadResult.totalRows}
                     </span>
                     <span className="bg-white/80 px-2.5 py-0.5 rounded-md border text-emerald-700">
-                      Containers Updated: {uploadResult.totalUpdated}
+                      Modified &amp; Updated: {uploadResult.totalUpdated}
                     </span>
+                    {typeof uploadResult.unchangedCount === 'number' && (
+                      <span className="bg-white/80 px-2.5 py-0.5 rounded-md border text-slate-600">
+                        Unchanged Skipped: {uploadResult.unchangedCount}
+                      </span>
+                    )}
+                    {uploadResult.mlTraining?.retrained && (
+                      <span className="bg-indigo-100 px-2.5 py-0.5 rounded-md border border-indigo-300 text-indigo-900 font-black">
+                        🤖 ML Trained on {uploadResult.mlTraining.containersLearned} Ground-Truth Container(s) ({uploadResult.mlTraining.oceanModelSamples} samples)
+                      </span>
+                    )}
                     {uploadResult.hasDateChanges ? (
                       <span className="bg-amber-100 px-2.5 py-0.5 rounded-md border border-amber-300 text-amber-900 font-black">
                         ⚡ Date Changes: {uploadResult.dateChangesCount} Container(s)
