@@ -251,6 +251,146 @@ const blockedHostCooldownUntil = new Map<string, number>();
  * Probes an official shipping website/API endpoint safely with anti-block pacing,
  * rotating headers, and automatic 403/429 cooldown so the agent is never blocked.
  */
+export interface ILiveFindTeuResult {
+  found: boolean;
+  containerNumber: string;
+  containerType?: string;
+  fromLocation?: string;
+  fromDateYmd?: string;
+  toLocation?: string;
+  toPortDateYmd?: string;
+  lastStatusLocation?: string;
+  lastStatusEvent?: string;
+  lastStatusDateYmd?: string;
+  vesselName?: string;
+  fetchedAtIso: string;
+}
+
+const findTeuLiveCache = new Map<string, { expiresAt: number; data: ILiveFindTeuResult }>();
+
+/**
+ * Fetches structured live ocean container telemetry from FindTEU's public tracking endpoint
+ * (`/index.php?route=api/track&nr=<ISO>&scac=0`) to resolve accurate Origin Departure (`From:`)
+ * and Sea Port Arrival (`To:`) dates (e.g. SLPU5013309: Nansha 2026-12-09 -> Mundra 2026-12-25;
+ * TCKU6247977: Nansha 2026-11-27 / Shekou Vessel 2026-12-06 -> Mundra 2026-12-25).
+ */
+export async function fetchLiveFindTeuContainerData(
+  containerNumber: string,
+  timeoutMs = 12000
+): Promise<ILiveFindTeuResult | null> {
+  const rawNumber = String(containerNumber || '').trim().toUpperCase();
+  if (!/^[A-Z]{4}\d{7}$/.test(rawNumber)) return null;
+
+  const cached = findTeuLiveCache.get(rawNumber);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+
+  const host = 'www.findteu.com';
+  const blockedUntil = blockedHostCooldownUntil.get(host) || 0;
+  if (Date.now() < blockedUntil) return null;
+
+  try {
+    const ua = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+    const url = `https://www.findteu.com/index.php?route=api/track&nr=${encodeURIComponent(rawNumber)}&scac=0`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': ua,
+        Accept: 'text/html, */*;q=0.8',
+        'X-Requested-With': 'XMLHttpRequest',
+        Referer: 'https://www.findteu.com/',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (res.status === 403 || res.status === 429 || res.status === 503) {
+      blockedHostCooldownUntil.set(host, Date.now() + 30 * 60 * 1000);
+      return null;
+    }
+    if (!res.ok) return null;
+
+    const html = await res.text().catch(() => '');
+    if (!html || !html.toUpperCase().includes(rawNumber)) {
+      const miss: ILiveFindTeuResult = {
+        found: false,
+        containerNumber: rawNumber,
+        fetchedAtIso: new Date().toISOString(),
+      };
+      findTeuLiveCache.set(rawNumber, { expiresAt: Date.now() + 30 * 60 * 1000, data: miss });
+      return miss;
+    }
+
+    const cleanTags = (s?: string) =>
+      String(s || '')
+        .replace(/<br\s*\/?>/gi, ' | ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const typeMatch = html.match(/Container\s*type:\s*([^<]+)/i);
+    const fromMatch = html.match(/<p>\s*From:\s*<\/p>\s*<h4>([\s\S]*?)<\/h4>\s*<h6>([\s\S]*?)<\/h6>/i);
+    const toMatch = html.match(/<p>\s*To:\s*<\/p>\s*<h4>([\s\S]*?)<\/h4>\s*<h6>([\s\S]*?)<\/h6>/i);
+    const lastMatch = html.match(/<p>\s*Last\s*status:\s*<\/p>\s*<h4>([\s\S]*?)<\/h4>\s*<h6>([\s\S]*?)<\/h6>/i);
+    const etaHeaderMatch = html.match(/ETA:\s*(202[5-9]-\d{2}-\d{2})/i);
+
+    const extractIso = (s?: string) => {
+      const m = String(s || '').match(/\b(202[5-9]-\d{2}-\d{2})\b/);
+      return m ? m[1] : '';
+    };
+
+    const fromLocation = fromMatch ? cleanTags(fromMatch[1]) : '';
+    const fromDateYmd = fromMatch ? extractIso(fromMatch[2]) : '';
+    const toLocation = toMatch ? cleanTags(toMatch[1]) : '';
+    const toPortDateYmd = (toMatch ? extractIso(toMatch[2]) : '') || (etaHeaderMatch ? etaHeaderMatch[1] : '');
+
+    let lastStatusLocation = '';
+    let lastStatusEvent = '';
+    let lastStatusDateYmd = '';
+    if (lastMatch) {
+      lastStatusLocation = cleanTags(lastMatch[1]);
+      const rawLastDetail = cleanTags(lastMatch[2]);
+      lastStatusDateYmd = extractIso(rawLastDetail);
+      lastStatusEvent = rawLastDetail
+        .replace(/\b202[5-9]-\d{2}-\d{2}\b/g, '')
+        .replace(/\|/g, '')
+        .trim();
+    }
+
+    // Extract latest non-empty vessel name from modal timeline (`Loaded on Vessel <i>VESSEL NAME</i>`)
+    let vesselName = '';
+    const vesselMatches = Array.from(
+      html.matchAll(/(?:Loaded on Vessel|Departed by Vessel|Discharged from Vessel)\s*<i>([^<]+)<\/i>/gi)
+    );
+    for (const vm of vesselMatches) {
+      const vClean = cleanTags(vm[1]);
+      if (vClean) vesselName = vClean;
+    }
+
+    const parsed: ILiveFindTeuResult = {
+      found: Boolean(fromDateYmd || toPortDateYmd || lastStatusDateYmd),
+      containerNumber: rawNumber,
+      containerType: typeMatch ? cleanTags(typeMatch[1]) : undefined,
+      fromLocation: fromLocation || undefined,
+      fromDateYmd: fromDateYmd || undefined,
+      toLocation: toLocation || undefined,
+      toPortDateYmd: toPortDateYmd || undefined,
+      lastStatusLocation: lastStatusLocation || undefined,
+      lastStatusEvent: lastStatusEvent || undefined,
+      lastStatusDateYmd: lastStatusDateYmd || undefined,
+      vesselName: vesselName || undefined,
+      fetchedAtIso: new Date().toISOString(),
+    };
+
+    // Cache live result for 2 hours in memory so repeated UI refreshes are instant
+    findTeuLiveCache.set(rawNumber, { expiresAt: Date.now() + 2 * 60 * 60 * 1000, data: parsed });
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 async function probeCarrierWebsiteLight(
   url: string,
   containerNumber: string,
@@ -331,6 +471,7 @@ export async function resolveMultiSiteEtaWithMl(params: {
   mlPredictedPortDate?: string;
   mlPredictedEta?: string;
   probeWebsites?: boolean;
+  cachedFindTeuData?: ILiveFindTeuResult | null;
 }) {
   const state = await getMultiSiteEtaTrackingMlState().catch(() => null);
   const rawNumber = String(params.containerNumber || '').trim().toUpperCase();
@@ -428,13 +569,30 @@ export async function resolveMultiSiteEtaWithMl(params: {
   }> = [];
   let checkedAtIso = new Date().toISOString();
   const shouldProbe = params.probeWebsites !== false;
+  let liveFindTeuData: ILiveFindTeuResult | null = null;
 
   if (shouldProbe && rawNumber.length >= 8) {
+    // Reuse fresh (<6h) DB FindTEU snapshot if provided; otherwise query FindTEU's structured `/index.php?route=api/track` endpoint
+    const snap = params.cachedFindTeuData;
+    const snapAgeMs =
+      snap?.fetchedAtIso && !isNaN(new Date(snap.fetchedAtIso).getTime())
+        ? Date.now() - new Date(snap.fetchedAtIso).getTime()
+        : Infinity;
+    if (snap && snap.found && snapAgeMs >= 0 && snapAgeMs < 6 * 60 * 60 * 1000) {
+      liveFindTeuData = snap;
+    } else {
+      liveFindTeuData = await fetchLiveFindTeuContainerData(rawNumber, 10000).catch(() => null);
+    }
+
     const cached = tripleWebsiteProbeCache.get(rawNumber);
     if (cached && Date.now() < cached.expiresAt) {
       // Refresh LDB Stage 4 status dynamically while reusing 15m external 3-website cache
       probedSites = [
-        ...cached.probedSites.filter((p) => p.phase === 'EXTERNAL_PRE_LDB'),
+        ...cached.probedSites.filter((p) => p.phase === 'EXTERNAL_PRE_LDB').map((p) =>
+          p.sourceKey === 'FINDTEU_GLOBAL' && liveFindTeuData?.toPortDateYmd
+            ? { ...p, reachable: true, extractedDates: [liveFindTeuData.toPortDateYmd] }
+            : p
+        ),
         {
           sourceKey: ldbWebsiteMeta.sourceKey,
           host: ldbWebsiteMeta.host,
@@ -448,10 +606,22 @@ export async function resolveMultiSiteEtaWithMl(params: {
       ];
       checkedAtIso = new Date().toISOString();
     } else {
-      // PHASE 1: Probe top 3 distinct external websites FIRST (plus backup #4/#5 if any carrier host returns 403/410)
+      // PHASE 1: Probe top 3 distinct external websites FIRST (using live structured FindTEU API for External Site #2!)
       const firstThreeExternal = externalCandidateWebsites.slice(0, 3);
       const firstBatch = await Promise.all(
         firstThreeExternal.map(async (site) => {
+          if (site.sourceKey === 'FINDTEU_GLOBAL' && liveFindTeuData) {
+            return {
+              sourceKey: site.sourceKey,
+              host: site.host,
+              url: site.url,
+              reachable: true,
+              status: 200,
+              weight: 1.30,
+              extractedDates: liveFindTeuData.toPortDateYmd ? [liveFindTeuData.toPortDateYmd] : [],
+              phase: 'EXTERNAL_PRE_LDB' as const,
+            };
+          }
           const res = await probeCarrierWebsiteLight(site.url, rawNumber, 2600);
           return {
             sourceKey: site.sourceKey,
@@ -543,44 +713,60 @@ export async function resolveMultiSiteEtaWithMl(params: {
   // Collect candidate dates across 3 External Websites + Carrier API + ML Ocean Ensemble -> THEN LDB Actual Ground Truth
   const portalDateVotes: Array<{ sourceKey: string; dateYmd: string; weight: number }> = [];
   if (params.actualLdbSeaPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.actualLdbSeaPortDate)) {
-    // When LDB Gatishakti actually scanned this voyage at an Indian Sea Port, give LDB + ML verification top weight
     portalDateVotes.push({
       sourceKey: 'LDB_RAILWAY',
       dateYmd: params.actualLdbSeaPortDate.slice(0, 10),
-      weight: 1.35,
+      weight: 1.45,
+    });
+  }
+  if (liveFindTeuData?.found && liveFindTeuData.toPortDateYmd) {
+    // Live verified Sea Port ETA/ATA from FindTEU container schedule (`To: Mundra, India 2026-12-25`)
+    portalDateVotes.push({
+      sourceKey: 'FINDTEU_GLOBAL',
+      dateYmd: liveFindTeuData.toPortDateYmd.slice(0, 10),
+      weight: 1.38,
     });
   }
   if (params.jsonCargoPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.jsonCargoPortDate)) {
     portalDateVotes.push({
       sourceKey: 'JSONCARGO_CARRIER_API',
       dateYmd: params.jsonCargoPortDate.slice(0, 10),
-      weight: 1.15,
+      weight: 1.20,
     });
   }
+  // Only include stored dbPortDate when no live FindTEU / LDB date contradicted it (prevents stale +22d heuristic from outvoting live schedule!)
   if (
     params.dbPortDate &&
     /^\d{4}-\d{2}-\d{2}/.test(params.dbPortDate) &&
+    !liveFindTeuData?.toPortDateYmd &&
     (!params.actualLdbSeaPortDate || params.dbPortDate.slice(0, 10) <= params.actualLdbSeaPortDate.slice(0, 10))
   ) {
-    portalDateVotes.push({ sourceKey: inferredCarrier, dateYmd: params.dbPortDate.slice(0, 10), weight: 0.96 });
+    portalDateVotes.push({ sourceKey: inferredCarrier, dateYmd: params.dbPortDate.slice(0, 10), weight: 0.92 });
   }
   for (const p of reachableExternalSites) {
-    if (p.extractedDates.length > 0) {
+    if (p.extractedDates.length > 0 && p.sourceKey !== 'FINDTEU_GLOBAL') {
       portalDateVotes.push({ sourceKey: p.sourceKey, dateYmd: p.extractedDates[0], weight: p.weight });
     }
   }
-  if (params.mlPredictedPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.mlPredictedPortDate)) {
+  if (
+    params.mlPredictedPortDate &&
+    /^\d{4}-\d{2}-\d{2}/.test(params.mlPredictedPortDate) &&
+    !liveFindTeuData?.toPortDateYmd
+  ) {
     portalDateVotes.push({
       sourceKey: 'ML_CARRIER_LANE_ENSEMBLE',
       dateYmd: params.mlPredictedPortDate.slice(0, 10),
-      weight: 0.90,
+      weight: 0.88,
     });
   }
+
+  const effectiveLoadingForConsensus = liveFindTeuData?.fromDateYmd || params.loadingDate;
 
   const fallbackAnchorYmd =
     (params.actualLdbSeaPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.actualLdbSeaPortDate)
       ? params.actualLdbSeaPortDate.slice(0, 10)
       : '') ||
+    (liveFindTeuData?.toPortDateYmd ? liveFindTeuData.toPortDateYmd.slice(0, 10) : '') ||
     (params.jsonCargoPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.jsonCargoPortDate)
       ? params.jsonCargoPortDate.slice(0, 10)
       : '') ||
@@ -591,7 +777,7 @@ export async function resolveMultiSiteEtaWithMl(params: {
 
   const dateConsensus = resolveTriplePortalDateConsensus({
     portalDates: portalDateVotes,
-    loadingDate: params.loadingDate,
+    loadingDate: effectiveLoadingForConsensus,
     fallbackDateYmd: fallbackAnchorYmd,
   });
 
@@ -640,6 +826,7 @@ export async function resolveMultiSiteEtaWithMl(params: {
     needsRecovery,
     canAdaptBaseline,
     checkedAtIso,
+    liveFindTeuData,
     recoveredPortDateYmd: recoveredPortDate || '',
     recoveredPortDate: recoveredPortDate ? formatGlobalDate(recoveredPortDate) : 'Pending',
     recoveredEta: params.mlPredictedEta || 'Pending',

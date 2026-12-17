@@ -1086,11 +1086,18 @@ export default function InternalEmployeeViewPage() {
       const data = await safeReadJson(res);
       if (res.ok && typeof data.total === 'number') {
         setDbTotalCount(data.total);
+        if (data.watermark) {
+          lastWatermarkRef.current = String(data.watermark);
+        }
       }
     } catch {
       // silent
     }
   }, []);
+
+  const lastWatermarkRef = useRef<string>('');
+  const [isSyncingChinaStock, setIsSyncingChinaStock] = useState(false);
+  const [receiptDetailModalItem, setReceiptDetailModalItem] = useState<any | null>(null);
 
   const hasActiveServerFilter = useMemo(() => {
     return Boolean(
@@ -1225,6 +1232,9 @@ export default function InternalEmployeeViewPage() {
 
       const firstBatch: any[] = firstData.shipments || [];
       const totalCount: number = firstData.total ?? firstBatch.length;
+      if (firstData.watermark) {
+        lastWatermarkRef.current = String(firstData.watermark);
+      }
       setDbTotalCount(totalCount);
       const accumulator: any[] = [...firstBatch];
 
@@ -1295,7 +1305,80 @@ export default function InternalEmployeeViewPage() {
     }
   }, []);
 
-  // Auth verification: fast initial boot (summary count + tracking links only; data loads on-demand via Marka/Receipt/Container filters)
+  const handleRefreshChinaStock = useCallback(
+    async (explicitReceipts?: string[]) => {
+      if (isSyncingChinaStock) return;
+      setIsSyncingChinaStock(true);
+      try {
+        let targetReceipts: string[] = [];
+        if (Array.isArray(explicitReceipts) && explicitReceipts.length > 0) {
+          targetReceipts = explicitReceipts;
+        } else if (selectedReceiptIds.size > 0) {
+          targetReceipts = shipments
+            .filter((s) => selectedReceiptIds.has(s._id) && s.receipt)
+            .map((s) => String(s.receipt).trim());
+        } else if (selectedReceipts.size > 0) {
+          targetReceipts = Array.from(selectedReceipts);
+        } else if (globalSearch.trim() && /^[A-Za-z0-9_-]{4,24}$/.test(globalSearch.trim())) {
+          const qLower = globalSearch.trim().toLowerCase();
+          const matchedFromLoaded = shipments
+            .filter(
+              (s) =>
+                String(s.receipt || '').toLowerCase().includes(qLower) ||
+                String(s.mainMarka || '').toLowerCase().includes(qLower) ||
+                String(s.subMarka || '').toLowerCase().includes(qLower)
+            )
+            .map((s) => String(s.receipt || '').trim())
+            .filter(Boolean);
+          targetReceipts =
+            matchedFromLoaded.length > 0 && matchedFromLoaded.length <= 25
+              ? matchedFromLoaded
+              : [globalSearch.trim()];
+        }
+
+        const uniqueTargetReceipts = Array.from(new Set(targetReceipts.filter(Boolean))).slice(0, 25);
+        const bodyPayload =
+          uniqueTargetReceipts.length > 0
+            ? { action: 'fetch_receipts_batch', receipts: uniqueTargetReceipts, warehouse: 'ALL' }
+            : { mode: 'sync', warehouse: 'ALL', daysBack: 3 };
+
+        const res = await fetch('/api/warehouse/china-sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyPayload),
+        });
+        const data = await safeReadJson(res);
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to sync stock from China Warehouse portal');
+        }
+
+        await fetchAllShipments(false, true);
+        if (uniqueTargetReceipts.length > 0) {
+          showTrackingToast(
+            `✅ Synced ${data.totalFetched ?? uniqueTargetReceipts.length} warehouse record(s) from China Portal ➔ DB!`
+          );
+        } else {
+          showTrackingToast(
+            `✅ China Stock refreshed to DB (${data.totalInserted || 0} new, ${data.totalUpdated || 0} updated across RS-21/AS-14/YW-55/KS-29)!`
+          );
+        }
+      } catch (err: any) {
+        showTrackingToast(`⚠️ China Stock Sync: ${err?.message || 'Unable to reach portal'}`);
+      } finally {
+        setIsSyncingChinaStock(false);
+      }
+    },
+    [
+      isSyncingChinaStock,
+      selectedReceiptIds,
+      shipments,
+      selectedReceipts,
+      globalSearch,
+      fetchAllShipments,
+    ]
+  );
+
+  // Auth verification: fast immediate boot loading unified Shipment + WarehouseReceipt records (<150ms first page + background stream)
   useEffect(() => {
     let active = true;
     verifyOrRestoreAuthSession()
@@ -1303,8 +1386,7 @@ export default function InternalEmployeeViewPage() {
         if (data?.authenticated && active) {
           setIsAuthenticated(true);
           setUserRole((data.role as 'admin' | 'staff' | 'developer') || 'staff');
-          fetchInitialSummary();
-          fetchTrackingLinks();
+          fetchAllShipments(true, false);
         } else if (active) {
           router.push('/admin/login');
         }
@@ -1315,7 +1397,44 @@ export default function InternalEmployeeViewPage() {
       active = false;
       fetchAbortRef.current?.abort();
     };
-  }, [router, fetchInitialSummary]);
+  }, [router, fetchAllShipments]);
+
+  // Live MongoDB Watermark Auto-Sync: immediately reflects any new/updated WarehouseReceipt or Shipment in Employee View
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let checking = false;
+    const checkDbWatermark = async () => {
+      if (checking || isLoading || isLoadingMore) return;
+      checking = true;
+      try {
+        const res = await fetch('/api/admin/shipments?summary=true');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (typeof data?.total === 'number') {
+          setDbTotalCount(data.total);
+        }
+        if (data?.watermark && lastWatermarkRef.current && String(data.watermark) !== lastWatermarkRef.current) {
+          lastWatermarkRef.current = String(data.watermark);
+          fetchAllShipments(false, true);
+        } else if (data?.watermark && !lastWatermarkRef.current) {
+          lastWatermarkRef.current = String(data.watermark);
+        }
+      } catch {
+        // silent background check
+      } finally {
+        checking = false;
+      }
+    };
+    const interval = setInterval(checkDbWatermark, 15000);
+    const onFocus = () => {
+      checkDbWatermark();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [isAuthenticated, isLoading, isLoadingMore, fetchAllShipments]);
 
   // Trigger on-demand server query whenever user selects Marka, Receipt, Container, or types in Search
   useEffect(() => {
@@ -2483,6 +2602,17 @@ export default function InternalEmployeeViewPage() {
                 )}
               </button>
 
+              <button
+                type="button"
+                onClick={() => handleRefreshChinaStock()}
+                disabled={isSyncingChinaStock}
+                className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition shadow-sm disabled:opacity-60 cursor-pointer"
+                title="Manually sync live Stock Status from Chinese Warehouse System (RS-21, AS-14, YW-55, KS-29) directly into MongoDB"
+              >
+                <RefreshCcw className={`w-3.5 h-3.5 ${isSyncingChinaStock ? 'animate-spin' : ''}`} />
+                <span>{isSyncingChinaStock ? 'Syncing China ➔ DB...' : 'Refresh Stock (China ➔ DB)'}</span>
+              </button>
+
               {!hasLoadedAll && (
                 <button
                   type="button"
@@ -3372,7 +3502,28 @@ export default function InternalEmployeeViewPage() {
                         {showReceiptNo && (
                           <td className="py-2.5 px-4 font-mono font-black text-slate-950 whitespace-nowrap">
                             <div className="flex items-center space-x-1.5">
-                              <span>{item.receipt}</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setReceiptDetailModalItem(item);
+                                }}
+                                title={`Click to view complete receipt & stock details for #${item.receipt}`}
+                                className="hover:text-blue-700 hover:underline cursor-pointer text-left"
+                              >
+                                {item.receipt}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setReceiptDetailModalItem(item);
+                                }}
+                                title={`Complete receipt info & stock status for #${item.receipt}`}
+                                className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 transition cursor-pointer font-sans"
+                              >
+                                Info
+                              </button>
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -3380,11 +3531,31 @@ export default function InternalEmployeeViewPage() {
                                   openGenerateLinkModal([item]);
                                 }}
                                 title={`Create new tracking link or add receipt #${item.receipt} to existing link`}
-                                className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 inline-flex items-center gap-1 transition cursor-pointer"
+                                className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 inline-flex items-center gap-1 transition cursor-pointer font-sans"
                               >
                                 <Link2 className="w-2.5 h-2.5" />
                                 <span>Link</span>
                               </button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1 mt-0.5 font-sans">
+                              {item.warehouse && (
+                                <span className="px-1.5 py-0.2 rounded text-[9px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                  {item.warehouse}
+                                </span>
+                              )}
+                              {item.warehouseStockStatus && (
+                                <span
+                                  className={`px-1.5 py-0.2 rounded text-[9px] font-bold border ${
+                                    /in\s*stock/i.test(item.warehouseStockStatus)
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : /partial/i.test(item.warehouseStockStatus)
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {item.warehouseStockStatus}
+                                </span>
+                              )}
                             </div>
                             {item.party && (
                               <div className="font-sans font-medium text-[10px] text-slate-500 truncate max-w-[130px]" title={item.party}>
@@ -4087,6 +4258,170 @@ export default function InternalEmployeeViewPage() {
                 <Eye className="w-3.5 h-3.5" />
                 <span>Open & Download JPG Table</span>
               </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Complete Receipt & Stock Information Modal */}
+      {receiptDetailModalItem && (
+        <div
+          className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          onClick={() => setReceiptDetailModalItem(null)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-2xl w-full p-5 space-y-4 max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-base font-black font-mono text-slate-950">
+                    Receipt #{receiptDetailModalItem.receipt}
+                  </span>
+                  {receiptDetailModalItem.warehouse && (
+                    <span className="px-2 py-0.5 rounded-md text-xs font-black bg-indigo-100 text-indigo-800 border border-indigo-200">
+                      Warehouse: {receiptDetailModalItem.warehouse}
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                    {receiptDetailModalItem.warehouseStockStatus || receiptDetailModalItem.status || 'Active'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Unique Identity: {[
+                    receiptDetailModalItem.warehouse || 'WH',
+                    receiptDetailModalItem.receipt,
+                    formatGlobalDate(receiptDetailModalItem.date || receiptDetailModalItem.warehouseEntryDate) || '—',
+                    receiptDetailModalItem.mainMarka || receiptDetailModalItem.subMarka || receiptDetailModalItem.party || '—',
+                  ].join(' + ')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReceiptDetailModalItem(null)}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-400">Main / Sub Marka</div>
+                <div className="font-black text-slate-900 mt-0.5">
+                  {[receiptDetailModalItem.mainMarka, receiptDetailModalItem.subMarka].filter(Boolean).join(' / ') ||
+                    receiptDetailModalItem.party ||
+                    '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-400">Entry / Receipt Date</div>
+                <div className="font-bold text-slate-900 mt-0.5">
+                  {formatGlobalDate(receiptDetailModalItem.warehouseEntryDate || receiptDetailModalItem.date) || '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-400">Container &amp; Status</div>
+                <div className="font-bold text-slate-900 mt-0.5">
+                  {receiptDetailModalItem.container && receiptDetailModalItem.container !== '—'
+                    ? `${receiptDetailModalItem.container}${receiptDetailModalItem.containerNumber ? ` (${receiptDetailModalItem.containerNumber})` : ''}`
+                    : 'In China Warehouse (Unloaded)'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-400">Cartons (Total / Rem)</div>
+                <div className="font-black text-slate-900 mt-0.5">
+                  {receiptDetailModalItem.totalCtn ?? receiptDetailModalItem.quantity ?? 0} CTN
+                  {typeof receiptDetailModalItem.remainingCtn === 'number'
+                    ? ` (Loaded: ${receiptDetailModalItem.loadedCtn ?? 0}, Rem: ${receiptDetailModalItem.remainingCtn})`
+                    : ''}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-400">Weight &amp; Volume</div>
+                <div className="font-bold text-slate-900 mt-0.5">
+                  {Number(receiptDetailModalItem.weight || 0).toFixed(1)} KG •{' '}
+                  {Number(receiptDetailModalItem.volume || 0).toFixed(3)} CBM
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-[10px] font-bold uppercase text-slate-400">Port Date &amp; Final ETA</div>
+                <div className="font-bold text-slate-900 mt-0.5">
+                  Port: {formatGlobalDate(receiptDetailModalItem.portDate) || 'Pending'} • ETA:{' '}
+                  {formatGlobalDate(receiptDetailModalItem.eta) || 'Pending'}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-blue-50/60 border border-blue-200 text-xs space-y-1">
+              <div className="font-bold text-slate-800">
+                Item (English):{' '}
+                <span className="font-semibold text-blue-950">
+                  {translateToEnglish(
+                    receiptDetailModalItem.english || receiptDetailModalItem.commodity || receiptDetailModalItem.chinese
+                  ) || '—'}
+                </span>
+              </div>
+              {receiptDetailModalItem.chinese && (
+                <div className="text-slate-600">
+                  Chinese Description: <span className="font-mono">{receiptDetailModalItem.chinese}</span>
+                </div>
+              )}
+              {(receiptDetailModalItem.shippingMethod || receiptDetailModalItem.deliveryLocation) && (
+                <div className="text-slate-600">
+                  Route / Method:{' '}
+                  {[receiptDetailModalItem.shippingMethod, receiptDetailModalItem.deliveryLocation]
+                    .filter(Boolean)
+                    .join(' • ')}
+                </div>
+              )}
+              {(receiptDetailModalItem.hsnCode || receiptDetailModalItem.complianceStatus) && (
+                <div className="text-slate-600">
+                  HSN: {receiptDetailModalItem.hsnCode || '—'} • Compliance:{' '}
+                  {receiptDetailModalItem.complianceStatus || '—'}{' '}
+                  {receiptDetailModalItem.bisRequired ? '• BIS Required' : ''}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={async () => {
+                  const rCode = String(receiptDetailModalItem.receipt || '').trim();
+                  if (!rCode) return;
+                  await handleRefreshChinaStock([rCode]);
+                  setReceiptDetailModalItem(null);
+                }}
+                disabled={isSyncingChinaStock}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCcw className={`w-3.5 h-3.5 ${isSyncingChinaStock ? 'animate-spin' : ''}`} />
+                <span>Refresh This Receipt (China ➔ DB)</span>
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = receiptDetailModalItem;
+                    setReceiptDetailModalItem(null);
+                    openGenerateLinkModal([target]);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Create / Add Public Link</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptDetailModalItem(null)}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>

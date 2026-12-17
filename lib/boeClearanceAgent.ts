@@ -199,15 +199,29 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
   const shippedTo = String(c.shippedTo || jc?.shipped_to || '').trim();
   const currentLocation = String(c.currentLocation || jc?.last_location || '').trim();
 
+  const ftSnap = c.stageTrackingMeta?.findTeuSnapshot;
+  const isFutureSeaPortArrival = Boolean(
+    (rawStoredPortDate && rawStoredPortDate > todayIstYmd) ||
+      (ftSnap?.toPortDateYmd && String(ftSnap.toPortDateYmd).slice(0, 10) > todayIstYmd)
+  );
+
   // Reconstruct verified actual Sea Port, Rail-Out, and Dry Port dates from LDB Gatishakti IST timestamps
-  const reconstructed = reconstructActualVoyageMilestones({
+  const rawReconstructed = reconstructActualVoyageMilestones({
     loadingDate,
     shippedTo,
-    remarks,
+    remarks: isFutureSeaPortArrival ? [] : remarks,
     existingPortDate: rawStoredPortDate,
-    existingRailOutDate: normalizeYmd(c.railOutDate),
-    existingDestDate: normalizeYmd(c.destinationDate),
+    existingRailOutDate: isFutureSeaPortArrival ? '' : normalizeYmd(c.railOutDate),
+    existingDestDate: isFutureSeaPortArrival ? '' : normalizeYmd(c.destinationDate),
   });
+  const reconstructed = isFutureSeaPortArrival
+    ? {
+        ...rawReconstructed,
+        actualSeaPortDate: '',
+        actualRailOutDate: '',
+        actualDryPortDate: '',
+      }
+    : rawReconstructed;
 
   const portDate = reconstructed.actualSeaPortDate || rawStoredPortDate;
 
@@ -236,21 +250,33 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
   }
 
   const storedRailOut = normalizeYmd(c.railOutDate);
-  const railOutDate =
+  const rawDetectedRailOut = !isFutureSeaPortArrival
+    ? detectActualRailOutDate(remarks, undefined, storedRailOut && storedRailOut <= todayIstYmd ? storedRailOut : '')
+    : '';
+  const candidateRailOut =
     reconstructed.actualRailOutDate ||
-    (storedRailOut && storedRailOut <= todayIstYmd && (!portDate || storedRailOut >= portDate) ? storedRailOut : '') ||
-    detectActualRailOutDate(remarks, undefined, storedRailOut && storedRailOut <= todayIstYmd ? storedRailOut : '') ||
+    (storedRailOut && storedRailOut <= todayIstYmd ? storedRailOut : '') ||
+    rawDetectedRailOut ||
     '';
+  const railOutDate =
+    !isFutureSeaPortArrival &&
+    candidateRailOut &&
+    candidateRailOut <= todayIstYmd &&
+    (!portDate || (portDate <= todayIstYmd && candidateRailOut >= portDate))
+      ? candidateRailOut
+      : '';
 
   const isRail = isRailOutDestination(shippedTo, remarks);
   const railInfo = calculateRailTransitInfo(shippedTo, remarks);
   const explicitConfirmedDry =
-    reconstructed.actualDryPortDate ||
-    (normalizeYmd(c.destinationDate) &&
-    normalizeYmd(c.destinationDate) <= todayIstYmd &&
-    (!portDate || normalizeYmd(c.destinationDate) >= portDate)
-      ? normalizeYmd(c.destinationDate)
-      : '');
+    !isFutureSeaPortArrival
+      ? reconstructed.actualDryPortDate ||
+        (normalizeYmd(c.destinationDate) &&
+        normalizeYmd(c.destinationDate) <= todayIstYmd &&
+        (!portDate || (portDate <= todayIstYmd && normalizeYmd(c.destinationDate) >= portDate))
+          ? normalizeYmd(c.destinationDate)
+          : '')
+      : '';
 
   const calcDates = portDate
     ? calculateContainerEtaDates(
@@ -258,25 +284,21 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
         isRail,
         explicitConfirmedDry || undefined,
         shippedTo,
-        remarks,
+        isFutureSeaPortArrival ? [] : remarks,
         undefined,
         railOutDate || undefined
       )
     : null;
 
   const storedDest = normalizeYmd(c.destinationDate);
-  const minExpectedDry =
-    isRail && portDate
-      ? addFilingBufferDays(portDate, railInfo.shipUnloadToRailDays + railInfo.railTransitDays)
-      : portDate;
   const destinationDate =
     !isRail
       ? portDate || storedDest
       : explicitConfirmedDry
       ? explicitConfirmedDry
-      : calcDates && calcDates.destinationDate !== 'Pending' && (!storedDest || storedDest < minExpectedDry)
+      : calcDates && calcDates.destinationDate !== 'Pending'
       ? calcDates.destinationDate
-      : storedDest || (calcDates?.destinationDate !== 'Pending' ? calcDates?.destinationDate || '' : '');
+      : storedDest;
 
   const baseFormulaEta =
     calcDates && calcDates.eta !== 'Pending'

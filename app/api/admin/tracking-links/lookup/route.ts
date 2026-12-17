@@ -24,37 +24,27 @@ export async function GET(req: NextRequest) {
   try {
     await connectToDatabase();
 
-    // 1. If requested, return distinct list of Markas for autocomplete dropdown
+    // 1. If requested, return distinct list of decrypted Markas across Shipment + WarehouseReceipt
     if (markasParam === 'true') {
-      const shipMarks = await Shipment.distinct('mainMarka');
-      const shipSubMarks = await Shipment.distinct('subMarka');
-      const whMarks = await WarehouseReceipt.distinct('mainMarka');
-      const whSubMarks = await WarehouseReceipt.distinct('subMarka');
-      const allMarks = Array.from(new Set([...shipMarks, ...shipSubMarks, ...whMarks, ...whSubMarks]))
-        .filter(Boolean)
-        .sort();
+      const [shipDocs, whDocs]: [any[], any[]] = await Promise.all([
+        Shipment.find({}).select('mainMarka subMarka').lean(),
+        WarehouseReceipt.find({}).select('mainMarka subMarka').lean(),
+      ]);
+      const set = new Set<string>();
+      for (const d of [...shipDocs, ...whDocs]) {
+        if (d.mainMarka && !String(d.mainMarka).startsWith('enc:v1:')) set.add(String(d.mainMarka).trim());
+        if (d.subMarka && !String(d.subMarka).startsWith('enc:v1:')) set.add(String(d.subMarka).trim());
+      }
+      const allMarks = Array.from(set).filter(Boolean).sort();
       return NextResponse.json({ success: true, markas: allMarks });
     }
 
-    // 2. If requested, lookup all receipts by Marka (Main Mark, Sub Mark, or Party)
+    // 2. If requested, lookup all receipts by Marka (decrypting via .lean() so E2EE ciphertexts match partial & multi-token Markas!)
     if (markaQuery) {
-      const markaRegex = new RegExp(`^${markaQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-
-      const rawShipments: any[] = await Shipment.find({
-        $or: [
-          { mainMarka: markaRegex },
-          { subMarka: markaRegex },
-          { party: markaRegex }
-        ]
-      }).sort({ date: -1 }).lean();
-
-      const rawWhItems: any[] = await WarehouseReceipt.find({
-        $or: [
-          { mainMarka: markaRegex },
-          { subMarka: markaRegex },
-          { party: markaRegex }
-        ]
-      }).sort({ createdAt: -1 }).lean();
+      const [rawShipments, rawWhItems]: [any[], any[]] = await Promise.all([
+        Shipment.find({}).sort({ date: -1 }).lean(),
+        WarehouseReceipt.find({}).sort({ createdAt: -1 }).lean(),
+      ]);
 
       // Filter strictly by isMarkaMatch so multi-token and partial matches align properly
       const shipments = rawShipments.filter((s: any) =>

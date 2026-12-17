@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
-import { isAdminAuthenticated, isSalesHeadAuthenticated } from '@/lib/auth';
+import {
+  isAdminAuthenticated,
+  isSalesHeadAuthenticated,
+  isStaffOrAdminAuthenticated,
+  isOperationsHeadAuthenticated,
+} from '@/lib/auth';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
 import { runChinaWarehouseSync, fetchSingleReceiptFromChina, SyncMode } from '@/lib/chinaSyncEngine';
@@ -8,7 +13,12 @@ import { runChinaWarehouseSync, fetchSingleReceiptFromChina, SyncMode } from '@/
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  if (!isAdminAuthenticated(req) && !isSalesHeadAuthenticated(req)) {
+  if (
+    !isStaffOrAdminAuthenticated(req) &&
+    !isAdminAuthenticated(req) &&
+    !isSalesHeadAuthenticated(req) &&
+    !isOperationsHeadAuthenticated(req)
+  ) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -82,14 +92,52 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAdminAuthenticated(req) && !isSalesHeadAuthenticated(req)) {
+  if (
+    !isStaffOrAdminAuthenticated(req) &&
+    !isAdminAuthenticated(req) &&
+    !isSalesHeadAuthenticated(req) &&
+    !isOperationsHeadAuthenticated(req)
+  ) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
   try {
     const body = await req.json().catch(() => ({}));
 
-    // 1-Click Single Receipt Fetch from China Portal
+    // Batch Receipt Stock Refresh from China Portal -> DB (supports array of receipts from Employee View)
+    if (body.action === 'fetch_receipts_batch' && Array.isArray(body.receipts)) {
+      const codes = Array.from(
+        new Set(
+          body.receipts
+            .map((r: any) => String(r || '').trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 25) as string[];
+      if (codes.length === 0) {
+        return NextResponse.json({ success: false, error: 'At least one receipt number is required.' }, { status: 400 });
+      }
+      const warehouse = (body.warehouse as 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'ALL' | string) || 'ALL';
+      const synced: string[] = [];
+      const notFound: string[] = [];
+      for (const code of codes) {
+        const res = await fetchSingleReceiptFromChina(code, warehouse);
+        if (res.success) synced.push(res.message);
+        else notFound.push(code);
+      }
+      return NextResponse.json({
+        success: true,
+        syncedCount: synced.length,
+        notFoundCount: notFound.length,
+        synced,
+        notFound,
+        message:
+          synced.length > 0
+            ? `Refreshed ${synced.length}/${codes.length} receipt(s) from China Portal ➔ DB.`
+            : `Checked ${codes.length} receipt(s) on China Portal; local DB stock status verified.`,
+      });
+    }
+
+    // 1-Click Single Receipt Fetch from China Portal -> DB
     if (body.action === 'fetch_receipt' || (body.receipt && !body.mode)) {
       const receiptCode = String(body.receipt || '').trim();
       const warehouse = (body.warehouse as 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'ALL' | string) || 'ALL';

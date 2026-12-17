@@ -956,27 +956,32 @@ async function persistAgentUpdateToDb(params: {
 
   const todayIst = getTodayIstYmd();
 
+  const storedLoadDate = normalizeDateToYmd(c.loadingDate || c.startDate);
   const storedPortDate = normalizeDateToYmd(c.portDate);
   const storedRawEta = normalizeDateToYmd(c.rawEta);
   const storedRailOut = normalizeDateToYmd(c.railOutDate);
   const storedDestDate = normalizeDateToYmd(c.destinationDate);
   const storedEta = normalizeDateToYmd(c.eta);
 
+  const prevLoad = storedLoadDate || 'Pending';
   const prevPort = storedPortDate || storedRawEta || 'Pending';
   const prevRail = storedRailOut || 'Pending';
   const prevDest = storedDestDate || 'Pending';
   const prevEta = storedEta || prevDest || 'Pending';
 
+  const newLoad = normalizeDateToYmd(agentLoadDate) || storedLoadDate || '';
   const newPort = normalizeDateToYmd(resolvedPortDate) || (prevPort !== 'Pending' ? prevPort : 'Pending');
   const newRail = normalizeDateToYmd(resolvedRailOutDate) || '';
   const newDest = normalizeDateToYmd(suggestedDestDate) || (prevDest !== 'Pending' ? prevDest : 'Pending');
   const newEta = normalizeDateToYmd(suggestedEta) || (prevEta !== 'Pending' ? prevEta : 'Pending');
 
+  const loadChanged = Boolean(newLoad && newLoad !== storedLoadDate);
   const portChanged = newPort !== 'Pending' && (newPort !== storedPortDate || newPort !== storedRawEta);
-  const railChanged = Boolean(newRail && newRail !== storedRailOut);
+  // IMPORTANT: Also detect when an invalid/stale storedRailOut must be cleared (`newRail === '' && storedRailOut !== ''`)!
+  const railChanged = newRail !== storedRailOut;
   const destChanged = newDest !== 'Pending' && newDest !== storedDestDate;
   const etaChanged = newEta !== 'Pending' && newEta !== storedEta;
-  const anyDateChanged = portChanged || railChanged || destChanged || etaChanged;
+  const anyDateChanged = loadChanged || portChanged || railChanged || destChanged || etaChanged;
 
   const computedStatus = computeContainerStatus({
     container: c.container,
@@ -1009,7 +1014,24 @@ async function persistAgentUpdateToDb(params: {
 
       let modifiedDoc = false;
 
-      // 1. Append new milestone remarks
+      // 1. Prune outdated `[Predicted ...]` timeline remarks whose dates shifted, then append fresh milestone remarks
+      if (anyDateChanged && Array.isArray(containerDoc.remarks) && timelineRemarks.length > 0) {
+        const freshPredictedKeys = new Set(
+          timelineRemarks
+            .filter((tr) => /^\[Predicted\b/i.test(tr.remark))
+            .map((tr) => `${tr.date}::${tr.remark}`)
+        );
+        const pruned = containerDoc.remarks.filter((existing: any) => {
+          const txt = String(existing?.remarks || '');
+          if (!/^\[Predicted\b/i.test(txt)) return true;
+          return freshPredictedKeys.has(`${existing?.date || ''}::${txt}`);
+        });
+        if (pruned.length !== containerDoc.remarks.length) {
+          containerDoc.remarks = pruned as any;
+          modifiedDoc = true;
+        }
+      }
+
       for (const r of timelineRemarks) {
         const exists = containerDoc.remarks.some((existing: any) => existing.date === r.date && existing.remarks === r.remark);
         if (!exists) {
@@ -1023,8 +1045,12 @@ async function persistAgentUpdateToDb(params: {
         }
       }
 
-      // 2. Direct DB save of Port Date, Rail-Out Date, Dry Port Date, and ETA without confirmation
+      // 2. Direct DB save of Loading Date, Port Date, Rail-Out Date, Dry Port Date, and ETA without confirmation
       if (anyDateChanged) {
+        if (loadChanged && newLoad) {
+          containerDoc.loadingDate = newLoad;
+          containerDoc.startDate = newLoad;
+        }
         if (portChanged) {
           containerDoc.portDate = newPort;
           containerDoc.rawEta = newPort;
@@ -1053,8 +1079,9 @@ async function persistAgentUpdateToDb(params: {
         // Log exact date change inside Container Remarks with old date -> new date & reason
         const fmt = (d: string) => (d && d !== 'Pending' ? (formatGlobalDate(d) || d) : 'Pending');
         const changeParts: string[] = [];
+        if (loadChanged && newLoad) changeParts.push(`Load Date: ${fmt(prevLoad)} ➔ ${fmt(newLoad)}`);
         if (portChanged) changeParts.push(`Port Date: ${fmt(prevPort)} ➔ ${fmt(newPort)}`);
-        if (railChanged) changeParts.push(`Rail Out: ${fmt(prevRail)} ➔ ${fmt(newRail)}`);
+        if (railChanged) changeParts.push(`Rail Out: ${fmt(prevRail)} ➔ ${newRail ? fmt(newRail) : 'Cleared (At Sea)'}`);
         if (destChanged) changeParts.push(`Dry Port: ${fmt(prevDest)} ➔ ${fmt(newDest)}`);
         if (etaChanged) changeParts.push(`ETA: ${fmt(prevEta)} ➔ ${fmt(newEta)}`);
         const reasonStr = reconciliationNote || 'Carrier/LDB & Distance-based Route Recalibration';
@@ -1181,6 +1208,10 @@ async function persistAgentUpdateToDb(params: {
       const shipmentUpdates: Record<string, any> = {
         status: computedStatus,
       };
+      if (loadChanged && newLoad) {
+        shipmentUpdates.loadingDate = newLoad;
+        shipmentUpdates.startDate = newLoad;
+      }
       if (portChanged) {
         shipmentUpdates.portDate = newPort;
         shipmentUpdates.rawEta = newPort;
@@ -1332,7 +1363,7 @@ async function processSingleContainerTracking(params: {
     let lessorWarning: string | undefined;
 
     // ── STEP 1: TRACK 3 OTHER (EXTERNAL OCEAN / GLOBAL) WEBSITES FIRST ────────
-    // Probes 3 distinct non-LDB portals first (Official Carrier Portal + FindTEU Global + Track-Trace Global)
+    // Probes 3 distinct non-LDB portals first (Official Carrier Portal + Live FindTEU API + Track-Trace Global)
     const preLdbExternalCheck = await resolveMultiSiteEtaWithMl({
       containerNumber: rawNumber,
       shippingLine: agentCarrier,
@@ -1342,25 +1373,75 @@ async function processSingleContainerTracking(params: {
       jsonCargoPortDate: jcPortYmd,
       isLessorBox: isLessor,
       probeWebsites: true,
+      cachedFindTeuData: !bypassLdbCache ? c.stageTrackingMeta?.findTeuSnapshot || null : null,
     }).catch(() => null);
+
+    // Apply live FindTEU Ocean Schedule (`From:` Origin Departure & `To:` Sea Port Arrival) BEFORE LDB check!
+    // Fixes wrong heuristic dates (e.g. SLPU5013309: From Nansha 2026-12-09 -> Mundra 2026-12-25; TCKU6247977: From Nansha 2026-11-27 -> Mundra 2026-12-25)!
+    const liveFt = preLdbExternalCheck?.liveFindTeuData || null;
+    const hasOperatorLockPre = Array.isArray(c.remarks)
+      ? c.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
+      : false;
+    const isStillAtSeaByLiveOcean = Boolean(
+      liveFt?.found &&
+        ((liveFt.toPortDateYmd && diffCalendarDays(liveFt.toPortDateYmd, getTodayIstYmd()) >= 2) ||
+          (liveFt.lastStatusLocation &&
+            /CHINA|SINGAPORE|MALAYSIA|COLOMBO|PORT\s*KLANG|SHEKOU|NANSHA|NINGBO|SHANGHAI|QINGDAO|YANTIAN|XIAMEN/i.test(
+              liveFt.lastStatusLocation
+            ) &&
+            !/INDIA|MUNDRA|NHAVA|PIPAVAV|CHENNAI|HAZIRA/i.test(liveFt.lastStatusLocation)))
+    );
+    if (liveFt?.found) {
+      if (liveFt.fromDateYmd && !hasOperatorLockPre) {
+        if (!agentLoadDate || Math.abs(diffCalendarDays(liveFt.fromDateYmd, agentLoadDate)) >= 2) {
+          agentLoadDate = liveFt.fromDateYmd;
+        }
+      }
+      if (liveFt.toPortDateYmd && !hasOperatorLockPre) {
+        resolvedPortDate = liveFt.toPortDateYmd;
+      }
+    }
 
     // ── STEP 2: THEN TRACK INDIAN GOVT LDB GATISHAKTI (`ldb.co.in`) ───────────
     if (bypassLdbCache) {
       ldbCache.delete(rawNumber);
     }
     const rawLdbData = await fetchLdbTracking(rawNumber);
-    const ldbData = validateLdbForContainerVoyage(rawLdbData, c);
+    const ldbData = isStillAtSeaByLiveOcean
+      ? {
+          found: false,
+          statusType: 'PENDING' as const,
+          staleVoyageFiltered: true,
+          message: `Vessel in ocean transit (${liveFt?.lastStatusLocation || 'At Sea'} -> ${liveFt?.toPortDateYmd || resolvedPortDate}); filtered stale LDB record`,
+        }
+      : validateLdbForContainerVoyage(rawLdbData, {
+          ...c,
+          loadingDate: agentLoadDate || c.loadingDate,
+          portDate: liveFt?.toPortDateYmd || resolvedPortDate || c.portDate,
+          remarks:
+            liveFt?.toPortDateYmd && diffCalendarDays(liveFt.toPortDateYmd, getTodayIstYmd()) > 2
+              ? [...(c.remarks || []), { remarks: `[Operator Verified Ground-Truth] Live FindTEU Ocean ETA ${liveFt.toPortDateYmd}` }]
+              : c.remarks,
+        });
 
     // Reconstruct verified actual Sea Port, Rail-Out, and Dry Port dates from LDB history & live LDB response
-    const reconstructed = reconstructActualVoyageMilestones({
+    const rawReconstructed = reconstructActualVoyageMilestones({
       loadingDate: agentLoadDate || dbLoadDate,
       shippedTo: c.shippedTo || c.destination,
-      remarks: c.remarks,
+      remarks: isStillAtSeaByLiveOcean ? [] : c.remarks,
       ldbData,
       existingPortDate: resolvedPortDate,
-      existingRailOutDate: c.railOutDate,
-      existingDestDate: c.destinationDate,
+      existingRailOutDate: isStillAtSeaByLiveOcean ? '' : c.railOutDate,
+      existingDestDate: isStillAtSeaByLiveOcean ? '' : c.destinationDate,
     });
+    const reconstructed = isStillAtSeaByLiveOcean
+      ? {
+          ...rawReconstructed,
+          actualSeaPortDate: '',
+          actualRailOutDate: '',
+          actualDryPortDate: '',
+        }
+      : rawReconstructed;
 
     // When LDB confirmed actual Indian Sea Port discharge (e.g. CMAU7817342 at Adani CMA Mundra Terminal on 2026-12-09),
     // immediately replace any stale heuristic portDate (e.g. 2026-12-20) with the actual Sea Port arrival date!
@@ -1451,10 +1532,10 @@ async function processSingleContainerTracking(params: {
     const milestoneCalc = computeReconciledMilestoneDates({
       resolvedPortDate,
       destinationStr: c.shippedTo || fullRoute,
-      remarks: c.remarks,
+      remarks: isStillAtSeaByLiveOcean ? [] : c.remarks,
       ldbData,
       seaPortName: seaPort,
-      existingDestDate: c.destinationDate,
+      existingDestDate: isStillAtSeaByLiveOcean ? '' : c.destinationDate,
       loadTime,
       now,
     });
@@ -1645,39 +1726,55 @@ async function processSingleContainerTracking(params: {
       });
     }
 
-    const resolvedRailOutYmd =
+    const rawCandidateRailOut =
       reconstructed.actualRailOutDate ||
       detectActualRailOutDate(c.remarks, ldbData, c.railOutDate) ||
       '';
+    // Strictly reject any stale railOutDate that is earlier than Sea Port arrival or when Sea Port arrival is still in the future!
+    const resolvedRailOutYmd =
+      rawCandidateRailOut &&
+      resolvedPortDate &&
+      resolvedPortDate.slice(0, 10) <= getTodayIstYmd() &&
+      rawCandidateRailOut >= resolvedPortDate.slice(0, 10)
+        ? rawCandidateRailOut
+        : '';
     const railMetaForMeta = calculateRailTransitInfo(c.shippedTo || fullRoute, c.remarks, ldbData);
     const estRailOutForMeta =
       resolvedRailOutYmd ||
       (resolvedPortDate ? addFilingBufferDays(resolvedPortDate.slice(0, 10), railMetaForMeta.shipUnloadToRailDays) : '');
     const extPipeline = (multiSiteMl as any)?.threeExternalPlusLdb || null;
     const nowIso = now.toISOString();
+    const liveOceanStatusNote = liveFt?.found
+      ? `FindTEU Live Ocean Schedule: From ${liveFt.fromLocation || 'China'} (${liveFt.fromDateYmd || '—'}) ➔ To ${liveFt.toLocation || seaPort} (${liveFt.toPortDateYmd || '—'})${liveFt.lastStatusEvent ? ` | Last: ${liveFt.lastStatusLocation || ''} ${liveFt.lastStatusEvent} (${liveFt.lastStatusDateYmd || ''})` : ''}`
+      : '';
 
     const stageTrackingMeta = {
       pipelineOrder: '3_EXTERNAL_WEBSITES_THEN_LDB_THEN_ML_UPDATE',
       lastCheckedAt: nowIso,
       threeExternalPlusLdb: extPipeline,
+      findTeuSnapshot: liveFt || undefined,
       stages: {
         china: {
           dateYmd: agentLoadDate || '',
           isConfirmedActual: Boolean(agentLoadDate && agentLoadDate <= getTodayIstYmd()),
-          primarySource: `${effectiveAgentCarrier} Origin Export Manifest & China Warehouse Dispatch`,
-          calculationMethod: `Confirmed departure from ${c.warehouse || 'China'} (${c.shippedFrom || 'Origin Port'})`,
+          primarySource: liveFt?.fromDateYmd
+            ? `FindTEU Live Ocean Portal (findteu.com) + ${effectiveAgentCarrier} Manifest — ${liveFt.fromLocation || c.warehouse || 'China'}`
+            : `${effectiveAgentCarrier} Origin Export Manifest & China Warehouse Dispatch`,
+          calculationMethod: liveOceanStatusNote || `Confirmed departure from ${c.warehouse || 'China'} (${c.shippedFrom || 'Origin Port'})`,
         },
         sea_port: {
           dateYmd: resolvedPortDate ? resolvedPortDate.slice(0, 10) : '',
           isConfirmedActual: Boolean(reconstructed.actualSeaPortDate || (resolvedPortDate && resolvedPortDate.slice(0, 10) <= getTodayIstYmd())),
           primarySource: reconstructed.actualSeaPortDate
             ? `Indian Govt LDB Gatishakti (ldb.co.in) — ${reconstructed.actualSeaPortTerminal || seaPort}`
+            : liveFt?.toPortDateYmd
+            ? `FindTEU Live Ocean Portal (findteu.com) + ${effectiveAgentCarrier} Vessel Schedule — ${liveFt.toLocation || seaPort}`
             : reconstructed.hasOperatorVerifiedPortLock
             ? `Operator Verified Carrier Schedule (${effectiveAgentCarrier}) + 3 External Portals`
             : `3 External Ocean Websites (${effectiveAgentCarrier} + FindTEU + Track-Trace) + ML Ocean Ensemble`,
           calculationMethod: reconstructed.actualSeaPortDate
             ? `Actual terminal scan at ${reconstructed.actualSeaPortTerminal || seaPort}`
-            : `Ocean transit from ${agentLoadDate || 'Loading'} -> ${seaPort} (${railMetaForMeta.seaPortDistanceFromDelhiKm} km from Delhi)`,
+            : liveOceanStatusNote || `Ocean transit from ${agentLoadDate || 'Loading'} -> ${seaPort} (${railMetaForMeta.seaPortDistanceFromDelhiKm} km from Delhi)`,
         },
         rail_out: {
           dateYmd: estRailOutForMeta,
@@ -1719,6 +1816,13 @@ async function processSingleContainerTracking(params: {
       },
     };
 
+    const resolvedLiveLocation =
+      ldbData?.found && ldbData.orgName
+        ? ldbData.orgName
+        : liveFt?.lastStatusLocation
+        ? `${liveFt.lastStatusLocation}${liveFt.lastStatusEvent ? ` — ${liveFt.lastStatusEvent}` : ''}${liveFt.lastStatusDateYmd ? ` (${liveFt.lastStatusDateYmd})` : ''}`
+        : undefined;
+
     // Directly persist Port Date, Rail-Out Date, Dry Port Date, ETA, stageTrackingMeta, remarks log, dailyChanges & EditLog
     const persisted = await persistAgentUpdateToDb({
       containerDocLean: c,
@@ -1727,7 +1831,7 @@ async function processSingleContainerTracking(params: {
       suggestedDestDate,
       suggestedEta,
       internalEta: internalEtaValue,
-      liveLocation: ldbData?.found && ldbData.orgName ? ldbData.orgName : undefined,
+      liveLocation: resolvedLiveLocation,
       stageTrackingMeta,
       reconciliationNote,
       agentLoadDate,
