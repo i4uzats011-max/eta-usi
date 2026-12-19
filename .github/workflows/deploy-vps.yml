@@ -27,7 +27,11 @@ jobs:
           fi
 
           mkdir -p ~/.ssh
-          printf '%s\n' "$RAW_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          if printf '%s' "$RAW_KEY" | grep -q "BEGIN "; then
+            printf '%s\n' "$RAW_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          else
+            printf '%s' "$RAW_KEY" | tr -d ' \r\n' | base64 -d > ~/.ssh/deploy_key 2>/dev/null || printf '%s\n' "$RAW_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          fi
           chmod 600 ~/.ssh/deploy_key
 
           if ! ssh-keygen -y -f ~/.ssh/deploy_key >/tmp/pub.out 2>/tmp/keygen.err; then
