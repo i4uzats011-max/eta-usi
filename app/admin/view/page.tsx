@@ -1099,6 +1099,7 @@ export default function InternalEmployeeViewPage() {
   const previewShipmentsRef = useRef<any[]>([]);
   const bgAbortRef = useRef<AbortController | null>(null);
   const hasActiveFilterRef = useRef<boolean>(false);
+  const isSearchingRef = useRef<boolean>(false);
   const [isSyncingChinaStock, setIsSyncingChinaStock] = useState(false);
   const [receiptDetailModalItem, setReceiptDetailModalItem] = useState<any | null>(null);
 
@@ -1136,6 +1137,10 @@ export default function InternalEmployeeViewPage() {
     bgAbortRef.current = controller;
 
     try {
+      // Let initial preview or an immediate user search run first
+      await new Promise((r) => setTimeout(r, 600));
+      if (controller.signal.aborted) return;
+
       const accumulator: any[] = [];
       const seen = new Set<string>();
       const chunkLimit = 150;
@@ -1146,6 +1151,12 @@ export default function InternalEmployeeViewPage() {
       setIsLoadingMore(true);
 
       while (hasMore && !controller.signal.aborted) {
+        // Yield to active user search so search always has 100% priority
+        while (isSearchingRef.current && !controller.signal.aborted) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (controller.signal.aborted) break;
+
         const res = await fetch(
           `/api/admin/shipments?all=true&compact=true&page=${page}&limit=${chunkLimit}`,
           { signal: controller.signal }
@@ -1223,6 +1234,7 @@ export default function InternalEmployeeViewPage() {
       if (err?.name === 'AbortError') return;
       setError(err.message || 'Error connecting to database');
     } finally {
+      isSearchingRef.current = false;
       if (!controller.signal.aborted) {
         setIsLoading(false);
       }
@@ -1251,6 +1263,7 @@ export default function InternalEmployeeViewPage() {
     setIsLoading(true);
     setIsLoadingMore(false);
     setError(null);
+    isSearchingRef.current = true;
 
     try {
       const params = new URLSearchParams();
@@ -1279,6 +1292,7 @@ export default function InternalEmployeeViewPage() {
       if (err?.name === 'AbortError') return;
       setError(err.message || 'Error fetching filtered shipments');
     } finally {
+      isSearchingRef.current = false;
       if (!controller.signal.aborted) {
         setIsLoading(false);
       }

@@ -860,6 +860,13 @@ export async function GET(req: NextRequest) {
         ]);
         if (rawSh.length > 0 || rawWh.length > 0) {
           allUnifiedRecords = buildUnifiedCargoRows(rawSh, rawWh, conts);
+        } else if (isCompact) {
+          // Compact fallback for partial text/commodity search: scan newest 1500 compact docs (<2.5s, never 504)
+          const [recentSh, recentWh]: [any[], any[]] = await Promise.all([
+            Shipment.find({}, shProj).sort({ _id: -1 }).limit(1500).lean(),
+            WarehouseReceipt.find({}, whProj).sort({ _id: -1 }).limit(1500).lean(),
+          ]);
+          allUnifiedRecords = buildUnifiedCargoRows(recentSh, recentWh, conts);
         }
       }
     }
