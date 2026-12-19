@@ -17,9 +17,13 @@ export default function MarkDeliveredModal() {
   const [containerShipments, setContainerShipments] = useState<any[]>([]);
   const [excludedReceipts, setExcludedReceipts] = useState<Set<string>>(new Set());
   const [loadingItems, setLoadingItems] = useState(false);
+  const [confirmStep, setConfirmStep] = useState<1 | 2>(1);
+  const [manualContainerInput, setManualContainerInput] = useState('');
 
   useEffect(() => {
     if (activeContainerForDelivery) {
+      setConfirmStep(1);
+      setManualContainerInput('');
       if (activeContainerForDelivery.deliveryDate) {
         setDeliveryDate(activeContainerForDelivery.deliveryDate);
       } else {
@@ -69,10 +73,28 @@ export default function MarkDeliveredModal() {
     (activeContainerForDelivery.status && activeContainerForDelivery.status.toLowerCase().includes('deliver'))
   );
 
+  const aliasTarget = String(activeContainerForDelivery.container || '').trim().toLowerCase();
+  const actualTarget = String(activeContainerForDelivery.containerNumber || '').trim().toLowerCase();
+  const typedNorm = manualContainerInput.trim().toLowerCase();
+  const isManualMatch = Boolean(
+    typedNorm && (typedNorm === aliasTarget || (actualTarget && typedNorm === actualTarget))
+  );
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!deliveryDate) {
       alert('Delivery Date is strictly mandatory.');
+      return;
+    }
+
+    if (confirmStep === 1) {
+      setManualContainerInput('');
+      setConfirmStep(2);
+      return;
+    }
+
+    if (!isManualMatch) {
+      alert(`Please type exact container number "${activeContainerForDelivery.container}" to confirm.`);
       return;
     }
 
@@ -83,6 +105,8 @@ export default function MarkDeliveredModal() {
           deliveryDate,
           isDelivered: true,
           excludedReceipts: Array.from(excludedReceipts),
+          confirmBeforeEta: true,
+          confirmedContainer: manualContainerInput.trim(),
         })
       ).unwrap();
       dispatch(setStatusFilter('delivered'));
@@ -301,12 +325,41 @@ export default function MarkDeliveredModal() {
           </div>
 
           <div className="text-[11px] text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200">
-            ℹ️ Marking this container as delivered will update all associated shipments in the database, calculate turnaround days, and halt future API tracking calls.
+            ℹ️ Marking this container as delivered updates all associated shipments while keeping ML ETA models running smoothly.
           </div>
+
+          {confirmStep === 2 && (
+            <div className="p-4 rounded-2xl bg-amber-50 border-2 border-amber-300 space-y-2.5">
+              <p className="text-xs font-black text-amber-900">
+                दोहरी पुष्टि / Second Confirmation: क्या आप सचमुच कंटेनर{' '}
+                <span className="font-mono underline">{activeContainerForDelivery.container}</span> को तारीख{' '}
+                <span className="font-mono">{deliveryDate}</span> को Delivered मार्क करना चाहते हैं?
+              </p>
+              <label className="block space-y-1">
+                <span className="text-[11px] font-bold text-slate-700">
+                  पुष्टि के लिए कंटेनर नंबर मैन्युअल दर्ज करें / Enter Exact Container No ({activeContainerForDelivery.container})
+                </span>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  autoFocus
+                  value={manualContainerInput}
+                  onChange={(e) => setManualContainerInput(e.target.value)}
+                  placeholder={`Type ${activeContainerForDelivery.container} manually`}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-amber-400 bg-white font-mono font-bold text-slate-900 text-sm uppercase outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </label>
+              <p className={`text-[11px] font-bold ${isManualMatch ? 'text-emerald-700' : 'text-amber-700'}`}>
+                {isManualMatch
+                  ? `✓ "${activeContainerForDelivery.container}" verified — click Final Confirm Delivery below`
+                  : `Please type "${activeContainerForDelivery.container}" manually to unlock Final Confirm`}
+              </p>
+            </div>
+          )}
 
           {/* Modal Actions */}
           <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-3">
-            {isAlreadyDelivered && (
+            {isAlreadyDelivered && confirmStep === 1 && (
               <button
                 type="button"
                 onClick={handleRevert}
@@ -321,16 +374,23 @@ export default function MarkDeliveredModal() {
             <div className="flex items-center space-x-2 w-full sm:w-auto ml-auto">
               <button
                 type="button"
-                onClick={() => dispatch(closeDeliveryModal())}
+                onClick={() => {
+                  if (confirmStep === 2) {
+                    setConfirmStep(1);
+                    setManualContainerInput('');
+                  } else {
+                    dispatch(closeDeliveryModal());
+                  }
+                }}
                 disabled={actionLoading}
                 className="flex-1 sm:flex-none px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition"
               >
-                Cancel
+                {confirmStep === 2 ? '← Back' : 'Cancel'}
               </button>
 
               <button
                 type="submit"
-                disabled={actionLoading || !deliveryDate}
+                disabled={actionLoading || !deliveryDate || (confirmStep === 2 && !isManualMatch)}
                 className="flex-1 sm:flex-none px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition shadow-md flex items-center justify-center space-x-1.5 disabled:opacity-50"
               >
                 {actionLoading ? (
@@ -338,10 +398,15 @@ export default function MarkDeliveredModal() {
                     <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
                     <span>Saving Delivery...</span>
                   </>
+                ) : confirmStep === 1 ? (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{isAlreadyDelivered ? 'Update Delivery Date' : 'Yes, Mark Delivered (Step 1)'}</span>
+                  </>
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>{isAlreadyDelivered ? 'Update Delivery Date' : 'Confirm & Mark Delivered'}</span>
+                    <span>Final Confirm &amp; Mark Delivered</span>
                   </>
                 )}
               </button>

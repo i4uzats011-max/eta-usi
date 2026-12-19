@@ -154,17 +154,33 @@ export async function POST(req: NextRequest) {
     // 2. Format delivery date
     const formattedDelivery = formatReceiptDate(rawDeliveryDate);
 
-    // 3. Look up container to calculate days to deliver & enforce Future-ETA Guard
-    let existing = await Container.findOne({ container: cleanAlias });
+    // 3. Look up container to calculate days to deliver & honor ML ETA while always allowing manual delivery
+    const escapedAlias = cleanAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    let existing = await Container.findOne({ container: new RegExp(`^${escapedAlias}$`, 'i') });
     const todayIst = getTodayIstYmd();
     const etaYmd = String(existing?.eta || '').trim().slice(0, 10);
     const destYmd = String(existing?.destinationDate || '').trim().slice(0, 10);
     const effectiveEtaYmd = etaYmd > destYmd ? etaYmd : (etaYmd || destYmd);
-    const billerOverride = user.role === 'biller' && body?.confirmBeforeEta === true;
-    if (effectiveEtaYmd && /^\d{4}-\d{2}-\d{2}$/.test(effectiveEtaYmd) && effectiveEtaYmd > todayIst && !billerOverride) {
+
+    if (body?.confirmedContainer !== undefined) {
+      const typed = String(body.confirmedContainer || '').trim().toLowerCase();
+      const expectedAlias = String(existing?.container || cleanAlias).trim().toLowerCase();
+      const expectedActual = String(existing?.containerNumber || '').trim().toLowerCase();
+      if (!typed || (typed !== expectedAlias && (!expectedActual || typed !== expectedActual))) {
+        return NextResponse.json(
+          {
+            error: `Container verification mismatch: entered "${body.confirmedContainer}" does not match container "${existing?.container || cleanAlias}".`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    const manualConfirmAllowed = Boolean(body?.confirmBeforeEta || body?.confirmedContainer);
+    if (effectiveEtaYmd && /^\d{4}-\d{2}-\d{2}$/.test(effectiveEtaYmd) && effectiveEtaYmd > todayIst && !manualConfirmAllowed) {
       return NextResponse.json(
         {
-          error: `Container ${cleanAlias} ETA (${effectiveEtaYmd}) has not arrived yet (Today IST: ${todayIst}). Status remains In Transit until Arrival.`,
+          error: `Container ${cleanAlias} ETA (${effectiveEtaYmd}) has not arrived yet (Today IST: ${todayIst}). Confirm twice and enter the container number to mark Delivered manually.`,
           blockedByFutureEtaGuard: true,
           eta: effectiveEtaYmd,
         },
@@ -222,11 +238,13 @@ export async function POST(req: NextRequest) {
     const modifiedBy = user?.username || 'admin';
     const modifiedByRole = user?.role || 'admin';
 
-    // 5. Update Container record in MongoDB
+    // 5. Update Container record in PostgreSQL/DB (keep ML/carrier ETA fields untouched)
+    const canonicalContainer = existing?.container || cleanAlias;
     const updatedContainer = await Container.findOneAndUpdate(
-      { container: cleanAlias },
+      { container: new RegExp(`^${escapedAlias}$`, 'i') },
       {
         $set: {
+          container: canonicalContainer,
           status: isAllDelivered ? 'Delivered' : 'Partially Delivered',
           deliveryDate: formattedDelivery,
           daysToDeliver: daysToDeliver,

@@ -25,11 +25,15 @@ export default function ContainerDeliveryModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deliveryDate, setDeliveryDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [confirmStep, setConfirmStep] = useState<1 | 2>(1);
+  const [manualContainerInput, setManualContainerInput] = useState('');
   const [successPayload, setSuccessPayload] = useState<StatusSuccessPayload | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setDeliveryDate(new Date().toISOString().slice(0, 10));
+      setConfirmStep(1);
+      setManualContainerInput('');
       setError(null);
     }
   }, [isOpen, container]);
@@ -48,9 +52,26 @@ export default function ContainerDeliveryModal({
 
   if (!isOpen || !container) return null;
 
+  const normalizedTarget = container.trim().toLowerCase();
+  const isManualMatch = Boolean(normalizedTarget && manualContainerInput.trim().toLowerCase() === normalizedTarget);
+
+  const handleFirstConfirmStep = () => {
+    if (!deliveryDate) {
+      setError('Delivery date is mandatory.');
+      return;
+    }
+    setError(null);
+    setManualContainerInput('');
+    setConfirmStep(2);
+  };
+
   const handleConfirmDeliver = async () => {
     if (!deliveryDate) {
       setError('Delivery date is mandatory.');
+      return;
+    }
+    if (!isManualMatch) {
+      setError(`Please type exact container number "${container.trim()}" to confirm.`);
       return;
     }
 
@@ -65,8 +86,8 @@ export default function ContainerDeliveryModal({
           container: container.trim(),
           isDelivered: true,
           deliveryDate,
-          // Biller is allowed to override ETA/status gates, but must provide the date above.
           confirmBeforeEta: true,
+          confirmedContainer: manualContainerInput.trim(),
         }),
       });
 
@@ -121,72 +142,143 @@ export default function ContainerDeliveryModal({
         </div>
 
         {/* Content */}
-        <div className="space-y-3 text-xs">
-          <div className="p-3.5 bg-emerald-950/40 border border-emerald-500/30 rounded-2xl space-y-2">
-            <div className="flex items-start space-x-2 text-emerald-200">
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 mt-0.5 flex-shrink-0" />
-              <span>
-                Cargo selected from Container <strong className="text-white font-mono">{container}</strong>{receiptNo ? ` (Marka: ${receiptNo})` : ''}.
-              </span>
+        {confirmStep === 1 ? (
+          <>
+            <div className="space-y-3 text-xs">
+              <div className="p-3.5 bg-emerald-950/40 border border-emerald-500/30 rounded-2xl space-y-2">
+                <div className="flex items-start space-x-2 text-emerald-200">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 mt-0.5 flex-shrink-0" />
+                  <span>
+                    Cargo selected from Container <strong className="text-white font-mono">{container}</strong>{receiptNo ? ` (Marka: ${receiptNo})` : ''}.
+                  </span>
+                </div>
+                <p className="text-slate-300 leading-relaxed pl-6">
+                  Need to mark container <strong className="text-emerald-300">{container}</strong> as{' '}
+                  <span className="font-bold text-white underline">Delivered</span>?
+                  <br />
+                  <span className="text-[11px] text-amber-300 block mt-1">
+                    ⚠️ Container must be marked as Delivered before creating bills.
+                  </span>
+                </p>
+              </div>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-black uppercase tracking-wide text-amber-300">Delivery Date (Required)</span>
+                <input
+                  type="date"
+                  value={deliveryDate}
+                  onChange={(event) => setDeliveryDate(event.target.value)}
+                  required
+                  className="w-full rounded-xl border border-amber-500/50 bg-slate-950 px-3 py-2.5 text-sm font-bold text-white outline-none focus:ring-2 focus:ring-amber-500"
+                />
+                <span className="block text-[10px] text-slate-400">
+                  ML ETA updates continue normally; user manual delivery confirmation is allowed on any date after 2-step verification.
+                </span>
+              </label>
+
+              {error && (
+                <div className="p-3 bg-red-950/80 border border-red-500/50 rounded-xl text-red-200 text-xs flex items-center space-x-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
             </div>
-            <p className="text-slate-300 leading-relaxed pl-6">
-              Need to mark container <strong className="text-emerald-300">{container}</strong> as{' '}
-              <span className="font-bold text-white underline">Delivered</span>?
-              <br />
-              <span className="text-[11px] text-amber-300 block mt-1">
-                ⚠️ Container must be marked as Delivered before creating bills.
-              </span>
-            </p>
-          </div>
 
-          <label className="block space-y-1.5">
-            <span className="text-xs font-black uppercase tracking-wide text-amber-300">Delivery Date (Required)</span>
-            <input
-              type="date"
-              value={deliveryDate}
-              onChange={(event) => setDeliveryDate(event.target.value)}
-              required
-              className="w-full rounded-xl border border-amber-500/50 bg-slate-950 px-3 py-2.5 text-sm font-bold text-white outline-none focus:ring-2 focus:ring-amber-500"
-            />
-            <span className="block text-[10px] text-slate-400">Biller override is recorded using this delivery date.</span>
-          </label>
+            <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={handleFirstConfirmStep}
+                className="flex-1 py-3 px-4 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-95 text-white font-black rounded-2xl text-xs sm:text-sm transition flex items-center justify-center space-x-2 shadow-lg shadow-emerald-950/50 disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Yes, Mark Delivered (हाँ, डिलीवर करें)</span>
+              </button>
 
-          <div className="flex items-center space-x-2 text-[11px] text-slate-400 bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
-            <Clock className="w-4 h-4 text-amber-400 flex-shrink-0" />
-            <span>
-              Once marked delivered, tracking will show "Delivered" and this popup will not appear again for this container.
-            </span>
-          </div>
-
-          {error && (
-            <div className="p-3 bg-red-950/80 border border-red-500/50 rounded-xl text-red-200 text-xs flex items-center space-x-2">
-              <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
-              <span>{error}</span>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={onClose}
+                className="py-3 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center space-x-1 border border-slate-700 hover:border-slate-600"
+              >
+                <span>Not Now (बाद में)</span>
+              </button>
             </div>
-          )}
-        </div>
+          </>
+        ) : (
+          <>
+            <div className="space-y-3 text-xs">
+              <div className="p-3.5 bg-amber-950/40 border border-amber-500/40 rounded-2xl space-y-1.5">
+                <p className="text-amber-200 font-black text-xs sm:text-sm">
+                  दोहरी पुष्टि / Second Confirmation Required
+                </p>
+                <p className="text-slate-200 leading-relaxed">
+                  क्या आप सचमुच कंटेनर <strong className="text-white font-mono">{container}</strong> को तारीख{' '}
+                  <strong className="text-amber-300 font-mono">{deliveryDate}</strong> को{' '}
+                  <strong className="text-emerald-300">Delivered</strong> मार्क करना चाहते हैं?
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Are you sure you want to mark container {container} as Delivered on {deliveryDate}?
+                </p>
+              </div>
 
-        {/* Action Buttons (Mobile friendly full-width flex) */}
-        <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
-          <button
-            type="button"
-            disabled={isSubmitting}
-            onClick={handleConfirmDeliver}
-            className="flex-1 py-3 px-4 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-95 text-white font-black rounded-2xl text-xs sm:text-sm transition flex items-center justify-center space-x-2 shadow-lg shadow-emerald-950/50 disabled:opacity-50"
-          >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>{isSubmitting ? 'Updating Status...' : 'Yes, Mark Delivered (हाँ, डिलीवर करें)'}</span>
-          </button>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-black uppercase tracking-wide text-emerald-300">
+                  कंटेनर नंबर मैन्युअल दर्ज करें / Enter Exact Container No ({container.trim()})
+                </span>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  autoFocus
+                  value={manualContainerInput}
+                  onChange={(event) => {
+                    setManualContainerInput(event.target.value);
+                    if (error) setError(null);
+                  }}
+                  placeholder={`Type ${container.trim()} manually`}
+                  className="w-full rounded-xl border border-emerald-500/50 bg-slate-950 px-3 py-2.5 text-sm font-mono font-bold text-white outline-none focus:ring-2 focus:ring-emerald-500 uppercase"
+                />
+                <span className={`block text-[11px] font-bold ${isManualMatch ? 'text-emerald-400' : 'text-slate-400'}`}>
+                  {isManualMatch
+                    ? `✓ Container "${container.trim()}" verified manually`
+                    : `पुष्टि के लिए ऊपर "${container.trim()}" टाइप करें`}
+                </span>
+              </label>
 
-          <button
-            type="button"
-            disabled={isSubmitting}
-            onClick={onClose}
-            className="py-3 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center space-x-1 border border-slate-700 hover:border-slate-600"
-          >
-            <span>Not Now (बाद में)</span>
-          </button>
-        </div>
+              {error && (
+                <div className="p-3 bg-red-950/80 border border-red-500/50 rounded-xl text-red-200 text-xs flex items-center space-x-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                disabled={isSubmitting || !isManualMatch}
+                onClick={handleConfirmDeliver}
+                className="flex-1 py-3 px-4 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-95 text-white font-black rounded-2xl text-xs sm:text-sm transition flex items-center justify-center space-x-2 shadow-lg shadow-emerald-950/50 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>{isSubmitting ? 'Updating Status...' : 'Final Confirm Delivery (पक्का करें)'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => {
+                  setConfirmStep(1);
+                  setManualContainerInput('');
+                  setError(null);
+                }}
+                className="py-3 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-2xl text-xs sm:text-sm transition flex items-center justify-center space-x-1 border border-slate-700 hover:border-slate-600"
+              >
+                <span>← Back (वापस)</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

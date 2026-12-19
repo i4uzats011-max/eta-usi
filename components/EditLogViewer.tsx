@@ -47,6 +47,11 @@ export default function EditLogViewer() {
   const [selectedEntity, setSelectedEntity] = useState<string>('ALL');
   const [sourceFilter, setSourceFilter] = useState<'ALL' | 'ML' | 'AGENT' | 'USER'>('ALL');
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
+  const [serverTotals, setServerTotals] = useState<{ total: number; mlTotal: number | null; agentTotal: number | null }>({
+    total: 0,
+    mlTotal: null,
+    agentTotal: null,
+  });
 
   const fetchLogs = useCallback(async () => {
     try {
@@ -55,6 +60,7 @@ export default function EditLogViewer() {
       params.set('limit', '150');
       if (selectedAction !== 'ALL') params.set('action', selectedAction);
       if (selectedEntity !== 'ALL') params.set('entityType', selectedEntity);
+      if (sourceFilter !== 'ALL') params.set('source', sourceFilter);
       if (searchTerm.trim()) params.set('search', searchTerm.trim());
 
       const res = await fetch(`/api/admin/edit-logs?${params.toString()}`);
@@ -65,6 +71,11 @@ export default function EditLogViewer() {
       }
 
       setLogs(Array.isArray(data.logs) ? data.logs : []);
+      setServerTotals({
+        total: typeof data.total === 'number' ? data.total : (data.logs?.length || 0),
+        mlTotal: typeof data.mlTotal === 'number' ? data.mlTotal : null,
+        agentTotal: typeof data.agentTotal === 'number' ? data.agentTotal : null,
+      });
     } catch (err: any) {
       console.error('Error fetching edit logs:', err);
       setError(err?.message || 'Failed to load edit logs');
@@ -72,7 +83,7 @@ export default function EditLogViewer() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [selectedAction, selectedEntity, searchTerm]);
+  }, [selectedAction, selectedEntity, sourceFilter, searchTerm]);
 
   useEffect(() => {
     fetchLogs();
@@ -121,8 +132,15 @@ export default function EditLogViewer() {
       if (r === 'ml_model' || et.includes('ml_model')) mlRuns++;
       if (r === 'agent' || et.includes('agent')) agentRuns++;
     });
-    return { total: logs.length, creates, updates, deletes, mlRuns, agentRuns };
-  }, [logs]);
+    return {
+      total: logs.length,
+      creates,
+      updates,
+      deletes,
+      mlRuns: serverTotals.mlTotal !== null ? serverTotals.mlTotal : mlRuns,
+      agentRuns: serverTotals.agentTotal !== null ? serverTotals.agentTotal : agentRuns,
+    };
+  }, [logs, serverTotals]);
 
   const getActionBadge = (action: string) => {
     switch (action) {

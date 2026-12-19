@@ -101,11 +101,15 @@ export const markContainerDelivered = createAsyncThunk(
       deliveryDate = '',
       isDelivered = true,
       excludedReceipts,
+      confirmBeforeEta = false,
+      confirmedContainer,
     }: {
       container: string;
       deliveryDate?: string;
       isDelivered?: boolean;
       excludedReceipts?: string[];
+      confirmBeforeEta?: boolean;
+      confirmedContainer?: string;
     },
     { rejectWithValue }
   ) => {
@@ -113,7 +117,14 @@ export const markContainerDelivered = createAsyncThunk(
       const res = await fetch('/api/containers/deliver', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ container, deliveryDate, isDelivered, excludedReceipts }),
+        body: JSON.stringify({
+          container,
+          deliveryDate,
+          isDelivered,
+          excludedReceipts,
+          confirmBeforeEta,
+          confirmedContainer,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to mark container delivered');
