@@ -1,18 +1,12 @@
-import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
+import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
+import fs from 'fs';
+import path from 'path';
 
 declare global {
   // eslint-disable-next-line no-var
   var __pgPool: Pool | undefined;
   // eslint-disable-next-line no-var
   var __pgSchemaReady: boolean | undefined;
-}
-
-function getServerModule<T = any>(name: string): T {
-  if (typeof window !== 'undefined') {
-    throw new Error(`Module '${name}' cannot be used in browser context.`);
-  }
-  const nodeRequire: NodeRequire = Function('return require')();
-  return nodeRequire(name) as T;
 }
 
 export function getPostgresUrl(): string {
@@ -30,9 +24,8 @@ export function getPgPool(): Pool {
     throw new Error('DATABASE_URL (or POSTGRES_URL) is not configured in environment.');
   }
   if (!global.__pgPool) {
-    const { Pool: PgPool } = getServerModule<typeof import('pg')>('pg');
     const needsSsl = url.includes('supabase.co') || url.includes('supabase.com') || url.includes('sslmode=require');
-    global.__pgPool = new PgPool({
+    global.__pgPool = new Pool({
       connectionString: url,
       ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
       max: 20,
@@ -72,8 +65,6 @@ export async function withPgTransaction<T>(fn: (client: PoolClient) => Promise<T
 
 export async function ensurePgSchema(): Promise<void> {
   if (global.__pgSchemaReady) return;
-  const fs = getServerModule<typeof import('fs')>('fs');
-  const path = getServerModule<typeof import('path')>('path');
   const schemaPath = path.join(process.cwd(), 'sql', '001_init_schema.sql');
   const sql = fs.readFileSync(schemaPath, 'utf8');
   await pgQuery(sql);

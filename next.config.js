@@ -52,11 +52,25 @@ const nextConfig = {
   swcMinify: true,
   experimental: {
     optimizePackageImports: ['lucide-react', 'recharts', 'framer-motion', 'date-fns'],
+    serverComponentsExternalPackages: ['pg', 'pg-native', 'mongoose'],
   },
-  webpack: (config, { dev }) => {
+  webpack: (config, { dev, isServer }) => {
     config.resolve.symlinks = false;
     if (config.resolveLoader) {
       config.resolveLoader.symlinks = false;
+    }
+    if (!isServer) {
+      config.resolve.fallback = {
+        ...config.resolve.fallback,
+        fs: false,
+        path: false,
+        net: false,
+        tls: false,
+        dns: false,
+        pg: false,
+        'pg-native': false,
+        'pg-connection-string': false,
+      };
     }
     if (dev) {
       // Avoid PackFileCacheStrategy EISDIR/snapshot failures on non-NTFS / Windows external drives (F:\)
