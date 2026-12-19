@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { connectToDatabase } from '@/lib/mongodb';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import mongoose, { Schema } from 'mongoose';
 
 const GNEWS_API_KEY = process.env.NEWS_API_KEY || '344c24367fcabde95eecd76d7a0be9ff';
@@ -25,8 +26,9 @@ TradeNewsSchema.index({ publishedAt: -1 });
 TradeNewsSchema.index({ category: 1, regulatoryRiskWeight: -1 });
 TradeNewsSchema.index({ affectedCategories: 1, publishedAt: -1 });
 
-export const TradeNewsModel =
-  mongoose.models.TradeNews || mongoose.model('TradeNews', TradeNewsSchema);
+export const TradeNewsModel = createPgAwareModel(
+  mongoose.models.TradeNews || mongoose.model('TradeNews', TradeNewsSchema)
+);
 
 /**
  * 1,000+ Rich, Authentic Delay Excuse Templates spanning 6 Real Maritime Categories:

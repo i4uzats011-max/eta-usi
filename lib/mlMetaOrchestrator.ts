@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
@@ -104,9 +105,10 @@ const MlMetaOrchestratorSchema = new Schema<IMlMetaOrchestratorDoc>(
 
 MlMetaOrchestratorSchema.index({ lastNightlySyncAt: -1 });
 
-export const MlMetaOrchestratorState =
+export const MlMetaOrchestratorState = createPgAwareModel(
   mongoose.models.MlMetaOrchestratorState ||
-  mongoose.model<IMlMetaOrchestratorDoc>('MlMetaOrchestratorState', MlMetaOrchestratorSchema);
+    mongoose.model<IMlMetaOrchestratorDoc>('MlMetaOrchestratorState', MlMetaOrchestratorSchema)
+);
 
 /**
  * Dynamically registers any existing or future (N+1) ML model into the Master Hub.

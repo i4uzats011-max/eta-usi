@@ -1,6 +1,13 @@
 import { Model } from 'mongoose';
 import crypto from 'crypto';
-import { isPostgresEnabled, pgQuery, ensurePgSchema } from '@/lib/postgres';
+import { isPostgresEnabled, pgQuery, ensurePgSchema, getPgPool } from '@/lib/postgres';
+import { computeContainerStatus, hasActualContainerNumber } from '@/lib/containerStatus';
+import {
+  computeReceiptUniqueKey,
+  computePartyGroupKeyFromMobile,
+  normalizePartyMobile,
+} from '@/lib/receiptUniqueKey';
+import { decryptValue, isEncryptedValue } from '@/lib/cryptoEngine';
 
 type CoreTableName =
   | 'users'
@@ -48,6 +55,44 @@ function toDateOrNull(v: any): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
+function extractIdStr(v: any): string | null {
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object' && typeof v.toHexString === 'function') return v.toHexString();
+  return null;
+}
+
+function isPlainScalarOrDate(v: any): boolean {
+  if (v === null || v === undefined) return true;
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return true;
+  if (v instanceof Date) return true;
+  if (typeof v === 'object' && typeof v.toHexString === 'function') return true;
+  return false;
+}
+
+function extractExactCaseInsensitiveLiteral(rx: any): string | null {
+  if (!(rx instanceof RegExp)) return null;
+  const src = rx.source;
+  if (!src.startsWith('^') || !src.endsWith('$')) return null;
+  const inner = src.slice(1, -1);
+  // Unescape escaped characters (e.g. \-) while rejecting regex metacharacters
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\') {
+      if (i + 1 >= inner.length) return null;
+      const next = inner[i + 1];
+      if ('dDwWsSbBpPkKuUxXc'.includes(next)) return null;
+      out += next;
+      i++;
+    } else if ('.*+?^${}()|[]'.includes(ch)) {
+      return null;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function getByPath(obj: any, path: string): any {
   if (!obj || !path) return undefined;
   if (Object.prototype.hasOwnProperty.call(obj, path)) return obj[path];
@@ -92,7 +137,34 @@ function normVal(v: any): any {
   return v;
 }
 
+function tryDateMs(v: any): number | null {
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}(?:T|\s|$)/.test(v)) {
+    const t = Date.parse(v);
+    if (!Number.isNaN(t)) return t;
+  }
+  return null;
+}
+
+function cmpOrdered(a: any, b: any): number | null {
+  if (a === undefined || a === null || b === undefined || b === null) return null;
+  if (a instanceof Date || b instanceof Date) {
+    const ta = tryDateMs(a);
+    const tb = tryDateMs(b);
+    if (ta !== null && tb !== null) return ta < tb ? -1 : ta > tb ? 1 : 0;
+  }
+  const na = normVal(a);
+  const nb = normVal(b);
+  if (na === nb) return 0;
+  return na < nb ? -1 : 1;
+}
+
 function eqVal(a: any, b: any): boolean {
+  if (a instanceof Date || b instanceof Date) {
+    const ta = tryDateMs(a);
+    const tb = tryDateMs(b);
+    if (ta !== null && tb !== null) return ta === tb;
+  }
   const na = normVal(a);
   const nb = normVal(b);
   if (na === nb) return true;
@@ -107,7 +179,13 @@ function matchCondition(val: any, cond: any): boolean {
     if (Array.isArray(val)) return val.some((x) => cond.test(String(x ?? '')));
     return cond.test(String(val ?? ''));
   }
-  if (cond && typeof cond === 'object' && !Array.isArray(cond) && !(cond instanceof Date) && typeof cond.toHexString !== 'function') {
+  if (
+    cond &&
+    typeof cond === 'object' &&
+    !Array.isArray(cond) &&
+    !(cond instanceof Date) &&
+    typeof cond.toHexString !== 'function'
+  ) {
     const keys = Object.keys(cond);
     const hasOp = keys.some((k) => k.startsWith('$'));
     if (hasOp) {
@@ -123,9 +201,13 @@ function matchCondition(val: any, cond: any): boolean {
           case '$in': {
             const arr = Array.isArray(arg) ? arg : [];
             if (Array.isArray(val)) {
-              if (!val.some((v) => arr.some((a) => (a instanceof RegExp ? a.test(String(v ?? '')) : eqVal(v, a))))) return false;
+              if (!val.some((v) => arr.some((a) => (a instanceof RegExp ? a.test(String(v ?? '')) : eqVal(v, a))))) {
+                return false;
+              }
             } else {
-              if (!arr.some((a) => (a instanceof RegExp ? a.test(String(val ?? '')) : eqVal(val, a)))) return false;
+              if (!arr.some((a) => (a instanceof RegExp ? a.test(String(val ?? '')) : eqVal(val, a)))) {
+                return false;
+              }
             }
             break;
           }
@@ -138,21 +220,35 @@ function matchCondition(val: any, cond: any): boolean {
             }
             break;
           }
-          case '$gt':
-            if (!(normVal(val) > normVal(arg))) return false;
+          case '$gt': {
+            const c = cmpOrdered(val, arg);
+            if (c === null || !(c > 0)) return false;
             break;
-          case '$gte':
-            if (!(normVal(val) >= normVal(arg))) return false;
+          }
+          case '$gte': {
+            const c = cmpOrdered(val, arg);
+            if (c === null || !(c >= 0)) return false;
             break;
-          case '$lt':
-            if (!(normVal(val) < normVal(arg))) return false;
+          }
+          case '$lt': {
+            const c = cmpOrdered(val, arg);
+            if (c === null || !(c < 0)) return false;
             break;
-          case '$lte':
-            if (!(normVal(val) <= normVal(arg))) return false;
+          }
+          case '$lte': {
+            const c = cmpOrdered(val, arg);
+            if (c === null || !(c <= 0)) return false;
             break;
+          }
           case '$exists':
             if (Boolean(arg) !== (val !== undefined)) return false;
             break;
+          case '$type': {
+            const actualType =
+              val === null ? 'null' : Array.isArray(val) ? 'array' : val instanceof Date ? 'date' : typeof val;
+            if (typeof arg === 'string' && actualType !== arg) return false;
+            break;
+          }
           case '$regex': {
             const rx = arg instanceof RegExp ? arg : new RegExp(String(arg), cond.$options || '');
             if (Array.isArray(val)) {
@@ -215,7 +311,7 @@ function applySelect(doc: any, selectSpec?: any): any {
   }
   const keys = Object.keys(fields);
   if (keys.length === 0) return doc;
-  const isInclude = keys.some((k) => fields[k] === 1 && k !== '_id');
+  const isInclude = keys.some((k) => Boolean(fields[k]) && k !== '_id');
   if (isInclude) {
     const out: any = {};
     if (fields._id !== 0 && doc._id !== undefined) out._id = doc._id;
@@ -251,13 +347,15 @@ function applySort(docs: any[], sortSpec?: any): any[] {
   if (entries.length === 0) return docs;
   return [...docs].sort((a, b) => {
     for (const [field, dir] of entries) {
-      const va = normVal(getByPath(a, field));
-      const vb = normVal(getByPath(b, field));
+      const ra = getByPath(a, field);
+      const rb = getByPath(b, field);
+      const va = normVal(ra);
+      const vb = normVal(rb);
       if (va === vb) continue;
       if (va === undefined || va === null) return 1;
       if (vb === undefined || vb === null) return -1;
-      if (va < vb) return -1 * dir;
-      if (va > vb) return 1 * dir;
+      const cmp = cmpOrdered(ra, rb);
+      if (cmp !== null && cmp !== 0) return cmp * dir;
     }
     return 0;
   });
@@ -288,9 +386,16 @@ function applyUpdate(doc: any, update: any, isInsert = false): any {
     }
     if (update.$push) {
       for (const [k, v] of Object.entries(update.$push)) {
-        const arr = Array.isArray(getByPath(next, k)) ? [...getByPath(next, k)] : [];
-        if (v && typeof v === 'object' && Array.isArray((v as any).$each)) arr.push(...(v as any).$each);
-        else arr.push(v);
+        let arr = Array.isArray(getByPath(next, k)) ? [...getByPath(next, k)] : [];
+        if (v && typeof v === 'object' && Array.isArray((v as any).$each)) {
+          arr.push(...(v as any).$each);
+          if (typeof (v as any).$slice === 'number') {
+            const sl = (v as any).$slice;
+            arr = sl < 0 ? arr.slice(sl) : arr.slice(0, sl);
+          }
+        } else {
+          arr.push(v);
+        }
         setByPath(next, k, arr);
       }
     }
@@ -321,36 +426,171 @@ function applyUpdate(doc: any, update: any, isInsert = false): any {
   return next;
 }
 
-async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
-  await ensurePgSchema();
-  const normalized = { ...doc };
-  if (!normalized._id) normalized._id = genId();
-  normalized._id = String(normalized._id);
-  const now = new Date();
-  if (!normalized.createdAt) normalized.createdAt = now.toISOString();
-  normalized.updatedAt = now.toISOString();
-  const rawJson = JSON.stringify(normalized);
-  const createdAt = toDateOrNull(normalized.createdAt) || now;
-  const updatedAt = toDateOrNull(normalized.updatedAt) || now;
-
-  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
-  if (!coreTable) {
-    await pgQuery(
-      `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5)
-       ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [collectionName, normalized._id, rawJson, createdAt, updatedAt]
-    );
-    return normalized;
+function buildInsertBaseFromFilter(filter: any): Record<string, any> {
+  if (!filter || typeof filter !== 'object') return {};
+  const base: Record<string, any> = {};
+  for (const [k, v] of Object.entries(filter)) {
+    if (k.startsWith('$') || k.includes('.')) continue;
+    if (isPlainScalarOrDate(v)) {
+      base[k] = extractIdStr(v) ?? v;
+    }
   }
+  return base;
+}
 
+function applyModelBusinessHooks(collectionName: string, doc: any): any {
+  const d = { ...doc };
+  if (collectionName === 'containers') {
+    const computed = computeContainerStatus({
+      container: d.container,
+      containerNumber: d.containerNumber,
+      isDelivered: d.isDelivered,
+      deliveryDate: d.deliveryDate,
+      status: d.status,
+      destinationDate: d.destinationDate,
+      eta: d.eta,
+      rawEta: d.rawEta,
+      portDate: d.portDate,
+      shippedTo: d.shippedTo,
+      remarks: d.remarks,
+    });
+    d.status = computed.status;
+    if (d.planStatus && d.planStatus !== 'Delivered') {
+      if (computed.status === 'Delivered') d.planStatus = 'Delivered';
+      else if (hasActualContainerNumber(d.containerNumber, d.container)) d.planStatus = 'In Transit';
+      else d.planStatus = 'Planning';
+    }
+  } else if (collectionName === 'warehousereceipts') {
+    const plainMainMarka =
+      typeof d.mainMarka === 'string' && isEncryptedValue(d.mainMarka)
+        ? String(decryptValue(d.mainMarka) || '')
+        : String(d.mainMarka || '');
+    const plainSubMarka =
+      typeof d.subMarka === 'string' && isEncryptedValue(d.subMarka)
+        ? String(decryptValue(d.subMarka) || '')
+        : String(d.subMarka || '');
+    const computedUniqueKey = computeReceiptUniqueKey({
+      warehouse: d.warehouse,
+      receipt: d.receipt,
+      date: d.date,
+      mainMarka: plainMainMarka,
+      subMarka: plainSubMarka,
+    });
+    if (computedUniqueKey) d.receiptUniqueKey = computedUniqueKey;
+
+    if (Array.isArray(d.items) && d.items.length > 0) {
+      const calculatedQty = d.items.reduce((sum: number, it: any) => sum + (Number(it?.quantity) || 0), 0);
+      if (calculatedQty > 0) d.quantity = calculatedQty;
+      if (!d.commodity && !d.english) {
+        const names = d.items.map((it: any) => it?.itemName || it?.english).filter(Boolean);
+        d.commodity = names.join(', ');
+        d.english = names.join(', ');
+      }
+    }
+
+    if (d.quantity !== undefined && d.loadedQuantity !== undefined) {
+      d.remainingQuantity = Math.max(0, Number(d.quantity) - Number(d.loadedQuantity));
+      if (d.remainingQuantity > 0) {
+        d.isDelivered = false;
+        if (Number(d.loadedQuantity) <= 0) {
+          d.status = 'Received in Warehouse';
+          d.stockstatus = 'In Stock';
+        } else if (d.status === 'Partially Delivered' || d.stockstatus === 'Partially Delivered') {
+          d.status = 'Partially Delivered';
+          d.stockstatus = 'Partially Delivered';
+        } else {
+          d.status = 'Partially Loaded';
+          d.stockstatus = 'Partially Dispatched';
+        }
+      } else {
+        if (d.isDelivered) {
+          d.status = 'Delivered';
+          d.stockstatus = 'Delivered';
+        } else if (d.status === 'Partially Delivered' || d.stockstatus === 'Partially Delivered') {
+          d.status = 'Partially Delivered';
+          d.stockstatus = 'Partially Delivered';
+        } else if (Number(d.loadedQuantity) <= 0) {
+          d.status = 'Received in Warehouse';
+          d.stockstatus = 'In Stock';
+        } else {
+          d.status = 'Fully Loaded';
+          d.stockstatus = 'Dispatched';
+        }
+      }
+    }
+  } else if (collectionName === 'accountingledgers') {
+    const rawPrimary =
+      typeof d.mobileNo === 'string' && isEncryptedValue(d.mobileNo)
+        ? String(decryptValue(d.mobileNo) || '')
+        : String(d.mobileNo || '');
+    const cleanPrimary = normalizePartyMobile(rawPrimary);
+    const rawSecondaries = Array.isArray(d.secondaryMobileNos) ? d.secondaryMobileNos : [];
+    const plainSecondaries: string[] = [];
+    const seenSec = new Set<string>();
+    if (cleanPrimary) seenSec.add(cleanPrimary);
+    for (const item of rawSecondaries) {
+      const plain =
+        typeof item === 'string' && isEncryptedValue(item)
+          ? String(decryptValue(item) || '')
+          : String(item || '');
+      const norm = normalizePartyMobile(plain);
+      if (norm && !seenSec.has(norm)) {
+        seenSec.add(norm);
+        plainSecondaries.push(norm);
+      }
+    }
+    if (d.alternateMobileNo) {
+      const rawAlt =
+        typeof d.alternateMobileNo === 'string' && isEncryptedValue(d.alternateMobileNo)
+          ? String(decryptValue(d.alternateMobileNo) || '')
+          : String(d.alternateMobileNo || '');
+      const normAlt = normalizePartyMobile(rawAlt);
+      if (normAlt && !seenSec.has(normAlt)) {
+        seenSec.add(normAlt);
+        plainSecondaries.push(normAlt);
+      }
+    }
+    if (cleanPrimary) {
+      if (!isEncryptedValue(d.mobileNo)) d.mobileNo = cleanPrimary;
+      d.partyGroupKey = computePartyGroupKeyFromMobile(cleanPrimary);
+    }
+    const anyEncryptedSec = rawSecondaries.some((x: any) => typeof x === 'string' && isEncryptedValue(x));
+    if (!anyEncryptedSec) d.secondaryMobileNos = plainSecondaries;
+    if (!isEncryptedValue(d.alternateMobileNo || '')) d.alternateMobileNo = plainSecondaries[0] || '';
+    d.allMobileGroupKeys = Array.from(
+      new Set(
+        [cleanPrimary, ...plainSecondaries]
+          .filter(Boolean)
+          .map((m) => computePartyGroupKeyFromMobile(m))
+          .filter(Boolean)
+      )
+    );
+    d.currentBalance =
+      Math.round(
+        ((Number(d.openingBalance) || 0) + (Number(d.totalDebits) || 0) - (Number(d.totalCredits) || 0)) * 100
+      ) / 100;
+  } else if (collectionName === 'accountingreceiptmappings') {
+    const plainMarks =
+      typeof d.marks === 'string' && isEncryptedValue(d.marks)
+        ? String(decryptValue(d.marks) || '')
+        : String(d.marks || '');
+    const computed = computeReceiptUniqueKey({
+      warehouse: d.warehouse,
+      receipt: d.receiptNo,
+      date: d.receiptDate,
+      marks: plainMarks,
+    });
+    if (computed) d.receiptUniqueKey = computed;
+  }
+  return d;
+}
+
+function buildCoreRowParams(coreTable: CoreTableName, normalized: any, rawJson: string, createdAt: Date, updatedAt: Date) {
   switch (coreTable) {
     case 'users':
-      await pgQuery(
-        `INSERT INTO users (id, username, name, role, password_hash, is_active, admin_access_granted, assigned_warehouses, last_login_at, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-         ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, name=EXCLUDED.name, role=EXCLUDED.role, password_hash=EXCLUDED.password_hash, is_active=EXCLUDED.is_active, admin_access_granted=EXCLUDED.admin_access_granted, assigned_warehouses=EXCLUDED.assigned_warehouses, last_login_at=EXCLUDED.last_login_at, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'username', 'name', 'role', 'password_hash', 'is_active', 'admin_access_granted', 'assigned_warehouses', 'last_login_at', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.username || normalized._id),
           toStr(normalized.name),
@@ -363,15 +603,12 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'warehouses':
-      await pgQuery(
-        `INSERT INTO warehouses (id, code, name, country, is_active, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-         ON CONFLICT (id) DO UPDATE SET code=EXCLUDED.code, name=EXCLUDED.name, country=EXCLUDED.country, is_active=EXCLUDED.is_active, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'code', 'name', 'country', 'is_active', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.code || normalized.name || normalized._id),
           toStr(normalized.name || normalized.code),
@@ -380,15 +617,12 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'containers':
-      await pgQuery(
-        `INSERT INTO containers (id, container, container_number, shipping_line, status, eta, raw_eta, port_date, rail_out_date, loading_date, destination_date, delivery_date, is_delivered, shipped_from, shipped_to, current_location, remarks, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-         ON CONFLICT (id) DO UPDATE SET container=EXCLUDED.container, container_number=EXCLUDED.container_number, shipping_line=EXCLUDED.shipping_line, status=EXCLUDED.status, eta=EXCLUDED.eta, raw_eta=EXCLUDED.raw_eta, port_date=EXCLUDED.port_date, rail_out_date=EXCLUDED.rail_out_date, loading_date=EXCLUDED.loading_date, destination_date=EXCLUDED.destination_date, delivery_date=EXCLUDED.delivery_date, is_delivered=EXCLUDED.is_delivered, shipped_from=EXCLUDED.shipped_from, shipped_to=EXCLUDED.shipped_to, current_location=EXCLUDED.current_location, remarks=EXCLUDED.remarks, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'container', 'container_number', 'shipping_line', 'status', 'eta', 'raw_eta', 'port_date', 'rail_out_date', 'loading_date', 'destination_date', 'delivery_date', 'is_delivered', 'shipped_from', 'shipped_to', 'current_location', 'remarks', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.container),
           toStr(normalized.containerNumber),
@@ -409,15 +643,12 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'warehouse_receipts':
-      await pgQuery(
-        `INSERT INTO warehouse_receipts (id, receipt_unique_key, receipt, warehouse, warehouse_entry, party, phone, date, quantity, loaded_quantity, remaining_quantity, weight, loaded_weight, remaining_weight, volume, loaded_volume, remaining_volume, commodity, chinese, english, packaging, main_marka, sub_marka, status, stockstatus, delivery_date, is_delivered, is_labbler_goods, sales_person, sales_status, loading_hold, china_id, china_stock_state, items, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
-         ON CONFLICT (id) DO UPDATE SET receipt=EXCLUDED.receipt, warehouse=EXCLUDED.warehouse, party=EXCLUDED.party, quantity=EXCLUDED.quantity, loaded_quantity=EXCLUDED.loaded_quantity, remaining_quantity=EXCLUDED.remaining_quantity, main_marka=EXCLUDED.main_marka, sub_marka=EXCLUDED.sub_marka, status=EXCLUDED.status, stockstatus=EXCLUDED.stockstatus, is_delivered=EXCLUDED.is_delivered, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'receipt_unique_key', 'receipt', 'warehouse', 'warehouse_entry', 'party', 'phone', 'date', 'quantity', 'loaded_quantity', 'remaining_quantity', 'weight', 'loaded_weight', 'remaining_weight', 'volume', 'loaded_volume', 'remaining_volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'delivery_date', 'is_delivered', 'is_labbler_goods', 'sales_person', 'sales_status', 'loading_hold', 'china_id', 'china_stock_state', 'items', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           normalized.receiptUniqueKey ? toStr(normalized.receiptUniqueKey) : null,
           toStr(normalized.receipt),
@@ -455,18 +686,15 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'shipments':
-      await pgQuery(
-        `INSERT INTO shipments (id, receipt, receipt_id, container, container_number, bl_number, shipping_line, warehouse, warehouse_entry, date, loading_date, quantity, original_total_quantity, is_split, split_index, weight, volume, commodity, chinese, english, packaging, main_marka, sub_marka, party, phone, eta, raw_eta, port_date, destination_date, delivery_date, days_to_deliver, is_delivered, status, stockstatus, rate, rate_fixed, upload_batch_id, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40)
-         ON CONFLICT (id) DO UPDATE SET receipt=EXCLUDED.receipt, container=EXCLUDED.container, container_number=EXCLUDED.container_number, main_marka=EXCLUDED.main_marka, sub_marka=EXCLUDED.sub_marka, quantity=EXCLUDED.quantity, status=EXCLUDED.status, is_delivered=EXCLUDED.is_delivered, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'receipt', 'receipt_id', 'container', 'container_number', 'bl_number', 'shipping_line', 'warehouse', 'warehouse_entry', 'date', 'loading_date', 'quantity', 'original_total_quantity', 'is_split', 'split_index', 'weight', 'volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'party', 'phone', 'eta', 'raw_eta', 'port_date', 'destination_date', 'delivery_date', 'days_to_deliver', 'is_delivered', 'status', 'stockstatus', 'rate', 'rate_fixed', 'upload_batch_id', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.receipt),
-          normalized.receiptId ? toStr(normalized.receiptId) : null,
+          extractIdStr(normalized.receiptId) ?? (normalized.receiptId ? toStr(normalized.receiptId) : null),
           toStr(normalized.container),
           toStr(normalized.containerNumber),
           toStr(normalized.blNumber),
@@ -504,15 +732,12 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'receipt_trackings':
-      await pgQuery(
-        `INSERT INTO receipt_trackings (id, token, name, receipts, telegram_subscribers, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-         ON CONFLICT (id) DO UPDATE SET token=EXCLUDED.token, name=EXCLUDED.name, receipts=EXCLUDED.receipts, telegram_subscribers=EXCLUDED.telegram_subscribers, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'token', 'name', 'receipts', 'telegram_subscribers', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.token || normalized._id),
           toStr(normalized.name),
@@ -521,15 +746,12 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'accounting_ledgers':
-      await pgQuery(
-        `INSERT INTO accounting_ledgers (id, ledger_name, party_name, mobile_no, gstin, opening_balance, opening_type, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-         ON CONFLICT (id) DO UPDATE SET ledger_name=EXCLUDED.ledger_name, party_name=EXCLUDED.party_name, mobile_no=EXCLUDED.mobile_no, gstin=EXCLUDED.gstin, opening_balance=EXCLUDED.opening_balance, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'ledger_name', 'party_name', 'mobile_no', 'gstin', 'opening_balance', 'opening_type', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.ledgerName || normalized.partyName || normalized._id),
           toStr(normalized.partyName),
@@ -540,58 +762,49 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'accounting_receipt_mappings':
-      await pgQuery(
-        `INSERT INTO accounting_receipt_mappings (id, receipt_no, warehouse, marks, ledger_id, ledger_name, mobile_no, amount, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-         ON CONFLICT (id) DO UPDATE SET receipt_no=EXCLUDED.receipt_no, ledger_name=EXCLUDED.ledger_name, amount=EXCLUDED.amount, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'receipt_no', 'warehouse', 'marks', 'ledger_id', 'ledger_name', 'mobile_no', 'amount', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.receiptNo || normalized.receipt),
           toStr(normalized.warehouse),
           toStr(normalized.marks),
-          normalized.ledgerId ? toStr(normalized.ledgerId) : null,
+          extractIdStr(normalized.ledgerId) ?? (normalized.ledgerId ? toStr(normalized.ledgerId) : null),
           toStr(normalized.ledgerName),
           toStr(normalized.mobileNo),
-          toNum(normalized.amount, 0),
+          toNum(normalized.totalChargeAmount ?? normalized.amount, 0),
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'accounting_vouchers':
-      await pgQuery(
-        `INSERT INTO accounting_vouchers (id, voucher_type, voucher_no, voucher_date, ledger_id, ledger_name, mobile_no, reference_no, amount, dr_cr, narration, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-         ON CONFLICT (id) DO UPDATE SET voucher_type=EXCLUDED.voucher_type, amount=EXCLUDED.amount, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'voucher_type', 'voucher_no', 'voucher_date', 'ledger_id', 'ledger_name', 'mobile_no', 'reference_no', 'amount', 'dr_cr', 'narration', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.voucherType),
           toStr(normalized.voucherNo),
           toStr(normalized.voucherDate || normalized.date),
-          normalized.ledgerId ? toStr(normalized.ledgerId) : null,
+          extractIdStr(normalized.ledgerId) ?? (normalized.ledgerId ? toStr(normalized.ledgerId) : null),
           toStr(normalized.ledgerName),
           toStr(normalized.mobileNo),
           toStr(normalized.referenceNo),
-          toNum(normalized.amount, 0),
-          toStr(normalized.drCr || normalized.type, 'Dr'),
+          toNum(normalized.amount ?? normalized.debit ?? normalized.credit, 0),
+          toStr(normalized.drCr || normalized.type || (Number(normalized.credit || 0) > 0 ? 'Cr' : 'Dr')),
           toStr(normalized.narration),
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
     case 'bills':
-      await pgQuery(
-        `INSERT INTO bills (id, bill_number, container_number, party, main_marka, total_amount, eway_bill_no, status, raw_doc, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-         ON CONFLICT (id) DO UPDATE SET bill_number=EXCLUDED.bill_number, total_amount=EXCLUDED.total_amount, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-        [
+      return {
+        cols: ['id', 'bill_number', 'container_number', 'party', 'main_marka', 'total_amount', 'eway_bill_no', 'status', 'raw_doc', 'created_at', 'updated_at'],
+        vals: [
           normalized._id,
           toStr(normalized.billNumber),
           toStr(normalized.containerNumber),
@@ -603,68 +816,327 @@ async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
           rawJson,
           createdAt,
           updatedAt,
-        ]
-      );
-      break;
+        ],
+      };
   }
-  return normalized;
 }
 
-async function fetchCandidatesFromPg(collectionName: string, filter: any): Promise<any[]> {
+function normalizeDocForPg(collectionName: string, doc: any) {
+  let normalized = applyModelBusinessHooks(collectionName, doc);
+  const existingId = extractIdStr(normalized._id);
+  normalized._id = existingId || genId();
+  const now = new Date();
+  if (!normalized.createdAt) normalized.createdAt = now.toISOString();
+  normalized.updatedAt = now.toISOString();
+  const rawJson = JSON.stringify(normalized);
+  // Re-parse so returned plain JS doc matches JSONB representation (e.g. ObjectIds serialized cleanly)
+  const cleanDoc = JSON.parse(rawJson);
+  const createdAt = toDateOrNull(cleanDoc.createdAt) || now;
+  const updatedAt = toDateOrNull(cleanDoc.updatedAt) || now;
+  return { cleanDoc, rawJson, createdAt, updatedAt };
+}
+
+async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
   await ensurePgSchema();
+  const { cleanDoc, rawJson, createdAt, updatedAt } = normalizeDocForPg(collectionName, doc);
   const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
+
   if (!coreTable) {
-    if (filter && typeof filter._id === 'string') {
-      const { rows } = await pgQuery<{ raw_doc: any }>(
-        `SELECT raw_doc FROM mongo_aux_docs WHERE collection_name = $1 AND doc_id = $2`,
-        [collectionName, filter._id]
-      );
-      return rows.map((r) => r.raw_doc);
-    }
-    const { rows } = await pgQuery<{ raw_doc: any }>(
-      `SELECT raw_doc FROM mongo_aux_docs WHERE collection_name = $1 ORDER BY created_at DESC`,
-      [collectionName]
+    await pgQuery(
+      `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
+      [collectionName, cleanDoc._id, rawJson, createdAt, updatedAt]
     );
-    return rows.map((r) => r.raw_doc);
+    return cleanDoc;
   }
 
-  // Fast indexed SQL pushdown for common single-field lookups
-  if (filter && typeof filter._id === 'string') {
-    const { rows } = await pgQuery<{ raw_doc: any }>(`SELECT raw_doc FROM ${coreTable} WHERE id = $1`, [filter._id]);
-    return rows.map((r) => r.raw_doc);
-  }
-  if (coreTable === 'shipments' || coreTable === 'warehouse_receipts') {
-    if (filter && typeof filter.receipt === 'string') {
-      const { rows } = await pgQuery<{ raw_doc: any }>(
-        `SELECT raw_doc FROM ${coreTable} WHERE LOWER(receipt) = LOWER($1)`,
-        [filter.receipt]
-      );
-      return rows.map((r) => r.raw_doc);
+  const { cols, vals } = buildCoreRowParams(coreTable, cleanDoc, rawJson, createdAt, updatedAt);
+  const updateCols = cols.filter((c) => c !== 'id' && c !== 'created_at');
+  const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(',');
+  const setClause = updateCols.map((c) => `${c}=EXCLUDED.${c}`).join(', ');
+  await pgQuery(
+    `INSERT INTO ${coreTable} (${cols.join(',')}) VALUES (${placeholders}) ON CONFLICT (id) DO UPDATE SET ${setClause}`,
+    vals
+  );
+  return cleanDoc;
+}
+
+async function batchUpsertDocsToPg(collectionName: string, docs: any[]): Promise<any[]> {
+  if (!Array.isArray(docs) || docs.length === 0) return [];
+  await ensurePgSchema();
+  const prepared = docs.map((d) => normalizeDocForPg(collectionName, d));
+  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
+
+  if (!coreTable) {
+    const chunkSize = 200;
+    const pool = getPgPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (let i = 0; i < prepared.length; i += chunkSize) {
+        const chunk = prepared.slice(i, i + chunkSize);
+        await client.query(
+          `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
+           SELECT * FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::timestamptz[], $5::timestamptz[])
+           ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
+          [
+            chunk.map(() => collectionName),
+            chunk.map((x) => x.cleanDoc._id),
+            chunk.map((x) => x.rawJson),
+            chunk.map((x) => x.createdAt.toISOString()),
+            chunk.map((x) => x.updatedAt.toISOString()),
+          ]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
-  }
-  if (coreTable === 'users' && filter && typeof filter.username === 'string') {
-    const { rows } = await pgQuery<{ raw_doc: any }>(
-      `SELECT raw_doc FROM users WHERE LOWER(username) = LOWER($1)`,
-      [filter.username]
-    );
-    return rows.map((r) => r.raw_doc);
-  }
-  if (coreTable === 'bills' && filter && typeof filter.billNumber === 'string') {
-    const { rows } = await pgQuery<{ raw_doc: any }>(
-      `SELECT raw_doc FROM bills WHERE bill_number = $1`,
-      [filter.billNumber]
-    );
-    return rows.map((r) => r.raw_doc);
-  }
-  if (coreTable === 'receipt_trackings' && filter && typeof filter.token === 'string') {
-    const { rows } = await pgQuery<{ raw_doc: any }>(
-      `SELECT raw_doc FROM receipt_trackings WHERE token = $1`,
-      [filter.token]
-    );
-    return rows.map((r) => r.raw_doc);
+    return prepared.map((x) => x.cleanDoc);
   }
 
-  const { rows } = await pgQuery<{ raw_doc: any }>(`SELECT raw_doc FROM ${coreTable}`);
+  const chunkSize = 40;
+  const pool = getPgPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (let i = 0; i < prepared.length; i += chunkSize) {
+      const chunk = prepared.slice(i, i + chunkSize);
+      const firstBuilt = buildCoreRowParams(coreTable, chunk[0].cleanDoc, chunk[0].rawJson, chunk[0].createdAt, chunk[0].updatedAt);
+      const cols = firstBuilt.cols;
+      const updateCols = cols.filter((c) => c !== 'id' && c !== 'created_at');
+      const setClause = updateCols.map((c) => `${c}=EXCLUDED.${c}`).join(', ');
+      const params: any[] = [];
+      const rowPlaceholders = chunk.map((item, rIdx) => {
+        const built = buildCoreRowParams(coreTable, item.cleanDoc, item.rawJson, item.createdAt, item.updatedAt);
+        const base = rIdx * cols.length;
+        params.push(...built.vals);
+        return `(${cols.map((_, cIdx) => `$${base + cIdx + 1}`).join(',')})`;
+      });
+      await client.query(
+        `INSERT INTO ${coreTable} (${cols.join(',')}) VALUES ${rowPlaceholders.join(',')} ON CONFLICT (id) DO UPDATE SET ${setClause}`,
+        params
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+  return prepared.map((x) => x.cleanDoc);
+}
+
+interface SqlPushdownPlan {
+  table: CoreTableName | 'mongo_aux_docs';
+  whereSql: string;
+  params: any[];
+  fullyPushed: boolean;
+}
+
+function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan {
+  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
+  const table: CoreTableName | 'mongo_aux_docs' = coreTable || 'mongo_aux_docs';
+  const clauses: string[] = [];
+  const params: any[] = [];
+  const pushParam = (v: any) => {
+    params.push(v);
+    return `$${params.length}`;
+  };
+
+  if (!coreTable) {
+    clauses.push(`collection_name = ${pushParam(collectionName)}`);
+  }
+
+  const f = filter && typeof filter === 'object' ? filter : {};
+  let fullyPushed = true;
+
+  for (const [k, v] of Object.entries(f)) {
+    if (v === undefined) continue;
+    if (k === '_id') {
+      const idStr = extractIdStr(v);
+      const idCol = coreTable ? 'id' : 'doc_id';
+      if (idStr) {
+        clauses.push(`${idCol} = ${pushParam(idStr)}`);
+        continue;
+      }
+      if (v && typeof v === 'object' && Array.isArray((v as any).$in)) {
+        const ids = (v as any).$in.map(extractIdStr).filter(Boolean) as string[];
+        if (ids.length === (v as any).$in.length && ids.length > 0) {
+          clauses.push(`${idCol} = ANY(${pushParam(ids)}::text[])`);
+          continue;
+        }
+      }
+      fullyPushed = false;
+      continue;
+    }
+
+    if (k.startsWith('$') || k.includes('.')) {
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'receipt') {
+      if (typeof v === 'string') {
+        clauses.push(`LOWER(receipt) = LOWER(${pushParam(v)})`);
+        continue;
+      }
+      const lit = extractExactCaseInsensitiveLiteral(v);
+      if (lit !== null) {
+        clauses.push(`LOWER(receipt) = LOWER(${pushParam(lit)})`);
+        continue;
+      }
+      if (v && typeof v === 'object' && Array.isArray((v as any).$in)) {
+        const lits = (v as any).$in.map((x: any) => (typeof x === 'string' ? x : extractExactCaseInsensitiveLiteral(x)));
+        if (lits.length > 0 && lits.every((x: any) => x !== null)) {
+          clauses.push(`LOWER(receipt) = ANY(${pushParam(lits.map((x: string) => x.toLowerCase()))}::text[])`);
+          continue;
+        }
+      }
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'containers') && k === 'container') {
+      if (typeof v === 'string') {
+        clauses.push(`LOWER(container) = LOWER(${pushParam(v)})`);
+        continue;
+      }
+      const lit = extractExactCaseInsensitiveLiteral(v);
+      if (lit !== null) {
+        clauses.push(`LOWER(container) = LOWER(${pushParam(lit)})`);
+        continue;
+      }
+      if (v && typeof v === 'object' && Array.isArray((v as any).$in)) {
+        const lits = (v as any).$in.map((x: any) => (typeof x === 'string' ? x : extractExactCaseInsensitiveLiteral(x)));
+        if (lits.length > 0 && lits.every((x: any) => x !== null)) {
+          clauses.push(`LOWER(container) = ANY(${pushParam(lits.map((x: string) => x.toLowerCase()))}::text[])`);
+          continue;
+        }
+      }
+      fullyPushed = false;
+      continue;
+    }
+
+    if (coreTable === 'users' && k === 'username') {
+      if (typeof v === 'string') {
+        clauses.push(`LOWER(username) = LOWER(${pushParam(v)})`);
+        continue;
+      }
+      const lit = extractExactCaseInsensitiveLiteral(v);
+      if (lit !== null) {
+        clauses.push(`LOWER(username) = LOWER(${pushParam(lit)})`);
+        continue;
+      }
+      fullyPushed = false;
+      continue;
+    }
+
+    if (coreTable === 'bills' && k === 'billNumber' && typeof v === 'string') {
+      clauses.push(`bill_number = ${pushParam(v)}`);
+      continue;
+    }
+
+    if (coreTable === 'bills' && k === 'containerNumber' && typeof v === 'string') {
+      clauses.push(`container_number = ${pushParam(v)}`);
+      continue;
+    }
+
+    if (coreTable === 'receipt_trackings' && k === 'token' && typeof v === 'string') {
+      clauses.push(`token = ${pushParam(v)}`);
+      continue;
+    }
+
+    if ((coreTable === 'accounting_receipt_mappings' || coreTable === 'accounting_vouchers') && k === 'ledgerId') {
+      const lid = extractIdStr(v);
+      if (lid) {
+        clauses.push(`ledger_id = ${pushParam(lid)}`);
+        continue;
+      }
+    }
+
+    if (coreTable === 'shipments' && k === 'receiptId') {
+      const rid = extractIdStr(v);
+      if (rid) {
+        clauses.push(`receipt_id = ${pushParam(rid)}`);
+        continue;
+      }
+    }
+
+    if (
+      (coreTable === 'shipments' || coreTable === 'warehouse_receipts') &&
+      k === 'warehouse' &&
+      typeof v === 'string'
+    ) {
+      clauses.push(`warehouse = ${pushParam(v)}`);
+      continue;
+    }
+
+    if (
+      (coreTable === 'shipments' || coreTable === 'warehouse_receipts' || coreTable === 'containers') &&
+      k === 'isDelivered' &&
+      v === true
+    ) {
+      clauses.push(`is_delivered = TRUE`);
+      continue;
+    }
+
+    // Generic GIN JSONB pushdown for exact string or boolean values (matches both scalar & array element)
+    if (k !== 'createdAt' && k !== 'updatedAt' && (typeof v === 'string' || typeof v === 'boolean')) {
+      const pScalar = pushParam(JSON.stringify({ [k]: v }));
+      const pArr = pushParam(JSON.stringify({ [k]: [v] }));
+      clauses.push(`(raw_doc @> ${pScalar}::jsonb OR raw_doc @> ${pArr}::jsonb)`);
+      continue;
+    }
+
+    fullyPushed = false;
+  }
+
+  return {
+    table,
+    whereSql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+    params,
+    fullyPushed,
+  };
+}
+
+function isSimpleCreatedAtDescSort(sortSpec: any): boolean {
+  if (!sortSpec) return false;
+  if (typeof sortSpec === 'string') return sortSpec.trim() === '-createdAt';
+  if (typeof sortSpec === 'object') {
+    const entries = Object.entries(sortSpec);
+    return entries.length === 1 && entries[0][0] === 'createdAt' && (entries[0][1] === -1 || entries[0][1] === 'desc');
+  }
+  return false;
+}
+
+async function fetchCandidatesFromPg(
+  collectionName: string,
+  filter: any,
+  opts?: { sortSpec?: any; limitNum?: number | null; skipNum?: number }
+): Promise<any[]> {
+  await ensurePgSchema();
+  const plan = buildSqlPushdown(collectionName, filter);
+  let tailSql = '';
+  const params = [...plan.params];
+
+  if (plan.fullyPushed && opts && isSimpleCreatedAtDescSort(opts.sortSpec) && opts.limitNum !== null && opts.limitNum !== undefined && opts.limitNum >= 0) {
+    tailSql += ` ORDER BY created_at DESC LIMIT $${params.length + 1}`;
+    params.push(opts.limitNum);
+    if (opts.skipNum && opts.skipNum > 0) {
+      tailSql += ` OFFSET $${params.length + 1}`;
+      params.push(opts.skipNum);
+    }
+  } else if (!COLLECTION_TO_CORE_TABLE[collectionName] && !opts?.sortSpec) {
+    tailSql = ` ORDER BY created_at DESC`;
+  }
+
+  const { rows } = await pgQuery<{ raw_doc: any }>(`SELECT raw_doc FROM ${plan.table} ${plan.whereSql}${tailSql}`, params);
   return rows.map((r) => r.raw_doc);
 }
 
@@ -714,6 +1186,9 @@ function wrapDocInstance(collectionName: string, data: any): any {
 }
 
 class PgQueryBuilder<R = any> implements PromiseLike<R> {
+  private collectionName: string;
+  private filter: any;
+  private single: boolean;
   private sortSpec: any = null;
   private selectSpec: any = null;
   private limitNum: number | null = null;
@@ -721,11 +1196,14 @@ class PgQueryBuilder<R = any> implements PromiseLike<R> {
   private isLean = false;
 
   constructor(
-    private collectionName: string,
-    private filter: any,
-    private single: boolean,
+    collectionName: string,
+    filter: any,
+    single: boolean,
     projection?: any
   ) {
+    this.collectionName = collectionName;
+    this.filter = filter;
+    this.single = single;
     if (projection) this.selectSpec = projection;
   }
 
@@ -758,13 +1236,33 @@ class PgQueryBuilder<R = any> implements PromiseLike<R> {
   hint(_arg?: any) {
     return this;
   }
+  allowDiskUse(_flag?: boolean) {
+    return this;
+  }
+  toArray() {
+    return this.exec();
+  }
 
   async exec(): Promise<R> {
-    const candidates = await fetchCandidatesFromPg(this.collectionName, this.filter);
-    let matched = candidates.filter((d) => matchesFilter(d, this.filter));
-    if (this.sortSpec) matched = applySort(matched, this.sortSpec);
-    if (this.skipNum > 0) matched = matched.slice(this.skipNum);
-    if (this.limitNum !== null && this.limitNum >= 0) matched = matched.slice(0, this.limitNum);
+    const plan = buildSqlPushdown(this.collectionName, this.filter);
+    const usedSqlSortLimit =
+      plan.fullyPushed &&
+      isSimpleCreatedAtDescSort(this.sortSpec) &&
+      this.limitNum !== null &&
+      this.limitNum >= 0;
+
+    const candidates = await fetchCandidatesFromPg(this.collectionName, this.filter, {
+      sortSpec: this.sortSpec,
+      limitNum: this.limitNum,
+      skipNum: this.skipNum,
+    });
+
+    let matched = plan.fullyPushed ? candidates : candidates.filter((d) => matchesFilter(d, this.filter));
+    if (!usedSqlSortLimit) {
+      if (this.sortSpec) matched = applySort(matched, this.sortSpec);
+      if (this.skipNum > 0) matched = matched.slice(this.skipNum);
+      if (this.limitNum !== null && this.limitNum >= 0) matched = matched.slice(0, this.limitNum);
+    }
     if (this.selectSpec) matched = matched.map((d) => applySelect(d, this.selectSpec));
 
     if (this.single) {
@@ -782,13 +1280,139 @@ class PgQueryBuilder<R = any> implements PromiseLike<R> {
   }
 }
 
-function runAggregate(docs: any[], pipeline: any[]): any[] {
+const REMOVE_SENTINEL = Symbol('REMOVE_SENTINEL');
+
+function evalAggExpr(doc: any, expr: any): any {
+  if (expr === '$$REMOVE') return REMOVE_SENTINEL;
+  if (typeof expr === 'string') {
+    if (expr.startsWith('$$')) return undefined;
+    if (expr.startsWith('$')) return getByPath(doc, expr.slice(1));
+    return expr;
+  }
+  if (expr === null || typeof expr !== 'object' || expr instanceof Date || typeof expr.toHexString === 'function') {
+    return expr;
+  }
+  if (Array.isArray(expr)) {
+    return expr.map((x) => evalAggExpr(doc, x));
+  }
+
+  const keys = Object.keys(expr);
+  if (keys.length === 1 && keys[0].startsWith('$')) {
+    const op = keys[0];
+    const arg = expr[op];
+    switch (op) {
+      case '$ifNull': {
+        const arr = Array.isArray(arg) ? arg : [];
+        for (const item of arr) {
+          const val = evalAggExpr(doc, item);
+          if (val !== null && val !== undefined) return val;
+        }
+        return null;
+      }
+      case '$cond': {
+        const ifPart = Array.isArray(arg) ? arg[0] : arg?.if;
+        const thenPart = Array.isArray(arg) ? arg[1] : arg?.then;
+        const elsePart = Array.isArray(arg) ? arg[2] : arg?.else;
+        return evalAggExpr(doc, ifPart) ? evalAggExpr(doc, thenPart) : evalAggExpr(doc, elsePart);
+      }
+      case '$and':
+        return Array.isArray(arg) && arg.every((x) => Boolean(evalAggExpr(doc, x)));
+      case '$or':
+        return Array.isArray(arg) && arg.some((x) => Boolean(evalAggExpr(doc, x)));
+      case '$not': {
+        const inner = Array.isArray(arg) ? arg[0] : arg;
+        return !Boolean(evalAggExpr(doc, inner));
+      }
+      case '$eq':
+        return eqVal(evalAggExpr(doc, arg[0]), evalAggExpr(doc, arg[1]));
+      case '$ne':
+        return !eqVal(evalAggExpr(doc, arg[0]), evalAggExpr(doc, arg[1]));
+      case '$gt': {
+        const c = cmpOrdered(evalAggExpr(doc, arg[0]), evalAggExpr(doc, arg[1]));
+        return c !== null && c > 0;
+      }
+      case '$gte': {
+        const c = cmpOrdered(evalAggExpr(doc, arg[0]), evalAggExpr(doc, arg[1]));
+        return c !== null && c >= 0;
+      }
+      case '$lt': {
+        const c = cmpOrdered(evalAggExpr(doc, arg[0]), evalAggExpr(doc, arg[1]));
+        return c !== null && c < 0;
+      }
+      case '$lte': {
+        const c = cmpOrdered(evalAggExpr(doc, arg[0]), evalAggExpr(doc, arg[1]));
+        return c !== null && c <= 0;
+      }
+      case '$toDouble': {
+        const v = evalAggExpr(doc, arg);
+        const n = parseFloat(String(v ?? '0').replace(/[^\d.-]/g, ''));
+        return Number.isFinite(n) ? n : 0;
+      }
+      case '$toInt': {
+        const v = evalAggExpr(doc, arg);
+        const n = parseInt(String(v ?? '0'), 10);
+        return Number.isFinite(n) ? n : 0;
+      }
+      case '$toString': {
+        const v = evalAggExpr(doc, arg);
+        return v === null || v === undefined ? '' : String(v);
+      }
+      case '$toUpper':
+        return String(evalAggExpr(doc, arg) ?? '').toUpperCase();
+      case '$toLower':
+        return String(evalAggExpr(doc, arg) ?? '').toLowerCase();
+      case '$trim': {
+        const raw = typeof arg === 'object' && arg?.input !== undefined ? evalAggExpr(doc, arg.input) : evalAggExpr(doc, arg);
+        return String(raw ?? '').trim();
+      }
+      case '$convert': {
+        const raw = evalAggExpr(doc, arg?.input);
+        if (raw === null || raw === undefined || raw === '') {
+          return arg?.onNull !== undefined ? evalAggExpr(doc, arg.onNull) : null;
+        }
+        if (arg?.to === 'double' || arg?.to === 'decimal' || arg?.to === 'int') {
+          const n = Number(String(raw).replace(/[^\d.-]/g, ''));
+          if (Number.isFinite(n)) return arg.to === 'int' ? Math.trunc(n) : n;
+          return arg?.onError !== undefined ? evalAggExpr(doc, arg.onError) : null;
+        }
+        if (arg?.to === 'string') return String(raw);
+        return raw;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(expr)) {
+    const val = evalAggExpr(doc, v);
+    if (val !== REMOVE_SENTINEL) out[k] = val;
+  }
+  return out;
+}
+
+function runAggregate(docs: any[], pipeline: any[], firstMatchAlreadyApplied = false): any[] {
   let rows = [...docs];
-  for (const stage of pipeline) {
+  for (let idx = 0; idx < pipeline.length; idx++) {
+    const stage = pipeline[idx];
     if (stage.$match) {
+      if (idx === 0 && firstMatchAlreadyApplied) continue;
       rows = rows.filter((d) => matchesFilter(d, stage.$match));
+    } else if (stage.$addFields || stage.$set) {
+      const spec = stage.$addFields || stage.$set;
+      rows = rows.map((r) => {
+        const next = { ...r };
+        for (const [k, expr] of Object.entries(spec)) {
+          const val = evalAggExpr(next, expr);
+          if (val !== REMOVE_SENTINEL) setByPath(next, k, val);
+        }
+        return next;
+      });
     } else if (stage.$unwind) {
-      const path = typeof stage.$unwind === 'string' ? stage.$unwind.replace(/^\$/, '') : stage.$unwind.path?.replace(/^\$/, '');
+      const path =
+        typeof stage.$unwind === 'string'
+          ? stage.$unwind.replace(/^\$/, '')
+          : stage.$unwind.path?.replace(/^\$/, '');
       const out: any[] = [];
       for (const r of rows) {
         const arr = getByPath(r, path);
@@ -805,17 +1429,7 @@ function runAggregate(docs: any[], pipeline: any[]): any[] {
       const groups = new Map<string, { _id: any; items: any[] }>();
       const idExpr = stage.$group._id;
       for (const r of rows) {
-        let keyVal: any = null;
-        if (typeof idExpr === 'string' && idExpr.startsWith('$')) {
-          keyVal = getByPath(r, idExpr.slice(1));
-        } else if (idExpr && typeof idExpr === 'object') {
-          keyVal = {};
-          for (const [k, v] of Object.entries(idExpr)) {
-            keyVal[k] = typeof v === 'string' && v.startsWith('$') ? getByPath(r, v.slice(1)) : v;
-          }
-        } else {
-          keyVal = idExpr;
-        }
+        const keyVal = idExpr === null ? null : evalAggExpr(r, idExpr);
         const mapKey = JSON.stringify(keyVal ?? null);
         if (!groups.has(mapKey)) groups.set(mapKey, { _id: keyVal, items: [] });
         groups.get(mapKey)!.items.push(r);
@@ -829,36 +1443,52 @@ function runAggregate(docs: any[], pipeline: any[]): any[] {
           if (accObj.$sum !== undefined) {
             if (typeof accObj.$sum === 'number') {
               row[field] = g.items.length * accObj.$sum;
-            } else if (typeof accObj.$sum === 'string' && accObj.$sum.startsWith('$')) {
-              const p = accObj.$sum.slice(1);
-              row[field] = g.items.reduce((s, it) => s + (Number(getByPath(it, p)) || 0), 0);
+            } else {
+              row[field] = g.items.reduce((s, it) => s + (Number(evalAggExpr(it, accObj.$sum)) || 0), 0);
             }
-          } else if (accObj.$avg && typeof accObj.$avg === 'string') {
-            const p = accObj.$avg.slice(1);
-            const vals = g.items.map((it) => Number(getByPath(it, p))).filter((n) => !isNaN(n));
+          } else if (accObj.$avg !== undefined) {
+            const vals = g.items.map((it) => Number(evalAggExpr(it, accObj.$avg))).filter((n) => !isNaN(n));
             row[field] = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
-          } else if (accObj.$max && typeof accObj.$max === 'string') {
-            const p = accObj.$max.slice(1);
+          } else if (accObj.$max !== undefined) {
             row[field] = g.items.reduce((m, it) => {
-              const v = getByPath(it, p);
-              return m === null || v > m ? v : m;
+              const v = evalAggExpr(it, accObj.$max);
+              if (v === undefined || v === null) return m;
+              if (m === null) return v;
+              const c = cmpOrdered(v, m);
+              return c !== null && c > 0 ? v : m;
             }, null as any);
-          } else if (accObj.$min && typeof accObj.$min === 'string') {
-            const p = accObj.$min.slice(1);
+          } else if (accObj.$min !== undefined) {
             row[field] = g.items.reduce((m, it) => {
-              const v = getByPath(it, p);
-              return m === null || v < m ? v : m;
+              const v = evalAggExpr(it, accObj.$min);
+              if (v === undefined || v === null) return m;
+              if (m === null) return v;
+              const c = cmpOrdered(v, m);
+              return c !== null && c < 0 ? v : m;
             }, null as any);
-          } else if (accObj.$first && typeof accObj.$first === 'string') {
-            row[field] = getByPath(g.items[0], accObj.$first.slice(1));
-          } else if (accObj.$last && typeof accObj.$last === 'string') {
-            row[field] = getByPath(g.items[g.items.length - 1], accObj.$last.slice(1));
-          } else if (accObj.$push && typeof accObj.$push === 'string') {
-            const p = accObj.$push.slice(1);
-            row[field] = g.items.map((it) => getByPath(it, p));
-          } else if (accObj.$addToSet && typeof accObj.$addToSet === 'string') {
-            const p = accObj.$addToSet.slice(1);
-            row[field] = Array.from(new Set(g.items.map((it) => getByPath(it, p))));
+          } else if (accObj.$first !== undefined) {
+            row[field] = evalAggExpr(g.items[0], accObj.$first);
+          } else if (accObj.$last !== undefined) {
+            row[field] = evalAggExpr(g.items[g.items.length - 1], accObj.$last);
+          } else if (accObj.$push !== undefined) {
+            const arr: any[] = [];
+            for (const it of g.items) {
+              const val = evalAggExpr(it, accObj.$push);
+              if (val !== REMOVE_SENTINEL) arr.push(val);
+            }
+            row[field] = arr;
+          } else if (accObj.$addToSet !== undefined) {
+            const setVals: any[] = [];
+            const seen = new Set<string>();
+            for (const it of g.items) {
+              const val = evalAggExpr(it, accObj.$addToSet);
+              if (val === REMOVE_SENTINEL || val === undefined) continue;
+              const k = JSON.stringify(val);
+              if (!seen.has(k)) {
+                seen.add(k);
+                setVals.push(val);
+              }
+            }
+            row[field] = setVals;
           }
         }
         out.push(row);
@@ -871,7 +1501,29 @@ function runAggregate(docs: any[], pipeline: any[]): any[] {
     } else if (stage.$limit) {
       rows = rows.slice(0, Number(stage.$limit) || 0);
     } else if (stage.$project) {
-      rows = rows.map((r) => applySelect(r, stage.$project));
+      const spec = stage.$project;
+      const hasComplexExpr = Object.values(spec).some(
+        (v) => (typeof v === 'string' && v.startsWith('$')) || (v && typeof v === 'object')
+      );
+      if (!hasComplexExpr) {
+        rows = rows.map((r) => applySelect(r, spec));
+      } else {
+        rows = rows.map((r) => {
+          const out: Record<string, any> = {};
+          if (spec._id !== 0 && r._id !== undefined) out._id = r._id;
+          for (const [k, v] of Object.entries(spec)) {
+            if (v === 0) continue;
+            if (v === 1) {
+              const val = getByPath(r, k);
+              if (val !== undefined) setByPath(out, k, val);
+            } else {
+              const val = evalAggExpr(r, v);
+              if (val !== REMOVE_SENTINEL) setByPath(out, k, val);
+            }
+          }
+          return out;
+        });
+      }
     } else if (stage.$count) {
       rows = [{ [stage.$count]: rows.length }];
     }
@@ -879,68 +1531,67 @@ function runAggregate(docs: any[], pipeline: any[]): any[] {
   return rows;
 }
 
-export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCollectionName?: string): Model<T> {
-  const collectionName = (explicitCollectionName || mongooseModel.collection?.collectionName || '').toLowerCase();
+const DISTINCT_SQL_COLUMN_MAP: Partial<Record<CoreTableName, Record<string, string>>> = {
+  shipments: {
+    container: 'container',
+    receipt: 'receipt',
+    warehouse: 'warehouse',
+    mainMarka: 'main_marka',
+    subMarka: 'sub_marka',
+    party: 'party',
+    shippingLine: 'shipping_line',
+  },
+  warehouse_receipts: {
+    receipt: 'receipt',
+    warehouse: 'warehouse',
+    date: 'date',
+    mainMarka: 'main_marka',
+    subMarka: 'sub_marka',
+    party: 'party',
+  },
+  containers: {
+    container: 'container',
+    shippingLine: 'shipping_line',
+  },
+};
 
-  function PgModelConstructor(this: any, data: any) {
-    if (!isPostgresEnabled()) {
-      return new (mongooseModel as any)(data);
-    }
-    return wrapDocInstance(collectionName, { ...data, _id: data?._id ? String(data._id) : genId() });
-  }
-
-  const staticMethods: Record<string, any> = {
-    find(filter: any = {}, projection?: any) {
-      return new PgQueryBuilder(collectionName, filter, false, projection);
+export function getPgCollection(collectionNameRaw: string) {
+  const collectionName = collectionNameRaw.toLowerCase();
+  const staticOps = {
+    collectionName,
+    find(filter: any = {}, opts?: any) {
+      return new PgQueryBuilder(collectionName, filter, false, opts?.projection).lean(true);
     },
-    findOne(filter: any = {}, projection?: any) {
-      return new PgQueryBuilder(collectionName, filter, true, projection);
-    },
-    findById(id: any, projection?: any) {
-      return new PgQueryBuilder(collectionName, { _id: String(id) }, true, projection);
+    async findOne(filter: any = {}, opts?: any) {
+      return new PgQueryBuilder(collectionName, filter, true, opts?.projection).lean(true).exec();
     },
     async countDocuments(filter: any = {}) {
+      await ensurePgSchema();
+      const plan = buildSqlPushdown(collectionName, filter);
+      if (plan.fullyPushed) {
+        const { rows } = await pgQuery<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt FROM ${plan.table} ${plan.whereSql}`,
+          plan.params
+        );
+        return rows[0]?.cnt ?? 0;
+      }
       const candidates = await fetchCandidatesFromPg(collectionName, filter);
       return candidates.filter((d) => matchesFilter(d, filter)).length;
     },
-    async estimatedDocumentCount() {
-      const candidates = await fetchCandidatesFromPg(collectionName, {});
-      return candidates.length;
-    },
-    async distinct(field: string, filter: any = {}) {
-      const candidates = await fetchCandidatesFromPg(collectionName, filter);
-      const matched = candidates.filter((d) => matchesFilter(d, filter));
-      const set = new Set<any>();
-      for (const d of matched) {
-        const v = getByPath(d, field);
-        if (Array.isArray(v)) v.forEach((x) => x !== undefined && x !== null && set.add(x));
-        else if (v !== undefined && v !== null) set.add(v);
-      }
-      return Array.from(set);
-    },
-    async create(docOrDocs: any) {
-      if (Array.isArray(docOrDocs)) {
-        const out = [];
-        for (const d of docOrDocs) {
-          out.push(wrapDocInstance(collectionName, await upsertDocToPg(collectionName, d)));
-        }
-        return out;
-      }
-      return wrapDocInstance(collectionName, await upsertDocToPg(collectionName, docOrDocs));
+    async insertOne(doc: any) {
+      const created = await upsertDocToPg(collectionName, doc);
+      return { acknowledged: true, insertedId: created._id };
     },
     async insertMany(docs: any[]) {
-      const out = [];
-      for (const d of docs) {
-        out.push(wrapDocInstance(collectionName, await upsertDocToPg(collectionName, d)));
-      }
-      return out;
+      const inserted = await batchUpsertDocsToPg(collectionName, docs);
+      return { acknowledged: true, insertedCount: inserted.length };
     },
     async updateOne(filter: any, update: any, opts: any = {}) {
       const candidates = await fetchCandidatesFromPg(collectionName, filter);
       const target = candidates.find((d) => matchesFilter(d, filter));
       if (!target) {
         if (opts.upsert) {
-          const base = { ...(filter && !Object.keys(filter).some((k) => k.startsWith('$')) ? filter : {}) };
+          const base = buildInsertBaseFromFilter(filter);
           await upsertDocToPg(collectionName, applyUpdate(base, update, true));
           return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
         }
@@ -952,28 +1603,9 @@ export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCol
     async updateMany(filter: any, update: any) {
       const candidates = await fetchCandidatesFromPg(collectionName, filter);
       const matched = candidates.filter((d) => matchesFilter(d, filter));
-      for (const target of matched) {
-        await upsertDocToPg(collectionName, applyUpdate(target, update, false));
-      }
+      const updatedDocs = matched.map((target) => applyUpdate(target, update, false));
+      await batchUpsertDocsToPg(collectionName, updatedDocs);
       return { acknowledged: true, matchedCount: matched.length, modifiedCount: matched.length };
-    },
-    async findOneAndUpdate(filter: any, update: any, opts: any = {}) {
-      const candidates = await fetchCandidatesFromPg(collectionName, filter);
-      const target = candidates.find((d) => matchesFilter(d, filter));
-      if (!target) {
-        if (opts.upsert) {
-          const base = { ...(filter && !Object.keys(filter).some((k) => k.startsWith('$')) ? filter : {}) };
-          const inserted = await upsertDocToPg(collectionName, applyUpdate(base, update, true));
-          return opts.lean ? inserted : wrapDocInstance(collectionName, inserted);
-        }
-        return null;
-      }
-      const updated = await upsertDocToPg(collectionName, applyUpdate(target, update, false));
-      const res = opts.new !== false ? updated : target;
-      return opts.lean ? res : wrapDocInstance(collectionName, res);
-    },
-    async findByIdAndUpdate(id: any, update: any, opts: any = {}) {
-      return staticMethods.findOneAndUpdate({ _id: String(id) }, update, opts);
     },
     async deleteOne(filter: any) {
       const candidates = await fetchCandidatesFromPg(collectionName, filter);
@@ -991,6 +1623,111 @@ export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCol
       );
       return { acknowledged: true, deletedCount: cnt };
     },
+  };
+  return staticOps;
+}
+
+export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCollectionName?: string): Model<T> {
+  const collectionName = (explicitCollectionName || mongooseModel.collection?.collectionName || '').toLowerCase();
+  const pgCol = getPgCollection(collectionName);
+
+  function PgModelConstructor(this: any, data: any) {
+    if (!isPostgresEnabled()) {
+      return new (mongooseModel as any)(data);
+    }
+    return wrapDocInstance(collectionName, { ...data, _id: extractIdStr(data?._id) || genId() });
+  }
+
+  const staticMethods: Record<string, any> = {
+    find(filter: any = {}, projection?: any) {
+      return new PgQueryBuilder(collectionName, filter, false, projection);
+    },
+    findOne(filter: any = {}, projection?: any) {
+      return new PgQueryBuilder(collectionName, filter, true, projection);
+    },
+    findById(id: any, projection?: any) {
+      const idStr = extractIdStr(id);
+      if (!idStr) {
+        return new PgQueryBuilder(collectionName, { _id: '__invalid_null_id__' }, true, projection);
+      }
+      return new PgQueryBuilder(collectionName, { _id: idStr }, true, projection);
+    },
+    async countDocuments(filter: any = {}) {
+      return pgCol.countDocuments(filter);
+    },
+    async estimatedDocumentCount() {
+      return pgCol.countDocuments({});
+    },
+    async distinct(field: string, filter: any = {}) {
+      await ensurePgSchema();
+      const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
+      const sqlCol = coreTable ? DISTINCT_SQL_COLUMN_MAP[coreTable]?.[field] : undefined;
+      if (coreTable && sqlCol) {
+        const plan = buildSqlPushdown(collectionName, filter);
+        if (plan.fullyPushed) {
+          const extraWhere = plan.whereSql
+            ? `${plan.whereSql} AND ${sqlCol} IS NOT NULL AND ${sqlCol} <> ''`
+            : `WHERE ${sqlCol} IS NOT NULL AND ${sqlCol} <> ''`;
+          const { rows } = await pgQuery<{ val: string }>(
+            `SELECT DISTINCT ${sqlCol} AS val FROM ${coreTable} ${extraWhere}`,
+            plan.params
+          );
+          return rows.map((r) => r.val);
+        }
+      }
+      const candidates = await fetchCandidatesFromPg(collectionName, filter);
+      const matched = candidates.filter((d) => matchesFilter(d, filter));
+      const set = new Set<any>();
+      for (const d of matched) {
+        const v = getByPath(d, field);
+        if (Array.isArray(v)) v.forEach((x) => x !== undefined && x !== null && set.add(x));
+        else if (v !== undefined && v !== null) set.add(v);
+      }
+      return Array.from(set);
+    },
+    async create(docOrDocs: any) {
+      if (Array.isArray(docOrDocs)) {
+        const inserted = await batchUpsertDocsToPg(collectionName, docOrDocs);
+        return inserted.map((d) => wrapDocInstance(collectionName, d));
+      }
+      return wrapDocInstance(collectionName, await upsertDocToPg(collectionName, docOrDocs));
+    },
+    async insertMany(docs: any[]) {
+      const inserted = await batchUpsertDocsToPg(collectionName, docs);
+      return inserted.map((d) => wrapDocInstance(collectionName, d));
+    },
+    async updateOne(filter: any, update: any, opts: any = {}) {
+      return pgCol.updateOne(filter, update, opts);
+    },
+    async updateMany(filter: any, update: any) {
+      return pgCol.updateMany(filter, update);
+    },
+    async findOneAndUpdate(filter: any, update: any, opts: any = {}) {
+      const candidates = await fetchCandidatesFromPg(collectionName, filter);
+      const target = candidates.find((d) => matchesFilter(d, filter));
+      if (!target) {
+        if (opts.upsert) {
+          const base = buildInsertBaseFromFilter(filter);
+          const inserted = await upsertDocToPg(collectionName, applyUpdate(base, update, true));
+          return opts.lean ? inserted : wrapDocInstance(collectionName, inserted);
+        }
+        return null;
+      }
+      const updated = await upsertDocToPg(collectionName, applyUpdate(target, update, false));
+      const res = opts.new !== false ? updated : target;
+      return opts.lean ? res : wrapDocInstance(collectionName, res);
+    },
+    async findByIdAndUpdate(id: any, update: any, opts: any = {}) {
+      const idStr = extractIdStr(id);
+      if (!idStr) return null;
+      return staticMethods.findOneAndUpdate({ _id: idStr }, update, opts);
+    },
+    async deleteOne(filter: any) {
+      return pgCol.deleteOne(filter);
+    },
+    async deleteMany(filter: any = {}) {
+      return pgCol.deleteMany(filter);
+    },
     async findOneAndDelete(filter: any) {
       const candidates = await fetchCandidatesFromPg(collectionName, filter);
       const target = candidates.find((d) => matchesFilter(d, filter));
@@ -999,22 +1736,30 @@ export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCol
       return wrapDocInstance(collectionName, target);
     },
     async findByIdAndDelete(id: any) {
-      return staticMethods.findOneAndDelete({ _id: String(id) });
+      const idStr = extractIdStr(id);
+      if (!idStr) return null;
+      return staticMethods.findOneAndDelete({ _id: idStr });
     },
     async aggregate(pipeline: any[]) {
-      const candidates = await fetchCandidatesFromPg(collectionName, {});
-      return runAggregate(candidates, pipeline);
+      const firstMatch = Array.isArray(pipeline) && pipeline[0]?.$match ? pipeline[0].$match : {};
+      const plan = buildSqlPushdown(collectionName, firstMatch);
+      const candidates = await fetchCandidatesFromPg(collectionName, firstMatch);
+      const preFiltered =
+        Object.keys(firstMatch).length > 0 ? candidates.filter((d) => matchesFilter(d, firstMatch)) : candidates;
+      return runAggregate(preFiltered, pipeline, Object.keys(firstMatch).length > 0 || plan.fullyPushed);
     },
     async bulkWrite(ops: any[]) {
       let modifiedCount = 0;
       let upsertedCount = 0;
       let deletedCount = 0;
+      const toInsert: any[] = [];
       for (const op of ops) {
         if (op.insertOne) {
-          await staticMethods.create(op.insertOne.document);
-          upsertedCount++;
+          toInsert.push(op.insertOne.document);
         } else if (op.updateOne) {
-          const r = await staticMethods.updateOne(op.updateOne.filter, op.updateOne.update, { upsert: op.updateOne.upsert });
+          const r = await staticMethods.updateOne(op.updateOne.filter, op.updateOne.update, {
+            upsert: op.updateOne.upsert,
+          });
           modifiedCount += r.modifiedCount || 0;
           upsertedCount += r.upsertedCount || 0;
         } else if (op.updateMany) {
@@ -1028,17 +1773,21 @@ export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCol
           deletedCount += r.deletedCount || 0;
         }
       }
+      if (toInsert.length > 0) {
+        await batchUpsertDocsToPg(collectionName, toInsert);
+        upsertedCount += toInsert.length;
+      }
       return { acknowledged: true, modifiedCount, upsertedCount, deletedCount };
     },
   };
 
   return new Proxy(PgModelConstructor as any, {
-    get(target, prop, receiver) {
+    get(_target, prop, receiver) {
       if (isPostgresEnabled() && typeof prop === 'string' && prop in staticMethods) {
         return staticMethods[prop];
       }
       if (prop === 'collection') {
-        return isPostgresEnabled() ? { collectionName } : (mongooseModel as any).collection;
+        return isPostgresEnabled() ? pgCol : (mongooseModel as any).collection;
       }
       return Reflect.get(mongooseModel, prop, receiver);
     },

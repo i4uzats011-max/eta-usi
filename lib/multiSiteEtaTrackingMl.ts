@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import Container from '@/models/Container';
 import EtaTrainingSnapshot from '@/models/EtaTrainingSnapshot';
 import ApiUsageLog from '@/models/ApiUsageLog';
@@ -79,9 +80,10 @@ const MultiSiteEtaTrackingMlSchema = new Schema<IMultiSiteEtaTrackingMlDoc>(
   { timestamps: true }
 );
 
-export const MultiSiteEtaTrackingMlState =
+export const MultiSiteEtaTrackingMlState = createPgAwareModel(
   mongoose.models.MultiSiteEtaTrackingMlState ||
-  mongoose.model<IMultiSiteEtaTrackingMlDoc>('MultiSiteEtaTrackingMlState', MultiSiteEtaTrackingMlSchema);
+    mongoose.model<IMultiSiteEtaTrackingMlDoc>('MultiSiteEtaTrackingMlState', MultiSiteEtaTrackingMlSchema)
+);
 
 let cachedMultiSiteState: { state: any; fetchedAt: number } | null = null;
 

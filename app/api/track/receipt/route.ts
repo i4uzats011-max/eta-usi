@@ -62,13 +62,18 @@ export async function GET(req: NextRequest) {
         ]);
 
     // User Rule: If receipt not found in DB, search in China warehouse, update DB, then show results to public user!
-    if (!usePg && matchingWhItems.length === 0 && existingShipmentCount === 0) {
+    if (matchingWhItems.length === 0 && existingShipmentCount === 0) {
       try {
         const chinaResult = await fetchSingleReceiptFromChina(receiptQuery, 'ALL');
         if (chinaResult.success && chinaResult.receipt) {
-          matchingWhItems = await WarehouseReceipt.find({
-            receipt: { $regex: new RegExp(`^${receiptQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
-          }).sort({ createdAt: -1 }).lean();
+          matchingWhItems = usePg
+            ? await pgQuery<{ raw_doc: any }>(
+                `SELECT raw_doc FROM warehouse_receipts WHERE LOWER(receipt) = LOWER($1) ORDER BY created_at DESC`,
+                [receiptQuery]
+              ).then((r) => r.rows.map((x) => x.raw_doc))
+            : await WarehouseReceipt.find({
+                receipt: { $regex: new RegExp(`^${receiptQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
+              }).sort({ createdAt: -1 }).lean();
         }
       } catch (err) {
         console.warn(`[Public Track Search] Auto-fetch from China warehouse failed for ${receiptQuery}:`, err);

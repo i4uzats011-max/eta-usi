@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
 import ApiUsageLog from '@/models/ApiUsageLog';
@@ -128,9 +129,10 @@ const ExceptionMlModelSchema = new Schema<IExceptionMlModelDoc>(
   { timestamps: true }
 );
 
-const ExceptionMlModelState =
+const ExceptionMlModelState = createPgAwareModel(
   mongoose.models.ExceptionMlModelState ||
-  mongoose.model<IExceptionMlModelDoc>('ExceptionMlModelState', ExceptionMlModelSchema);
+    mongoose.model<IExceptionMlModelDoc>('ExceptionMlModelState', ExceptionMlModelSchema)
+);
 
 function median(arr: number[]): number {
   if (!arr.length) return 0;

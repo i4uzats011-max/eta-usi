@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS containers (
 CREATE INDEX IF NOT EXISTS idx_containers_container ON containers (container);
 CREATE INDEX IF NOT EXISTS idx_containers_number ON containers (container_number);
 CREATE INDEX IF NOT EXISTS idx_containers_updated_at ON containers (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_containers_raw_doc_gin ON containers USING gin (raw_doc jsonb_path_ops);
 
 CREATE TABLE IF NOT EXISTS warehouse_receipts (
   id TEXT PRIMARY KEY,
@@ -99,6 +100,8 @@ CREATE INDEX IF NOT EXISTS idx_wh_sub_marka ON warehouse_receipts (sub_marka);
 CREATE INDEX IF NOT EXISTS idx_wh_status ON warehouse_receipts (status);
 CREATE INDEX IF NOT EXISTS idx_wh_stockstatus ON warehouse_receipts (stockstatus);
 CREATE INDEX IF NOT EXISTS idx_wh_updated_at ON warehouse_receipts (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wh_delivery_status ON warehouse_receipts (is_delivered, status);
+CREATE INDEX IF NOT EXISTS idx_wh_raw_doc_gin ON warehouse_receipts USING gin (raw_doc jsonb_path_ops);
 
 CREATE TABLE IF NOT EXISTS shipments (
   id TEXT PRIMARY KEY,
@@ -152,6 +155,8 @@ CREATE INDEX IF NOT EXISTS idx_sh_warehouse ON shipments (warehouse);
 CREATE INDEX IF NOT EXISTS idx_sh_shipping_line ON shipments (shipping_line);
 CREATE INDEX IF NOT EXISTS idx_sh_status ON shipments (status);
 CREATE INDEX IF NOT EXISTS idx_sh_updated_at ON shipments (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sh_delivery_status ON shipments (is_delivered, status);
+CREATE INDEX IF NOT EXISTS idx_sh_raw_doc_gin ON shipments USING gin (raw_doc jsonb_path_ops);
 
 CREATE TABLE IF NOT EXISTS receipt_trackings (
   id TEXT PRIMARY KEY,
@@ -193,6 +198,7 @@ CREATE TABLE IF NOT EXISTS accounting_receipt_mappings (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_acc_map_receipt ON accounting_receipt_mappings (receipt_no);
+CREATE INDEX IF NOT EXISTS idx_acc_map_ledger ON accounting_receipt_mappings (ledger_id);
 
 CREATE TABLE IF NOT EXISTS accounting_vouchers (
   id TEXT PRIMARY KEY,
@@ -228,6 +234,7 @@ CREATE TABLE IF NOT EXISTS bills (
 );
 CREATE INDEX IF NOT EXISTS idx_bills_number ON bills (bill_number);
 CREATE INDEX IF NOT EXISTS idx_bills_container ON bills (container_number);
+CREATE INDEX IF NOT EXISTS idx_bills_raw_doc_gin ON bills USING gin (raw_doc jsonb_path_ops);
 
 -- Catch-all JSONB store for remaining auxiliary / ML / log collections so 100% of MongoDB collections migrate cleanly
 CREATE TABLE IF NOT EXISTS mongo_aux_docs (
@@ -239,3 +246,5 @@ CREATE TABLE IF NOT EXISTS mongo_aux_docs (
   PRIMARY KEY (collection_name, doc_id)
 );
 CREATE INDEX IF NOT EXISTS idx_aux_collection ON mongo_aux_docs (collection_name);
+CREATE INDEX IF NOT EXISTS idx_aux_collection_created ON mongo_aux_docs (collection_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_aux_raw_doc_gin ON mongo_aux_docs USING gin (raw_doc jsonb_path_ops);

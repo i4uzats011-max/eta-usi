@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import mongoose from 'mongoose';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled } from '@/lib/postgres';
+import { getPgCollection } from '@/lib/pgModelAdapter';
 import ItemHsn from '@/models/ItemHsn';
 import { findHsnSuggestions, inferHsnByItemName } from '@/lib/hsnCatalog';
 import { lookupCustomsRenameSuggestion } from '@/lib/costTagLookup';
@@ -31,10 +33,11 @@ async function loadTrainedBoeHsnCorpus(): Promise<CachedBoeHsnRow[]> {
   if (cachedBoeHsnCorpus && Date.now() - cachedBoeHsnCorpus.loadedAt < 600_000) {
     return cachedBoeHsnCorpus.rows;
   }
-  const db = mongoose.connection?.db;
-  if (!db) return [];
-  const rawDocs = await db
-    .collection('customs_ml_vectors')
+  const col = isPostgresEnabled()
+    ? getPgCollection('customs_ml_vectors')
+    : mongoose.connection?.db?.collection('customs_ml_vectors');
+  if (!col) return [];
+  const rawDocs = await col
     .find(
       { recordType: 'boe_item', hsn_code: { $exists: true, $nin: ['', null] } },
       { projection: { item_name: 1, hsn_code: 1, igst_rate: 1 } }

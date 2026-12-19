@@ -1,4 +1,6 @@
 import axios from 'axios';
+import { isPostgresEnabled } from '@/lib/postgres';
+import { getPgCollection } from '@/lib/pgModelAdapter';
 import WhatsappQaVector from '@/models/WhatsappQaVector';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
@@ -26,9 +28,11 @@ async function upsertWhatsappChatProfile(params: {
   topicSnippet?: string;
 }) {
   try {
-    const mongoose = await import('mongoose');
-    const db = mongoose.connection?.db;
-    if (!db || !params.chatKey || params.chatKey === 'employee_sandbox_test') return null;
+    if (!params.chatKey || params.chatKey === 'employee_sandbox_test') return null;
+    const chatProfilesCol = isPostgresEnabled()
+      ? getPgCollection('whatsapp_chat_profiles')
+      : (await import('mongoose')).default.connection?.db?.collection('whatsapp_chat_profiles');
+    if (!chatProfilesCol) return null;
     const setFields: Record<string, any> = {
       chatKey: params.chatKey,
       senderName: params.senderName || params.chatKey,
@@ -43,7 +47,7 @@ async function upsertWhatsappChatProfile(params: {
     if (params.markas?.length) addToSet.linkedMarkas = { $each: params.markas };
     if (params.topicSnippet) addToSet.recentTopics = params.topicSnippet.slice(0, 120);
 
-    await db.collection('whatsapp_chat_profiles').updateOne(
+    await chatProfilesCol.updateOne(
       { chatKey: params.chatKey },
       {
         $set: setFields,
@@ -53,7 +57,7 @@ async function upsertWhatsappChatProfile(params: {
       },
       { upsert: true }
     );
-    return await db.collection('whatsapp_chat_profiles').findOne({ chatKey: params.chatKey });
+    return await chatProfilesCol.findOne({ chatKey: params.chatKey });
   } catch {
     return null;
   }
@@ -245,8 +249,9 @@ export async function verifyStrictWhatsappPartyMatch(params: {
   }
 
   const chatPhone = extractWhatsappPhoneDigits(params.phoneNumber || params.chatKey || params.senderName || '');
-  const mongoose = await import('mongoose');
-  const db = mongoose.connection?.db;
+  const partyProfilesCol = isPostgresEnabled()
+    ? getPgCollection('customs_ml_party_profiles')
+    : (await import('mongoose')).default.connection?.db?.collection('customs_ml_party_profiles');
 
   const targetRec = String(params.receipt || '').trim();
   const targetCont = String(params.container || '').trim();
@@ -301,9 +306,9 @@ export async function verifyStrictWhatsappPartyMatch(params: {
       };
     }
 
-    // Check Mongo customs_ml_party_profiles + historical verified WhatsApp vectors for this phone
-    if (db) {
-      const prof = await db.collection('customs_ml_party_profiles').findOne({
+    // Check PostgreSQL / Mongo customs_ml_party_profiles + historical verified WhatsApp vectors for this phone
+    if (partyProfilesCol) {
+      const prof = await partyProfilesCol.findOne({
         $or: [{ verifiedWhatsappPhones: chatPhone }, { phones: chatPhone }],
       }).catch(() => null);
       if (prof && (ownerProfileIds.size === 0 || ownerProfileIds.has(String(prof.partyProfileId || '')))) {
@@ -1088,8 +1093,9 @@ export async function enqueuePartyRateNotifications(params: {
     existingQueue = [];
   }
 
-  const mongoose = await import('mongoose');
-  const db = mongoose.connection?.db;
+  const partyProfilesCol = isPostgresEnabled()
+    ? getPgCollection('customs_ml_party_profiles')
+    : (await import('mongoose')).default.connection?.db?.collection('customs_ml_party_profiles');
   let queued = 0;
   let skippedUnverified = 0;
   let cumulativeJitterSec = 20 + Math.floor(Math.random() * 35);
@@ -1121,8 +1127,8 @@ export async function enqueuePartyRateNotifications(params: {
     let targetChatKey = '';
     const profileId = String(recDoc.partyProfileDetails?.partyProfileId || '').trim();
 
-    if (!targetPhone && db && profileId) {
-      const prof = await db.collection('customs_ml_party_profiles').findOne({ partyProfileId: profileId }).catch(() => null);
+    if (!targetPhone && partyProfilesCol && profileId) {
+      const prof = await partyProfilesCol.findOne({ partyProfileId: profileId }).catch(() => null);
       const profPhones: string[] = Array.isArray(prof?.verifiedWhatsappPhones) ? prof.verifiedWhatsappPhones : [];
       if (profPhones.length === 1) {
         targetPhone = profPhones[0];

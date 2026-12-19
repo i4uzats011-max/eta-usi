@@ -3,6 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import mongoose from 'mongoose';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled } from '@/lib/postgres';
+import { getPgCollection } from '@/lib/pgModelAdapter';
 import { getAuthenticatedUser, isClearanceUserAuthenticated } from '@/lib/auth';
 import ClearanceTemplate from '@/models/ClearanceTemplate';
 import ClearanceVectorDoc from '@/models/ClearanceVectorDoc';
@@ -534,9 +536,11 @@ async function mirrorClearanceVectorToMlCollection(
   bisNumbers: string[]
 ) {
   try {
-    const db = mongoose.connection?.db;
-    if (!db || !containerNo) return;
-    await db.collection('customs_ml_vectors').updateOne(
+    const col = isPostgresEnabled()
+      ? getPgCollection('customs_ml_vectors')
+      : mongoose.connection?.db?.collection('customs_ml_vectors');
+    if (!col || !containerNo) return;
+    await col.updateOne(
       { recordType: 'clearance_container_vector', containerNo: containerNo.toUpperCase() },
       {
         $set: {
@@ -1186,10 +1190,12 @@ export async function POST(req: NextRequest) {
 
       // Learn from Clearance Operator Edits (stores original -> edited Customs name, HSN, UQC & rate in customs_ml_vectors)
       try {
-        const learnDb = mongoose.connection?.db;
+        const learnCol = isPostgresEnabled()
+          ? getPgCollection('customs_ml_vectors')
+          : mongoose.connection?.db?.collection('customs_ml_vectors');
         const editedRows = items.filter((it: any) => it.originalDescription || it.description);
-        if (learnDb && editedRows.length > 0) {
-          await learnDb.collection('customs_ml_vectors').insertOne({
+        if (learnCol && editedRows.length > 0) {
+          await learnCol.insertOne({
             recordType: 'clearance_human_edit_learning',
             containerNo,
             editedAt: new Date(),

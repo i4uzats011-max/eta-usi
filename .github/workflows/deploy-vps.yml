@@ -60,7 +60,18 @@ jobs:
             git reset --hard origin/main
 
             if [ -n "${RAW_ENV_B64:-}" ]; then
+              if [ -f ".env" ]; then
+                cp .env .env.vps.bak
+              fi
               printf '%s' "$RAW_ENV_B64" | base64 -d > .env
+              if [ -f ".env.vps.bak" ]; then
+                for k in DATABASE_URL POSTGRES_URL SUPABASE_BACKUP_URL; do
+                  if ! grep -q "^${k}=" .env && grep -q "^${k}=" .env.vps.bak; then
+                    grep "^${k}=" .env.vps.bak >> .env
+                  fi
+                done
+                rm -f .env.vps.bak
+              fi
             fi
 
             if [ ! -f ".env" ]; then

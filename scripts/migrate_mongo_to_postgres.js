@@ -73,7 +73,8 @@ async function main() {
     'bills',
   ]);
 
-  const batchUpsertTable = async (mongoName, pgTable, cols, updateCols, mapRow) => {
+  const batchUpsertTable = async (mongoName, pgTable, cols, mapRow) => {
+    const updateCols = cols.filter((c) => c !== 'id' && c !== 'created_at');
     const total = await db.collection(mongoName).countDocuments({});
     if (DRY_RUN) {
       counts[mongoName] = { mongo: total, pg: total };
@@ -138,7 +139,6 @@ async function main() {
     'users',
     'users',
     ['id', 'username', 'name', 'role', 'password_hash', 'is_active', 'admin_access_granted', 'assigned_warehouses', 'last_login_at', 'raw_doc', 'created_at', 'updated_at'],
-    ['username', 'name', 'role', 'password_hash', 'is_active', 'admin_access_granted', 'assigned_warehouses', 'last_login_at', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.username || d._id),
@@ -159,7 +159,6 @@ async function main() {
     'warehouses',
     'warehouses',
     ['id', 'code', 'name', 'country', 'is_active', 'raw_doc', 'created_at', 'updated_at'],
-    ['code', 'name', 'country', 'is_active', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.code || d.name || d._id),
@@ -176,7 +175,6 @@ async function main() {
     'containers',
     'containers',
     ['id', 'container', 'container_number', 'shipping_line', 'status', 'eta', 'raw_eta', 'port_date', 'rail_out_date', 'loading_date', 'destination_date', 'delivery_date', 'is_delivered', 'shipped_from', 'shipped_to', 'current_location', 'remarks', 'raw_doc', 'created_at', 'updated_at'],
-    ['container', 'container_number', 'shipping_line', 'status', 'eta', 'raw_eta', 'port_date', 'rail_out_date', 'loading_date', 'destination_date', 'delivery_date', 'is_delivered', 'shipped_from', 'shipped_to', 'current_location', 'remarks', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.container),
@@ -205,7 +203,6 @@ async function main() {
     'warehousereceipts',
     'warehouse_receipts',
     ['id', 'receipt_unique_key', 'receipt', 'warehouse', 'warehouse_entry', 'party', 'phone', 'date', 'quantity', 'loaded_quantity', 'remaining_quantity', 'weight', 'loaded_weight', 'remaining_weight', 'volume', 'loaded_volume', 'remaining_volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'delivery_date', 'is_delivered', 'is_labbler_goods', 'sales_person', 'sales_status', 'loading_hold', 'china_id', 'china_stock_state', 'items', 'raw_doc', 'created_at', 'updated_at'],
-    ['receipt', 'warehouse', 'party', 'quantity', 'loaded_quantity', 'remaining_quantity', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'is_delivered', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       d.receiptUniqueKey ? toStr(d.receiptUniqueKey) : null,
@@ -251,7 +248,6 @@ async function main() {
     'shipments',
     'shipments',
     ['id', 'receipt', 'receipt_id', 'container', 'container_number', 'bl_number', 'shipping_line', 'warehouse', 'warehouse_entry', 'date', 'loading_date', 'quantity', 'original_total_quantity', 'is_split', 'split_index', 'weight', 'volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'party', 'phone', 'eta', 'raw_eta', 'port_date', 'destination_date', 'delivery_date', 'days_to_deliver', 'is_delivered', 'status', 'stockstatus', 'rate', 'rate_fixed', 'upload_batch_id', 'raw_doc', 'created_at', 'updated_at'],
-    ['receipt', 'container', 'container_number', 'main_marka', 'sub_marka', 'quantity', 'status', 'is_delivered', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.receipt),
@@ -300,7 +296,6 @@ async function main() {
     'receipttrackings',
     'receipt_trackings',
     ['id', 'token', 'name', 'receipts', 'telegram_subscribers', 'raw_doc', 'created_at', 'updated_at'],
-    ['token', 'name', 'receipts', 'telegram_subscribers', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.token || d._id),
@@ -317,7 +312,6 @@ async function main() {
     'accountingledgers',
     'accounting_ledgers',
     ['id', 'ledger_name', 'party_name', 'mobile_no', 'gstin', 'opening_balance', 'opening_type', 'raw_doc', 'created_at', 'updated_at'],
-    ['ledger_name', 'party_name', 'mobile_no', 'gstin', 'opening_balance', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.ledgerName || d.partyName || d._id),
@@ -336,7 +330,6 @@ async function main() {
     'accountingreceiptmappings',
     'accounting_receipt_mappings',
     ['id', 'receipt_no', 'warehouse', 'marks', 'ledger_id', 'ledger_name', 'mobile_no', 'amount', 'raw_doc', 'created_at', 'updated_at'],
-    ['receipt_no', 'ledger_name', 'amount', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.receiptNo || d.receipt),
@@ -356,7 +349,6 @@ async function main() {
     'accountingvouchers',
     'accounting_vouchers',
     ['id', 'voucher_type', 'voucher_no', 'voucher_date', 'ledger_id', 'ledger_name', 'mobile_no', 'reference_no', 'amount', 'dr_cr', 'narration', 'raw_doc', 'created_at', 'updated_at'],
-    ['voucher_type', 'amount', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.voucherType),
@@ -379,7 +371,6 @@ async function main() {
     'bills',
     'bills',
     ['id', 'bill_number', 'container_number', 'party', 'main_marka', 'total_amount', 'eway_bill_no', 'status', 'raw_doc', 'created_at', 'updated_at'],
-    ['bill_number', 'total_amount', 'raw_doc', 'updated_at'],
     (d) => [
       toStr(d._id),
       toStr(d.billNumber),
@@ -397,14 +388,12 @@ async function main() {
 
   // Migrate all remaining auxiliary/ML collections into mongo_aux_docs
   let auxTotal = 0;
+  const auxCounts = {};
   for (const colName of collections) {
     if (coreCollections.has(colName)) continue;
-    if (DRY_RUN) {
-      auxTotal += await db.collection(colName).countDocuments({});
-      continue;
-    }
     const colTotal = await db.collection(colName).countDocuments({});
     auxTotal += colTotal;
+    auxCounts[colName] = { mongo: colTotal, pg: DRY_RUN ? colTotal : 0 };
     if (!DRY_RUN && colTotal > 0) {
       const client = await pool.connect();
       try {
@@ -440,7 +429,12 @@ async function main() {
         }
         await flushAux();
         await client.query('COMMIT');
-        console.log(`[Migrate] aux ${colName}: ${colTotal} docs`);
+        const auxCntRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM mongo_aux_docs WHERE collection_name = $1`,
+          [colName]
+        );
+        auxCounts[colName].pg = auxCntRes.rows[0].cnt;
+        console.log(`[Migrate] aux ${colName}: ${auxCounts[colName].pg}/${colTotal} docs`);
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
@@ -450,8 +444,23 @@ async function main() {
     }
   }
 
+  let mismatches = 0;
+  for (const [k, v] of Object.entries(counts)) {
+    if (v.pg < v.mongo) mismatches++;
+  }
+  for (const [k, v] of Object.entries(auxCounts)) {
+    if (v.pg < v.mongo) mismatches++;
+  }
+
   console.log('\n[Parity Report] Core tables:', counts);
-  console.log(`[Parity Report] Auxiliary collections migrated: ${collections.length - coreCollections.size} (${auxTotal} docs)`);
+  console.log(`[Parity Report] Auxiliary collections checked: ${Object.keys(auxCounts).length} (${auxTotal} Mongo docs)`);
+  if (!DRY_RUN) {
+    const pgAuxRes = await pool.query(`SELECT COUNT(*)::int AS cnt FROM mongo_aux_docs`);
+    console.log(`[Parity Report] PostgreSQL mongo_aux_docs total: ${pgAuxRes.rows[0].cnt}`);
+    if (mismatches > 0) {
+      throw new Error(`Parity check failed with ${mismatches} collection mismatches!`);
+    }
+  }
 
   await mongoose.disconnect();
   if (pool) await pool.end();

@@ -4,6 +4,8 @@ import mongoose from 'mongoose';
 import { NextRequest, NextResponse } from 'next/server';
 import { getLocalCustomsDataPaths, runCustomsMlCli } from '@/lib/customsMlRunner';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled } from '@/lib/postgres';
+import { getPgCollection } from '@/lib/pgModelAdapter';
 import { parseAndEnrichUnstructuredClearanceInputs } from '@/lib/clearanceUnstructuredParser';
 import { tuneActualCostSheetMlModel } from '@/lib/actualCostSheetMlModel';
 import { tuneClearanceRiskMlModel } from '@/lib/salesClearanceRemarkEngine';
@@ -99,10 +101,12 @@ export async function POST(req: NextRequest) {
       containerNo: prefix,
     });
 
-    // Save extracted training vectors directly into MongoDB `customs_ml_vectors`
+    // Save extracted training vectors directly into PostgreSQL / MongoDB `customs_ml_vectors`
     let vectorsUpserted = 0;
-    const db = mongoose.connection?.db;
-    if (db && parsed.items.length > 0) {
+    const vecCol = isPostgresEnabled()
+      ? getPgCollection('customs_ml_vectors')
+      : mongoose.connection?.db?.collection('customs_ml_vectors');
+    if (vecCol && parsed.items.length > 0) {
       const docs = parsed.items.map((it, idx) => {
         const txt = `${docCategory} ${prefix} ${it.description || ''} ${it.originalDescription || ''} ${it.chineseName || ''} ${it.hsnCode || ''} ${it.bisRNumber || ''}`.trim();
         const weights: Record<string, number> = {};
@@ -129,7 +133,7 @@ export async function POST(req: NextRequest) {
           uploadedAt: new Date(),
         };
       });
-      await db.collection('customs_ml_vectors').insertMany(docs).catch(() => null);
+      await vecCol.insertMany(docs).catch(() => null);
       vectorsUpserted = docs.length;
     }
 

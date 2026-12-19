@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
 import ApiUsageLog from '@/models/ApiUsageLog';
@@ -74,9 +75,10 @@ const ChinaSyncMlSchema = new Schema<IChinaSyncMlDoc>(
   { timestamps: true }
 );
 
-export const ChinaSyncMlState =
+export const ChinaSyncMlState = createPgAwareModel(
   mongoose.models.ChinaSyncMlState ||
-  mongoose.model<IChinaSyncMlDoc>('ChinaSyncMlState', ChinaSyncMlSchema);
+    mongoose.model<IChinaSyncMlDoc>('ChinaSyncMlState', ChinaSyncMlSchema)
+);
 
 function median(arr: number[]): number {
   if (!arr.length) return 0;

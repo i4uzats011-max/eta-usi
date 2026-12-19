@@ -1,4 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
+import { isPostgresEnabled } from '@/lib/postgres';
 import { SEA_PORT_DEFINITIONS, DRY_PORT_DEFINITIONS } from '@/lib/dateUtils';
 
 export type DynamicPortType = 'SEA_PORT' | 'DRY_PORT';
@@ -41,9 +43,11 @@ const PortRegistrySchema = new Schema<IPortRegistryDoc>(
   { timestamps: true }
 );
 
-export const PortRegistry =
+export const PortRegistry = createPgAwareModel(
   (mongoose.models.PortRegistry as mongoose.Model<IPortRegistryDoc>) ||
-  mongoose.model<IPortRegistryDoc>('PortRegistry', PortRegistrySchema, 'port_registries');
+    mongoose.model<IPortRegistryDoc>('PortRegistry', PortRegistrySchema, 'port_registries'),
+  'port_registries'
+);
 
 const DELHI_LAT = 28.6139;
 const DELHI_LON = 77.2090;
@@ -101,7 +105,7 @@ export async function hydrateDynamicPortRegistry(): Promise<void> {
   seedBaselinePortsIntoMemory();
   if (dbHydrated) return;
   if (hydratingPromise) return hydratingPromise;
-  if (mongoose.connection.readyState !== 1) return;
+  if (!isPostgresEnabled() && mongoose.connection.readyState !== 1) return;
 
   hydratingPromise = (async () => {
     try {
@@ -369,7 +373,7 @@ export async function discoverAndPersistPortIfUnknown(params: {
 
   runtimePortMap.set(finalEntry.portKey, finalEntry);
 
-  if (mongoose.connection.readyState === 1) {
+  if (isPostgresEnabled() || mongoose.connection.readyState === 1) {
     await PortRegistry.findOneAndUpdate(
       { portKey: finalEntry.portKey },
       { $set: finalEntry },
