@@ -244,10 +244,13 @@ export function containsWhatsappCustomerPrivateData(text: string): { isPrivate: 
 function isWhatsappPrivateTopicQuery(queryText: string): { blocked: boolean; reason: string } {
   const s = String(queryText || '').trim();
   if (!s) return { blocked: false, reason: '' };
-  if (/\b(rate|price|freight|cost|costing|quote|charges|bhav|kitna\s*paise|per\s*kg|per\s*cbm|margin|duty|cha)\b/i.test(s) || /रेट|भाव|कॉस्ट|ड्यूटी|खर्च/.test(s)) {
-    return { blocked: true, reason: 'rate_or_cost_query_silent_on_whatsapp' };
+  if (
+    /\b(buying\s*rate|actual\s*cost|our\s*cost|internal\s*cost|purchase\s*cost|profit|margin|formula|calculation|clearance\s*cost|cha\s*cost|agent\s*rate|duty\s*paid|customs\s*duty\s*breakup)\b/i.test(s) ||
+    /हमारा\s*कॉस्ट|खरीद|मार्जिन|कैलकुलेशन|फार्मूला|ड्यूटी\s*ब्रेकअप/.test(s)
+  ) {
+    return { blocked: true, reason: 'internal_cost_or_formula_silent_on_whatsapp' };
   }
-  if (/\b(bl|b\/l|hbl|mbl|bill\s*of\s*lading|buying\s*rate|actual\s*cost)\b/i.test(s) || /बीएल|बिल\s*ऑफ\s*लेडिंग/.test(s)) {
+  if (/\b(bl|b\/l|hbl|mbl|bill\s*of\s*lading)\b/i.test(s) || /बीएल|बिल\s*ऑफ\s*लेडिंग/.test(s)) {
     return { blocked: true, reason: 'bl_or_buying_cost_query_silent_on_whatsapp' };
   }
   if (/\b(destination|icd|port|nhava|mundra|tkd|tughlakabad|dadri|pipavav|jnpt|khatuwas|cmlp|garhi|route|rut|via|transship|vessel|ship\s*name|carrier|line|kaise\s*aa\s*raha|kis\s*raste)\b/i.test(s) || /डेस्टिनेशन|रूट|रास्ता|किस\s*पोर्ट|कहाँ\s*उतरेगा|खाटूवास|क्लीयरेंस/.test(s)) {
@@ -860,6 +863,45 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
+  // 1c. Public Customer Freight Rate Estimator (answers "Shoes price", "LED light rate", etc. WITHOUT internal cost/margin)
+  if (candidateConf < effectiveThreshold) {
+    const looksLikePublicRate =
+      /\b(rate|price|freight|quote|charges|bhav|kitna\s*paise|per\s*kg|per\s*cbm)\b/i.test(combinedQuery) ||
+      /रेट|भाव|प्राइस|कितना/.test(combinedQuery);
+    if (looksLikePublicRate) {
+      const wtM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilo)/i);
+      const cbmM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:cbm|m3)/i);
+      const pcsM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:pcs?|pieces?|units?)/i);
+      const itemClean = combinedQuery
+        .replace(/\d+(?:\.\d+)?\s*(?:kg|kgs|kilo|cbm|m3|pcs?|pieces?|units?)/gi, ' ')
+        .replace(/\b(what|is|the|rate|price|freight|quote|charges|for|of|per|kg|cbm|tell|me|please|batao|kitna|ka|ki|ke|hai|chahiye)\b/gi, ' ')
+        .replace(/रेट|भाव|प्राइस|कितना|क्या|है|का|की|बताओ/g, ' ')
+        .replace(/[?.,!₹]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (itemClean.length >= 2) {
+        try {
+          const est = await computePublicItemRateEstimate({
+            itemName: itemClean,
+            weightKg: wtM ? wtM[1] : undefined,
+            volumeCbm: cbmM ? cbmM[1] : undefined,
+            pieceCount: pcsM ? pcsM[1] : undefined,
+          });
+          candidateConf = 0.86;
+          candidateSource = 'ML_RATE_ESTIMATOR';
+          candidateReply =
+            userLang === 'hindi'
+              ? `जी सर, "${est.itemName}" के लिए अनुमानित फ्रेट रेट लगभग ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (लगभग ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) है${est.isPieceWiseCustomsCategory ? ' (पीस-वाइज कस्टम्स नियम लागू)' : ''}। सटीक फाइनल कोट के लिए कृपया कुल वजन (KG), CBM व कार्टन संख्या भेजें।`
+              : userLang === 'hinglish'
+              ? `Ji sir, "${est.itemName}" ka estimated rate approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) hai${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Final quote ke liye total KG, CBM aur CTN share karein 👍`
+              : `Hi! Estimated freight rate for ${est.itemName} is approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM)${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Please share your total weight (KG), CBM, and carton count for a firm quote.`;
+        } catch {
+          // non-fatal rate lookup fallback
+        }
+      }
+    }
+  }
+
   // 2. Check Learned Human Q&A Vector Memory + Local Ollama Conversational AI (Hindi/Hinglish/English + Image/PDF)
   if (candidateConf < effectiveThreshold) {
     const pastLearned = await WhatsappQaVector.find({
@@ -898,8 +940,14 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              'You are a polite, helpful human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics. Reply in natural short WhatsApp style (1-3 casual human sentences strictly matching user language: Hindi Devanagari, Hinglish, or English). If image OCR or PDF document content is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal actual container numbers (like USSI-301 or ISO codes), B/L numbers, clearance ICD/port names (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), routes, costs, freight rates, or prices.',
-            userPrompt: `${profCtx}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}\nCustomer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
+              `You are a polite, helpful human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics. Reply in natural short WhatsApp style (1-3 casual human sentences). MANDATORY LANGUAGE RULE: Reply strictly in ${
+                userLang === 'hindi'
+                  ? 'HINDI (Devanagari script)'
+                  : userLang === 'hinglish'
+                  ? 'HINGLISH (Roman Hindi+English)'
+                  : 'ENGLISH ONLY (do NOT use Hindi or Devanagari characters)'
+              }. If image OCR or PDF document content is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal actual container numbers (like USSI-301 or ISO codes), B/L numbers, clearance ICD/port names (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), internal buying costs, profit margins, or routes.`,
+            userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}\nCustomer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
             temperature: 0.35,
             maxTokens: 200,
             actionContext: 'whatsapp_human_qa',

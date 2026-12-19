@@ -326,6 +326,45 @@ def _save_bot_state(st: Dict[str, Any]) -> None:
         json.dump(st, fp, ensure_ascii=False)
 
 
+def _dismiss_whatsapp_modals(page: Any) -> bool:
+    """Closes any blocking WhatsApp popup modal (e.g. 'The number ... isn't on WhatsApp') so clicks never stall."""
+    dismissed = False
+    try:
+        modal = page.locator('div[role="dialog"], div[data-animate-modal-popup="true"], div[data-animate-modal-body="true"]')
+        if modal.count() > 0 and modal.first.is_visible():
+            for bsel in (
+                'button:has-text("OK")',
+                'button:has-text("Ok")',
+                '[role="button"]:has-text("OK")',
+                'button:has-text("Close")',
+                'button:has-text("ठीक है")',
+                '[aria-label*="Close" i]',
+            ):
+                btn = modal.first.locator(bsel).first
+                if btn.count() > 0 and btn.is_visible():
+                    btn.click()
+                    time.sleep(0.35)
+                    dismissed = True
+                    break
+            if not dismissed:
+                page.keyboard.press("Escape")
+                time.sleep(0.3)
+                dismissed = True
+    except Exception:
+        pass
+    return dismissed
+
+
+def _normalize_wa_digits(raw_phone: str) -> str:
+    """Normalizes 10-digit Indian (+91) and 11-digit China (+86) mobile numbers cleanly before /send?phone=."""
+    digits = re.sub(r"\D", "", str(raw_phone or ""))
+    if len(digits) == 10 and digits[0] in "6789":
+        return "91" + digits
+    if len(digits) == 11 and re.match(r"^1[3-9]\d{9}$", digits):
+        return "86" + digits
+    return digits
+
+
 def _clear_search_filter(page: Any) -> None:
     """Clears the sidebar chat search filter so ALL unread customer chats remain visible."""
     try:
@@ -425,8 +464,8 @@ def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Option
     if cnt == 0:
         return header_title, "", None, None, None
 
-    # Combine up to last 2 incoming bubbles if customer sent multiple short messages
-    start_idx = max(0, cnt - 2)
+    # Extract only the newest trailing incoming message (or last 2 if short caption + attachment)
+    start_idx = max(0, cnt - 1)
     chunks: List[str] = []
     for idx in range(start_idx, cnt):
         msg_el = in_msgs.nth(idx)
@@ -883,26 +922,33 @@ def _snapshot_known_chats_from_sidebar(page: Any) -> None:
 
 def _open_chat_by_phone_or_name(page: Any, target_chat: str, target_phone: str) -> tuple[bool, str]:
     """Opens a WhatsApp chat via sidebar search first, falling back to /send?phone= for unsaved numbers."""
+    _dismiss_whatsapp_modals(page)
     if target_chat and not target_chat.isdigit() and _open_chat_by_name(page, target_chat):
         return True, "sidebar_name"
     if target_phone and len(target_phone) >= 10 and _open_chat_by_name(page, target_phone[-10:]):
         return True, "sidebar_phone"
     if target_phone and len(target_phone) >= 10:
-        wa_digits = target_phone if len(target_phone) > 10 else f"91{target_phone}"
+        wa_digits = _normalize_wa_digits(target_phone)
         try:
             page.goto(f"https://web.whatsapp.com/send?phone={wa_digits}", wait_until="domcontentloaded")
-            deadline = time.time() + 14.0
+            deadline = time.time() + 12.0
             while time.time() < deadline:
                 if _locate_message_composer(page) is not None:
                     return True, "send_url"
-                invalid_modal = page.locator('div[role="dialog"]:has-text("invalid"), div[data-animate-modal-body="true"]:has-text("invalid")')
+                invalid_modal = page.locator(
+                    'div[role="dialog"]:has-text("invalid"), '
+                    'div[role="dialog"]:has-text("isn\'t on WhatsApp"), '
+                    'div[role="dialog"]:has-text("isn\u2019t on WhatsApp"), '
+                    'div[role="dialog"]:has-text("not on WhatsApp"), '
+                    'div[data-animate-modal-body="true"]:has-text("invalid")'
+                )
                 if invalid_modal.count() > 0:
-                    ok_btn = invalid_modal.locator('button, [role="button"]').first
-                    if ok_btn.count() > 0:
-                        ok_btn.click()
-                    return False, "invalid_phone"
+                    _dismiss_whatsapp_modals(page)
+                    return False, "not_on_whatsapp"
                 time.sleep(0.5)
+            _dismiss_whatsapp_modals(page)
         except Exception:
+            _dismiss_whatsapp_modals(page)
             return False, "send_url_failed"
     return False, "not_found"
 
@@ -938,7 +984,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 break
 
             chat_opened, open_reason = _open_chat_by_phone_or_name(page, target_chat, target_phone)
-            if not chat_opened and open_reason in ("invalid_phone", "not_found"):
+            if not chat_opened and open_reason in ("invalid_phone", "not_on_whatsapp", "not_found"):
                 events = _append_event(
                     events,
                     "BROADCAST_SKIPPED",
@@ -1133,11 +1179,9 @@ def run_whatsapp_qr_bot() -> None:
                         data_sync_mode=cfg.get("dataSyncMode", "no_copy"),
                     )
 
-                    # 0. PRIORITIZE LIVE REPLIES & OUTBOX FIRST (never block replies waiting for chat history sync!)
-                    _process_manual_outbox(page, state, events)
-                    _process_notification_queue(page, state, events)
+                    _dismiss_whatsapp_modals(page)
 
-                    # 1. Check unread badges in WhatsApp sidebar (all common selectors across WA versions)
+                    # 0. PRIORITIZE LIVE INCOMING UNREAD REPLIES FIRST (never let broadcast modals or sync starve live chats!)
                     unread_badges = page.locator(
                         '#pane-side span[aria-label*="unread" i], '
                         '#pane-side span[aria-label*="अपठित"], '
@@ -1149,8 +1193,14 @@ def run_whatsapp_qr_bot() -> None:
                         time.sleep(random.uniform(1.1, 1.9))
                         _handle_open_chat_if_needed(page, state, events, cfg)
                     else:
-                        # 1b. Monitor currently open chat immediately
+                        # 0b. Monitor currently open chat immediately
                         _handle_open_chat_if_needed(page, state, events, cfg)
+
+                    # 1. Process manual employee outbox & only drain broadcast queue when no unread incoming chat is waiting
+                    _process_manual_outbox(page, state, events)
+                    if unread_badges.count() == 0:
+                        _process_notification_queue(page, state, events)
+                        _dismiss_whatsapp_modals(page)
 
                     # 1c. Incremental chat-history sync ONLY when Production Sync Mode (`sync_all`) is enabled!
                     if is_sync_all:

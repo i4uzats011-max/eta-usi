@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { getAuthenticatedUser, isAnyAuthenticated } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
 import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
@@ -119,8 +119,33 @@ function resolvePythonCommand(): { cmd: string; prefixArgs: string[] } {
   return { cmd: 'python3', prefixArgs: [] };
 }
 
+function isAnyBotRunning(): boolean {
+  try {
+    const pidFileVal = fs.existsSync(BOT_PID_PATH) ? Number(fs.readFileSync(BOT_PID_PATH, 'utf-8').trim()) : 0;
+    if (isPidRunning(pidFileVal)) return true;
+    const statusVal = readJsonSafe<any>(QR_STATUS_PATH, {});
+    if (isPidRunning(Number(statusVal?.pid || 0))) return true;
+    if (process.platform !== 'win32') {
+      const out = execFileSync('pgrep', ['-f', 'whatsapp_bot.whatsapp_qr_bot'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      return out.length > 0;
+    }
+  } catch {
+    // pgrep exits 1 when no process matches
+  }
+  return false;
+}
+
 function killBotIfRunning() {
   try {
+    const statusVal = readJsonSafe<any>(QR_STATUS_PATH, {});
+    const statusPid = Number(statusVal?.pid || 0);
+    if (statusPid && isPidRunning(statusPid)) {
+      try {
+        process.kill(statusPid);
+      } catch {
+        // ignore
+      }
+    }
     if (fs.existsSync(BOT_PID_PATH)) {
       const pid = Number(fs.readFileSync(BOT_PID_PATH, 'utf-8').trim());
       if (pid && isPidRunning(pid)) {
@@ -131,6 +156,13 @@ function killBotIfRunning() {
         }
       }
       fs.unlinkSync(BOT_PID_PATH);
+    }
+    if (process.platform !== 'win32') {
+      try {
+        execFileSync('pkill', ['-f', 'whatsapp_bot.whatsapp_qr_bot'], { stdio: 'ignore' });
+      } catch {
+        // ignore when none running
+      }
     }
   } catch {
     // ignore
@@ -240,7 +272,7 @@ export async function GET(req: NextRequest) {
   if (!pid && fs.existsSync(BOT_PID_PATH)) {
     pid = Number(fs.readFileSync(BOT_PID_PATH, 'utf-8').trim()) || 0;
   }
-  const botRunning = isPidRunning(pid);
+  const botRunning = isPidRunning(pid) || isAnyBotRunning();
 
   let effectiveStatus = qrStatus.status || 'stopped';
   if (!botRunning && (effectiveStatus === 'connected' || effectiveStatus === 'qr_ready' || effectiveStatus === 'pairing_ready' || effectiveStatus === 'loading')) {
@@ -561,16 +593,21 @@ export async function POST(req: NextRequest) {
 
       if (action === 'restart_qr') {
         killBotIfRunning();
+        await new Promise((r) => setTimeout(r, 350));
         if (body?.clearSession === true && fs.existsSync(SESSION_DIR)) {
           fs.rmSync(SESSION_DIR, { recursive: true, force: true });
         }
       }
 
-      const existingPid = fs.existsSync(BOT_PID_PATH)
-        ? Number(fs.readFileSync(BOT_PID_PATH, 'utf-8').trim())
-        : 0;
-
-      if (!isPidRunning(existingPid)) {
+      if (!isAnyBotRunning()) {
+        for (const lf of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+          const lockPath = path.join(SESSION_DIR, lf);
+          try {
+            if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+          } catch {
+            // ignore
+          }
+        }
         fs.writeFileSync(
           QR_STATUS_PATH,
           JSON.stringify({
