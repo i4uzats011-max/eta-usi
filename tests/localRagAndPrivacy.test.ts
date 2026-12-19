@@ -28,6 +28,8 @@ test('containsWhatsappCustomerPrivateData rejects container actuals, BL, Khatuwa
   assert.equal(containsWhatsappCustomerPrivateData('MBL #HLCU123456').isPrivate, true);
   assert.equal(containsWhatsappCustomerPrivateData('Our buying rate is low and profit margin 18%').isPrivate, true);
   assert.equal(containsWhatsappCustomerPrivateData('Estimated freight rate for Shoes is ₹62–₹83/kg.').isPrivate, false);
+  assert.equal(containsWhatsappCustomerPrivateData('Shipment USSI-380 expected delivery date 2027-01-19', { allowedShipmentCode: 'USSI-380' }).isPrivate, false);
+  assert.equal(containsWhatsappCustomerPrivateData('Shipment USSI-380 clearing at Khatuwas BL #BL999', { allowedShipmentCode: 'USSI-380' }).isPrivate, true);
   assert.equal(containsWhatsappCustomerPrivateData('Shipment code BENVFS (14 CTN) Monday tak expected hai.').isPrivate, false);
 });
 

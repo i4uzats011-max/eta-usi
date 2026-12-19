@@ -16,6 +16,7 @@ Local-Only WhatsApp Web QR Vector Bot (NEVER deployed/run on Vercel)
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import random
@@ -38,8 +39,10 @@ BOT_PID_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot.pid")
 MANUAL_OUTBOX_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_manual_outbox.json")
 NOTIFICATION_QUEUE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_notification_queue.json")
 KNOWN_CHATS_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_known_chats.json")
-ANTI_BAN_HOURLY_CAP = 18
-ANTI_BAN_DAILY_CAP = 85
+ANTI_BAN_HOURLY_CAP = 45
+ANTI_BAN_DAILY_CAP = 300
+ANTI_BAN_BROADCAST_HOURLY_CAP = 15
+ANTI_BAN_BROADCAST_DAILY_CAP = 75
 
 
 def _ensure_sqlite_wa_table() -> None:
@@ -77,7 +80,7 @@ def _ensure_sqlite_wa_table() -> None:
 
 
 def _load_bot_config() -> Dict[str, Any]:
-    default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "no_copy") or "no_copy").strip().lower()
+    default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "sync_all") or "sync_all").strip().lower()
     cfg = {
         "mlModeEnabled": True,
         "confidenceThreshold": 0.50,
@@ -85,7 +88,7 @@ def _load_bot_config() -> Dict[str, Any]:
         "billingGroupName": "bill",
         "loginMode": os.environ.get("WHATSAPP_LOGIN_MODE", "qr"),
         "pairingPhone": os.environ.get("WHATSAPP_PAIRING_PHONE", ""),
-        "dataSyncMode": "sync_all" if default_sync == "sync_all" else "no_copy",
+        "dataSyncMode": "no_copy" if default_sync == "no_copy" else "sync_all",
     }
     if os.path.exists(BOT_CONFIG_PATH):
         try:
@@ -97,8 +100,8 @@ def _load_bot_config() -> Dict[str, Any]:
                 cfg["billingGroupName"] = str(loaded.get("billingGroupName", "bill") or "bill").strip()
                 cfg["loginMode"] = str(loaded.get("loginMode", cfg["loginMode"]) or "qr").strip().lower()
                 cfg["pairingPhone"] = str(loaded.get("pairingPhone", cfg["pairingPhone"]) or "").strip()
-                raw_sync = str(loaded.get("dataSyncMode", cfg["dataSyncMode"]) or "no_copy").strip().lower()
-                cfg["dataSyncMode"] = "sync_all" if raw_sync == "sync_all" else "no_copy"
+                raw_sync = str(loaded.get("dataSyncMode", cfg["dataSyncMode"]) or "sync_all").strip().lower()
+                cfg["dataSyncMode"] = "no_copy" if raw_sync == "no_copy" else "sync_all"
         except Exception:
             pass
     return cfg
@@ -123,7 +126,8 @@ def _write_qr_status(
     pending_human: Optional[Dict[str, Any]] = None,
     pairing_code: Optional[str] = None,
     login_mode: str = "qr",
-    data_sync_mode: str = "no_copy",
+    data_sync_mode: str = "sync_all",
+    account_owner_phone: str = "",
 ) -> None:
     os.makedirs(DATA_STORE_DIR, exist_ok=True)
     if qr_png_bytes:
@@ -156,7 +160,8 @@ def _write_qr_status(
         "hasQrImage": bool(qr_png_bytes or (status == "qr_ready" and os.path.exists(QR_IMAGE_PATH))),
         "pairingCode": "" if status == "connected" else (pairing_code or ""),
         "loginMode": login_mode or "qr",
-        "dataSyncMode": "sync_all" if data_sync_mode == "sync_all" else "no_copy",
+        "dataSyncMode": "no_copy" if data_sync_mode == "no_copy" else "sync_all",
+        "accountOwnerPhone": account_owner_phone or "",
         "pid": os.getpid(),
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "events": existing_events[-50:],
@@ -228,13 +233,13 @@ def _locate_message_composer(page: Any) -> Any:
 
 
 def _next_human_variable_gap_sec() -> float:
-    """Non-uniform anti-ban delay distribution (short burst, medium pause, or longer human break)."""
+    """Anti-ban broadcast delay curve: 55-135s between sends, plus periodic 3-8m natural breaks."""
     r = random.random()
-    if r < 0.55:
-        return random.uniform(25.0, 58.0)
-    if r < 0.85:
-        return random.uniform(62.0, 180.0)
-    return random.uniform(210.0, 540.0)
+    if r < 0.60:
+        return random.uniform(55.0, 105.0)
+    if r < 0.88:
+        return random.uniform(110.0, 210.0)
+    return random.uniform(240.0, 480.0)
 
 
 def _can_send_under_antiban_quota(state: Dict[str, Any]) -> bool:
@@ -243,6 +248,20 @@ def _can_send_under_antiban_quota(state: Dict[str, Any]) -> bool:
     state["sent_timestamps"] = ts_list
     last_hour = [t for t in ts_list if now - t < 3600]
     return len(last_hour) < ANTI_BAN_HOURLY_CAP and len(ts_list) < ANTI_BAN_DAILY_CAP
+
+
+def _can_send_broadcast_quota(state: Dict[str, Any]) -> bool:
+    now = time.time()
+    ts_list = [float(t) for t in state.get("broadcast_timestamps", []) if now - float(t) < 86400]
+    state["broadcast_timestamps"] = ts_list
+    last_hour = [t for t in ts_list if now - t < 3600]
+    return len(last_hour) < ANTI_BAN_BROADCAST_HOURLY_CAP and len(ts_list) < ANTI_BAN_BROADCAST_DAILY_CAP
+
+
+def _record_broadcast_timestamp(state: Dict[str, Any]) -> None:
+    ts_list = [float(t) for t in state.get("broadcast_timestamps", []) if time.time() - float(t) < 86400]
+    ts_list.append(time.time())
+    state["broadcast_timestamps"] = ts_list
 
 
 def _record_sent_timestamp(state: Dict[str, Any]) -> None:
@@ -526,51 +545,39 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
         return []
 
 
-def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Optional[str], Optional[str], Optional[str]]:
-    """Extracts contact title, trailing incoming message, image screenshot, and any PDF attachment."""
-    header_title = "Client"
-    for hsel in ("#main header span[dir='auto']", "#main header span[title]", "header span[dir='auto']", "header span[title]"):
-        try:
-            hloc = page.locator(hsel).first
-            if hloc.count() > 0:
-                val = (hloc.get_attribute("title") or hloc.inner_text() or "").strip()
-                if val:
-                    header_title = val
-                    break
-        except Exception:
-            continue
+def _extract_logged_in_owner_phone(page: Any) -> str:
+    """Reads the currently logged-in WhatsApp account mobile digits from WhatsApp Web localStorage."""
+    try:
+        raw = page.evaluate(
+            "() => localStorage.getItem('last-wid-md') || localStorage.getItem('last-wid') || ''"
+        )
+        m = re.search(r"(\d{10,15})", str(raw or ""))
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
 
-    bubbles = _list_chat_bubbles_with_direction(page)
-    if not bubbles:
-        return header_title, "", None, None, None
 
-    # Ignore if the very last bubble in chat is already OUR outgoing reply!
-    last_b = bubbles[-1]
-    if last_b.get("dir") == "out":
-        return header_title, "", None, None, None
-
-    q_text = str(last_b.get("text") or "").strip()
+def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str]]:
     img_b64: Optional[str] = None
     pdf_b64: Optional[str] = None
     pdf_name: Optional[str] = None
+    dom_sel = "#main [data-id]" if b.get("usedDataId") else "#main div.message-in, #main div.message-out"
+    loc = page.locator(dom_sel).nth(int(b.get("domIdx", 0)))
 
-    dom_sel = "#main [data-id]" if last_b.get("usedDataId") else "#main div.message-in, #main div.message-out"
-    last_in_loc = page.locator(dom_sel).nth(int(last_b.get("domIdx", 0)))
-
-    if last_b.get("hasImg"):
+    if b.get("hasImg"):
         try:
-            img_el = last_in_loc.locator("img[src^='blob:']")
+            img_el = loc.locator("img[src^='blob:']")
             if img_el.count() > 0:
                 raw_png = img_el.first.screenshot()
                 img_b64 = base64.b64encode(raw_png).decode("ascii")
         except Exception:
             img_b64 = None
 
-    if last_b.get("hasPdf"):
+    if b.get("hasPdf"):
         try:
-            pdf_name = str(last_b.get("pdfName") or "document.pdf")
-            pdf_title_el = last_in_loc.locator("[title$='.pdf' i], [title*='.pdf' i]")
-            doc_btn = last_in_loc.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.pdf' i]")
+            pdf_name = str(b.get("pdfName") or "document.pdf")
+            pdf_title_el = loc.locator("[title$='.pdf' i], [title*='.pdf' i]")
+            doc_btn = loc.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.pdf' i]")
             if pdf_title_el.count() > 0 or doc_btn.count() > 0:
                 dl_target = doc_btn.first if doc_btn.count() > 0 else pdf_title_el.first
                 with page.expect_download(timeout=12000) as dl_info:
@@ -590,7 +597,55 @@ def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Option
         except Exception:
             pdf_b64 = None
 
-    return header_title, q_text, img_b64, pdf_b64, pdf_name
+    return img_b64, pdf_b64, pdf_name
+
+
+def _extract_trailing_incoming_bubbles(page: Any, max_trailing: int = 5) -> tuple[str, List[Dict[str, Any]]]:
+    """Extracts contact title and all consecutive trailing incoming bubbles after our last outgoing reply."""
+    header_title = "Client"
+    for hsel in ("#main header span[dir='auto']", "#main header span[title]", "header span[dir='auto']", "header span[title]"):
+        try:
+            hloc = page.locator(hsel).first
+            if hloc.count() > 0:
+                val = (hloc.get_attribute("title") or hloc.inner_text() or "").strip()
+                if val:
+                    header_title = val
+                    break
+        except Exception:
+            continue
+
+    bubbles = _list_chat_bubbles_with_direction(page)
+    if not bubbles or bubbles[-1].get("dir") == "out":
+        return header_title, []
+
+    trailing: List[Dict[str, Any]] = []
+    for b in reversed(bubbles):
+        if b.get("dir") == "out":
+            break
+        trailing.append(b)
+    trailing.reverse()
+    trailing = trailing[-max(1, max_trailing):]
+
+    out_items: List[Dict[str, Any]] = []
+    for b in trailing:
+        q_text = str(b.get("text") or "").strip()
+        img_b64, pdf_b64, pdf_name = _extract_bubble_media(page, b)
+        if q_text or img_b64 or pdf_b64:
+            out_items.append({
+                "text": q_text,
+                "img_b64": img_b64,
+                "pdf_b64": pdf_b64,
+                "pdf_name": pdf_name,
+            })
+    return header_title, out_items
+
+
+def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Optional[str], Optional[str], Optional[str]]:
+    header_title, items = _extract_trailing_incoming_bubbles(page, max_trailing=1)
+    if not items:
+        return header_title, "", None, None, None
+    last_item = items[-1]
+    return header_title, last_item["text"], last_item["img_b64"], last_item["pdf_b64"], last_item["pdf_name"]
 
 
 def _process_manual_outbox(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
@@ -631,113 +686,143 @@ def _process_manual_outbox(page: Any, state: Dict[str, Any], events: List[Dict[s
 
 
 def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> bool:
-    header_title, q_text, img_b64, pdf_b64, pdf_name = _extract_latest_incoming_from_open_chat(page)
-    if not q_text and not img_b64 and not pdf_b64:
+    header_title, trailing_items = _extract_trailing_incoming_bubbles(page, max_trailing=5)
+    if not trailing_items:
         return False
 
-    msg_sig = f"{header_title}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
-    last_ts = state.get("last_reply_ts", {}).get(header_title, 0)
-    if msg_sig in state.get("replied_sigs", {}) or (time.time() - last_ts <= 20):
-        return False
+    no_copy_mode = cfg.get("dataSyncMode") == "no_copy"
+    owner_phone = str(state.get("account_owner_phone") or "")
+    handled_any = False
+    replies_in_burst = 0
 
-    no_copy_mode = cfg.get("dataSyncMode") != "sync_all"
-    res = _call_local_whatsapp_ml({
-        "action": "query",
-        "chatKey": header_title,
-        "senderName": header_title,
-        "messageText": q_text,
-        "imageBase64": img_b64,
-        "pdfBase64": pdf_b64,
-        "pdfFileName": pdf_name,
-        "noCopy": no_copy_mode,
-    })
-    state.setdefault("replied_sigs", {})[msg_sig] = time.time()
-    conf_score = float(res.get("confidenceScore", 0))
-    min_conf = float(cfg.get("confidenceThreshold", 0.50))
+    all_bubbles = _list_chat_bubbles_with_direction(page)
+    ctx_lines: List[str] = []
+    for cb in all_bubbles[:-len(trailing_items)][-6:]:
+        c_txt = str(cb.get("text") or "").strip()
+        if c_txt:
+            ctx_lines.append(f"{'Me' if cb.get('dir') == 'out' else header_title}: {c_txt[:180]}")
+    recent_ctx_str = "\n".join(ctx_lines)
 
-    # Dispatcher Auto-Bill & E-Way Hook (Group name match OR content-based Vehicle+Container/Marka+Carton/Pallet detection)
-    billing_kw_list = [k.strip().lower() for k in str(cfg.get("billingGroupName") or "bill").split(",") if k.strip()]
-    group_name_matched = any(k in header_title.lower() for k in billing_kw_list)
-    looks_like_dispatcher_payload = bool(
-        (img_b64 and re.search(r"\b(?:ussi|usi|mm|ctn|carton|pallet|plt|marka)\b", q_text, re.I))
-        or (
-            re.search(r"\b[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{3,4}\b", q_text, re.I)
-            and re.search(r"\b(?:ussi|usi|mm)[-_ ]?\d{1,5}|\d{1,5}\s*(?:ctn|carton|pallet|plt)\b", q_text, re.I)
+    for idx_b, item in enumerate(trailing_items):
+        q_text = item["text"]
+        img_b64 = item["img_b64"]
+        pdf_b64 = item["pdf_b64"]
+        pdf_name = item["pdf_name"]
+        raw_sig = f"{header_title}::{q_text[:120]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
+        msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+        if raw_sig in state.get("replied_sigs", {}) or msg_sig in state.get("replied_sigs", {}):
+            continue
+
+        res = _call_local_whatsapp_ml({
+            "action": "query",
+            "chatKey": header_title,
+            "accountOwnerPhone": owner_phone,
+            "senderName": header_title,
+            "messageText": q_text,
+            "recentChatContext": recent_ctx_str,
+            "imageBase64": img_b64,
+            "pdfBase64": pdf_b64,
+            "pdfFileName": pdf_name,
+            "noCopy": no_copy_mode,
+        })
+        state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+        handled_any = True
+        conf_score = float(res.get("confidenceScore", 0))
+        min_conf = float(cfg.get("confidenceThreshold", 0.50))
+
+        # Dispatcher Auto-Bill & E-Way Hook
+        billing_kw_list = [k.strip().lower() for k in str(cfg.get("billingGroupName") or "bill").split(",") if k.strip()]
+        group_name_matched = any(k in header_title.lower() for k in billing_kw_list)
+        looks_like_dispatcher_payload = bool(
+            (img_b64 and re.search(r"\b(?:ussi|usi|mm|ctn|carton|pallet|plt|marka)\b", q_text, re.I))
+            or (
+                re.search(r"\b[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{3,4}\b", q_text, re.I)
+                and re.search(r"\b(?:ussi|usi|mm)[-_ ]?\d{1,5}|\d{1,5}\s*(?:ctn|carton|pallet|plt)\b", q_text, re.I)
+            )
         )
-    )
-    if (group_name_matched or looks_like_dispatcher_payload) and (q_text or img_b64):
-        try:
-            bill_res = _call_local_whatsapp_ml({
-                "action": "dispatcher_bill_parse",
-                "chatKey": header_title,
-                "senderName": header_title,
-                "messageText": q_text,
-                "imageBase64": img_b64,
-            })
-            if bill_res.get("autoBillApproved") and bill_res.get("matched") and bill_res.get("replySummary"):
-                state.setdefault("replied_sigs", {})[msg_sig] = time.time()
-                if _can_send_under_antiban_quota(state):
-                    time.sleep(random.uniform(2.8, 6.2))
-                    if _human_type_and_send(page, bill_res["replySummary"]):
-                        _record_sent_timestamp(state)
-                        state.setdefault("last_reply_ts", {})[header_title] = time.time()
-                        conf_pct = float(bill_res.get("billConfidence", 0.95) or 0.95)
-                        events = _append_event(events, "DISPATCHER_AUTOBILL", header_title, q_text or "[Vehicle Image]", bill_res["replySummary"], conf_pct, "BILL_GROUP_ML")
-                        _save_bot_state(state)
-                        return True
-        except Exception:
-            pass
+        if (group_name_matched or looks_like_dispatcher_payload) and (q_text or img_b64):
+            try:
+                bill_res = _call_local_whatsapp_ml({
+                    "action": "dispatcher_bill_parse",
+                    "chatKey": header_title,
+                    "senderName": header_title,
+                    "messageText": q_text,
+                    "imageBase64": img_b64,
+                })
+                if bill_res.get("autoBillApproved") and bill_res.get("matched") and bill_res.get("replySummary"):
+                    if _can_send_under_antiban_quota(state):
+                        time.sleep(random.uniform(2.8, 5.8))
+                        if _human_type_and_send(page, bill_res["replySummary"]):
+                            _record_sent_timestamp(state)
+                            state.setdefault("last_reply_ts", {})[header_title] = time.time()
+                            conf_pct = float(bill_res.get("billConfidence", 0.95) or 0.95)
+                            events = _append_event(events, "DISPATCHER_AUTOBILL", header_title, q_text or "[Vehicle Image]", bill_res["replySummary"], conf_pct, "BILL_GROUP_ML")
+                            replies_in_burst += 1
+                            if replies_in_burst >= 3:
+                                break
+                            continue
+            except Exception:
+                pass
 
-    if cfg["mlModeEnabled"] and res.get("shouldReply") and res.get("replyText") and conf_score >= min_conf:
-        if not _can_send_under_antiban_quota(state):
-            print("[ANTI-BAN QUOTA] Hourly/Daily cap reached; deferring automatic reply safely.", flush=True)
-            return False
-        delay_s = min(9.5, max(2.8, float(res.get("humanDelayMs", 4200)) / 1000.0))
-        time.sleep(delay_s)
-        if _human_type_and_send(page, res["replyText"]):
-            _record_sent_timestamp(state)
-            state.setdefault("last_reply_ts", {})[header_title] = time.time()
-            if not no_copy_mode:
-                _save_local_qa_log(
-                    header_title, header_title, q_text, res["replyText"],
-                    str(res.get("replySource", "ML")), conf_score, False
-                )
-            events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", res["replyText"], conf_score, str(res.get("replySource", "ML")))
-            print(f"[REPLIED conf={conf_score}] {header_title}: {res['replyText'][:70]}", flush=True)
-    else:
-        out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
-        last_out_prev = out_texts[-1] if out_texts else ""
-        q_disp = q_text or res.get("imageSummary", "") or "[Image Query]"
-        state.setdefault("pending_human", {})[header_title] = {
-            "question": q_disp,
-            "imageSummary": res.get("imageSummary", ""),
-            "last_seen_out": last_out_prev,
-            "confidence": conf_score,
-            "employeeInternalContext": res.get("employeeInternalContext", ""),
-            "employeeSuggestedDraft": res.get("employeeSuggestedDraft", ""),
-            "ts": time.time(),
-        }
-        events = _append_event(
-            events,
-            "NO_REPLY_SILENT",
-            header_title,
-            q_disp,
-            "",
-            conf_score,
-            "SILENT_UNKNOWN" if cfg["mlModeEnabled"] else "MANUAL_ONLY",
+        if cfg["mlModeEnabled"] and res.get("shouldReply") and res.get("replyText") and conf_score >= min_conf:
+            if not _can_send_under_antiban_quota(state):
+                print("[ANTI-BAN QUOTA] Hourly/Daily reply cap reached; deferring safely.", flush=True)
+                break
+            delay_s = min(7.5, max(2.2, float(res.get("humanDelayMs", 3600)) / 1000.0)) if idx_b == 0 else random.uniform(2.0, 3.8)
+            time.sleep(delay_s)
+            if _human_type_and_send(page, res["replyText"]):
+                _record_sent_timestamp(state)
+                state.setdefault("last_reply_ts", {})[header_title] = time.time()
+                if not no_copy_mode:
+                    _save_local_qa_log(
+                        header_title, header_title, q_text, res["replyText"],
+                        str(res.get("replySource", "ML")), conf_score, False
+                    )
+                events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", res["replyText"], conf_score, str(res.get("replySource", "ML")))
+                print(f"[REPLIED conf={conf_score}] {header_title}: {res['replyText'][:70]}", flush=True)
+                replies_in_burst += 1
+                if replies_in_burst >= 3:
+                    break
+        else:
+            out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
+            last_out_prev = out_texts[-1] if out_texts else ""
+            q_disp = q_text or res.get("imageSummary", "") or "[Image Query]"
+            state.setdefault("pending_human", {})[header_title] = {
+                "question": q_disp,
+                "imageSummary": res.get("imageSummary", ""),
+                "last_seen_out": last_out_prev,
+                "confidence": conf_score,
+                "employeeInternalContext": res.get("employeeInternalContext", ""),
+                "employeeSuggestedDraft": res.get("employeeSuggestedDraft", ""),
+                "ts": time.time(),
+            }
+            events = _append_event(
+                events,
+                "NO_REPLY_SILENT",
+                header_title,
+                q_disp,
+                "",
+                conf_score,
+                "SILENT_UNKNOWN" if cfg["mlModeEnabled"] else "MANUAL_ONLY",
+            )
+            print(f"[SILENT conf={conf_score}] No auto-reply to '{header_title}' — Employee Assist queued", flush=True)
+
+        if q_text:
+            ctx_lines.append(f"{header_title}: {q_text[:180]}")
+            recent_ctx_str = "\n".join(ctx_lines[-6:])
+
+    if handled_any:
+        _save_bot_state(state)
+        _write_qr_status(
+            "connected",
+            "Connected · No-Copy Privacy Mode" if no_copy_mode else "Connected · Full Sync & Live Reply Active",
+            events=events,
+            pending_human=state.get("pending_human"),
+            login_mode=cfg.get("loginMode", "qr"),
+            data_sync_mode=cfg.get("dataSyncMode", "sync_all"),
+            account_owner_phone=owner_phone,
         )
-        print(f"[SILENT conf={conf_score}] No auto-reply to '{header_title}' — Employee Assist queued", flush=True)
-
-    _save_bot_state(state)
-    _write_qr_status(
-        "connected",
-        "Connected · No-Copy Privacy Mode" if no_copy_mode else "Connected · ML Mode Active",
-        events=events,
-        pending_human=state.get("pending_human"),
-        login_mode=cfg.get("loginMode", "qr"),
-        data_sync_mode=cfg.get("dataSyncMode", "no_copy"),
-    )
-    return True
+    return handled_any
 
 
 def _sync_next_chat_batch_concurrently(
@@ -844,7 +929,13 @@ def _sync_next_chat_batch_concurrently(
                 except Exception:
                     pass
 
-            sync_res = _call_local_whatsapp_ml({"action": "ingest_chat_history", "items": history_batch, "noCopy": False})
+            owner_phone = str(state.get("account_owner_phone") or "")
+            sync_res = _call_local_whatsapp_ml({
+                "action": "ingest_chat_history",
+                "accountOwnerPhone": owner_phone,
+                "items": history_batch,
+                "noCopy": False,
+            })
             events = _append_event(
                 events,
                 "HISTORY_SYNCED",
@@ -951,37 +1042,79 @@ def _try_pair_with_phone_number(page: Any, raw_phone: str) -> tuple[bool, str]:
         return False, f"Pairing error: {str(exc)[:100]}"
 
 
-def _snapshot_known_chats_from_sidebar(page: Any) -> None:
-    """Saves visible chat names & mobile numbers from WhatsApp sidebar for 1-by-1 broadcast discovery."""
+def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to_db: bool = True) -> None:
+    """Scrolls WhatsApp sidebar to scrape ALL contact names & mobile numbers, saving them tagged by owner_phone."""
     try:
-        rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
-        cnt = min(60, rows.count())
-        if cnt <= 0:
-            return
         seen: Dict[str, Any] = {}
         if os.path.exists(KNOWN_CHATS_PATH):
             try:
                 old = json.load(open(KNOWN_CHATS_PATH, "r", encoding="utf-8"))
                 if isinstance(old, list):
                     for item in old:
-                        k = str(item.get("chatKey") or item.get("phone") or "").strip()
-                        if k:
+                        k = f"{item.get('accountOwnerPhone','') or ''}:{item.get('chatKey') or item.get('phone') or ''}"
+                        if k.strip(":"):
                             seen[k] = item
             except Exception:
                 pass
-        for idx in range(cnt):
-            try:
-                sp = rows.nth(idx).locator("span[title]").first
-                title = (sp.get_attribute("title") or "").strip() if sp.count() > 0 else ""
-                if not title:
+
+        new_contacts: List[Dict[str, Any]] = []
+        for step in range(8):
+            rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
+            cnt = min(50, rows.count())
+            for idx in range(cnt):
+                try:
+                    row_el = rows.nth(idx)
+                    sp = row_el.locator("span[title]").first
+                    title = (sp.get_attribute("title") or "").strip() if sp.count() > 0 else ""
+                    if not title:
+                        continue
+                    row_txt = (row_el.inner_text() or "").strip()
+                    m_phone = re.search(r"(\+?\d[\d\s\-]{8,15}\d)", f"{title} {row_txt}")
+                    raw_digits = re.sub(r"\D", "", m_phone.group(1) if m_phone else title)
+                    phone = _normalize_wa_digits(raw_digits) if len(raw_digits) >= 10 else ""
+                    entry_key = f"{owner_phone or ''}:{title}"
+                    if entry_key not in seen:
+                        new_contacts.append({
+                            "chatKey": title,
+                            "senderName": title,
+                            "phoneNumber": phone,
+                            "messageText": re.sub(r"\s+", " ", row_txt)[:220] or f"WhatsApp Contact: {title}",
+                            "messageType": "chat_history_sync",
+                        })
+                    seen[entry_key] = {
+                        "chatKey": title,
+                        "phone": phone,
+                        "name": title,
+                        "accountOwnerPhone": owner_phone,
+                        "source": "whatsapp_sidebar",
+                    }
+                except Exception:
                     continue
-                digits = re.sub(r"\D", "", title)
-                phone = digits if len(digits) >= 10 else ""
-                seen[title] = {"chatKey": title, "phone": phone, "name": title, "source": "whatsapp_sidebar"}
+            try:
+                page.evaluate("() => { const p = document.querySelector('#pane-side'); if (p) p.scrollTop += 460; }")
+                time.sleep(0.35)
             except Exception:
-                continue
+                break
+
+        try:
+            page.evaluate("() => { const p = document.querySelector('#pane-side'); if (p) p.scrollTop = 0; }")
+        except Exception:
+            pass
+
         with open(KNOWN_CHATS_PATH, "w", encoding="utf-8") as fp:
-            json.dump(list(seen.values())[:500], fp, ensure_ascii=False, indent=2)
+            json.dump(list(seen.values())[:1000], fp, ensure_ascii=False, indent=2)
+
+        if sync_to_db and new_contacts:
+            for i in range(0, len(new_contacts), 50):
+                try:
+                    _call_local_whatsapp_ml({
+                        "action": "ingest_chat_history",
+                        "accountOwnerPhone": owner_phone,
+                        "items": new_contacts[i:i + 50],
+                        "noCopy": False,
+                    })
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -1026,8 +1159,6 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
     now = time.time()
     if now < float(state.get("next_notif_allowed_ts", 0)):
         return
-    if not _can_send_under_antiban_quota(state):
-        return
     try:
         queue = json.load(open(NOTIFICATION_QUEUE_PATH, "r", encoding="utf-8"))
         if not isinstance(queue, list) or len(queue) == 0:
@@ -1036,15 +1167,21 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         return
 
     processed_idx = -1
+    owner_phone = str(state.get("account_owner_phone") or "")
     for i, job in enumerate(queue):
         if not job.get("partyVerified100Pct"):
             continue
         if float(job.get("notBeforeTs", 0)) <= now:
+            job_kind = str(job.get("kind") or "PARTY_RATE_NOTIFIED")
+            is_broadcast = job_kind == "PUBLIC_BROADCAST"
+            if is_broadcast and not _can_send_broadcast_quota(state):
+                return
+            if not is_broadcast and not _can_send_under_antiban_quota(state):
+                return
             target_chat = str(job.get("chatKey") or "").strip()
             target_phone = re.sub(r"\D", "", str(job.get("phone") or ""))
             msg_text = str(job.get("messageText") or "").strip()
             job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
-            job_kind = str(job.get("kind") or "PARTY_RATE_NOTIFIED")
             if not msg_text:
                 processed_idx = i
                 break
@@ -1061,25 +1198,27 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                     job_source,
                 )
                 processed_idx = i
-                state["next_notif_allowed_ts"] = time.time() + random.uniform(4.0, 9.0)
+                state["next_notif_allowed_ts"] = time.time() + random.uniform(6.0, 14.0)
                 _save_bot_state(state)
                 break
 
             if chat_opened:
-                time.sleep(random.uniform(2.5, 5.5))
+                time.sleep(random.uniform(3.2, 6.8))
                 if _human_type_and_send(page, msg_text):
+                    if is_broadcast:
+                        _record_broadcast_timestamp(state)
                     _record_sent_timestamp(state)
                     state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
                     event_kind = (
                         "PUBLIC_BROADCAST"
-                        if job_kind == "PUBLIC_BROADCAST"
+                        if is_broadcast
                         else f"ACCOUNTING_{job_kind}"
                         if job_source == "ACCOUNTING_AUTOMATION"
                         else "PARTY_RATE_NOTIFIED"
                     )
                     event_label = (
                         f"Public Broadcast -> {target_phone or target_chat}"
-                        if job_kind == "PUBLIC_BROADCAST"
+                        if is_broadcast
                         else f"Accounting ({job_kind}) -> {target_phone or target_chat}"
                         if job_source == "ACCOUNTING_AUTOMATION"
                         else f"Receipt #{job.get('receipt', '')} Rate Update"
@@ -1095,7 +1234,13 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                     )
                     processed_idx = i
                     _save_bot_state(state)
-                    _write_qr_status("connected", "Connected · Live Reply & 1-by-1 Queue Active", events=events, pending_human=state.get("pending_human"))
+                    _write_qr_status(
+                        "connected",
+                        "Connected · Live Reply & 1-by-1 Anti-Ban Broadcast Active",
+                        events=events,
+                        pending_human=state.get("pending_human"),
+                        account_owner_phone=owner_phone,
+                    )
                     break
 
     if processed_idx >= 0:
@@ -1230,13 +1375,17 @@ def run_whatsapp_qr_bot() -> None:
                         continue
 
                     active_pairing_code = ""
+                    owner_phone = _extract_logged_in_owner_phone(page)
+                    if owner_phone and state.get("account_owner_phone") != owner_phone:
+                        state["account_owner_phone"] = owner_phone
+                        _save_bot_state(state)
                     is_sync_all = cfg.get("dataSyncMode") == "sync_all"
                     if is_sync_all and (time.time() - last_sidebar_snapshot_ts >= 60):
-                        _snapshot_known_chats_from_sidebar(page)
+                        _snapshot_known_chats_from_sidebar(page, owner_phone=owner_phone, sync_to_db=True)
                         last_sidebar_snapshot_ts = time.time()
 
                     if is_sync_all:
-                        sync_label = "Live Auto-Reply + Syncing Profiles" if not state.get("initial_history_synced") else "Connected · Full Sync & ML Active"
+                        sync_label = "Live Auto-Reply + Syncing Contacts & Profiles" if not state.get("initial_history_synced") else "Connected · Full Sync & Live Auto-Reply Active"
                     else:
                         sync_label = "Connected · Privacy No-Copy Testing Mode (Zero DB Save)"
                     _write_qr_status(
@@ -1245,7 +1394,8 @@ def run_whatsapp_qr_bot() -> None:
                         events=events,
                         pending_human=state.get("pending_human"),
                         login_mode=cfg.get("loginMode", "qr"),
-                        data_sync_mode=cfg.get("dataSyncMode", "no_copy"),
+                        data_sync_mode=cfg.get("dataSyncMode", "sync_all"),
+                        account_owner_phone=owner_phone,
                     )
 
                     _dismiss_whatsapp_modals(page)

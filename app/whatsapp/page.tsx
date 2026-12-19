@@ -34,6 +34,7 @@ interface WaState {
   pairingCode?: string;
   loginMode?: 'qr' | 'pairing';
   pairingPhone?: string;
+  accountOwnerPhone?: string;
   dataSyncMode?: 'no_copy' | 'sync_all';
   updatedAt: string | null;
   botRunning: boolean;
@@ -101,7 +102,7 @@ export default function PrivateWhatsappQrPage() {
   const [selectedLoginMode, setSelectedLoginMode] = useState<'qr' | 'pairing'>('qr');
   const [pairingPhoneInput, setPairingPhoneInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
-  const [selectedDataSyncMode, setSelectedDataSyncMode] = useState<'no_copy' | 'sync_all'>('no_copy');
+  const [selectedDataSyncMode, setSelectedDataSyncMode] = useState<'no_copy' | 'sync_all'>('sync_all');
   const [syncModeInitialized, setSyncModeInitialized] = useState(false);
 
   // 1-by-1 Anti-Ban Public Broadcast to All Mobile Numbers
@@ -270,7 +271,7 @@ export default function PrivateWhatsappQrPage() {
       const data = await res.json();
       if (res.ok && data?.success) {
         setBroadcastFeedback(
-          `✅ Queued ${data.queuedCount} numbers for 1-by-1 Anti-Ban sending (random 35–95s human cadence so WhatsApp never blocks).`,
+          `✅ Queued ${data.queuedCount} numbers for 1-by-1 Anti-Ban sending (typing keystroke-by-keystroke with 55–135s+ gaps in VPS background).`,
         );
         setBroadcastMessage('');
         await fetchState();
@@ -441,21 +442,81 @@ export default function PrivateWhatsappQrPage() {
               </div>
             ) : status === 'connected' ? (
               <div className="space-y-4">
-                <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-3">
-                  <CheckCircle2 className="w-8 h-8 text-emerald-400 shrink-0" />
-                  <div>
-                    <div className="text-sm font-black text-emerald-300">WhatsApp Web Connected on Local Machine</div>
+                <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-3">
+                  <CheckCircle2 className="w-8 h-8 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-black text-emerald-300">WhatsApp Web Connected 24/7 on VPS</span>
+                      {waState?.accountOwnerPhone && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-mono text-[10px] font-bold">
+                          +{waState.accountOwnerPhone}
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] font-bold">
+                        24/7 Background Active · Safe to close tab or PC
+                      </span>
+                    </div>
                     <div className="text-xs text-slate-400">{waState?.detail || 'Listening for incoming unread chats & images...'}</div>
                   </div>
                 </div>
 
-                {/* ML Mode & Strict Silent Toggle */}
+                {/* Full Contact & Chat Web-Scraping Sync Status */}
+                <div className="p-4 rounded-2xl bg-slate-950 border border-cyan-500/30 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <div className="text-xs font-black text-white flex items-center gap-1.5">
+                        <Users className="w-4 h-4 text-cyan-400" />
+                        <span>Full Contact &amp; Chat Web-Scraping Sync</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                            waState?.dataSyncMode !== 'no_copy'
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                          }`}
+                        >
+                          {waState?.dataSyncMode !== 'no_copy' ? 'SYNC ALL: ON' : 'NO-COPY: 0 DB SYNC'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {(waState?.syncedProfiles || []).length} Contacts/Profiles · {(waState?.syncedChats || []).length} Known Chats · {waState?.totalVectors ?? 0} Vectors saved in PostgreSQL
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setSelectedDataSyncMode('sync_all');
+                          handleBotAction('trigger_full_sync', { dataSyncMode: 'sync_all' });
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-[11px] font-black flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3 h-3" /> Re-Scrape All Now
+                      </button>
+                      <button
+                        disabled={actionBusy}
+                        onClick={() => {
+                          const nextMode = waState?.dataSyncMode === 'no_copy' ? 'sync_all' : 'no_copy';
+                          setSelectedDataSyncMode(nextMode);
+                          handleBotAction(nextMode === 'sync_all' ? 'trigger_full_sync' : 'set_config', { dataSyncMode: nextMode });
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {waState?.dataSyncMode === 'no_copy' ? 'Enable Full Sync' : 'Switch to No-Copy'}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-slate-500">
+                    Session &amp; scraped chats stay saved on VPS even if you close this tab, shut down your PC, or disconnect WhatsApp. Only Developer Tab (/admin/visitors) can delete data per mobile number.
+                  </p>
+                </div>
+
+                {/* ML Mode, Human Learning & Strict Silent Toggle */}
                 <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-black text-white flex items-center gap-1.5">
                         <Bot className="w-4 h-4 text-cyan-400" />
-                        <span>ML Auto-Reply Mode</span>
+                        <span>ML Auto-Reply + Human Co-Pilot</span>
                       </div>
                       <p className="text-[11px] text-slate-400">
                         Reply if confident (&ge;{Math.round((waState?.confidenceThreshold || 0.50) * 100)}%) &amp; 100% party matched
@@ -469,7 +530,29 @@ export default function PrivateWhatsappQrPage() {
                           : 'bg-slate-800 text-slate-300 border border-slate-700'
                       }`}
                     >
-                      {waState?.mlModeEnabled ? 'ML MODE: ON' : 'MANUAL ONLY'}
+                      {waState?.mlModeEnabled ? 'ML AUTO-REPLY: ON' : 'MANUAL ONLY (AUTO OFF)'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                    <div>
+                      <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                        <Brain className="w-3.5 h-3.5" />
+                        <span>Learn From Human Replies (Continuous)</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400">
+                        Watches your/team&apos;s manual WhatsApp replies &amp; teaches local RAG + Ollama style
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => handleBotAction('set_config', { passiveLearnEnabled: !(waState?.passiveLearnEnabled ?? true) })}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition cursor-pointer ${
+                        (waState?.passiveLearnEnabled ?? true)
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                          : 'bg-slate-800 text-slate-400 border border-slate-700'
+                      }`}
+                    >
+                      {(waState?.passiveLearnEnabled ?? true) ? 'LEARNING: ON' : 'LEARNING: OFF'}
                     </button>
                   </div>
 
@@ -647,24 +730,12 @@ export default function PrivateWhatsappQrPage() {
                   </p>
                 </div>
 
-                {/* Privacy & Data Sync Mode Selector (Safe Default: No-Copy Testing Mode) */}
+                {/* Privacy & Data Sync Mode Selector (Default: Full Contact & Chat Sync tagged by Mobile) */}
                 <div className="max-w-sm mx-auto p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-left">
                   <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-                    Privacy &amp; Data Mode (Before Scanning)
+                    Scraping &amp; Profile Storage Mode
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDataSyncMode('no_copy')}
-                      className={`py-2 px-2.5 rounded-lg text-[11px] font-black border text-left cursor-pointer ${
-                        selectedDataSyncMode === 'no_copy'
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                          : 'bg-slate-900 border-slate-800 text-slate-400'
-                      }`}
-                    >
-                      <div>🧪 Testing: Do Not Copy</div>
-                      <div className="text-[9px] font-normal opacity-80">Personal phone safe · 0 DB copy</div>
-                    </button>
                     <button
                       type="button"
                       onClick={() => setSelectedDataSyncMode('sync_all')}
@@ -675,7 +746,19 @@ export default function PrivateWhatsappQrPage() {
                       }`}
                     >
                       <div>🏭 Full Sync &amp; Profiles</div>
-                      <div className="text-[9px] font-normal opacity-80">Builds PostgreSQL profile chunks</div>
+                      <div className="text-[9px] font-normal opacity-80">Scrape contacts/chats · Persists</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDataSyncMode('no_copy')}
+                      className={`py-2 px-2.5 rounded-lg text-[11px] font-black border text-left cursor-pointer ${
+                        selectedDataSyncMode === 'no_copy'
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      <div>🧪 Temporary No-Copy</div>
+                      <div className="text-[9px] font-normal opacity-80">Live reply only · 0 DB copy</div>
                     </button>
                   </div>
                 </div>
@@ -801,10 +884,15 @@ export default function PrivateWhatsappQrPage() {
             {/* Public Message 1-by-1 Anti-Ban Broadcast Box */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <h2 className="text-sm font-black text-white flex items-center gap-2">
-                  <Megaphone className="w-4 h-4 text-amber-400" />
-                  <span>Public Broadcast to ALL Mobile Numbers (1-by-1 Anti-Ban)</span>
-                </h2>
+                <div>
+                  <h2 className="text-sm font-black text-white flex items-center gap-2">
+                    <Megaphone className="w-4 h-4 text-amber-400" />
+                    <span>Public Bulk Broadcast (All Saved &amp; Scraped Mobile Numbers · 1-by-1 Anti-Ban Typing)</span>
+                  </h2>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Types keystroke-by-keystroke (55–135s+ gaps &amp; breaks) alongside live human/ML chat replies in VPS background — runs 24/7 even after closing this tab or shutting down your PC.
+                  </p>
+                </div>
                 <div className="flex items-center gap-2 text-[11px] font-mono">
                   <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-cyan-300">
                     <Users className="w-3 h-3 inline mr-1" />
@@ -823,7 +911,7 @@ export default function PrivateWhatsappQrPage() {
                   rows={3}
                   value={broadcastMessage}
                   onChange={(e) => setBroadcastMessage(e.target.value)}
-                  placeholder="यहाँ कोई भी पब्लिक मैसेज लिखें — Send दबाते ही यह सभी WhatsApp व क्लाइंट मोबाइल नंबरों पर एक-एक करके (35–95s human anti-ban delay के साथ) भेजा जाएगा..."
+                  placeholder="यहाँ कोई भी पब्लिक मैसेज लिखें — Send दबाते ही यह सभी WhatsApp व क्लाइंट मोबाइल नंबरों पर एक-एक करके (typing + 55–135s+ anti-ban delay के साथ, लाइव चैट को रोके बिना) भेजा जाएगा..."
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-amber-400"
                 />
                 <input
@@ -1015,6 +1103,7 @@ export default function PrivateWhatsappQrPage() {
                   <MessageSquare className="w-4 h-4 text-cyan-400" />
                   <span>
                     Privacy Mode &amp; Profile Chunks ({(waState?.syncedProfiles || []).length} Profiles · {(waState?.syncedChats || []).length} Chats)
+                    {waState?.accountOwnerPhone ? ` · +${waState.accountOwnerPhone}` : ''}
                   </span>
                 </h2>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1025,7 +1114,7 @@ export default function PrivateWhatsappQrPage() {
                         : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                     }`}
                   >
-                    {waState?.dataSyncMode === 'sync_all' ? '🏭 SYNC_ALL (Server Copy ON)' : '🔒 NO-COPY TESTING (0 DB Copy)'}
+                    {waState?.dataSyncMode === 'sync_all' ? '🏭 SYNC_ALL (Persists Across Logout)' : '🔒 NO-COPY TESTING (0 DB Copy)'}
                   </span>
                   <button
                     type="button"
@@ -1039,19 +1128,15 @@ export default function PrivateWhatsappQrPage() {
                     }}
                     className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-200 cursor-pointer disabled:opacity-50"
                   >
-                    {waState?.dataSyncMode === 'sync_all' ? 'Switch to No-Copy Mode' : 'Enable Full Sync & Profiles'}
+                    {waState?.dataSyncMode === 'sync_all' ? 'Pause Server Sync (No-Copy)' : 'Sync All Contacts & Chats Now'}
                   </button>
-                  <button
-                    type="button"
-                    disabled={actionBusy}
-                    onClick={() => {
-                      setSelectedDataSyncMode('no_copy');
-                      handleBotAction('clear_synced_data');
-                    }}
-                    className="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[10px] font-bold text-rose-300 cursor-pointer disabled:opacity-50"
+                  <Link
+                    href="/admin/visitors"
+                    className="px-2 py-1 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 text-[10px] font-bold text-purple-300"
+                    title="Delete synced WhatsApp data by Mobile Number inside Developer Tab"
                   >
-                    Wipe Copied Data
-                  </button>
+                    Manage / Delete in Developer Tab →
+                  </Link>
                 </div>
               </div>
 

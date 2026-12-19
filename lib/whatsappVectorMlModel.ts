@@ -19,8 +19,67 @@ import {
 import { extractPdfTextWithFallback, extractTextFromImageBuffer } from '@/lib/pdfExtractor';
 import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
 
+async function resolveLinkedClientForProfile(params: {
+  phoneNumber?: string;
+  markas?: string[];
+  receipts?: string[];
+}): Promise<{ linkedClientParty: string; linkedPartyProfileId: string }> {
+  try {
+    const p10 = extractWhatsappPhoneDigits(params.phoneNumber);
+    if (p10) {
+      const sh: any = await Shipment.findOne({ $or: [{ partyPhone: new RegExp(`${p10}$`) }, { phone: new RegExp(`${p10}$`) }] })
+        .select('party mainMarka partyProfileDetails')
+        .lean()
+        .catch(() => null);
+      if (sh) {
+        return {
+          linkedClientParty: String(sh.party || sh.mainMarka || '').trim(),
+          linkedPartyProfileId: String(sh.partyProfileDetails?.partyProfileId || '').trim(),
+        };
+      }
+      const wh: any = await WarehouseReceipt.findOne({ $or: [{ partyPhone: new RegExp(`${p10}$`) }, { phone: new RegExp(`${p10}$`) }] })
+        .select('party mainMarka')
+        .lean()
+        .catch(() => null);
+      if (wh) {
+        return { linkedClientParty: String(wh.party || wh.mainMarka || '').trim(), linkedPartyProfileId: '' };
+      }
+    }
+    if (params.receipts?.length) {
+      const r0 = params.receipts[0];
+      const shR: any = await Shipment.findOne({ receipt: new RegExp(`^${r0.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') })
+        .select('party mainMarka partyProfileDetails')
+        .lean()
+        .catch(() => null);
+      if (shR) {
+        return {
+          linkedClientParty: String(shR.party || shR.mainMarka || '').trim(),
+          linkedPartyProfileId: String(shR.partyProfileDetails?.partyProfileId || '').trim(),
+        };
+      }
+    }
+    if (params.markas?.length) {
+      const m0 = params.markas[0];
+      const shM: any = await Shipment.findOne({ $or: [{ mainMarka: m0 }, { subMarka: m0 }] })
+        .select('party mainMarka partyProfileDetails')
+        .lean()
+        .catch(() => null);
+      if (shM) {
+        return {
+          linkedClientParty: String(shM.party || shM.mainMarka || '').trim(),
+          linkedPartyProfileId: String(shM.partyProfileDetails?.partyProfileId || '').trim(),
+        };
+      }
+    }
+  } catch {
+    // non-fatal linking lookup
+  }
+  return { linkedClientParty: '', linkedPartyProfileId: '' };
+}
+
 async function upsertWhatsappChatProfile(params: {
   chatKey: string;
+  accountOwnerPhone?: string;
   senderName?: string;
   phoneNumber?: string;
   lang: 'hindi' | 'hinglish' | 'english';
@@ -37,7 +96,13 @@ async function upsertWhatsappChatProfile(params: {
       : (await import('mongoose')).default.connection?.db?.collection('whatsapp_chat_profiles');
     if (!chatProfilesCol) return null;
 
-    const existingDoc: any = await chatProfilesCol.findOne({ chatKey: params.chatKey }).catch(() => null);
+    const ownerFull = String(params.accountOwnerPhone || '').replace(/\D/g, '');
+    const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
+    const profileFilter: Record<string, any> = ownerFull
+      ? { chatKey: params.chatKey, accountOwnerPhone: ownerFull }
+      : { chatKey: params.chatKey };
+
+    const existingDoc: any = await chatProfilesCol.findOne(profileFilter).catch(() => null);
     const existingChunks: string[] = Array.isArray(existingDoc?.profileChunks) ? existingDoc.profileChunks : [];
     const rawChunk = String(params.profileChunk || params.topicSnippet || '').replace(/\s+/g, ' ').trim();
     const formattedChunk = rawChunk
@@ -56,8 +121,21 @@ async function upsertWhatsappChatProfile(params: {
       new Set([...(Array.isArray(existingDoc?.linkedReceipts) ? existingDoc.linkedReceipts : []), ...(params.receipts || [])])
     ).slice(0, 25);
 
+    const resolvedLink =
+      existingDoc?.linkedClientParty || existingDoc?.linkedPartyProfileId
+        ? {
+            linkedClientParty: String(existingDoc.linkedClientParty || ''),
+            linkedPartyProfileId: String(existingDoc.linkedPartyProfileId || ''),
+          }
+        : await resolveLinkedClientForProfile({
+            phoneNumber: params.phoneNumber || existingDoc?.phoneNumber,
+            markas: mergedMarkas,
+            receipts: mergedReceipts,
+          });
+
     const summaryParts = [
       `Client: ${params.senderName || params.chatKey}${params.phoneNumber ? ` (+${params.phoneNumber})` : ''}`,
+      resolvedLink.linkedClientParty ? `Linked Party: ${resolvedLink.linkedClientParty}` : '',
       `Lang: ${params.lang}`,
       mergedMarkas.length ? `Markas: ${mergedMarkas.join(', ')}` : '',
       mergedReceipts.length ? `Receipts: ${mergedReceipts.join(', ')}` : '',
@@ -72,7 +150,13 @@ async function upsertWhatsappChatProfile(params: {
       profileChunks: mergedChunks,
       profileSummaryText: summaryParts.join(' · ').slice(0, 1200),
     };
+    if (ownerFull) {
+      setFields.accountOwnerPhone = ownerFull;
+      if (ownerLast10) setFields.accountOwnerLast10 = ownerLast10;
+    }
     if (params.phoneNumber) setFields.phoneNumber = params.phoneNumber;
+    if (resolvedLink.linkedClientParty) setFields.linkedClientParty = resolvedLink.linkedClientParty;
+    if (resolvedLink.linkedPartyProfileId) setFields.linkedPartyProfileId = resolvedLink.linkedPartyProfileId;
 
     const addToSet: Record<string, any> = {};
     if (params.containers?.length) addToSet.linkedContainers = { $each: params.containers };
@@ -81,7 +165,7 @@ async function upsertWhatsappChatProfile(params: {
     if (params.topicSnippet) addToSet.recentTopics = params.topicSnippet.slice(0, 120);
 
     await chatProfilesCol.updateOne(
-      { chatKey: params.chatKey },
+      profileFilter,
       {
         $set: setFields,
         $inc: { totalMessages: 1 },
@@ -90,7 +174,7 @@ async function upsertWhatsappChatProfile(params: {
       },
       { upsert: true }
     );
-    return await chatProfilesCol.findOne({ chatKey: params.chatKey });
+    return await chatProfilesCol.findOne(profileFilter);
   } catch {
     return null;
   }
@@ -214,13 +298,19 @@ export function extractWhatsappStructuredEntities(text: string) {
  *   5. Route of container (vessel route / transshipment port / rail-sea routing / shipping line)
  *   6. Rate (freight rates / per kg / per CBM / ₹ or $ price quotes)
  */
-export function containsWhatsappCustomerPrivateData(text: string): { isPrivate: boolean; reason: string } {
+export function containsWhatsappCustomerPrivateData(
+  text: string,
+  opts?: { allowedShipmentCode?: string },
+): { isPrivate: boolean; reason: string } {
   const s = String(text || '');
   if (!s.trim()) return { isPrivate: false, reason: '' };
-  if (containsSensitiveInternalLeak(s).isLeak) {
+  const sForContainerCheck = opts?.allowedShipmentCode
+    ? s.replace(new RegExp(opts.allowedShipmentCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), 'QUERIED_REF')
+    : s;
+  if (containsSensitiveInternalLeak(sForContainerCheck).isLeak) {
     return { isPrivate: true, reason: 'sensitive_internal_cost_or_credential' };
   }
-  if (/\b(?:uss?i|mm)[-_ ]?\d{1,5}\b|\b[A-Z]{4}\d{7}\b|\b(?:container\s*(?:no|number|actual)|cont\.?\s*#)/i.test(s)) {
+  if (/\b(?:uss?i|mm)[-_ ]?\d{1,5}\b|\b[A-Z]{4}\d{7}\b|\b(?:container\s*(?:no|number|actual)|cont\.?\s*#)/i.test(sForContainerCheck)) {
     return { isPrivate: true, reason: 'whatsapp_container_actual' };
   }
   if (/\b(?:bl|b\/l|hbl|mbl|bill\s*of\s*lading)\b/i.test(s)) {
@@ -627,8 +717,10 @@ async function buildPrivateEmployeeAssist(params: {
  */
 export async function analyzeAndRespondWhatsappQuery(params: {
   chatKey: string;
+  accountOwnerPhone?: string;
   senderName?: string;
   messageText?: string;
+  recentChatContext?: string;
   imageBase64?: string;
   pdfBase64?: string;
   pdfFileName?: string;
@@ -636,7 +728,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   noCopy?: boolean;
 }): Promise<WhatsappMlResponse> {
   const skipPersist = Boolean(params.dryRun || params.noCopy);
+  const ownerFull = String(params.accountOwnerPhone || '').replace(/\D/g, '');
+  const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
   const rawText = String(params.messageText || '').trim();
+  const recentCtx = String(params.recentChatContext || '').trim();
   const [imageSummary, pdfExtractedText] = await Promise.all([
     understandWhatsappImage(params.imageBase64, rawText),
     params.pdfBase64
@@ -680,6 +775,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     if (!skipPersist) {
       await WhatsappQaVector.create({
         chatKey: params.chatKey,
+        accountOwnerPhone: ownerFull,
+        accountOwnerLast10: ownerLast10,
         senderName: params.senderName || '',
         questionText: rawText || (params.pdfBase64 ? `[PDF: ${params.pdfFileName || 'document.pdf'}]` : '[Image]'),
         imageSummary: attachmentSummary,
@@ -715,11 +812,15 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   // 1. Check explicit Receipt Number (RS-21-..., AS-14-..., YW-..., or 6-10 digits) in DB
   // Enforce 100% Strict Party Matching before sharing receipt documents/ETA!
   const entities = extractWhatsappStructuredEntities(combinedQuery);
+  const contextEntities = recentCtx
+    ? extractWhatsappStructuredEntities(`${combinedQuery} ${recentCtx}`)
+    : entities;
   const senderPhone = extractWhatsappPhoneDigits(params.chatKey || params.senderName);
   const chatProfile = params.noCopy
     ? null
     : await upsertWhatsappChatProfile({
         chatKey: params.chatKey,
+        accountOwnerPhone: ownerFull,
         senderName: params.senderName,
         phoneNumber: senderPhone,
         lang: userLang,
@@ -731,7 +832,15 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       });
   const profileMarkas: string[] = Array.isArray(chatProfile?.linkedMarkas) ? chatProfile.linkedMarkas : [];
 
-  const receiptMatch = combinedQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
+  const isFollowUpTrackingQuestion =
+    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kab|kahan|update|receipt|shipment|container)\b|डिलीवरी|कब|स्टेटस/i.test(
+      combinedQuery,
+    );
+  const receiptMatch =
+    combinedQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i) ||
+    (isFollowUpTrackingQuestion && recentCtx
+      ? recentCtx.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i)
+      : null);
   if (receiptMatch) {
     const cleanRec = receiptMatch[1].trim();
     const partyCheck = await verifyStrictWhatsappPartyMatch({
@@ -794,14 +903,16 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   }
 
   const thresholds = await getWhatsappConfidenceThresholds();
-  const etaQueryDetected = isEtaOrTransitQuery(combinedQuery) || Boolean(entities.containers.length || entities.receipts.length);
+  const etaQueryDetected =
+    isEtaOrTransitQuery(combinedQuery) || Boolean(entities.containers.length || entities.receipts.length) || isFollowUpTrackingQuestion;
   const effectiveThreshold = etaQueryDetected ? thresholds.etaQueryConfidence : thresholds.generalInfoConfidence;
 
-  // 1b. Container ETA + Live Webscraping lookup (matches USI-365, MM-12, ISO container numbers HMMU6645326, or container #digits)
-  const bareContNumM = /\bcontainer\b[^\d]{0,12}(\d{2,5})\b/i.exec(combinedQuery);
+  // 1b. Container / Shipment ETA + Date of Delivery lookup (matches USSI-380, MM-12, ISO container, or follow-up from context)
+  const bareContNumM = /\b(?:container|shipment)\b[^\d]{0,12}(\d{2,5})\b/i.exec(combinedQuery);
   const containerMatchToken =
     entities.containers[0] ||
-    (bareContNumM ? bareContNumM[1] : '');
+    (bareContNumM ? bareContNumM[1] : '') ||
+    (isFollowUpTrackingQuestion ? contextEntities.containers[0] || '' : '');
 
   let queriedContainerTokenAllowed = '';
   if (candidateConf < effectiveThreshold && containerMatchToken) {
@@ -814,7 +925,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
 
     const [contDoc, partyCheck] = await Promise.all([
       Container.findOne({ $or: [{ container: looseRx }, { containerNumber: looseRx }] })
-        .select('container containerNumber eta status isDelivered loadingDate shippingLine vesselName')
+        .select('container containerNumber eta deliveryDate status isDelivered loadingDate shippingLine vesselName')
         .lean()
         .catch(() => null) as Promise<any>,
       verifyStrictWhatsappPartyMatch({
@@ -829,6 +940,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     if (contDoc) {
       const liveTrack = await resolveContainerEtaWithWebScraping(contDoc);
       const contCode = String(contDoc.container || contDoc.containerNumber || cleanCont);
+      const deliveryDateStr = String(contDoc.deliveryDate || '').trim();
       const markaFilter = partyCheck.partyLabel
         ? [{ party: partyCheck.partyLabel }, { mainMarka: partyCheck.partyLabel }]
         : profileMarkas.length > 0
@@ -839,31 +951,45 @@ export async function analyzeAndRespondWhatsappQuery(params: {
             $or: [{ container: contCode }, { containerNumber: contDoc.containerNumber || contCode }],
             $and: [{ $or: markaFilter }],
           })
-            .select('receipt english commodity quantity cbm')
+            .select('receipt english commodity quantity cbm deliveryDate')
             .limit(3)
             .lean()
             .catch(() => [])
         : [];
 
       const recSummary = (shList as any[]).map((x) => `${x.receipt} (${x.quantity || 0} CTN)`).filter(Boolean).slice(0, 3).join(', ');
-      if (liveTrack.eta || liveTrack.isDelivered || liveTrack.status) {
-        const maskedContCode = maskContainerForPublic(contCode) || 'In Transit';
-        candidateConf = partyCheck.matched100Pct ? 0.90 : 0.85;
+      const effectiveDelDate = deliveryDateStr || String((shList as any[])[0]?.deliveryDate || '').trim();
+      if (liveTrack.eta || liveTrack.isDelivered || liveTrack.status || effectiveDelDate) {
+        // Keep exact shipment/container code queried by user (e.g. USSI-380) without substituting random words!
+        queriedContainerTokenAllowed = contCode;
+        candidateConf = partyCheck.matched100Pct ? 0.92 : 0.86;
         candidateSource = 'ML_DB_MATCH';
         candidateReply =
           userLang === 'hindi'
-            ? `जी सर, शिपमेंट कोड ${maskedContCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} अभी ${liveTrack.isDelivered ? 'डिलीवर हो चुका है।' : `${liveTrack.status || 'ट्रांजिट'} में है, अपेक्षित ETA: ${liveTrack.eta || 'जल्द कन्फर्म होगा'}।`}`
+            ? `जी सर, शिपमेंट ${contCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} अभी ${
+                liveTrack.isDelivered
+                  ? `डिलीवर हो चुका है${effectiveDelDate ? ` — डिलीवरी तारीख (Date of Delivery): ${effectiveDelDate}` : ''}।`
+                  : `${liveTrack.status || 'ट्रांजिट'} में है — अपेक्षित डिलीवरी तारीख (ETA): ${liveTrack.eta || 'जल्द कन्फर्म होगी'}।`
+              }`
             : userLang === 'hinglish'
-            ? `Haanji sir, shipment code ${maskedContCode}${recSummary ? ` (${recSummary})` : ''} abhi ${liveTrack.isDelivered ? 'deliver ho chuka hai.' : `${liveTrack.status || 'transit'} mein hai, expected ETA ${liveTrack.eta || 'jald update hoga'} hai 👍`}`
-            : `Hi, shipment code ${maskedContCode}${recSummary ? ` (${recSummary})` : ''} is ${liveTrack.isDelivered ? 'delivered.' : `currently ${liveTrack.status || 'in transit'} with expected ETA: ${liveTrack.eta || 'updating shortly'}.`}`;
+            ? `Haanji sir, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} abhi ${
+                liveTrack.isDelivered
+                  ? `deliver ho chuka hai${effectiveDelDate ? ` (Date of Delivery: ${effectiveDelDate})` : ''}.`
+                  : `${liveTrack.status || 'transit'} mein hai — expected delivery date (ETA): ${liveTrack.eta || 'jald update hogi'} 👍`
+              }`
+            : `Hi, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} is ${
+                liveTrack.isDelivered
+                  ? `delivered${effectiveDelDate ? ` (Date of Delivery: ${effectiveDelDate})` : ''}.`
+                  : `currently ${liveTrack.status || 'in transit'} — expected delivery date (ETA): ${liveTrack.eta || 'updating shortly'}.`
+              }`;
       }
     }
   }
 
-  // 1c. Public Customer Freight Rate Estimator (answers "Shoes price", "LED light rate", etc. WITHOUT internal cost/margin)
+  // 1c. Public Customer Freight Rate Estimator (answers "Shoes price", "Pricing ke bare mein bata dein", etc.)
   if (candidateConf < effectiveThreshold) {
     const looksLikePublicRate =
-      /\b(rate|price|freight|quote|charges|bhav|kitna\s*paise|per\s*kg|per\s*cbm)\b/i.test(combinedQuery) ||
+      /\b(pricing|tariff|rate|price|freight|quote|charges|bhav|kitna\s*paise|per\s*kg|per\s*cbm)\b/i.test(combinedQuery) ||
       /रेट|भाव|प्राइस|कितना/.test(combinedQuery);
     if (looksLikePublicRate) {
       const wtM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilo)/i);
@@ -871,8 +997,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       const pcsM = combinedQuery.match(/(\d+(?:\.\d+)?)\s*(?:pcs?|pieces?|units?)/i);
       const itemClean = combinedQuery
         .replace(/\d+(?:\.\d+)?\s*(?:kg|kgs|kilo|cbm|m3|pcs?|pieces?|units?)/gi, ' ')
-        .replace(/\b(what|is|the|rate|price|freight|quote|charges|for|of|per|kg|cbm|tell|me|please|batao|kitna|ka|ki|ke|hai|chahiye)\b/gi, ' ')
-        .replace(/रेट|भाव|प्राइस|कितना|क्या|है|का|की|बताओ/g, ' ')
+        .replace(/\b(what|is|the|pricing|tariff|rate|price|freight|quote|charges|for|of|per|kg|cbm|tell|me|please|bata|dein|dena|batao|kitna|ka|ki|ke|hai|chahiye|bare|mein|about|info|details|list)\b/gi, ' ')
+        .replace(/रेट|भाव|प्राइस|कितना|क्या|है|का|की|बताओ|के|बारे|में|बता|दें/g, ' ')
         .replace(/[?.,!₹]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
@@ -895,6 +1021,15 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         } catch {
           // non-fatal rate lookup fallback
         }
+      } else {
+        candidateConf = 0.84;
+        candidateSource = 'ML_RATE_ESTIMATOR';
+        candidateReply =
+          userLang === 'hindi'
+            ? 'जी सर, हम चाइना-टू-इंडिया कार्गो फ्रेट (Sea व Air) उपलब्ध कराते हैं। रेट आइटम के नाम, वजन (KG) और CBM पर निर्भर करता है — कृपया अपना प्रोडक्ट नाम और लगभग KG/CBM भेजें, मैं तुरंत अनुमान बता दूँगा।'
+            : userLang === 'hinglish'
+            ? 'Ji sir, China-to-India cargo freight rate product category, total weight (KG) aur CBM par depend karta hai. Kripya apna item name (jaise Shoes, LED, Garments, Hardware) aur approx KG/CBM bhejein, hum turant quote de denge 👍'
+            : 'Hi! Our China-to-India freight rates depend on the item category, total weight (KG), and volume (CBM). Please share your product name (e.g. Shoes, LED lights, Garments) along with approx KG/CBM for an instant quote.';
       }
     }
   }
@@ -943,8 +1078,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
                   : userLang === 'hinglish'
                   ? 'HINGLISH (Roman Hindi+English)'
                   : 'ENGLISH ONLY (do NOT use Hindi or Devanagari characters)'
-              }. If image OCR or PDF document content is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal actual container numbers (like USSI-301 or ISO codes), B/L numbers, clearance ICD/port names (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), internal buying costs, profit margins, or routes.`,
-            userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}\nCustomer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
+              }. If image OCR or PDF document content is included, summarize the exact receipt/items/cartons helpful to the client. Always read Recent Chat Context so follow-up questions like "Date of delivery" or "status" stay accurately connected to the conversation. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
+            userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}${
+              recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(0, 1200)}` : ''
+            }\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
             temperature: 0.35,
             maxTokens: 200,
             actionContext: 'whatsapp_human_qa',
@@ -965,15 +1102,28 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
-  // Enforce Confidence Thresholds & Zero-Private-Leak Guard (actual containers, B/L, ports, Khatuwas, cost always blocked)
-  const sanitized = candidateReply ? sanitizePublicChatbotOutput(candidateReply) : '';
-  const leakAudit = containsWhatsappCustomerPrivateData(sanitized);
+  // Enforce Confidence Thresholds & Zero-Private-Leak Guard (B/L, ports, Khatuwas, routes, buying cost always blocked; queried shipment ID preserved cleanly)
+  let sanitized = '';
+  if (candidateReply) {
+    if (queriedContainerTokenAllowed) {
+      const rxToken = new RegExp(queriedContainerTokenAllowed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+      const protectedText = candidateReply.replace(rxToken, '__QUERIED_SHIP_TOKEN__');
+      sanitized = sanitizePublicChatbotOutput(protectedText).replace(/__QUERIED_SHIP_TOKEN__/g, queriedContainerTokenAllowed);
+    } else {
+      sanitized = sanitizePublicChatbotOutput(candidateReply);
+    }
+  }
+  const leakAudit = containsWhatsappCustomerPrivateData(sanitized, {
+    allowedShipmentCode: queriedContainerTokenAllowed || undefined,
+  });
   const shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
   const safeReply = shouldReply ? sanitized : '';
 
   if (!skipPersist) {
     await WhatsappQaVector.create({
       chatKey: params.chatKey,
+      accountOwnerPhone: ownerFull,
+      accountOwnerLast10: ownerLast10,
       senderName: params.senderName || '',
       phoneNumber: senderPhone,
       messageType: params.imageBase64
@@ -1044,6 +1194,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
  */
 export async function learnWhatsappHumanReply(params: {
   chatKey: string;
+  accountOwnerPhone?: string;
   senderName?: string;
   questionText: string;
   humanReplyText: string;
@@ -1053,6 +1204,8 @@ export async function learnWhatsappHumanReply(params: {
   if (params.noCopy) {
     return { learned: false, noCopyMode: true };
   }
+  const ownerFull = String(params.accountOwnerPhone || '').replace(/\D/g, '');
+  const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
   const q = String(params.questionText || '').trim();
   const ansRaw = String(params.humanReplyText || '').trim();
   if (!q || !ansRaw) return { learned: false };
@@ -1071,6 +1224,8 @@ export async function learnWhatsappHumanReply(params: {
 
   await WhatsappQaVector.create({
     chatKey: params.chatKey,
+    accountOwnerPhone: ownerFull,
+    accountOwnerLast10: ownerLast10,
     senderName: params.senderName || '',
     questionText: q,
     imageSummary: params.imageSummary || '',
@@ -1137,12 +1292,15 @@ export async function ingestWhatsappChatHistory(params: {
     replyText?: string;
     messageType?: 'text' | 'image' | 'document' | 'voice' | 'chat_history_sync';
   }>;
+  accountOwnerPhone?: string;
   noCopy?: boolean;
 }) {
   if (params.noCopy) {
     return { stored: 0, skippedDup: 0, totalProcessed: 0, noCopyMode: true };
   }
-  const items = Array.isArray(params.items) ? params.items.slice(0, 300) : [];
+  const ownerFull = String(params.accountOwnerPhone || '').replace(/\D/g, '');
+  const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
+  const items = Array.isArray(params.items) ? params.items.slice(0, 500) : [];
   let stored = 0;
   let skippedDup = 0;
 
@@ -1151,10 +1309,9 @@ export async function ingestWhatsappChatHistory(params: {
     const qText = String(item.messageText || '').trim();
     if (!chatKey || !qText) continue;
 
-    const existing = await WhatsappQaVector.findOne({
-      chatKey,
-      questionText: qText,
-    })
+    const existingFilter: Record<string, any> = { chatKey, questionText: qText };
+    if (ownerFull) existingFilter.accountOwnerPhone = ownerFull;
+    const existing = await WhatsappQaVector.findOne(existingFilter)
       .select('_id')
       .lean()
       .catch(() => null);
@@ -1177,6 +1334,8 @@ export async function ingestWhatsappChatHistory(params: {
 
     await WhatsappQaVector.create({
       chatKey,
+      accountOwnerPhone: ownerFull,
+      accountOwnerLast10: ownerLast10,
       senderName: String(item.senderName || chatKey),
       phoneNumber: phone,
       messageType: item.messageType || 'chat_history_sync',
@@ -1197,6 +1356,7 @@ export async function ingestWhatsappChatHistory(params: {
 
     await upsertWhatsappChatProfile({
       chatKey,
+      accountOwnerPhone: ownerFull,
       senderName: String(item.senderName || chatKey),
       phoneNumber: phone,
       lang: detectWhatsappLanguage(qText),

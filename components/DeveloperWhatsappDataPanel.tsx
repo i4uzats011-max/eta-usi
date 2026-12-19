@@ -1,0 +1,227 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { Database, Link2, MessageSquare, Phone, RefreshCw, ShieldAlert, Trash2, Users } from 'lucide-react';
+
+interface WaAccountBucket {
+  accountOwnerPhone: string;
+  profilesCount: number;
+  withPhoneCount: number;
+  clientLinkedCount: number;
+  qaVectorsCount: number;
+  knownSidebarCount: number;
+  lastSyncedAt: string | null;
+  profiles: Array<{
+    chatKey: string;
+    senderName: string;
+    phoneNumber: string;
+    linkedClientParty: string;
+    linkedPartyProfileId: string;
+    linkedMarkas: string[];
+    linkedReceipts: string[];
+    profileSummaryText: string;
+    profileChunks: string[];
+    totalMessages: number;
+  }>;
+}
+
+export default function DeveloperWhatsappDataPanel() {
+  const [accounts, setAccounts] = useState<WaAccountBucket[]>([]);
+  const [totals, setTotals] = useState({ profiles: 0, vectors: 0, sidebar: 0 });
+  const [loading, setLoading] = useState(true);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [banner, setBanner] = useState('');
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch('/api/developer/whatsapp-data', { cache: 'no-store' });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setAccounts(Array.isArray(data.accounts) ? data.accounts : []);
+        setTotals({
+          profiles: Number(data.totalProfiles || 0),
+          vectors: Number(data.totalVectors || 0),
+          sidebar: Number(data.totalKnownSidebarContacts || 0),
+        });
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleDeleteByMobile = async (accountOwnerPhone: string) => {
+    const label =
+      accountOwnerPhone === '__ALL__'
+        ? 'ALL WhatsApp accounts and synced chat/profile data'
+        : accountOwnerPhone === 'untagged_legacy'
+        ? 'all untagged/legacy WhatsApp data'
+        : `ALL synced contacts, chats & profiles for WhatsApp number +${accountOwnerPhone}`;
+    if (!window.confirm(`Developer Manual Delete:\nPermanently delete ${label}?\n(Logout never auto-deletes data — only this manual Developer action removes it.)`)) {
+      return;
+    }
+    setDeletingKey(accountOwnerPhone);
+    setBanner('');
+    try {
+      const res = await fetch('/api/developer/whatsapp-data', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountOwnerPhone }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setBanner(
+          `✅ Deleted ${data.deletedProfiles} profiles, ${data.deletedVectors} chat vectors, and ${data.deletedKnownChats} scraped contacts for ${accountOwnerPhone}.`,
+        );
+        await loadData();
+      } else {
+        setBanner(`⚠️ ${data?.error || 'Could not delete data.'}`);
+      }
+    } finally {
+      setDeletingKey(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5 font-mono text-xs">
+      <div className="bg-slate-950 border border-emerald-500/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-black text-white flex items-center gap-2">
+            <Database className="w-4 h-4 text-emerald-400" />
+            <span>Developer WhatsApp Data Control (Mobile-Number-Wise · Persistent Across Logout)</span>
+          </h3>
+          <p className="text-[11px] text-slate-400 mt-1">
+            WhatsApp लॉगआउट या सेशन बंद होने पर भी डेटा डिलीट नहीं होता। यहाँ से आप केवल अपने टेस्ट मोबाइल नंबर (या किसी भी नंबर) का स्क्रैप्ड डेटा मैन्युअल डिलीट कर सकते हैं।
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={loadData}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+          {accounts.length > 0 && (
+            <button
+              type="button"
+              disabled={deletingKey !== null}
+              onClick={() => handleDeleteByMobile('__ALL__')}
+              className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete All WA Data</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+          <div className="text-[10px] uppercase text-slate-400">Logged Accounts Tracked</div>
+          <div className="text-xl font-black text-cyan-300 mt-1">{accounts.length}</div>
+        </div>
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+          <div className="text-[10px] uppercase text-slate-400">Scraped Contact Profiles</div>
+          <div className="text-xl font-black text-emerald-300 mt-1">{totals.profiles}</div>
+        </div>
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+          <div className="text-[10px] uppercase text-slate-400">Synced Chat Vectors &amp; Sidebar</div>
+          <div className="text-xl font-black text-purple-300 mt-1">
+            {totals.vectors} <span className="text-[11px] text-slate-500">({totals.sidebar} cached)</span>
+          </div>
+        </div>
+      </div>
+
+      {banner && (
+        <div className="p-3 rounded-xl bg-slate-950 border border-emerald-500/40 text-emerald-200">{banner}</div>
+      )}
+
+      {accounts.length === 0 && !loading && (
+        <div className="p-8 text-center rounded-2xl bg-slate-950 border border-slate-800 text-slate-400">
+          No synced WhatsApp mobile account data stored yet. Log in on `/whatsapp` to scrape &amp; link contacts automatically.
+        </div>
+      )}
+
+      <div className="space-y-3">
+        {accounts.map((acc) => {
+          const isExp = expandedKey === acc.accountOwnerPhone;
+          return (
+            <div key={acc.accountOwnerPhone} className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Phone className="w-4 h-4 text-emerald-400" />
+                    <span className="text-sm font-black text-white">
+                      {acc.accountOwnerPhone === 'untagged_legacy' ? 'Legacy / Untagged Session' : `+${acc.accountOwnerPhone}`}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px]">
+                      {acc.clientLinkedCount} Linked to Client Data
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 flex flex-wrap gap-3">
+                    <span><Users className="w-3 h-3 inline mr-1" />{acc.profilesCount} Profiles ({acc.withPhoneCount} w/ Phone)</span>
+                    <span><MessageSquare className="w-3 h-3 inline mr-1" />{acc.qaVectorsCount} Chat Vectors</span>
+                    <span>Last Sync: {acc.lastSyncedAt ? new Date(acc.lastSyncedAt).toLocaleString() : '—'}</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedKey(isExp ? null : acc.accountOwnerPhone)}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer"
+                  >
+                    {isExp ? 'Hide Profiles' : `Inspect Profiles (${acc.profiles.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingKey !== null}
+                    onClick={() => handleDeleteByMobile(acc.accountOwnerPhone)}
+                    className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletingKey === acc.accountOwnerPhone ? 'Deleting...' : 'Delete Mobile Data'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {isExp && (
+                <div className="max-h-72 overflow-y-auto space-y-2 pt-2 border-t border-slate-800">
+                  {acc.profiles.map((prof, idx) => (
+                    <div key={`${prof.chatKey}-${idx}`} className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-cyan-300">
+                          {prof.senderName} {prof.phoneNumber ? `(+${prof.phoneNumber})` : ''}
+                        </span>
+                        <div className="flex items-center gap-2 text-[10px]">
+                          {prof.linkedClientParty && (
+                            <span className="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/40 text-purple-300">
+                              <Link2 className="w-3 h-3 inline mr-1" />Client: {prof.linkedClientParty}
+                            </span>
+                          )}
+                          <span className="text-slate-400">{prof.totalMessages} msgs</span>
+                        </div>
+                      </div>
+                      {prof.profileSummaryText && <div className="text-[11px] text-slate-300">{prof.profileSummaryText}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="flex items-center gap-2 text-[10px] text-amber-300/80">
+        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+        <span>Strictly Developer Role Only — non-developer users cannot view or delete WhatsApp database archives.</span>
+      </div>
+    </div>
+  );
+}

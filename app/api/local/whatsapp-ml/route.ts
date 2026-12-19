@@ -13,11 +13,11 @@ import {
 function isServerNoCopyTestingMode(): boolean {
   try {
     const cfgPath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_bot_config.json');
-    if (!fs.existsSync(cfgPath)) return true;
+    if (!fs.existsSync(cfgPath)) return false;
     const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-    return raw?.dataSyncMode !== 'sync_all';
+    return raw?.dataSyncMode === 'no_copy';
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -53,10 +53,12 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const action = String(body?.action || 'query');
     const noCopy = body?.noCopy !== undefined ? Boolean(body.noCopy) : isServerNoCopyTestingMode();
+    const accountOwnerPhone = String(body?.accountOwnerPhone || '').replace(/\D/g, '');
 
     if (action === 'ingest_chat_history') {
       const res = await ingestWhatsappChatHistory({
         items: Array.isArray(body?.items) ? body.items : [],
+        accountOwnerPhone,
         noCopy,
       });
       return NextResponse.json({ success: true, ...res });
@@ -77,6 +79,7 @@ export async function POST(req: NextRequest) {
     if (action === 'learn_human_reply') {
       const res = await learnWhatsappHumanReply({
         chatKey: String(body?.chatKey || 'unknown'),
+        accountOwnerPhone,
         senderName: String(body?.senderName || ''),
         questionText: String(body?.questionText || ''),
         humanReplyText: String(body?.humanReplyText || ''),
@@ -88,8 +91,10 @@ export async function POST(req: NextRequest) {
 
     const reply = await analyzeAndRespondWhatsappQuery({
       chatKey: String(body?.chatKey || 'unknown'),
+      accountOwnerPhone,
       senderName: String(body?.senderName || ''),
       messageText: String(body?.messageText || ''),
+      recentChatContext: body?.recentChatContext ? String(body.recentChatContext).slice(0, 1500) : '',
       imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,
       pdfBase64: body?.pdfBase64 ? String(body.pdfBase64) : undefined,
       pdfFileName: body?.pdfFileName ? String(body.pdfFileName) : undefined,

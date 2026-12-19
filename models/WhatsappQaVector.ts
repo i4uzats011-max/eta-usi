@@ -5,6 +5,8 @@ import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
 export interface IWhatsappQaVector extends Document {
   chatKey: string;
+  accountOwnerPhone?: string;
+  accountOwnerLast10?: string;
   senderName?: string;
   phoneNumber?: string;
   messageType?: 'text' | 'image' | 'document' | 'voice' | 'chat_history_sync' | 'notification';
@@ -30,6 +32,8 @@ export interface IWhatsappQaVector extends Document {
 const WhatsappQaVectorSchema = new Schema<IWhatsappQaVector>(
   {
     chatKey: { type: String, required: true, index: true },
+    accountOwnerPhone: { type: String, default: '', index: true },
+    accountOwnerLast10: { type: String, default: '', index: true },
     senderName: { type: String, default: '' },
     phoneNumber: { type: String, default: '', index: true },
     messageType: {

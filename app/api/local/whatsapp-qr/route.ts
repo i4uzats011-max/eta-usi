@@ -27,6 +27,7 @@ const SESSION_DIR = path.join(DATA_DIR, 'whatsapp_session');
 function normalizeBroadcastPhone(raw: string): string {
   const digits = String(raw || '').replace(/\D/g, '');
   if (digits.length === 10 && /^[6-9]/.test(digits)) return `91${digits}`;
+  if (digits.length === 11 && /^1[3-9]\d{9}$/.test(digits)) return `86${digits}`;
   if (digits.length >= 11 && digits.length <= 13) return digits;
   return '';
 }
@@ -232,9 +233,9 @@ export async function GET(req: NextRequest) {
     billingGroupName: 'bill',
     loginMode: 'qr',
     pairingPhone: '',
-    dataSyncMode: 'no_copy',
+    dataSyncMode: 'sync_all',
   });
-  const dataSyncMode = (cfg as any).dataSyncMode === 'sync_all' ? 'sync_all' : 'no_copy';
+  const dataSyncMode = (cfg as any).dataSyncMode === 'no_copy' ? 'no_copy' : 'sync_all';
   const syncedProfiles = await (async () => {
     try {
       const [{ isPostgresEnabled }, { getPgCollection }] = await Promise.all([
@@ -301,6 +302,7 @@ export async function GET(req: NextRequest) {
     pairingCode: botRunning && effectiveStatus === 'pairing_ready' ? qrStatus.pairingCode || '' : '',
     loginMode: (cfg as any).loginMode || qrStatus.loginMode || 'qr',
     pairingPhone: (cfg as any).pairingPhone || '',
+    accountOwnerPhone: qrStatus.accountOwnerPhone || '',
     dataSyncMode,
     updatedAt: qrStatus.updatedAt || null,
     botRunning,
@@ -430,8 +432,8 @@ export async function POST(req: NextRequest) {
           queuedAt: new Date().toISOString(),
         });
         queuedCount++;
-        // Human stagger window (actual send loop adds variable 25-95s anti-ban gaps)
-        offsetSec += 35 + Math.floor(Math.random() * 40);
+        // Anti-Ban Human Stagger: 55-115s + periodic breaks handled in Python daemon
+        offsetSec += 55 + Math.floor(Math.random() * 60);
       }
 
       fs.writeFileSync(NOTIFICATION_QUEUE_PATH, JSON.stringify(existingQueue, null, 2), 'utf-8');
@@ -451,16 +453,16 @@ export async function POST(req: NextRequest) {
         billingGroupName: 'bill',
         loginMode: 'qr',
         pairingPhone: '',
-        dataSyncMode: 'no_copy',
+        dataSyncMode: 'sync_all',
       });
       const nextDataSyncMode =
-        body.dataSyncMode === 'sync_all'
-          ? 'sync_all'
-          : body.dataSyncMode === 'no_copy'
+        body.dataSyncMode === 'no_copy'
           ? 'no_copy'
-          : prev.dataSyncMode === 'sync_all'
+          : body.dataSyncMode === 'sync_all'
           ? 'sync_all'
-          : 'no_copy';
+          : prev.dataSyncMode === 'no_copy'
+          ? 'no_copy'
+          : 'sync_all';
       const next = {
         mlModeEnabled: body.mlModeEnabled !== undefined ? Boolean(body.mlModeEnabled) : prev.mlModeEnabled,
         confidenceThreshold:
@@ -487,7 +489,7 @@ export async function POST(req: NextRequest) {
         billingGroupName: 'bill',
         loginMode: 'qr',
         pairingPhone: '',
-        dataSyncMode: 'no_copy',
+        dataSyncMode: 'sync_all',
       });
       const nextCfg = { ...prev, dataSyncMode: 'sync_all' };
       fs.writeFileSync(BOT_CONFIG_PATH, JSON.stringify(nextCfg, null, 2), 'utf-8');
@@ -500,6 +502,13 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'clear_synced_data') {
+      const user = getAuthenticatedUser(req);
+      if (user.role !== 'developer') {
+        return NextResponse.json(
+          { error: 'Only Developer Tab users (role=developer) can delete synced WhatsApp data.' },
+          { status: 403 },
+        );
+      }
       await connectToDatabase().catch(() => {});
       const [{ isPostgresEnabled }, { getPgCollection }] = await Promise.all([
         import('@/lib/postgres'),
@@ -531,8 +540,8 @@ export async function POST(req: NextRequest) {
       const existing = readJsonSafe<any[]>(MANUAL_OUTBOX_PATH, []);
       existing.push({ chatKey, questionText, replyText, queuedBy: getAuthenticatedUser(req).username });
       fs.writeFileSync(MANUAL_OUTBOX_PATH, JSON.stringify(existing, null, 2), 'utf-8');
-      const cfgNow = readJsonSafe<any>(BOT_CONFIG_PATH, { dataSyncMode: 'no_copy' });
-      const noCopyFlag = cfgNow?.dataSyncMode !== 'sync_all';
+      const cfgNow = readJsonSafe<any>(BOT_CONFIG_PATH, { dataSyncMode: 'sync_all' });
+      const noCopyFlag = cfgNow?.dataSyncMode === 'no_copy';
       if (questionText && !noCopyFlag) {
         await connectToDatabase().catch(() => {});
         await learnWhatsappHumanReply({
@@ -569,18 +578,18 @@ export async function POST(req: NextRequest) {
         billingGroupName: 'bill',
         loginMode: 'qr',
         pairingPhone: '',
-        dataSyncMode: 'no_copy',
+        dataSyncMode: 'sync_all',
       });
       const nextLoginMode = body?.loginMode === 'pairing' ? 'pairing' : body?.loginMode === 'qr' ? 'qr' : prevCfg.loginMode || 'qr';
       const nextPairingPhone = body?.pairingPhone !== undefined ? String(body.pairingPhone).trim() : prevCfg.pairingPhone || '';
       const nextDataSyncMode =
-        body?.dataSyncMode === 'sync_all'
-          ? 'sync_all'
-          : body?.dataSyncMode === 'no_copy'
+        body?.dataSyncMode === 'no_copy'
           ? 'no_copy'
-          : prevCfg.dataSyncMode === 'sync_all'
+          : body?.dataSyncMode === 'sync_all'
           ? 'sync_all'
-          : 'no_copy';
+          : prevCfg.dataSyncMode === 'no_copy'
+          ? 'no_copy'
+          : 'sync_all';
       fs.writeFileSync(
         BOT_CONFIG_PATH,
         JSON.stringify(

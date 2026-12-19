@@ -43,6 +43,7 @@ import ChangePasswordModal from '@/components/ChangePasswordModal';
 import UserManager from '@/components/UserManager';
 import ApiTelemetryManager from '@/components/ApiTelemetryManager';
 import DeveloperMlPerformancePanel from '@/components/DeveloperMlPerformancePanel';
+import DeveloperWhatsappDataPanel from '@/components/DeveloperWhatsappDataPanel';
 
 interface VisitorLogItem {
   _id: string;
@@ -125,7 +126,7 @@ export default function VisitorLogsPage() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters & Pagination
-  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models'>('stream');
+  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data'>('stream');
   const [streamType, setStreamType] = useState<'all' | 'public_link' | 'other'>('public_link');
   const [streamCounts, setStreamCounts] = useState<{ all: number; publicLink: number; other: number }>({
     all: 0,
@@ -749,10 +750,22 @@ export default function VisitorLogsPage() {
                 <BarChart3 className="w-3.5 h-3.5" />
                 <span>🧠 ML Models &amp; Agents</span>
               </button>
+
+              <button
+                onClick={() => setActiveTab('whatsapp-data')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-mono font-semibold transition flex items-center space-x-1.5 ${
+                  activeTab === 'whatsapp-data'
+                    ? 'bg-emerald-500 text-black shadow-md font-bold'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>📱 WhatsApp Data</span>
+              </button>
             </div>
 
             {/* Time Period Filter */}
-            {activeTab !== 'users' && activeTab !== 'api-telemetry' && activeTab !== 'ml-models' && (
+            {activeTab !== 'users' && activeTab !== 'api-telemetry' && activeTab !== 'ml-models' && activeTab !== 'whatsapp-data' && (
               <div className="flex items-center space-x-2 text-xs font-mono">
                 <span className="text-slate-400 hidden sm:inline">Period:</span>
                 <select
@@ -1378,6 +1391,13 @@ export default function VisitorLogsPage() {
         {activeTab === 'ml-models' && (
           <div className="pt-2">
             <DeveloperMlPerformancePanel />
+          </div>
+        )}
+
+        {/* TAB 7: Developer Mobile-Number-Wise WhatsApp Synced Data & Manual Delete */}
+        {activeTab === 'whatsapp-data' && (
+          <div className="pt-2">
+            <DeveloperWhatsappDataPanel />
           </div>
         )}
       </main>
