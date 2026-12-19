@@ -1021,6 +1021,7 @@ def run_whatsapp_qr_bot() -> None:
                 args=launch_args,
                 viewport={"width": 1280, "height": 860} if headless_mode else None,
             )
+            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             page = context.pages[0] if context.pages else context.new_page()
             _write_qr_status("loading", "Loading https://web.whatsapp.com ...", events=events, pending_human=state.get("pending_human"))
             page.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
