@@ -1138,7 +1138,7 @@ export default function InternalEmployeeViewPage() {
     try {
       const accumulator: any[] = [];
       const seen = new Set<string>();
-      const chunkLimit = 250;
+      const chunkLimit = 150;
       let page = 1;
       let hasMore = true;
       let totalCount = 0;

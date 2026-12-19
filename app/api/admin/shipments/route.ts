@@ -117,6 +117,82 @@ const WH_UNIFIED_PROJECTION = {
   updatedAt: 1,
 };
 
+const SHIPMENT_COMPACT_PROJECTION = {
+  receipt: 1,
+  container: 1,
+  containerNumber: 1,
+  blNumber: 1,
+  shippingLine: 1,
+  stockstatus: 1,
+  warehouse: 1,
+  warehouseEntry: 1,
+  date: 1,
+  quantity: 1,
+  weight: 1,
+  volume: 1,
+  commodity: 1,
+  chinese: 1,
+  english: 1,
+  packaging: 1,
+  mainMarka: 1,
+  subMarka: 1,
+  party: 1,
+  eta: 1,
+  status: 1,
+  deliveryDate: 1,
+  daysToDeliver: 1,
+  isDelivered: 1,
+  loadingDate: 1,
+  receiptId: 1,
+  originalTotalQuantity: 1,
+  isSplit: 1,
+  splitIndex: 1,
+  shippedFrom: 1,
+  shippedTo: 1,
+  currentLocation: 1,
+  startDate: 1,
+  destinationDate: 1,
+  portDate: 1,
+  rawEta: 1,
+  etaBufferDays: 1,
+  rate: 1,
+  rateFixed: 1,
+  uploadedAt: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+const WH_COMPACT_PROJECTION = {
+  receipt: 1,
+  party: 1,
+  warehouse: 1,
+  warehouseEntry: 1,
+  date: 1,
+  quantity: 1,
+  loadedQuantity: 1,
+  remainingQuantity: 1,
+  weight: 1,
+  loadedWeight: 1,
+  remainingWeight: 1,
+  volume: 1,
+  loadedVolume: 1,
+  remainingVolume: 1,
+  commodity: 1,
+  chinese: 1,
+  english: 1,
+  packaging: 1,
+  mainMarka: 1,
+  subMarka: 1,
+  status: 1,
+  stockstatus: 1,
+  deliveryDate: 1,
+  isDelivered: 1,
+  chinaStockState: 1,
+  uploadedAt: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
 // Short-TTL in-memory cache for Container lookup
 let cachedContainers: { data: any[]; expiresAt: number } | null = null;
 const CONTAINER_CACHE_TTL_MS = 30_000;
@@ -538,6 +614,9 @@ export async function GET(req: NextRequest) {
   const skipParam = searchParams.get('skip');
   const beforeIdParam = searchParams.get('beforeId')?.trim();
   const fresh = searchParams.get('fresh') === '1';
+  const isCompact = searchParams.get('compact') === 'true';
+  const shProj = isCompact ? SHIPMENT_COMPACT_PROJECTION : SHIPMENT_LIST_PROJECTION;
+  const whProj = isCompact ? WH_COMPACT_PROJECTION : WH_UNIFIED_PROJECTION;
 
   const markas = searchParams.getAll('marka').map((v) => v.trim()).filter(Boolean);
   const mainMarkas = searchParams.getAll('mainMarka').map((v) => v.trim()).filter(Boolean);
@@ -747,8 +826,8 @@ export async function GET(req: NextRequest) {
         const whFilter = shipmentOnlyFilter ? null : whConds.length > 1 ? { $and: whConds } : whConds[0];
 
         const [rawSh, rawWh, conts]: [any[], any[], any[]] = await Promise.all([
-          Shipment.find(shFilter, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).lean(),
-          whFilter ? WarehouseReceipt.find(whFilter, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).lean() : Promise.resolve([]),
+          Shipment.find(shFilter, shProj).sort({ _id: -1 }).lean(),
+          whFilter ? WarehouseReceipt.find(whFilter, whProj).sort({ _id: -1 }).lean() : Promise.resolve([]),
           getContainersForEnrichment(),
         ]);
         allUnifiedRecords = buildUnifiedCargoRows(rawSh, rawWh, conts);
@@ -775,8 +854,8 @@ export async function GET(req: NextRequest) {
           whOr.push({ mainMarka_bidx: qBidx }, { subMarka_bidx: qBidx }, { party_bidx: qBidx });
         }
         const [rawSh, rawWh, conts]: [any[], any[], any[]] = await Promise.all([
-          Shipment.find({ $or: shOr }, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).lean(),
-          WarehouseReceipt.find({ $or: whOr }, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).lean(),
+          Shipment.find({ $or: shOr }, shProj).sort({ _id: -1 }).lean(),
+          WarehouseReceipt.find({ $or: whOr }, whProj).sort({ _id: -1 }).lean(),
           getContainersForEnrichment(),
         ]);
         if (rawSh.length > 0 || rawWh.length > 0) {
@@ -798,11 +877,11 @@ export async function GET(req: NextRequest) {
         });
       }
       const [rawSh, rawWh, conts]: [any[], any[], any[]] = await Promise.all([
-        Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).limit(200).lean(),
-        WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).limit(200).lean(),
+        Shipment.find({}, shProj).sort({ _id: -1 }).limit(100).lean(),
+        WarehouseReceipt.find({}, whProj).sort({ _id: -1 }).limit(100).lean(),
         getContainersForEnrichment(),
       ]);
-      const preview = buildUnifiedCargoRows(rawSh, rawWh, conts).slice(0, 200);
+      const preview = buildUnifiedCargoRows(rawSh, rawWh, conts).slice(0, 150);
       return NextResponse.json({
         shipments: preview,
         count: preview.length,
@@ -829,8 +908,8 @@ export async function GET(req: NextRequest) {
         const page = Math.floor(skip / limit) + 1;
 
         const [rawSh, rawWh, conts]: [any[], any[], any[]] = await Promise.all([
-          Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).skip(skip).limit(limit).lean(),
-          WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).skip(skip).limit(limit).lean(),
+          Shipment.find({}, shProj).sort({ _id: -1 }).skip(skip).limit(limit).lean(),
+          WarehouseReceipt.find({}, whProj).sort({ _id: -1 }).skip(skip).limit(limit).lean(),
           getContainersForEnrichment(),
         ]);
         const shipments = buildUnifiedCargoRows(rawSh, rawWh, conts);
