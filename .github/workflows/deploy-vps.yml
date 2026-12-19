@@ -47,13 +47,9 @@ jobs:
             set -euo pipefail
             export PATH="$HOME/.nvm/versions/node/$(ls -1 $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-            # Stop and remove previous Easyaccount deployment from PM2 & port 3000
+            # Clean up only legacy apps; keep eta-usi live while building to prevent 502 Bad Gateway
             pm2 delete myapp >/dev/null 2>&1 || true
             pm2 delete easyaccount >/dev/null 2>&1 || true
-            pm2 delete eta-usi >/dev/null 2>&1 || true
-            pkill -9 -f "next-server" >/dev/null 2>&1 || true
-            fuser -k 3000/tcp >/dev/null 2>&1 || true
-            sleep 1
 
             # Clone or update eta-usi
             if [ ! -d "$HOME/eta-usi/.git" ]; then
@@ -74,7 +70,11 @@ jobs:
             npm install --legacy-peer-deps
             npm run build
 
-            pm2 start npm --name "eta-usi" -- start
+            if pm2 describe eta-usi >/dev/null 2>&1; then
+              pm2 reload ecosystem.config.js --update-env || (pm2 delete eta-usi && pm2 start ecosystem.config.js)
+            else
+              pm2 start ecosystem.config.js
+            fi
             pm2 save
 
             for i in $(seq 1 20); do
