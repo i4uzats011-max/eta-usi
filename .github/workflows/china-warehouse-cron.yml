@@ -2,8 +2,8 @@ name: China Warehouse Auto-Sync & Audit Cron
 
 on:
   schedule:
-    # 1. Regular Sync: 4 times daily IST — 7:00 AM (01:30 UTC), 12:00 PM (06:30 UTC), 5:00 PM (11:30 UTC), 7:00 PM (13:30 UTC)
-    - cron: '30 1,6,11,13 * * *'
+    # 1. Regular Sync: 5 times daily IST — 7:00 AM (01:30 UTC), 12:00 PM (06:30 UTC), 4:00 PM (10:30 UTC), 7:00 PM (13:30 UTC), 9:00 PM (15:30 UTC)
+    - cron: '30 1,6,10,13,15 * * *'
     # 2. Daily Full Audit & Verification at 7:00 PM IST (13:30 UTC)
     - cron: '30 13 * * *'
   workflow_dispatch: # Allows manual trigger from GitHub UI
