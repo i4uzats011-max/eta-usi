@@ -1,7 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import translate from '@iamtraction/google-translate';
 import { isAnyAuthenticated } from '@/lib/auth';
 import { translateTextWithDualAi } from '@/lib/dualAiService';
+
+export const dynamic = 'force-dynamic';
+
+function getGoogleTranslate(): (text: string, opts: { from: string; to: string }) => Promise<{ text: string }> {
+  const nodeRequire: NodeRequire = Function('return require')();
+  const mod = nodeRequire('@iamtraction/google-translate');
+  return mod?.default || mod;
+}
 
 // Server-side in-memory translation cache (preserves API quota & provides sub-millisecond response)
 const liveCache = new Map<string, string>();
@@ -58,7 +65,8 @@ export async function POST(req: NextRequest) {
       }
 
       if (!translatedText) {
-        const res = await translate(clean, { from, to });
+        const translateFn = getGoogleTranslate();
+        const res = await translateFn(clean, { from, to });
         translatedText = res.text;
       }
 
@@ -94,7 +102,8 @@ export async function POST(req: NextRequest) {
           } catch (_) {}
 
           try {
-            const res = await translate(clean, { from, to });
+            const translateFn = getGoogleTranslate();
+            const res = await translateFn(clean, { from, to });
             liveCache.set(cacheKey, res.text);
             return { original: itemText, translated: res.text };
           } catch {
