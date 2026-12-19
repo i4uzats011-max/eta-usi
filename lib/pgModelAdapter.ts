@@ -965,25 +965,67 @@ interface SqlPushdownPlan {
   fullyPushed: boolean;
 }
 
-function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan {
-  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
-  const table: CoreTableName | 'mongo_aux_docs' = coreTable || 'mongo_aux_docs';
+function buildClauseFromObject(
+  coreTable: CoreTableName | undefined,
+  collectionName: string,
+  f: any,
+  pushParam: (v: any) => string
+): { clauses: string[]; fullyPushed: boolean } {
   const clauses: string[] = [];
-  const params: any[] = [];
-  const pushParam = (v: any) => {
-    params.push(v);
-    return `$${params.length}`;
-  };
-
-  if (!coreTable) {
-    clauses.push(`collection_name = ${pushParam(collectionName)}`);
-  }
-
-  const f = filter && typeof filter === 'object' ? filter : {};
   let fullyPushed = true;
+  if (!f || typeof f !== 'object') return { clauses, fullyPushed };
+
+  const pushLowerEqOrIn = (sqlExpr: string, v: any): boolean => {
+    if (typeof v === 'string') {
+      clauses.push(`${sqlExpr} = LOWER(${pushParam(v)})`);
+      return true;
+    }
+    const lit = extractExactCaseInsensitiveLiteral(v);
+    if (lit !== null) {
+      clauses.push(`${sqlExpr} = LOWER(${pushParam(lit)})`);
+      return true;
+    }
+    if (v && typeof v === 'object' && Array.isArray((v as any).$in)) {
+      const lits = (v as any).$in.map((x: any) => (typeof x === 'string' ? x : extractExactCaseInsensitiveLiteral(x)));
+      if (lits.length > 0 && lits.every((x: any) => x !== null)) {
+        clauses.push(`${sqlExpr} = ANY(${pushParam(lits.map((x: string) => x.toLowerCase()))}::text[])`);
+        return true;
+      }
+    }
+    return false;
+  };
 
   for (const [k, v] of Object.entries(f)) {
     if (v === undefined) continue;
+
+    if (k === '$or' && Array.isArray(v) && v.length > 0) {
+      const subSqls: string[] = [];
+      let allOrPushed = true;
+      for (const sub of v) {
+        const subRes = buildClauseFromObject(coreTable, collectionName, sub, pushParam);
+        if (!subRes.fullyPushed || subRes.clauses.length === 0) {
+          allOrPushed = false;
+          break;
+        }
+        subSqls.push(subRes.clauses.length === 1 ? subRes.clauses[0] : `(${subRes.clauses.join(' AND ')})`);
+      }
+      if (allOrPushed && subSqls.length > 0) {
+        clauses.push(`(${subSqls.join(' OR ')})`);
+        continue;
+      }
+      fullyPushed = false;
+      continue;
+    }
+
+    if (k === '$and' && Array.isArray(v) && v.length > 0) {
+      for (const sub of v) {
+        const subRes = buildClauseFromObject(coreTable, collectionName, sub, pushParam);
+        clauses.push(...subRes.clauses);
+        if (!subRes.fullyPushed) fullyPushed = false;
+      }
+      continue;
+    }
+
     if (k === '_id') {
       const idStr = extractIdStr(v);
       const idCol = coreTable ? 'id' : 'doc_id';
@@ -1008,57 +1050,55 @@ function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan 
     }
 
     if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'receipt') {
-      if (typeof v === 'string') {
-        clauses.push(`LOWER(receipt) = LOWER(${pushParam(v)})`);
-        continue;
-      }
-      const lit = extractExactCaseInsensitiveLiteral(v);
-      if (lit !== null) {
-        clauses.push(`LOWER(receipt) = LOWER(${pushParam(lit)})`);
-        continue;
-      }
-      if (v && typeof v === 'object' && Array.isArray((v as any).$in)) {
-        const lits = (v as any).$in.map((x: any) => (typeof x === 'string' ? x : extractExactCaseInsensitiveLiteral(x)));
-        if (lits.length > 0 && lits.every((x: any) => x !== null)) {
-          clauses.push(`LOWER(receipt) = ANY(${pushParam(lits.map((x: string) => x.toLowerCase()))}::text[])`);
-          continue;
-        }
-      }
+      if (pushLowerEqOrIn('LOWER(receipt)', v)) continue;
       fullyPushed = false;
       continue;
     }
 
     if ((coreTable === 'shipments' || coreTable === 'containers') && k === 'container') {
-      if (typeof v === 'string') {
-        clauses.push(`LOWER(container) = LOWER(${pushParam(v)})`);
-        continue;
-      }
-      const lit = extractExactCaseInsensitiveLiteral(v);
-      if (lit !== null) {
-        clauses.push(`LOWER(container) = LOWER(${pushParam(lit)})`);
-        continue;
-      }
-      if (v && typeof v === 'object' && Array.isArray((v as any).$in)) {
-        const lits = (v as any).$in.map((x: any) => (typeof x === 'string' ? x : extractExactCaseInsensitiveLiteral(x)));
-        if (lits.length > 0 && lits.every((x: any) => x !== null)) {
-          clauses.push(`LOWER(container) = ANY(${pushParam(lits.map((x: string) => x.toLowerCase()))}::text[])`);
-          continue;
-        }
-      }
+      if (pushLowerEqOrIn('LOWER(container)', v)) continue;
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'containers') && k === 'containerNumber') {
+      if (pushLowerEqOrIn('LOWER(container_number)', v)) continue;
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'mainMarka') {
+      if (pushLowerEqOrIn('LOWER(main_marka)', v)) continue;
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'subMarka') {
+      if (pushLowerEqOrIn('LOWER(sub_marka)', v)) continue;
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'party') {
+      if (pushLowerEqOrIn("LOWER(COALESCE(raw_doc->>'party',''))", v)) continue;
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'containers') && k === 'shippingLine') {
+      if (pushLowerEqOrIn('LOWER(shipping_line)', v)) continue;
+      fullyPushed = false;
+      continue;
+    }
+
+    if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'warehouseEntry') {
+      if (pushLowerEqOrIn("LOWER(COALESCE(raw_doc->>'warehouseEntry',''))", v)) continue;
       fullyPushed = false;
       continue;
     }
 
     if (coreTable === 'users' && k === 'username') {
-      if (typeof v === 'string') {
-        clauses.push(`LOWER(username) = LOWER(${pushParam(v)})`);
-        continue;
-      }
-      const lit = extractExactCaseInsensitiveLiteral(v);
-      if (lit !== null) {
-        clauses.push(`LOWER(username) = LOWER(${pushParam(lit)})`);
-        continue;
-      }
+      if (pushLowerEqOrIn('LOWER(username)', v)) continue;
       fullyPushed = false;
       continue;
     }
@@ -1094,12 +1134,9 @@ function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan 
       }
     }
 
-    if (
-      (coreTable === 'shipments' || coreTable === 'warehouse_receipts') &&
-      k === 'warehouse' &&
-      typeof v === 'string'
-    ) {
-      clauses.push(`warehouse = ${pushParam(v)}`);
+    if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'warehouse') {
+      if (pushLowerEqOrIn('LOWER(warehouse)', v)) continue;
+      fullyPushed = false;
       continue;
     }
 
@@ -1112,7 +1149,7 @@ function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan 
       continue;
     }
 
-    // Generic GIN JSONB pushdown for exact string or boolean values (matches both scalar & array element)
+    // Generic GIN JSONB pushdown for exact string or boolean values (and $in arrays of strings)
     if (k !== 'createdAt' && k !== 'updatedAt' && (typeof v === 'string' || typeof v === 'boolean')) {
       const pScalar = pushParam(JSON.stringify({ [k]: v }));
       const pArr = pushParam(JSON.stringify({ [k]: [v] }));
@@ -1120,23 +1157,68 @@ function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan 
       continue;
     }
 
+    if (
+      k !== 'createdAt' &&
+      k !== 'updatedAt' &&
+      v &&
+      typeof v === 'object' &&
+      Array.isArray((v as any).$in) &&
+      (v as any).$in.length > 0 &&
+      (v as any).$in.every((x: any) => typeof x === 'string')
+    ) {
+      const arr = (v as any).$in as string[];
+      const orParts = arr.map((item) => {
+        const pS = pushParam(JSON.stringify({ [k]: item }));
+        return `raw_doc @> ${pS}::jsonb`;
+      });
+      clauses.push(`(${orParts.join(' OR ')})`);
+      continue;
+    }
+
     fullyPushed = false;
   }
+
+  return { clauses, fullyPushed };
+}
+
+export function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan {
+  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
+  const table: CoreTableName | 'mongo_aux_docs' = coreTable || 'mongo_aux_docs';
+  const clauses: string[] = [];
+  const params: any[] = [];
+  const pushParam = (v: any) => {
+    params.push(v);
+    return `$${params.length}`;
+  };
+
+  if (!coreTable) {
+    clauses.push(`collection_name = ${pushParam(collectionName)}`);
+  }
+
+  const res = buildClauseFromObject(coreTable, collectionName, filter, pushParam);
+  clauses.push(...res.clauses);
 
   return {
     table,
     whereSql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
     params,
-    fullyPushed,
+    fullyPushed: res.fullyPushed,
   };
 }
 
-function isSimpleCreatedAtDescSort(sortSpec: any): boolean {
+export function isSimpleCreatedAtDescSort(sortSpec: any): boolean {
   if (!sortSpec) return false;
-  if (typeof sortSpec === 'string') return sortSpec.trim() === '-createdAt';
+  if (typeof sortSpec === 'string') {
+    const s = sortSpec.trim();
+    return s === '-createdAt' || s === '-_id';
+  }
   if (typeof sortSpec === 'object') {
     const entries = Object.entries(sortSpec);
-    return entries.length === 1 && entries[0][0] === 'createdAt' && (entries[0][1] === -1 || entries[0][1] === 'desc');
+    return (
+      entries.length === 1 &&
+      (entries[0][0] === 'createdAt' || entries[0][0] === '_id') &&
+      (entries[0][1] === -1 || entries[0][1] === 'desc')
+    );
   }
   return false;
 }
@@ -1265,6 +1347,28 @@ class PgQueryBuilder<R = any> implements PromiseLike<R> {
   allowDiskUse(_flag?: boolean) {
     return this;
   }
+  project(s: any) {
+    this.selectSpec = s;
+    return this;
+  }
+  maxTimeMS(_ms?: number) {
+    return this;
+  }
+  batchSize(_n?: number) {
+    return this;
+  }
+  async countDocuments() {
+    const plan = buildSqlPushdown(this.collectionName, this.filter);
+    if (plan.fullyPushed) {
+      const { rows } = await pgQuery<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM ${plan.table} ${plan.whereSql}`,
+        plan.params
+      );
+      return rows[0]?.cnt ?? 0;
+    }
+    const candidates = await fetchCandidatesFromPg(this.collectionName, this.filter);
+    return candidates.filter((d) => matchesFilter(d, this.filter)).length;
+  }
   toArray() {
     return this.exec();
   }
@@ -1303,6 +1407,76 @@ class PgQueryBuilder<R = any> implements PromiseLike<R> {
     onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
   ): Promise<TResult1 | TResult2> {
     return this.exec().then(onfulfilled, onrejected);
+  }
+
+  catch<TResult = never>(
+    onrejected?: ((reason: any) => TResult | PromiseLike<TResult>) | null
+  ): Promise<R | TResult> {
+    return this.exec().catch(onrejected);
+  }
+
+  finally(onfinally?: (() => void) | null): Promise<R> {
+    return this.exec().finally(onfinally);
+  }
+}
+
+class PgActionChain<R = any> implements PromiseLike<R> {
+  private runner: (opts: { lean?: boolean; selectSpec?: any }) => Promise<R>;
+  private opts: { lean?: boolean; selectSpec?: any } = {};
+  private promise: Promise<R> | null = null;
+
+  constructor(runner: (opts: { lean?: boolean; selectSpec?: any }) => Promise<R>) {
+    this.runner = runner;
+  }
+
+  lean(flag?: boolean) {
+    this.opts.lean = flag !== false;
+    return this;
+  }
+
+  select(spec: any) {
+    this.opts.selectSpec = spec;
+    return this;
+  }
+
+  sort(_spec?: any) {
+    return this;
+  }
+
+  populate(_arg?: any) {
+    return this;
+  }
+
+  allowDiskUse(_flag?: boolean) {
+    return this;
+  }
+
+  collation(_arg?: any) {
+    return this;
+  }
+
+  exec(): Promise<R> {
+    if (!this.promise) {
+      this.promise = this.runner(this.opts);
+    }
+    return this.promise;
+  }
+
+  then<TResult1 = R, TResult2 = never>(
+    onfulfilled?: ((value: R) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
+  ): Promise<TResult1 | TResult2> {
+    return this.exec().then(onfulfilled, onrejected);
+  }
+
+  catch<TResult = never>(
+    onrejected?: ((reason: any) => TResult | PromiseLike<TResult>) | null
+  ): Promise<R | TResult> {
+    return this.exec().catch(onrejected);
+  }
+
+  finally(onfinally?: (() => void) | null): Promise<R> {
+    return this.exec().finally(onfinally);
   }
 }
 
@@ -1649,6 +1823,45 @@ export function getPgCollection(collectionNameRaw: string) {
       );
       return { acknowledged: true, deletedCount: cnt };
     },
+    async estimatedDocumentCount() {
+      return staticOps.countDocuments({});
+    },
+    async count(filter: any = {}) {
+      return staticOps.countDocuments(filter);
+    },
+    aggregate(pipeline: any[]) {
+      return new PgActionChain(async () => {
+        const firstMatch = Array.isArray(pipeline) && pipeline[0]?.$match ? pipeline[0].$match : {};
+        const plan = buildSqlPushdown(collectionName, firstMatch);
+        const candidates = await fetchCandidatesFromPg(collectionName, firstMatch);
+        const preFiltered =
+          Object.keys(firstMatch).length > 0 ? candidates.filter((d) => matchesFilter(d, firstMatch)) : candidates;
+        return runAggregate(preFiltered, pipeline, Object.keys(firstMatch).length > 0 || plan.fullyPushed);
+      });
+    },
+    async dropIndex(_name?: any) {
+      return { ok: 1 };
+    },
+    async dropIndexes() {
+      return { ok: 1 };
+    },
+    async createIndex(_spec?: any, _opts?: any) {
+      return 'pg_managed_index';
+    },
+    async createIndexes(_specs?: any) {
+      return ['pg_managed_index'];
+    },
+    async ensureIndex(_spec?: any, _opts?: any) {
+      return 'pg_managed_index';
+    },
+    async indexes() {
+      return [];
+    },
+    listIndexes() {
+      return {
+        toArray: async () => [],
+      };
+    },
   };
   return staticOps;
 }
@@ -1728,24 +1941,30 @@ export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCol
     async updateMany(filter: any, update: any) {
       return pgCol.updateMany(filter, update);
     },
-    async findOneAndUpdate(filter: any, update: any, opts: any = {}) {
-      const candidates = await fetchCandidatesFromPg(collectionName, filter);
-      const target = candidates.find((d) => matchesFilter(d, filter));
-      if (!target) {
-        if (opts.upsert) {
-          const base = buildInsertBaseFromFilter(filter);
-          const inserted = await upsertDocToPg(collectionName, applyUpdate(base, update, true));
-          return opts.lean ? inserted : wrapDocInstance(collectionName, inserted);
+    findOneAndUpdate(filter: any, update: any, opts: any = {}) {
+      return new PgActionChain(async (chainOpts) => {
+        const isLean = Boolean(opts.lean || chainOpts.lean);
+        const selSpec = chainOpts.selectSpec || opts.projection;
+        const candidates = await fetchCandidatesFromPg(collectionName, filter);
+        const target = candidates.find((d) => matchesFilter(d, filter));
+        if (!target) {
+          if (opts.upsert) {
+            const base = buildInsertBaseFromFilter(filter);
+            const inserted = await upsertDocToPg(collectionName, applyUpdate(base, update, true));
+            const outDoc = selSpec ? applySelect(inserted, selSpec) : inserted;
+            return isLean ? outDoc : wrapDocInstance(collectionName, outDoc);
+          }
+          return null;
         }
-        return null;
-      }
-      const updated = await upsertDocToPg(collectionName, applyUpdate(target, update, false));
-      const res = opts.new !== false ? updated : target;
-      return opts.lean ? res : wrapDocInstance(collectionName, res);
+        const updated = await upsertDocToPg(collectionName, applyUpdate(target, update, false));
+        const res = opts.new !== false ? updated : target;
+        const outDoc = selSpec ? applySelect(res, selSpec) : res;
+        return isLean ? outDoc : wrapDocInstance(collectionName, outDoc);
+      });
     },
-    async findByIdAndUpdate(id: any, update: any, opts: any = {}) {
+    findByIdAndUpdate(id: any, update: any, opts: any = {}) {
       const idStr = extractIdStr(id);
-      if (!idStr) return null;
+      if (!idStr) return new PgActionChain(async () => null);
       return staticMethods.findOneAndUpdate({ _id: idStr }, update, opts);
     },
     async deleteOne(filter: any) {
@@ -1754,25 +1973,29 @@ export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCol
     async deleteMany(filter: any = {}) {
       return pgCol.deleteMany(filter);
     },
-    async findOneAndDelete(filter: any) {
-      const candidates = await fetchCandidatesFromPg(collectionName, filter);
-      const target = candidates.find((d) => matchesFilter(d, filter));
-      if (!target) return null;
-      await deleteIdsFromPg(collectionName, [String(target._id)]);
-      return wrapDocInstance(collectionName, target);
+    findOneAndDelete(filter: any) {
+      return new PgActionChain(async (chainOpts) => {
+        const candidates = await fetchCandidatesFromPg(collectionName, filter);
+        const target = candidates.find((d) => matchesFilter(d, filter));
+        if (!target) return null;
+        await deleteIdsFromPg(collectionName, [String(target._id)]);
+        const outDoc = chainOpts.selectSpec ? applySelect(target, chainOpts.selectSpec) : target;
+        return chainOpts.lean ? outDoc : wrapDocInstance(collectionName, outDoc);
+      });
     },
-    async findByIdAndDelete(id: any) {
+    findByIdAndDelete(id: any) {
       const idStr = extractIdStr(id);
-      if (!idStr) return null;
+      if (!idStr) return new PgActionChain(async () => null);
       return staticMethods.findOneAndDelete({ _id: idStr });
     },
-    async aggregate(pipeline: any[]) {
-      const firstMatch = Array.isArray(pipeline) && pipeline[0]?.$match ? pipeline[0].$match : {};
-      const plan = buildSqlPushdown(collectionName, firstMatch);
-      const candidates = await fetchCandidatesFromPg(collectionName, firstMatch);
-      const preFiltered =
-        Object.keys(firstMatch).length > 0 ? candidates.filter((d) => matchesFilter(d, firstMatch)) : candidates;
-      return runAggregate(preFiltered, pipeline, Object.keys(firstMatch).length > 0 || plan.fullyPushed);
+    async syncIndexes() {
+      return [];
+    },
+    async createIndexes() {
+      return [];
+    },
+    aggregate(pipeline: any[]) {
+      return pgCol.aggregate(pipeline);
     },
     async bulkWrite(ops: any[]) {
       let modifiedCount = 0;

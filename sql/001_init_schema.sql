@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS containers (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_containers_container ON containers (container);
+CREATE INDEX IF NOT EXISTS idx_containers_lower_container ON containers (LOWER(container));
 CREATE INDEX IF NOT EXISTS idx_containers_number ON containers (container_number);
 CREATE INDEX IF NOT EXISTS idx_containers_updated_at ON containers (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_containers_raw_doc_gin ON containers USING gin (raw_doc jsonb_path_ops);
@@ -94,12 +95,16 @@ CREATE TABLE IF NOT EXISTS warehouse_receipts (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_wh_receipt ON warehouse_receipts (receipt);
+CREATE INDEX IF NOT EXISTS idx_wh_lower_receipt ON warehouse_receipts (LOWER(receipt));
 CREATE INDEX IF NOT EXISTS idx_wh_warehouse_receipt ON warehouse_receipts (warehouse, receipt);
 CREATE INDEX IF NOT EXISTS idx_wh_main_marka ON warehouse_receipts (main_marka);
+CREATE INDEX IF NOT EXISTS idx_wh_lower_main_marka ON warehouse_receipts (LOWER(main_marka));
 CREATE INDEX IF NOT EXISTS idx_wh_sub_marka ON warehouse_receipts (sub_marka);
+CREATE INDEX IF NOT EXISTS idx_wh_lower_sub_marka ON warehouse_receipts (LOWER(sub_marka));
 CREATE INDEX IF NOT EXISTS idx_wh_status ON warehouse_receipts (status);
 CREATE INDEX IF NOT EXISTS idx_wh_stockstatus ON warehouse_receipts (stockstatus);
 CREATE INDEX IF NOT EXISTS idx_wh_updated_at ON warehouse_receipts (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wh_created_at ON warehouse_receipts (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wh_delivery_status ON warehouse_receipts (is_delivered, status);
 CREATE INDEX IF NOT EXISTS idx_wh_raw_doc_gin ON warehouse_receipts USING gin (raw_doc jsonb_path_ops);
 
@@ -146,15 +151,22 @@ CREATE TABLE IF NOT EXISTS shipments (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_sh_receipt ON shipments (receipt);
+CREATE INDEX IF NOT EXISTS idx_sh_lower_receipt ON shipments (LOWER(receipt));
 CREATE INDEX IF NOT EXISTS idx_sh_container ON shipments (container);
+CREATE INDEX IF NOT EXISTS idx_sh_lower_container ON shipments (LOWER(container));
 CREATE INDEX IF NOT EXISTS idx_sh_container_number ON shipments (container_number);
+CREATE INDEX IF NOT EXISTS idx_sh_lower_container_number ON shipments (LOWER(container_number));
 CREATE INDEX IF NOT EXISTS idx_sh_main_marka ON shipments (main_marka);
+CREATE INDEX IF NOT EXISTS idx_sh_lower_main_marka ON shipments (LOWER(main_marka));
 CREATE INDEX IF NOT EXISTS idx_sh_sub_marka ON shipments (sub_marka);
+CREATE INDEX IF NOT EXISTS idx_sh_lower_sub_marka ON shipments (LOWER(sub_marka));
 CREATE INDEX IF NOT EXISTS idx_sh_receipt_id ON shipments (receipt_id);
 CREATE INDEX IF NOT EXISTS idx_sh_warehouse ON shipments (warehouse);
 CREATE INDEX IF NOT EXISTS idx_sh_shipping_line ON shipments (shipping_line);
+CREATE INDEX IF NOT EXISTS idx_sh_lower_shipping_line ON shipments (LOWER(shipping_line));
 CREATE INDEX IF NOT EXISTS idx_sh_status ON shipments (status);
 CREATE INDEX IF NOT EXISTS idx_sh_updated_at ON shipments (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sh_created_at ON shipments (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sh_delivery_status ON shipments (is_delivered, status);
 CREATE INDEX IF NOT EXISTS idx_sh_raw_doc_gin ON shipments USING gin (raw_doc jsonb_path_ops);
 

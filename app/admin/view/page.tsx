@@ -755,7 +755,7 @@ export default function InternalEmployeeViewPage() {
     setTimeout(() => setTrackingToast(null), 3000);
   };
 
-  const fetchTrackingLinks = async () => {
+  const fetchTrackingLinks = useCallback(async () => {
     setIsLoadingTrackingLinks(true);
     try {
       const res = await fetch('/api/admin/tracking-links');
@@ -781,7 +781,7 @@ export default function InternalEmployeeViewPage() {
     } finally {
       setIsLoadingTrackingLinks(false);
     }
-  };
+  }, []);
 
   const openGenerateLinkModal = (targetItems?: any[]) => {
     const items = targetItems || (selectedReceiptIds.size > 0 
@@ -938,7 +938,7 @@ export default function InternalEmployeeViewPage() {
   }, []);
 
   // Fetch Container Fleet
-  const fetchContainerFleet = async () => {
+  const fetchContainerFleet = useCallback(async () => {
     setIsContainerFleetLoading(true);
     try {
       const res = await fetch('/api/containers/list');
@@ -951,7 +951,7 @@ export default function InternalEmployeeViewPage() {
     } finally {
       setIsContainerFleetLoading(false);
     }
-  };
+  }, []);
 
   // Distinct containers for dropdown
   const distinctContainers = useMemo(() => {
@@ -1097,6 +1097,8 @@ export default function InternalEmployeeViewPage() {
 
   const lastWatermarkRef = useRef<string>('');
   const previewShipmentsRef = useRef<any[]>([]);
+  const previewTotalRef = useRef<number>(0);
+  const didHaveServerFilterRef = useRef<boolean>(false);
   const bgAbortRef = useRef<AbortController | null>(null);
   const hasActiveFilterRef = useRef<boolean>(false);
   const isSearchingRef = useRef<boolean>(false);
@@ -1227,6 +1229,7 @@ export default function InternalEmployeeViewPage() {
         lastWatermarkRef.current = String(data.watermark);
       }
       previewShipmentsRef.current = rows;
+      previewTotalRef.current = totalCount;
       setShipments(rows);
       setDbTotalCount(totalCount);
       setLoadingProgress({ loaded: rows.length, total: totalCount });
@@ -1235,7 +1238,7 @@ export default function InternalEmployeeViewPage() {
       setError(err.message || 'Error connecting to database');
     } finally {
       isSearchingRef.current = false;
-      if (!controller.signal.aborted) {
+      if (fetchAbortRef.current === controller) {
         setIsLoading(false);
       }
     }
@@ -1245,10 +1248,19 @@ export default function InternalEmployeeViewPage() {
     if (hasLoadedAll) return; // All records already in memory; filter locally
     if (!hasActiveServerFilter) {
       fetchAbortRef.current?.abort();
-      setShipments([]);
+      isSearchingRef.current = false;
       setIsLoading(false);
       setIsLoadingMore(false);
-      setLoadingProgress(null);
+      if (previewShipmentsRef.current.length > 0) {
+        setShipments(previewShipmentsRef.current);
+        setLoadingProgress({
+          loaded: previewShipmentsRef.current.length,
+          total: previewTotalRef.current || previewShipmentsRef.current.length,
+        });
+      } else {
+        setShipments([]);
+        setLoadingProgress(null);
+      }
       return;
     }
 
@@ -1289,7 +1301,7 @@ export default function InternalEmployeeViewPage() {
       setError(err.message || 'Error fetching filtered shipments');
     } finally {
       isSearchingRef.current = false;
-      if (!controller.signal.aborted) {
+      if (fetchAbortRef.current === controller) {
         setIsLoading(false);
       }
     }
@@ -1341,8 +1353,8 @@ export default function InternalEmployeeViewPage() {
 
     try {
       const freshParam = forceFresh ? '&fresh=1' : '';
-      // Chunk 1: small fast compact page (200 rows) so first-visit table renders in ~1.5s
-      const firstLimit = hadCachedSnapshot ? 600 : 200;
+      // Chunk 1: small fast compact page (250 rows) so first-visit table renders immediately
+      const firstLimit = hadCachedSnapshot ? 2000 : 250;
       const firstRes = await fetch(
         `/api/admin/shipments?all=true&compact=true&page=1&limit=${firstLimit}${freshParam}`,
         { signal: controller.signal }
@@ -1368,18 +1380,22 @@ export default function InternalEmployeeViewPage() {
         }
       }
 
-      // Stream remaining records using keyset cursor (beforeId) + skipCount=1 + compact=true
+      // Stream remaining records using keyset cursor (beforeId) or page fallback + compact=true
       let nextBeforeId: string | null = firstData.nextBeforeId || null;
-      let hasMore = Boolean(firstData.hasMore && nextBeforeId);
-      const chunkLimit = 600;
+      let nextPage = Number(firstData.page || 1) + 1;
+      let hasMore = Boolean(firstData.hasMore && (nextBeforeId || firstBatch.length > 0));
+      const chunkLimit = 2000;
 
       if (hasMore) {
         setIsLoadingMore(true);
       }
 
-      while (hasMore && nextBeforeId && !controller.signal.aborted) {
+      while (hasMore && !controller.signal.aborted) {
+        const cursorQuery = nextBeforeId
+          ? `skipCount=1&beforeId=${encodeURIComponent(nextBeforeId)}&limit=${chunkLimit}`
+          : `skipCount=1&page=${nextPage}&limit=${chunkLimit}`;
         const res = await fetch(
-          `/api/admin/shipments?all=true&compact=true&skipCount=1&beforeId=${encodeURIComponent(nextBeforeId)}&limit=${chunkLimit}`,
+          `/api/admin/shipments?all=true&compact=true&${cursorQuery}`,
           { signal: controller.signal }
         );
         const data = await safeReadJson(res);
@@ -1389,10 +1405,12 @@ export default function InternalEmployeeViewPage() {
         if (batch.length === 0) break;
 
         const seen = new Set(accumulator.map((item) => item._id));
+        let addedCount = 0;
         for (const item of batch) {
           if (!seen.has(item._id)) {
             seen.add(item._id);
             accumulator.push(item);
+            addedCount++;
           }
         }
 
@@ -1402,7 +1420,8 @@ export default function InternalEmployeeViewPage() {
         }
 
         nextBeforeId = data.nextBeforeId || null;
-        hasMore = Boolean(data.hasMore && nextBeforeId && batch.length === chunkLimit);
+        nextPage += 1;
+        hasMore = Boolean(data.hasMore && addedCount > 0);
       }
 
       if (!controller.signal.aborted) {
@@ -1419,12 +1438,12 @@ export default function InternalEmployeeViewPage() {
         setError(err.message || 'Error connecting to database');
       }
     } finally {
-      if (!controller.signal.aborted) {
+      if (fetchAbortRef.current === controller) {
         setIsLoading(false);
         setIsLoadingMore(false);
       }
     }
-  }, []);
+  }, [fetchTrackingLinks, fetchContainerFleet]);
 
   const handleRefreshChinaStock = useCallback(
     async (explicitReceipts?: string[]) => {
@@ -1499,6 +1518,13 @@ export default function InternalEmployeeViewPage() {
     ]
   );
 
+  const isLoadingRef = useRef(false);
+  const isLoadingMoreRef = useRef(false);
+  const hasLoadedAllRef = useRef(false);
+  useEffect(() => { isLoadingRef.current = isLoading; }, [isLoading]);
+  useEffect(() => { isLoadingMoreRef.current = isLoadingMore; }, [isLoadingMore]);
+  useEffect(() => { hasLoadedAllRef.current = hasLoadedAll; }, [hasLoadedAll]);
+
   // Auth verification: fast immediate boot loading unified Shipment + WarehouseReceipt records (<150ms first page + background stream)
   useEffect(() => {
     let active = true;
@@ -1507,7 +1533,7 @@ export default function InternalEmployeeViewPage() {
         if (data?.authenticated && active) {
           setIsAuthenticated(true);
           setUserRole((data.role as 'admin' | 'staff' | 'developer') || 'staff');
-          fetchInitialSummary();
+          fetchInitialPreview(false);
           fetchTrackingLinks();
           fetchContainerFleet();
         } else if (active) {
@@ -1518,17 +1544,22 @@ export default function InternalEmployeeViewPage() {
 
     return () => {
       active = false;
+    };
+  }, [router, fetchInitialPreview, fetchTrackingLinks, fetchContainerFleet]);
+
+  useEffect(() => {
+    return () => {
       fetchAbortRef.current?.abort();
       bgAbortRef.current?.abort();
     };
-  }, [router, fetchInitialSummary, fetchTrackingLinks, fetchContainerFleet]);
+  }, []);
 
-  // Live MongoDB Watermark Auto-Sync: immediately reflects any new/updated WarehouseReceipt or Shipment in Employee View
+  // Live PostgreSQL Watermark Auto-Sync: immediately reflects any new/updated WarehouseReceipt or Shipment in Employee View
   useEffect(() => {
     if (!isAuthenticated) return;
     let checking = false;
     const checkDbWatermark = async () => {
-      if (checking || isLoading || isLoadingMore) return;
+      if (checking || isLoadingRef.current || isLoadingMoreRef.current) return;
       checking = true;
       try {
         const res = await fetch('/api/admin/shipments?summary=true');
@@ -1539,7 +1570,7 @@ export default function InternalEmployeeViewPage() {
         }
         if (data?.watermark && lastWatermarkRef.current && String(data.watermark) !== lastWatermarkRef.current) {
           lastWatermarkRef.current = String(data.watermark);
-          if (hasLoadedAll) {
+          if (hasLoadedAllRef.current) {
             fetchAllShipments(false, true);
           }
         } else if (data?.watermark && !lastWatermarkRef.current) {
@@ -1560,24 +1591,52 @@ export default function InternalEmployeeViewPage() {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
     };
-  }, [isAuthenticated, isLoading, isLoadingMore, fetchAllShipments]);
+  }, [isAuthenticated, fetchAllShipments]);
+
+  const hasActiveLocalOnlyFilter = useMemo(() => {
+    return Boolean(
+      viewMode !== 'all' ||
+        selectedStatuses.size > 0 ||
+        selectedTurnaroundStatuses.size > 0 ||
+        selectedCommodities.size > 0 ||
+        selectedTrackingFilters.size > 0 ||
+        selectedRowMarks.size > 0 ||
+        receiptDateFrom ||
+        receiptDateTo ||
+        etaFrom ||
+        etaTo
+    );
+  }, [
+    viewMode,
+    selectedStatuses,
+    selectedTurnaroundStatuses,
+    selectedCommodities,
+    selectedTrackingFilters,
+    selectedRowMarks,
+    receiptDateFrom,
+    receiptDateTo,
+    etaFrom,
+    etaTo,
+  ]);
 
   // Trigger on-demand server query whenever user selects Marka, Receipt, Container, or types in Search
   useEffect(() => {
     if (!isAuthenticated || hasLoadedAll) return;
-    const delay = globalSearch.trim() ? 300 : 120;
+    if (!hasActiveServerFilter && !didHaveServerFilterRef.current) return;
+    didHaveServerFilterRef.current = hasActiveServerFilter;
+    const delay = globalSearch.trim() ? 250 : 80;
     const timer = setTimeout(() => {
       fetchFilteredShipments();
     }, delay);
     return () => clearTimeout(timer);
-  }, [isAuthenticated, hasLoadedAll, fetchFilteredShipments, globalSearch]);
+  }, [isAuthenticated, hasLoadedAll, hasActiveServerFilter, fetchFilteredShipments, globalSearch]);
 
-  // If user switches to a specific ETA delivery stage tab when no records are loaded yet, load full fleet for stage breakdown
+  // If user activates a stage tab or local filter while only preview rows are loaded, load full fleet smoothly
   useEffect(() => {
-    if (isAuthenticated && viewMode !== 'all' && !hasLoadedAll && !hasActiveServerFilter && shipments.length === 0) {
+    if (isAuthenticated && !hasLoadedAll && !hasActiveServerFilter && hasActiveLocalOnlyFilter) {
       fetchAllShipments(false, false);
     }
-  }, [isAuthenticated, viewMode, hasLoadedAll, hasActiveServerFilter, shipments.length, fetchAllShipments]);
+  }, [isAuthenticated, hasLoadedAll, hasActiveServerFilter, hasActiveLocalOnlyFilter, fetchAllShipments]);
 
   // Derive counts & unique values for Excel dropdowns
   const uniqueReceipts = useMemo(() => [...new Set(shipments.map((s) => s.receipt).filter(Boolean))].sort(), [shipments]);
@@ -2050,7 +2109,8 @@ export default function InternalEmployeeViewPage() {
     setEtaTo('');
     setViewMode('all');
     if (!hasLoadedAll) {
-      setShipments([]);
+      didHaveServerFilterRef.current = false;
+      setShipments(previewShipmentsRef.current);
     }
   };
 

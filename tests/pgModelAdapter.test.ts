@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
-import { matchesFilter, applySelect } from '../lib/pgModelAdapter';
+import { matchesFilter, applySelect, buildSqlPushdown, isSimpleCreatedAtDescSort, getPgCollection, createPgAwareModel } from '../lib/pgModelAdapter';
 
 test('matchesFilter handles Date vs ISO string ranges cleanly', () => {
   const startOfToday = new Date('2026-12-19T00:00:00.000Z');
@@ -57,4 +57,50 @@ test('applySelect preserves array of subdocuments for dotted projections', () =>
     name: 'Test Link',
     receipts: [{ receiptNo: '101' }, { receiptNo: '102' }],
   });
+});
+
+test('buildSqlPushdown pushes down $or case-insensitive filters and _id/-createdAt sorts', () => {
+  const plan = buildSqlPushdown('shipments', {
+    $or: [
+      { mainMarka: { $in: [/^ecg$/i] } },
+      { subMarka: { $in: [/^ecg$/i] } },
+      { party: { $in: [/^ecg$/i] } },
+    ],
+  });
+  assert.equal(plan.table, 'shipments');
+  assert.equal(plan.fullyPushed, true);
+  assert.match(plan.whereSql, /LOWER\(main_marka\) = ANY/);
+  assert.equal(isSimpleCreatedAtDescSort({ _id: -1 }), true);
+  assert.equal(isSimpleCreatedAtDescSort({ createdAt: -1 }), true);
+  assert.equal(isSimpleCreatedAtDescSort({ receipt: 1 }), false);
+});
+
+test('PgQueryBuilder, PgActionChain, and pgCollection support .catch(), .finally(), .lean(), and dropIndex()', async () => {
+  const col = getPgCollection('warehousereceipts');
+  const dropRes = await col.dropIndex('receipt_1_warehouse_1');
+  assert.equal(dropRes.ok, 1);
+
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = 'postgres://127.0.0.1:59999/nonexistent_test';
+  try {
+    const fakeModel: any = { collection: { collectionName: 'loadingplanmodelstates' } };
+    const Wrapped: any = createPgAwareModel(fakeModel, 'loadingplanmodelstates');
+    let finallyRan = false;
+    const q = Wrapped.findOne({ modelKey: 'x' })
+      .lean()
+      .catch(() => null)
+      .finally(() => {
+        finallyRan = true;
+      });
+    assert.equal(await q, null);
+    assert.equal(finallyRan, true);
+
+    const updated = await Wrapped.findOneAndUpdate({ modelKey: 'x' }, { $set: { a: 1 } }, { new: true })
+      .lean()
+      .catch(() => 'caught');
+    assert.equal(updated, 'caught');
+  } finally {
+    if (prevUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevUrl;
+  }
 });
