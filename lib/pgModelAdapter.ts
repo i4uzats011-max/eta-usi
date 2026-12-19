@@ -297,7 +297,34 @@ export function matchesFilter(doc: any, filter: any): boolean {
   return true;
 }
 
-function applySelect(doc: any, selectSpec?: any): any {
+function projectInto(src: any, dst: any, parts: string[]) {
+  if (!src || typeof src !== 'object' || parts.length === 0) return;
+  const [head, ...rest] = parts;
+  const val = src[head];
+  if (val === undefined) return;
+  if (rest.length === 0) {
+    dst[head] = val;
+    return;
+  }
+  if (Array.isArray(val)) {
+    if (!Array.isArray(dst[head])) {
+      dst[head] = val.map(() => ({}));
+    }
+    for (let i = 0; i < val.length; i++) {
+      if (val[i] && typeof val[i] === 'object') {
+        if (!dst[head][i] || typeof dst[head][i] !== 'object') dst[head][i] = {};
+        projectInto(val[i], dst[head][i], rest);
+      }
+    }
+    return;
+  }
+  if (val && typeof val === 'object') {
+    if (!dst[head] || typeof dst[head] !== 'object') dst[head] = {};
+    projectInto(val, dst[head], rest);
+  }
+}
+
+export function applySelect(doc: any, selectSpec?: any): any {
   if (!doc || !selectSpec) return doc;
   let fields: Record<string, number> = {};
   if (typeof selectSpec === 'string') {
@@ -317,8 +344,7 @@ function applySelect(doc: any, selectSpec?: any): any {
     if (fields._id !== 0 && doc._id !== undefined) out._id = doc._id;
     for (const k of keys) {
       if (fields[k]) {
-        const v = getByPath(doc, k);
-        if (v !== undefined) setByPath(out, k, v);
+        projectInto(doc, out, k.split('.'));
       }
     }
     return out;

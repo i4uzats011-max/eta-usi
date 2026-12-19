@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
-import { matchesFilter } from '../lib/pgModelAdapter';
+import { matchesFilter, applySelect } from '../lib/pgModelAdapter';
 
 test('matchesFilter handles Date vs ISO string ranges cleanly', () => {
   const startOfToday = new Date('2026-12-19T00:00:00.000Z');
@@ -36,4 +36,25 @@ test('matchesFilter handles nested paths, regex, and $or/$and/$nin', () => {
   assert.equal(matchesFilter(doc, { 'meta.warehouse': 'GZ' }), true);
   assert.equal(matchesFilter(doc, { items: { $elemMatch: { hsn: '3926' } } }), true);
   assert.equal(matchesFilter(doc, { $or: [{ status: 'Delivered' }, { 'meta.warehouse': 'GZ' }] }), true);
+});
+
+test('applySelect preserves array of subdocuments for dotted projections', () => {
+  const doc = {
+    _id: 'abc',
+    token: 'trk_1',
+    name: 'Test Link',
+    receipts: [
+      { receiptNo: '101', warehouse: 'GZ', secret: 'x' },
+      { receiptNo: '102', warehouse: 'YW', secret: 'y' },
+    ],
+    extra: 'ignored',
+  };
+
+  const projected = applySelect(doc, 'token name receipts.receiptNo');
+  assert.deepEqual(projected, {
+    _id: 'abc',
+    token: 'trk_1',
+    name: 'Test Link',
+    receipts: [{ receiptNo: '101' }, { receiptNo: '102' }],
+  });
 });
