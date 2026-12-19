@@ -49,7 +49,11 @@ async function main() {
 
   let pool = null;
   if (!DRY_RUN) {
-    pool = new Pool({ connectionString: pgUrl });
+    const needsSsl = pgUrl.includes('supabase.co') || pgUrl.includes('supabase.com') || pgUrl.includes('sslmode=require');
+    pool = new Pool({
+      connectionString: pgUrl,
+      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+    });
     const schemaSql = fs.readFileSync(path.join(process.cwd(), 'sql', '001_init_schema.sql'), 'utf8');
     await pool.query(schemaSql);
     console.log('[Migrate] PostgreSQL schema ensured.');
@@ -69,23 +73,59 @@ async function main() {
     'bills',
   ]);
 
-  const migrateTable = async (mongoName, pgTable, upsertFn) => {
+  const batchUpsertTable = async (mongoName, pgTable, cols, updateCols, mapRow) => {
+    const total = await db.collection(mongoName).countDocuments({});
     if (DRY_RUN) {
-      const cnt = await db.collection(mongoName).countDocuments({});
-      counts[mongoName] = { mongo: cnt, pg: cnt };
+      counts[mongoName] = { mongo: total, pg: total };
       return;
     }
-    const docs = await db.collection(mongoName).find({}).toArray();
-    counts[mongoName] = { mongo: docs.length, pg: 0 };
+    counts[mongoName] = { mongo: total, pg: 0 };
+    console.log(`[Migrate] Streaming ${total} docs from ${mongoName} -> ${pgTable}...`);
+    if (total === 0) {
+      console.log(`[Migrate] ${mongoName} -> ${pgTable}: 0/0`);
+      return;
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      for (const doc of docs) {
-        await upsertFn(client, doc);
+      const chunkSize = 25;
+      const setClause = updateCols.map((c) => `${c}=EXCLUDED.${c}`).join(', ');
+      const cursor = db.collection(mongoName).find({}).batchSize(50);
+      let batch = [];
+      let processed = 0;
+
+      const flushBatch = async () => {
+        if (batch.length === 0) return;
+        const params = [];
+        const placeholders = batch.map((doc, rowIdx) => {
+          const row = mapRow(doc);
+          const base = rowIdx * cols.length;
+          params.push(...row);
+          return `(${cols.map((_, colIdx) => `$${base + colIdx + 1}`).join(',')})`;
+        });
+        await client.query(
+          `INSERT INTO ${pgTable} (${cols.join(',')}) VALUES ${placeholders.join(',')} ON CONFLICT (id) DO UPDATE SET ${setClause}`,
+          params
+        );
+        processed += batch.length;
+        batch = [];
+        if (processed % 250 === 0 || processed === total) {
+          console.log(`[Migrate] ${pgTable}: ${processed}/${total}`);
+        }
+      };
+
+      for await (const doc of cursor) {
+        batch.push(doc);
+        if (batch.length >= chunkSize) {
+          await flushBatch();
+        }
       }
+      await flushBatch();
+
       await client.query('COMMIT');
       const res = await client.query(`SELECT COUNT(*)::int AS cnt FROM ${pgTable}`);
       counts[mongoName].pg = res.rows[0].cnt;
+      console.log(`[Migrate] ${mongoName} -> ${pgTable}: ${counts[mongoName].pg}/${total}`);
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -94,276 +134,266 @@ async function main() {
     }
   };
 
-  await migrateTable('users', 'users', async (client, d) => {
-    await client.query(
-      `INSERT INTO users (id, username, name, role, password_hash, is_active, admin_access_granted, assigned_warehouses, last_login_at, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-       ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, name=EXCLUDED.name, role=EXCLUDED.role, password_hash=EXCLUDED.password_hash, is_active=EXCLUDED.is_active, admin_access_granted=EXCLUDED.admin_access_granted, assigned_warehouses=EXCLUDED.assigned_warehouses, last_login_at=EXCLUDED.last_login_at, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.username || d._id),
-        toStr(d.name),
-        toStr(d.role, 'staff'),
-        toStr(d.passwordHash),
-        d.isActive !== false,
-        Boolean(d.adminAccessGranted),
-        JSON.stringify(Array.isArray(d.assignedWarehouses) ? d.assignedWarehouses : []),
-        toDateOrNull(d.lastLoginAt),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'users',
+    'users',
+    ['id', 'username', 'name', 'role', 'password_hash', 'is_active', 'admin_access_granted', 'assigned_warehouses', 'last_login_at', 'raw_doc', 'created_at', 'updated_at'],
+    ['username', 'name', 'role', 'password_hash', 'is_active', 'admin_access_granted', 'assigned_warehouses', 'last_login_at', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.username || d._id),
+      toStr(d.name),
+      toStr(d.role, 'staff'),
+      toStr(d.passwordHash),
+      d.isActive !== false,
+      Boolean(d.adminAccessGranted),
+      JSON.stringify(Array.isArray(d.assignedWarehouses) ? d.assignedWarehouses : []),
+      toDateOrNull(d.lastLoginAt),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('warehouses', 'warehouses', async (client, d) => {
-    await client.query(
-      `INSERT INTO warehouses (id, code, name, country, is_active, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-       ON CONFLICT (id) DO UPDATE SET code=EXCLUDED.code, name=EXCLUDED.name, country=EXCLUDED.country, is_active=EXCLUDED.is_active, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.code || d.name || d._id),
-        toStr(d.name || d.code),
-        toStr(d.country, 'China'),
-        d.isActive !== false,
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'warehouses',
+    'warehouses',
+    ['id', 'code', 'name', 'country', 'is_active', 'raw_doc', 'created_at', 'updated_at'],
+    ['code', 'name', 'country', 'is_active', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.code || d.name || d._id),
+      toStr(d.name || d.code),
+      toStr(d.country, 'China'),
+      d.isActive !== false,
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('containers', 'containers', async (client, d) => {
-    await client.query(
-      `INSERT INTO containers (id, container, container_number, shipping_line, status, eta, raw_eta, port_date, rail_out_date, loading_date, destination_date, delivery_date, is_delivered, shipped_from, shipped_to, current_location, remarks, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-       ON CONFLICT (id) DO UPDATE SET container=EXCLUDED.container, container_number=EXCLUDED.container_number, shipping_line=EXCLUDED.shipping_line, status=EXCLUDED.status, eta=EXCLUDED.eta, raw_eta=EXCLUDED.raw_eta, port_date=EXCLUDED.port_date, rail_out_date=EXCLUDED.rail_out_date, loading_date=EXCLUDED.loading_date, destination_date=EXCLUDED.destination_date, delivery_date=EXCLUDED.delivery_date, is_delivered=EXCLUDED.is_delivered, shipped_from=EXCLUDED.shipped_from, shipped_to=EXCLUDED.shipped_to, current_location=EXCLUDED.current_location, remarks=EXCLUDED.remarks, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.container),
-        toStr(d.containerNumber),
-        toStr(d.shippingLine),
-        toStr(d.status),
-        toStr(d.eta),
-        toStr(d.rawEta),
-        toStr(d.portDate),
-        toStr(d.railOutDate),
-        toStr(d.loadingDate),
-        toStr(d.destinationDate),
-        toStr(d.deliveryDate),
-        Boolean(d.isDelivered),
-        toStr(d.shippedFrom),
-        toStr(d.shippedTo),
-        toStr(d.currentLocation),
-        toStr(d.remarks),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'containers',
+    'containers',
+    ['id', 'container', 'container_number', 'shipping_line', 'status', 'eta', 'raw_eta', 'port_date', 'rail_out_date', 'loading_date', 'destination_date', 'delivery_date', 'is_delivered', 'shipped_from', 'shipped_to', 'current_location', 'remarks', 'raw_doc', 'created_at', 'updated_at'],
+    ['container', 'container_number', 'shipping_line', 'status', 'eta', 'raw_eta', 'port_date', 'rail_out_date', 'loading_date', 'destination_date', 'delivery_date', 'is_delivered', 'shipped_from', 'shipped_to', 'current_location', 'remarks', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.container),
+      toStr(d.containerNumber),
+      toStr(d.shippingLine),
+      toStr(d.status),
+      toStr(d.eta),
+      toStr(d.rawEta),
+      toStr(d.portDate),
+      toStr(d.railOutDate),
+      toStr(d.loadingDate),
+      toStr(d.destinationDate),
+      toStr(d.deliveryDate),
+      Boolean(d.isDelivered),
+      toStr(d.shippedFrom),
+      toStr(d.shippedTo),
+      toStr(d.currentLocation),
+      toStr(d.remarks),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('warehousereceipts', 'warehouse_receipts', async (client, d) => {
-    await client.query(
-      `INSERT INTO warehouse_receipts (id, receipt_unique_key, receipt, warehouse, warehouse_entry, party, phone, date, quantity, loaded_quantity, remaining_quantity, weight, loaded_weight, remaining_weight, volume, loaded_volume, remaining_volume, commodity, chinese, english, packaging, main_marka, sub_marka, status, stockstatus, delivery_date, is_delivered, is_labbler_goods, sales_person, sales_status, loading_hold, china_id, china_stock_state, items, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
-       ON CONFLICT (id) DO UPDATE SET receipt=EXCLUDED.receipt, warehouse=EXCLUDED.warehouse, party=EXCLUDED.party, quantity=EXCLUDED.quantity, loaded_quantity=EXCLUDED.loaded_quantity, remaining_quantity=EXCLUDED.remaining_quantity, main_marka=EXCLUDED.main_marka, sub_marka=EXCLUDED.sub_marka, status=EXCLUDED.status, stockstatus=EXCLUDED.stockstatus, is_delivered=EXCLUDED.is_delivered, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        d.receiptUniqueKey ? toStr(d.receiptUniqueKey) : null,
-        toStr(d.receipt),
-        toStr(d.warehouse),
-        toStr(d.warehouseEntry),
-        toStr(d.party),
-        toStr(d.phone),
-        toStr(d.date),
-        toNum(d.quantity, 0),
-        toNum(d.loadedQuantity, 0),
-        toNum(d.remainingQuantity, 0),
-        toStr(d.weight),
-        toStr(d.loadedWeight),
-        toStr(d.remainingWeight),
-        toStr(d.volume),
-        toStr(d.loadedVolume),
-        toStr(d.remainingVolume),
-        toStr(d.commodity),
-        toStr(d.chinese),
-        toStr(d.english),
-        toStr(d.packaging),
-        toStr(d.mainMarka),
-        toStr(d.subMarka),
-        toStr(d.status, 'Received in Warehouse'),
-        toStr(d.stockstatus, 'In Stock'),
-        toStr(d.deliveryDate),
-        Boolean(d.isDelivered),
-        Boolean(d.isLabblerGoods),
-        toStr(d.salesPerson),
-        toStr(d.salesStatus, 'Normal'),
-        Boolean(d.loadingHold),
-        toStr(d.chinaId),
-        typeof d.chinaStockState === 'number' ? d.chinaStockState : null,
-        JSON.stringify(Array.isArray(d.items) ? d.items : []),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'warehousereceipts',
+    'warehouse_receipts',
+    ['id', 'receipt_unique_key', 'receipt', 'warehouse', 'warehouse_entry', 'party', 'phone', 'date', 'quantity', 'loaded_quantity', 'remaining_quantity', 'weight', 'loaded_weight', 'remaining_weight', 'volume', 'loaded_volume', 'remaining_volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'delivery_date', 'is_delivered', 'is_labbler_goods', 'sales_person', 'sales_status', 'loading_hold', 'china_id', 'china_stock_state', 'items', 'raw_doc', 'created_at', 'updated_at'],
+    ['receipt', 'warehouse', 'party', 'quantity', 'loaded_quantity', 'remaining_quantity', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'is_delivered', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      d.receiptUniqueKey ? toStr(d.receiptUniqueKey) : null,
+      toStr(d.receipt),
+      toStr(d.warehouse),
+      toStr(d.warehouseEntry),
+      toStr(d.party),
+      toStr(d.phone),
+      toStr(d.date),
+      toNum(d.quantity, 0),
+      toNum(d.loadedQuantity, 0),
+      toNum(d.remainingQuantity, 0),
+      toStr(d.weight),
+      toStr(d.loadedWeight),
+      toStr(d.remainingWeight),
+      toStr(d.volume),
+      toStr(d.loadedVolume),
+      toStr(d.remainingVolume),
+      toStr(d.commodity),
+      toStr(d.chinese),
+      toStr(d.english),
+      toStr(d.packaging),
+      toStr(d.mainMarka),
+      toStr(d.subMarka),
+      toStr(d.status, 'Received in Warehouse'),
+      toStr(d.stockstatus, 'In Stock'),
+      toStr(d.deliveryDate),
+      Boolean(d.isDelivered),
+      Boolean(d.isLabblerGoods),
+      toStr(d.salesPerson),
+      toStr(d.salesStatus, 'Normal'),
+      Boolean(d.loadingHold),
+      toStr(d.chinaId),
+      typeof d.chinaStockState === 'number' ? d.chinaStockState : null,
+      JSON.stringify(Array.isArray(d.items) ? d.items : []),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('shipments', 'shipments', async (client, d) => {
-    await client.query(
-      `INSERT INTO shipments (id, receipt, receipt_id, container, container_number, bl_number, shipping_line, warehouse, warehouse_entry, date, loading_date, quantity, original_total_quantity, is_split, split_index, weight, volume, commodity, chinese, english, packaging, main_marka, sub_marka, party, phone, eta, raw_eta, port_date, destination_date, delivery_date, days_to_deliver, is_delivered, status, stockstatus, rate, rate_fixed, upload_batch_id, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40)
-       ON CONFLICT (id) DO UPDATE SET receipt=EXCLUDED.receipt, container=EXCLUDED.container, container_number=EXCLUDED.container_number, main_marka=EXCLUDED.main_marka, sub_marka=EXCLUDED.sub_marka, quantity=EXCLUDED.quantity, status=EXCLUDED.status, is_delivered=EXCLUDED.is_delivered, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.receipt),
-        d.receiptId ? toStr(d.receiptId) : null,
-        toStr(d.container),
-        toStr(d.containerNumber),
-        toStr(d.blNumber),
-        toStr(d.shippingLine),
-        toStr(d.warehouse),
-        toStr(d.warehouseEntry),
-        toStr(d.date),
-        toStr(d.loadingDate),
-        toStr(d.quantity, '0'),
-        toStr(d.originalTotalQuantity),
-        Boolean(d.isSplit),
-        typeof d.splitIndex === 'number' ? d.splitIndex : 1,
-        toStr(d.weight),
-        toStr(d.volume),
-        toStr(d.commodity),
-        toStr(d.chinese),
-        toStr(d.english),
-        toStr(d.packaging),
-        toStr(d.mainMarka),
-        toStr(d.subMarka),
-        toStr(d.party),
-        toStr(d.phone),
-        toStr(d.eta),
-        toStr(d.rawEta),
-        toStr(d.portDate),
-        toStr(d.destinationDate),
-        toStr(d.deliveryDate),
-        typeof d.daysToDeliver === 'number' ? d.daysToDeliver : null,
-        Boolean(d.isDelivered),
-        toStr(d.status),
-        toStr(d.stockstatus),
-        toStr(d.rate),
-        Boolean(d.rateFixed),
-        toStr(d.uploadBatchId),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'shipments',
+    'shipments',
+    ['id', 'receipt', 'receipt_id', 'container', 'container_number', 'bl_number', 'shipping_line', 'warehouse', 'warehouse_entry', 'date', 'loading_date', 'quantity', 'original_total_quantity', 'is_split', 'split_index', 'weight', 'volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'party', 'phone', 'eta', 'raw_eta', 'port_date', 'destination_date', 'delivery_date', 'days_to_deliver', 'is_delivered', 'status', 'stockstatus', 'rate', 'rate_fixed', 'upload_batch_id', 'raw_doc', 'created_at', 'updated_at'],
+    ['receipt', 'container', 'container_number', 'main_marka', 'sub_marka', 'quantity', 'status', 'is_delivered', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.receipt),
+      d.receiptId ? toStr(d.receiptId) : null,
+      toStr(d.container),
+      toStr(d.containerNumber),
+      toStr(d.blNumber),
+      toStr(d.shippingLine),
+      toStr(d.warehouse),
+      toStr(d.warehouseEntry),
+      toStr(d.date),
+      toStr(d.loadingDate),
+      toStr(d.quantity, '0'),
+      toStr(d.originalTotalQuantity),
+      Boolean(d.isSplit),
+      typeof d.splitIndex === 'number' ? d.splitIndex : 1,
+      toStr(d.weight),
+      toStr(d.volume),
+      toStr(d.commodity),
+      toStr(d.chinese),
+      toStr(d.english),
+      toStr(d.packaging),
+      toStr(d.mainMarka),
+      toStr(d.subMarka),
+      toStr(d.party),
+      toStr(d.phone),
+      toStr(d.eta),
+      toStr(d.rawEta),
+      toStr(d.portDate),
+      toStr(d.destinationDate),
+      toStr(d.deliveryDate),
+      typeof d.daysToDeliver === 'number' ? d.daysToDeliver : null,
+      Boolean(d.isDelivered),
+      toStr(d.status),
+      toStr(d.stockstatus),
+      toStr(d.rate),
+      Boolean(d.rateFixed),
+      toStr(d.uploadBatchId),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('receipttrackings', 'receipt_trackings', async (client, d) => {
-    await client.query(
-      `INSERT INTO receipt_trackings (id, token, name, receipts, telegram_subscribers, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-       ON CONFLICT (id) DO UPDATE SET token=EXCLUDED.token, name=EXCLUDED.name, receipts=EXCLUDED.receipts, telegram_subscribers=EXCLUDED.telegram_subscribers, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.token || d._id),
-        toStr(d.name),
-        JSON.stringify(Array.isArray(d.receipts) ? d.receipts : []),
-        JSON.stringify(Array.isArray(d.telegramSubscribers) ? d.telegramSubscribers : []),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'receipttrackings',
+    'receipt_trackings',
+    ['id', 'token', 'name', 'receipts', 'telegram_subscribers', 'raw_doc', 'created_at', 'updated_at'],
+    ['token', 'name', 'receipts', 'telegram_subscribers', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.token || d._id),
+      toStr(d.name),
+      JSON.stringify(Array.isArray(d.receipts) ? d.receipts : []),
+      JSON.stringify(Array.isArray(d.telegramSubscribers) ? d.telegramSubscribers : []),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('accountingledgers', 'accounting_ledgers', async (client, d) => {
-    await client.query(
-      `INSERT INTO accounting_ledgers (id, ledger_name, party_name, mobile_no, gstin, opening_balance, opening_type, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       ON CONFLICT (id) DO UPDATE SET ledger_name=EXCLUDED.ledger_name, party_name=EXCLUDED.party_name, mobile_no=EXCLUDED.mobile_no, gstin=EXCLUDED.gstin, opening_balance=EXCLUDED.opening_balance, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.ledgerName || d.partyName || d._id),
-        toStr(d.partyName),
-        toStr(d.mobileNo),
-        toStr(d.gstin),
-        toNum(d.openingBalance, 0),
-        toStr(d.openingType, 'Dr'),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'accountingledgers',
+    'accounting_ledgers',
+    ['id', 'ledger_name', 'party_name', 'mobile_no', 'gstin', 'opening_balance', 'opening_type', 'raw_doc', 'created_at', 'updated_at'],
+    ['ledger_name', 'party_name', 'mobile_no', 'gstin', 'opening_balance', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.ledgerName || d.partyName || d._id),
+      toStr(d.partyName),
+      toStr(d.mobileNo),
+      toStr(d.gstin),
+      toNum(d.openingBalance, 0),
+      toStr(d.openingType, 'Dr'),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('accountingreceiptmappings', 'accounting_receipt_mappings', async (client, d) => {
-    await client.query(
-      `INSERT INTO accounting_receipt_mappings (id, receipt_no, warehouse, marks, ledger_id, ledger_name, mobile_no, amount, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       ON CONFLICT (id) DO UPDATE SET receipt_no=EXCLUDED.receipt_no, ledger_name=EXCLUDED.ledger_name, amount=EXCLUDED.amount, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.receiptNo || d.receipt),
-        toStr(d.warehouse),
-        toStr(d.marks),
-        d.ledgerId ? toStr(d.ledgerId) : null,
-        toStr(d.ledgerName),
-        toStr(d.mobileNo),
-        toNum(d.amount, 0),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'accountingreceiptmappings',
+    'accounting_receipt_mappings',
+    ['id', 'receipt_no', 'warehouse', 'marks', 'ledger_id', 'ledger_name', 'mobile_no', 'amount', 'raw_doc', 'created_at', 'updated_at'],
+    ['receipt_no', 'ledger_name', 'amount', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.receiptNo || d.receipt),
+      toStr(d.warehouse),
+      toStr(d.marks),
+      d.ledgerId ? toStr(d.ledgerId) : null,
+      toStr(d.ledgerName),
+      toStr(d.mobileNo),
+      toNum(d.amount, 0),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('accountingvouchers', 'accounting_vouchers', async (client, d) => {
-    await client.query(
-      `INSERT INTO accounting_vouchers (id, voucher_type, voucher_no, voucher_date, ledger_id, ledger_name, mobile_no, reference_no, amount, dr_cr, narration, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-       ON CONFLICT (id) DO UPDATE SET voucher_type=EXCLUDED.voucher_type, amount=EXCLUDED.amount, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.voucherType),
-        toStr(d.voucherNo),
-        toStr(d.voucherDate || d.date),
-        d.ledgerId ? toStr(d.ledgerId) : null,
-        toStr(d.ledgerName),
-        toStr(d.mobileNo),
-        toStr(d.referenceNo),
-        toNum(d.amount, 0),
-        toStr(d.drCr || d.type, 'Dr'),
-        toStr(d.narration),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'accountingvouchers',
+    'accounting_vouchers',
+    ['id', 'voucher_type', 'voucher_no', 'voucher_date', 'ledger_id', 'ledger_name', 'mobile_no', 'reference_no', 'amount', 'dr_cr', 'narration', 'raw_doc', 'created_at', 'updated_at'],
+    ['voucher_type', 'amount', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.voucherType),
+      toStr(d.voucherNo),
+      toStr(d.voucherDate || d.date),
+      d.ledgerId ? toStr(d.ledgerId) : null,
+      toStr(d.ledgerName),
+      toStr(d.mobileNo),
+      toStr(d.referenceNo),
+      toNum(d.amount, 0),
+      toStr(d.drCr || d.type, 'Dr'),
+      toStr(d.narration),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
-  await migrateTable('bills', 'bills', async (client, d) => {
-    await client.query(
-      `INSERT INTO bills (id, bill_number, container_number, party, main_marka, total_amount, eway_bill_no, status, raw_doc, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       ON CONFLICT (id) DO UPDATE SET bill_number=EXCLUDED.bill_number, total_amount=EXCLUDED.total_amount, raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-      [
-        toStr(d._id),
-        toStr(d.billNumber),
-        toStr(d.containerNumber),
-        toStr(d.party),
-        toStr(d.mainMarka),
-        toNum(d.totalAmount, 0),
-        toStr(d.eWayBillNo),
-        toStr(d.status),
-        JSON.stringify(d),
-        toDateOrNull(d.createdAt) || new Date(),
-        toDateOrNull(d.updatedAt) || new Date(),
-      ]
-    );
-  });
+  await batchUpsertTable(
+    'bills',
+    'bills',
+    ['id', 'bill_number', 'container_number', 'party', 'main_marka', 'total_amount', 'eway_bill_no', 'status', 'raw_doc', 'created_at', 'updated_at'],
+    ['bill_number', 'total_amount', 'raw_doc', 'updated_at'],
+    (d) => [
+      toStr(d._id),
+      toStr(d.billNumber),
+      toStr(d.containerNumber),
+      toStr(d.party),
+      toStr(d.mainMarka),
+      toNum(d.totalAmount, 0),
+      toStr(d.eWayBillNo),
+      toStr(d.status),
+      JSON.stringify(d),
+      toDateOrNull(d.createdAt) || new Date(),
+      toDateOrNull(d.updatedAt) || new Date(),
+    ]
+  );
 
   // Migrate all remaining auxiliary/ML collections into mongo_aux_docs
   let auxTotal = 0;
@@ -373,21 +403,44 @@ async function main() {
       auxTotal += await db.collection(colName).countDocuments({});
       continue;
     }
-    const docs = await db.collection(colName).find({}).toArray();
-    auxTotal += docs.length;
-    if (!DRY_RUN && docs.length > 0) {
+    const colTotal = await db.collection(colName).countDocuments({});
+    auxTotal += colTotal;
+    if (!DRY_RUN && colTotal > 0) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        for (const d of docs) {
+        let colNames = [];
+        let docIds = [];
+        let rawDocs = [];
+        let createdAts = [];
+        let updatedAts = [];
+        const flushAux = async () => {
+          if (docIds.length === 0) return;
           await client.query(
             `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5)
+             SELECT * FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::timestamptz[], $5::timestamptz[])
              ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-            [colName, toStr(d._id), JSON.stringify(d), toDateOrNull(d.createdAt) || new Date(), toDateOrNull(d.updatedAt) || new Date()]
+            [colNames, docIds, rawDocs, createdAts, updatedAts]
           );
+          colNames = [];
+          docIds = [];
+          rawDocs = [];
+          createdAts = [];
+          updatedAts = [];
+        };
+        for await (const d of db.collection(colName).find({}).batchSize(250)) {
+          colNames.push(colName);
+          docIds.push(toStr(d._id));
+          rawDocs.push(JSON.stringify(d));
+          createdAts.push((toDateOrNull(d.createdAt) || new Date()).toISOString());
+          updatedAts.push((toDateOrNull(d.updatedAt) || new Date()).toISOString());
+          if (docIds.length >= 250) {
+            await flushAux();
+          }
         }
+        await flushAux();
         await client.query('COMMIT');
+        console.log(`[Migrate] aux ${colName}: ${colTotal} docs`);
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;

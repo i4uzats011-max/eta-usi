@@ -49,7 +49,11 @@ async function main() {
     throw new Error('Refusing to overwrite live cargo_tracker_v2 database; set a separate ATLAS_BACKUP_DB');
   }
 
-  const pool = new Pool({ connectionString: pgUrl });
+  const needsSsl = pgUrl.includes('supabase.co') || pgUrl.includes('supabase.com') || pgUrl.includes('sslmode=require');
+  const pool = new Pool({
+    connectionString: pgUrl,
+    ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+  });
   await connectMongoWithRetry(mongoUri);
   const backupDb = mongoose.connection.useDb(backupDbName, { useCache: false }).db;
   const syncedAt = new Date();

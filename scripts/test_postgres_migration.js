@@ -12,7 +12,11 @@ async function main() {
     console.error('DATABASE_URL is not set. Skipping live PG connection test.');
     process.exit(1);
   }
-  const pool = new Pool({ connectionString: pgUrl });
+  const needsSsl = pgUrl.includes('supabase.co') || pgUrl.includes('supabase.com') || pgUrl.includes('sslmode=require');
+  const pool = new Pool({
+    connectionString: pgUrl,
+    ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+  });
 
   // 1. Verify schema applies cleanly
   const schemaSql = fs.readFileSync(path.join(process.cwd(), 'sql', '001_init_schema.sql'), 'utf8');

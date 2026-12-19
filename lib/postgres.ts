@@ -23,11 +23,13 @@ export function getPgPool(): Pool {
     throw new Error('DATABASE_URL (or POSTGRES_URL) is not configured in environment.');
   }
   if (!global.__pgPool) {
+    const needsSsl = url.includes('supabase.co') || url.includes('supabase.com') || url.includes('sslmode=require');
     global.__pgPool = new Pool({
       connectionString: url,
+      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
       max: 20,
       idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 5_000,
+      connectionTimeoutMillis: 10_000,
     });
   }
   return global.__pgPool;
