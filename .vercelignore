@@ -4,4 +4,3 @@ ml_customs/data/*.joblib
 ml_customs/data/*.db
 ml_customs/__pycache__/
 scratch/
-api/
