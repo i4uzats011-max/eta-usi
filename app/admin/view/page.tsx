@@ -1245,14 +1245,10 @@ export default function InternalEmployeeViewPage() {
     if (hasLoadedAll) return; // All records already in memory; filter locally
     if (!hasActiveServerFilter) {
       fetchAbortRef.current?.abort();
-      setShipments(previewShipmentsRef.current);
+      setShipments([]);
       setIsLoading(false);
       setIsLoadingMore(false);
-      setLoadingProgress(
-        previewShipmentsRef.current.length > 0
-          ? { loaded: previewShipmentsRef.current.length, total: dbTotalCount ?? previewShipmentsRef.current.length }
-          : null
-      );
+      setLoadingProgress(null);
       return;
     }
 
@@ -1511,8 +1507,9 @@ export default function InternalEmployeeViewPage() {
         if (data?.authenticated && active) {
           setIsAuthenticated(true);
           setUserRole((data.role as 'admin' | 'staff' | 'developer') || 'staff');
-          fetchInitialPreview(true);
-          startBackgroundLoad();
+          fetchInitialSummary();
+          fetchTrackingLinks();
+          fetchContainerFleet();
         } else if (active) {
           router.push('/admin/login');
         }
@@ -1524,7 +1521,7 @@ export default function InternalEmployeeViewPage() {
       fetchAbortRef.current?.abort();
       bgAbortRef.current?.abort();
     };
-  }, [router, fetchInitialPreview, startBackgroundLoad]);
+  }, [router, fetchInitialSummary, fetchTrackingLinks, fetchContainerFleet]);
 
   // Live MongoDB Watermark Auto-Sync: immediately reflects any new/updated WarehouseReceipt or Shipment in Employee View
   useEffect(() => {
@@ -1544,8 +1541,6 @@ export default function InternalEmployeeViewPage() {
           lastWatermarkRef.current = String(data.watermark);
           if (hasLoadedAll) {
             fetchAllShipments(false, true);
-          } else if (!hasActiveServerFilter) {
-            fetchInitialPreview(false);
           }
         } else if (data?.watermark && !lastWatermarkRef.current) {
           lastWatermarkRef.current = String(data.watermark);
