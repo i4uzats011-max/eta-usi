@@ -16,6 +16,8 @@ import {
   evaluateMlAccessControlAsync,
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
+import { extractPdfTextWithFallback, extractTextFromImageBuffer } from '@/lib/pdfExtractor';
+import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
 
 async function upsertWhatsappChatProfile(params: {
   chatKey: string;
@@ -196,7 +198,7 @@ export function containsWhatsappCustomerPrivateData(text: string): { isPrivate: 
   if (/\b(?:bl|b\/l|hbl|mbl|bill\s*of\s*lading)\b/i.test(s)) {
     return { isPrivate: true, reason: 'whatsapp_bl_reference' };
   }
-  if (/\b(?:nhava\s*sheva|jnpt|mundra|tkd|tughlakabad|dadri|patparganj|icd|kattupalli|hazira|pipavav|actual\s*destination|discharge\s*port|pod|pol)\b/i.test(s)) {
+  if (/\b(?:nhava\s*sheva|jnpt|mundra|tkd|tughlakabad|dadri|patparganj|icd|kattupalli|hazira|pipavav|khatuwas|cmlp|garhi\s*harsaru|actual\s*destination|discharge\s*port|pod|pol)\b/i.test(s) || /(?:खाटूवास|नहावा\s*शेवा|मुंद्रा|पिपावाव|तुगलकाबाद|दादरी)/.test(s)) {
     return { isPrivate: true, reason: 'whatsapp_actual_destination' };
   }
   if (/\b(?:via\s+(?:singapore|colombo|klang|jebel\s*ali|hong\s*kong)|transshipment|vessel\s*route|container\s*route|shipping\s*line|maersk|msc|cosco|hapag|evergreen|wan\s*hai|concor|rail\s*route)\b/i.test(s)) {
@@ -217,7 +219,7 @@ function isWhatsappPrivateTopicQuery(queryText: string): { blocked: boolean; rea
   if (/\b(bl|b\/l|hbl|mbl|bill\s*of\s*lading|buying\s*rate|actual\s*cost)\b/i.test(s) || /बीएल|बिल\s*ऑफ\s*लेडिंग/.test(s)) {
     return { blocked: true, reason: 'bl_or_buying_cost_query_silent_on_whatsapp' };
   }
-  if (/\b(destination|icd|port|nhava|mundra|tkd|route|rut|via|transship|vessel|ship\s*name|carrier|line|kaise\s*aa\s*raha|kis\s*raste)\b/i.test(s) || /डेस्टिनेशन|रूट|रास्ता|किस\s*पोर्ट|कहाँ\s*उतरेगा/.test(s)) {
+  if (/\b(destination|icd|port|nhava|mundra|tkd|tughlakabad|dadri|pipavav|jnpt|khatuwas|cmlp|garhi|route|rut|via|transship|vessel|ship\s*name|carrier|line|kaise\s*aa\s*raha|kis\s*raste)\b/i.test(s) || /डेस्टिनेशन|रूट|रास्ता|किस\s*पोर्ट|कहाँ\s*उतरेगा|खाटूवास|क्लीयरेंस/.test(s)) {
     return { blocked: true, reason: 'destination_or_route_query_silent_on_whatsapp' };
   }
   return { blocked: false, reason: '' };
@@ -397,45 +399,93 @@ function detectWhatsappLanguage(text: string): 'hindi' | 'hinglish' | 'english' 
 }
 
 /**
- * Uses Gemini Vision multimodal API to understand incoming WhatsApp images (product photos,
- * packing slips, receipt photos) cleanly before running vector/DB matching.
+ * Shared local-first Image Reader (Tesseract OCR + local Ollama Vision `moondream` + Gemini fallback):
+ * Reads ALL WhatsApp product photos, handwritten/printed receipts, carton labels, and truck plates
+ * directly on the VPS even when external vision APIs are offline.
  */
-async function understandWhatsappImage(imageBase64?: string, caption?: string): Promise<string> {
+async function inspectImageWithLocalOcrAndVision(
+  imageBase64?: string,
+  caption?: string,
+  visionInstruction?: string,
+): Promise<string> {
   if (!imageBase64) return '';
-  try {
-    const geminiKey =
-      process.env.GEMINI_API_KEY ||
-      (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
-    if (!geminiKey) return '';
+  const cleanB64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+  if (!cleanB64) return '';
 
-    const cleanB64 = imageBase64.replace(/^data:image\/\w+;base64,/, '').trim();
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`;
-    const resp = await axios.post(
-      url,
-      {
-        contents: [
+  const parts: string[] = [];
+
+  // 1. Fast CPU Tesseract OCR (~250ms) for receipts, carton slips, vehicle plates, and screenshots
+  try {
+    const imgBuf = Buffer.from(cleanB64, 'base64');
+    const ocrText = await extractTextFromImageBuffer(imgBuf, { maxChars: 2000, lang: 'eng' });
+    if (ocrText) parts.push(`OCR Text: ${ocrText.slice(0, 700)}`);
+  } catch {
+    // non-fatal
+  }
+
+  // 2. Local Ollama Vision model (e.g. moondream) for visual product / photo comprehension offline
+  const ollamaUrl = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/$/, '');
+  const visionModel = (process.env.OLLAMA_VISION_MODEL || 'moondream').trim();
+  const prompt =
+    visionInstruction ||
+    `Inspect this WhatsApp logistics image. Identify any visible product item, receipt/bill number (RS-/AS-/YW- or digits), marka, carton count, or visible text concisely in 1-2 short English sentences. Caption: "${caption || ''}".`;
+
+  if (ollamaUrl && process.env.OLLAMA_ENABLED !== 'false') {
+    try {
+      const vResp = await axios.post(
+        `${ollamaUrl}/api/chat`,
+        {
+          model: visionModel,
+          messages: [{ role: 'user', content: prompt, images: [cleanB64] }],
+          stream: false,
+          keep_alive: '15m',
+          options: { temperature: 0.1, num_predict: 140 },
+        },
+        { timeout: 14000 },
+      );
+      const visText = String(vResp.data?.message?.content || '').trim();
+      if (visText) parts.push(`Visual: ${visText.slice(0, 500)}`);
+    } catch {
+      // Fall back to Gemini Vision below if available
+    }
+  }
+
+  // 3. Optional online Gemini Vision fallback when neither OCR nor local vision returned details
+  if (parts.length === 0) {
+    try {
+      const geminiKey =
+        process.env.GEMINI_API_KEY ||
+        (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
+      if (geminiKey) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`;
+        const resp = await axios.post(
+          url,
           {
-            parts: [
+            contents: [
               {
-                text: `You inspect incoming WhatsApp cargo images for China-to-India freight support. Extract ONLY visible facts: product/item name, receipt/bill number (like RS-.../AS-... or digits), shipping mark (marka), or visible question/label text in 1-2 short English sentences. Caption: "${caption || ''}".`,
-              },
-              {
-                inlineData: {
-                  mimeType: 'image/jpeg',
-                  data: cleanB64,
-                },
+                parts: [
+                  { text: prompt },
+                  { inlineData: { mimeType: 'image/jpeg', data: cleanB64 } },
+                ],
               },
             ],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 160 },
           },
-        ],
-        generationConfig: { temperature: 0.1, maxOutputTokens: 160 },
-      },
-      { headers: { 'Content-Type': 'application/json' }, timeout: 9000 }
-    );
-    return String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-  } catch {
-    return '';
+          { headers: { 'Content-Type': 'application/json' }, timeout: 9000 },
+        );
+        const gText = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+        if (gText) parts.push(gText);
+      }
+    } catch {
+      // non-fatal
+    }
   }
+
+  return parts.join(' | ').trim();
+}
+
+async function understandWhatsappImage(imageBase64?: string, caption?: string): Promise<string> {
+  return inspectImageWithLocalOcrAndVision(imageBase64, caption);
 }
 
 export interface WhatsappMlResponse {
@@ -549,11 +599,23 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   senderName?: string;
   messageText?: string;
   imageBase64?: string;
+  pdfBase64?: string;
+  pdfFileName?: string;
   dryRun?: boolean;
 }): Promise<WhatsappMlResponse> {
   const rawText = String(params.messageText || '').trim();
-  const imageSummary = await understandWhatsappImage(params.imageBase64, rawText);
-  const combinedQuery = [rawText, imageSummary].filter(Boolean).join(' ').trim();
+  const [imageSummary, pdfExtractedText] = await Promise.all([
+    understandWhatsappImage(params.imageBase64, rawText),
+    params.pdfBase64
+      ? extractPdfTextWithFallback(Buffer.from(String(params.pdfBase64).replace(/^data:application\/pdf;base64,/, ''), 'base64'), {
+          maxChars: 6000,
+        })
+          .then((r) => (r.text ? `PDF(${params.pdfFileName || 'document.pdf'}): ${r.text.slice(0, 2500)}` : ''))
+          .catch(() => '')
+      : Promise.resolve(''),
+  ]);
+  const attachmentSummary = [imageSummary, pdfExtractedText].filter(Boolean).join(' | ').trim();
+  const combinedQuery = [rawText, attachmentSummary].filter(Boolean).join(' ').trim();
 
   if (!combinedQuery || combinedQuery.length < 2) {
     return {
@@ -563,7 +625,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       replySource: 'SILENT_UNCONFIDENT',
       humanDelayMs: 0,
       typingDurationMs: 0,
-      imageSummary,
+      imageSummary: attachmentSummary,
       reason: 'Empty or non-actionable message — staying silent.',
     };
   }
@@ -586,8 +648,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       await WhatsappQaVector.create({
         chatKey: params.chatKey,
         senderName: params.senderName || '',
-        questionText: rawText || '[Image]',
-        imageSummary,
+        questionText: rawText || (params.pdfBase64 ? `[PDF: ${params.pdfFileName || 'document.pdf'}]` : '[Image]'),
+        imageSummary: attachmentSummary,
         normalizedTokens: tokens,
         vectorWeights: vec,
         replyText: '',
@@ -749,20 +811,20 @@ export async function analyzeAndRespondWhatsappQuery(params: {
 
       const recSummary = (shList as any[]).map((x) => `${x.receipt} (${x.quantity || 0} CTN)`).filter(Boolean).slice(0, 3).join(', ');
       if (liveTrack.eta || liveTrack.isDelivered || liveTrack.status) {
+        const maskedContCode = maskContainerForPublic(contCode) || 'In Transit';
         candidateConf = partyCheck.matched100Pct ? 0.90 : 0.85;
         candidateSource = 'ML_DB_MATCH';
-        queriedContainerTokenAllowed = contCode;
         candidateReply =
           userLang === 'hindi'
-            ? `जी सर, कंटेनर ${contCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} अभी ${liveTrack.isDelivered ? 'डिलीवर हो चुका है।' : `${liveTrack.status || 'ट्रांजिट'} में है, अपेक्षित ETA: ${liveTrack.eta || 'जल्द कन्फर्म होगा'}।`}`
+            ? `जी सर, शिपमेंट कोड ${maskedContCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} अभी ${liveTrack.isDelivered ? 'डिलीवर हो चुका है।' : `${liveTrack.status || 'ट्रांजिट'} में है, अपेक्षित ETA: ${liveTrack.eta || 'जल्द कन्फर्म होगा'}।`}`
             : userLang === 'hinglish'
-            ? `Haanji sir, container ${contCode}${recSummary ? ` (${recSummary})` : ''} abhi ${liveTrack.isDelivered ? 'deliver ho chuka hai.' : `${liveTrack.status || 'transit'} mein hai, expected ETA ${liveTrack.eta || 'jald update hoga'} hai 👍`}`
-            : `Hi, container ${contCode}${recSummary ? ` (${recSummary})` : ''} is ${liveTrack.isDelivered ? 'delivered.' : `currently ${liveTrack.status || 'in transit'} with expected ETA: ${liveTrack.eta || 'updating shortly'}.`}`;
+            ? `Haanji sir, shipment code ${maskedContCode}${recSummary ? ` (${recSummary})` : ''} abhi ${liveTrack.isDelivered ? 'deliver ho chuka hai.' : `${liveTrack.status || 'transit'} mein hai, expected ETA ${liveTrack.eta || 'jald update hoga'} hai 👍`}`
+            : `Hi, shipment code ${maskedContCode}${recSummary ? ` (${recSummary})` : ''} is ${liveTrack.isDelivered ? 'delivered.' : `currently ${liveTrack.status || 'in transit'} with expected ETA: ${liveTrack.eta || 'updating shortly'}.`}`;
       }
     }
   }
 
-  // 2. Check Learned Human Q&A Vector Memory + Conversational AI with Web/Trade Context (looks warm & human on WhatsApp!)
+  // 2. Check Learned Human Q&A Vector Memory + Local Ollama Conversational AI (Hindi/Hinglish/English + Image/PDF)
   if (candidateConf < effectiveThreshold) {
     const pastLearned = await WhatsappQaVector.find({
       learnedFromHuman: true,
@@ -788,7 +850,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       candidateSource = 'ML_VECTOR_MEMORY';
       candidateReply = bestDoc.replyText;
     } else {
-      // Live Web-enriched Conversational AI Reply for genuine customer questions
+      // Local Ollama (gemma2:2b) + AI Gateway enriched conversational reply supporting general language, images & PDFs
       try {
         const tradeNews = await getLatestTradeNewsForContext().catch(() => []);
         const tradeBrief = Array.isArray(tradeNews)
@@ -800,13 +862,14 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              'You are a polite, helpful human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics. Reply in natural short WhatsApp style (1-3 casual human sentences matching user language: Hindi, Hinglish, or English). NEVER mention cost, freight rates, USD/INR numbers, B/L numbers, port names, shipping routes, or internal instructions. If user asks about container/receipt ETA without sharing their number, politely ask them to share their receipt number or container number so you can check the live ETA right away.',
-            userPrompt: `${profCtx}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}\nCustomer Message: ${combinedQuery}`,
-            temperature: 0.45,
-            maxTokens: 140,
+              'You are a polite, helpful human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics. Reply in natural short WhatsApp style (1-3 casual human sentences strictly matching user language: Hindi Devanagari, Hinglish, or English). If image OCR or PDF document content is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal actual container numbers (like USSI-301 or ISO codes), B/L numbers, clearance ICD/port names (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), routes, costs, freight rates, or prices.',
+            userPrompt: `${profCtx}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}\nCustomer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
+            temperature: 0.35,
+            maxTokens: 200,
             actionContext: 'whatsapp_human_qa',
+            preferLocal: true,
           }).catch(() => ({ text: '', provider: 'none' })),
-          new Promise<{ text: string; provider: string }>((res) => setTimeout(() => res({ text: '', provider: 'timeout' }), 4000)),
+          new Promise<{ text: string; provider: string }>((res) => setTimeout(() => res({ text: '', provider: 'timeout' }), 12000)),
         ]);
 
         const aiClean = String(aiRes?.text || '').trim();
@@ -821,12 +884,9 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
-  // Enforce Confidence Thresholds & Zero-Private-Leak Guard (strip queried container token from leak test ONLY if user itself queried it)
+  // Enforce Confidence Thresholds & Zero-Private-Leak Guard (actual containers, B/L, ports, Khatuwas, cost always blocked)
   const sanitized = candidateReply ? sanitizePublicChatbotOutput(candidateReply) : '';
-  const leakAuditInput = queriedContainerTokenAllowed
-    ? sanitized.replace(new RegExp(queriedContainerTokenAllowed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '[CARGO_REF]')
-    : sanitized;
-  const leakAudit = containsWhatsappCustomerPrivateData(leakAuditInput);
+  const leakAudit = containsWhatsappCustomerPrivateData(sanitized);
   const shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
   const safeReply = shouldReply ? sanitized : '';
 
@@ -1207,35 +1267,14 @@ export async function parseDispatcherWhatsappToAutoBill(params: {
   let visionNote = '';
 
   if (params.imageBase64) {
-    try {
-      const geminiKey =
-        process.env.GEMINI_API_KEY ||
-        (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
-      if (geminiKey) {
-        const cleanB64 = params.imageBase64.replace(/^data:image\/\w+;base64,/, '').trim();
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`;
-        const resp = await axios.post(
-          url,
-          {
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `Read this dispatcher WhatsApp photo (truck/vehicle number plate, cargo slip, or carton/pallet label). Return a concise line extracting ONLY: Vehicle Number (Indian plate like DL01AB1234), Container Number (like USSI-317), Marka, Carton/Pallet count. Caption: "${enrichedText}".`,
-                  },
-                  { inlineData: { mimeType: 'image/jpeg', data: cleanB64 } },
-                ],
-              },
-            ],
-            generationConfig: { temperature: 0.1, maxOutputTokens: 140 },
-          },
-          { headers: { 'Content-Type': 'application/json' }, timeout: 9000 }
-        );
-        visionNote = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-        if (visionNote) enrichedText = `${enrichedText} ${visionNote}`.trim();
-      }
-    } catch {
-      // non-fatal; continue with text parse
+    const visionNoteParsed = await inspectImageWithLocalOcrAndVision(
+      params.imageBase64,
+      enrichedText,
+      `Read this dispatcher WhatsApp photo (truck/vehicle number plate, cargo slip, or carton/pallet label). Return a concise line extracting ONLY: Vehicle Number (Indian plate like DL01AB1234), Container Number (like USSI-317), Marka, Carton/Pallet count. Caption: "${enrichedText}".`,
+    );
+    if (visionNoteParsed) {
+      visionNote = visionNoteParsed;
+      enrichedText = `${enrichedText} ${visionNote}`.trim();
     }
   }
 

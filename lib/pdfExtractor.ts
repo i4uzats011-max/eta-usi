@@ -139,3 +139,35 @@ export async function extractPdfTextWithFallback(
     }
   }
 }
+
+/**
+ * Extracts text from an image buffer (PNG/JPEG/WEBP) locally on CPU via Tesseract OCR.
+ * Works completely offline on Linux VPS with zero external API dependencies.
+ */
+export async function extractTextFromImageBuffer(
+  imgBuf: Buffer,
+  options?: { maxChars?: number; lang?: string },
+): Promise<string> {
+  if (!Buffer.isBuffer(imgBuf) || imgBuf.length === 0) return '';
+  const maxChars = options?.maxChars ?? 6000;
+  const lang = options?.lang || 'eng';
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eta-ocr-'));
+  const imgPath = path.join(workDir, `img_${crypto.randomBytes(6).toString('hex')}.png`);
+  try {
+    fs.writeFileSync(imgPath, imgBuf);
+    const { stdout } = await execFileAsync(
+      'tesseract',
+      [imgPath, 'stdout', '-l', lang, '--psm', '6'],
+      { timeout: 12000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    return String(stdout || '').replace(/\s+/g, ' ').trim().slice(0, maxChars);
+  } catch {
+    return '';
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}

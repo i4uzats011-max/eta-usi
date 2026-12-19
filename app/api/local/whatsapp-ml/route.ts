@@ -75,6 +75,8 @@ export async function POST(req: NextRequest) {
       senderName: String(body?.senderName || ''),
       messageText: String(body?.messageText || ''),
       imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,
+      pdfBase64: body?.pdfBase64 ? String(body.pdfBase64) : undefined,
+      pdfFileName: body?.pdfFileName ? String(body.pdfFileName) : undefined,
     });
 
     return NextResponse.json({ success: true, ...reply });

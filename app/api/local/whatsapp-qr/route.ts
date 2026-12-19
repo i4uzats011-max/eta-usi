@@ -4,6 +4,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { getAuthenticatedUser, isAnyAuthenticated } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import WhatsappQaVector from '@/models/WhatsappQaVector';
 import {
   analyzeAndRespondWhatsappQuery,
@@ -20,7 +21,57 @@ const BOT_CONFIG_PATH = path.join(DATA_DIR, 'whatsapp_bot_config.json');
 const BOT_PID_PATH = path.join(DATA_DIR, 'whatsapp_bot.pid');
 const MANUAL_OUTBOX_PATH = path.join(DATA_DIR, 'whatsapp_manual_outbox.json');
 const NOTIFICATION_QUEUE_PATH = path.join(DATA_DIR, 'whatsapp_notification_queue.json');
+const KNOWN_CHATS_PATH = path.join(DATA_DIR, 'whatsapp_known_chats.json');
 const SESSION_DIR = path.join(DATA_DIR, 'whatsapp_session');
+
+function normalizeBroadcastPhone(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10 && /^[6-9]/.test(digits)) return `91${digits}`;
+  if (digits.length >= 11 && digits.length <= 13) return digits;
+  return '';
+}
+
+async function collectAllWhatsappBroadcastContacts(): Promise<Array<{ phone: string; chatKey: string; name: string; source: string }>> {
+  const map = new Map<string, { phone: string; chatKey: string; name: string; source: string }>();
+  const addEntry = (rawPhone: string, name?: string, chatKey?: string, source = 'db') => {
+    const phone = normalizeBroadcastPhone(rawPhone);
+    if (!phone) return;
+    const dedupeKey = phone.slice(-10);
+    if (!map.has(dedupeKey)) {
+      map.set(dedupeKey, {
+        phone,
+        chatKey: chatKey || name || phone,
+        name: name || phone,
+        source,
+      });
+    }
+  };
+
+  if (isPostgresEnabled()) {
+    const queries = [
+      pgQuery<any>(`SELECT phone_number, chat_key, raw_doc->>'senderName' AS sname FROM whatsapp_chat_profiles WHERE phone_number IS NOT NULL AND phone_number <> '' LIMIT 1000`).catch(() => ({ rows: [] })),
+      pgQuery<any>(`SELECT phone_number, chat_key, raw_doc->>'senderName' AS sname FROM whatsapp_qa_vectors WHERE phone_number IS NOT NULL AND phone_number <> '' LIMIT 1000`).catch(() => ({ rows: [] })),
+      pgQuery<any>(`SELECT phone, COALESCE(party, main_marka) AS pname FROM warehouse_receipts WHERE phone IS NOT NULL AND phone <> '' LIMIT 2000`).catch(() => ({ rows: [] })),
+      pgQuery<any>(`SELECT mobile_no, raw_doc->>'whatsapp' AS wa, name FROM accounting_ledgers WHERE mobile_no IS NOT NULL OR raw_doc->>'whatsapp' IS NOT NULL LIMIT 1000`).catch(() => ({ rows: [] })),
+      pgQuery<any>(`SELECT raw_doc->>'phone' AS phone, raw_doc->>'name' AS rname FROM receipt_trackings WHERE raw_doc->>'phone' IS NOT NULL LIMIT 1000`).catch(() => ({ rows: [] })),
+    ];
+    const [chatProfs, qaVecs, whRecs, ledgers, trackings] = await Promise.all(queries);
+    for (const r of chatProfs.rows) addEntry(r.phone_number, r.sname, r.chat_key, 'whatsapp_profile');
+    for (const r of qaVecs.rows) addEntry(r.phone_number, r.sname, r.chat_key, 'whatsapp_history');
+    for (const r of whRecs.rows) addEntry(r.phone, r.pname, r.pname, 'warehouse_receipt');
+    for (const r of ledgers.rows) {
+      addEntry(r.wa || r.mobile_no, r.name, r.name, 'accounting_ledger');
+    }
+    for (const r of trackings.rows) addEntry(r.phone, r.rname, r.rname, 'tracking_link');
+  }
+
+  const knownChats = readJsonSafe<any[]>(KNOWN_CHATS_PATH, []);
+  for (const kc of knownChats) {
+    if (kc?.phone) addEntry(kc.phone, kc.name || kc.chatKey, kc.chatKey, 'whatsapp_sidebar');
+  }
+
+  return Array.from(map.values());
+}
 
 function readJsonSafe<T>(filePath: string, fallback: T): T {
   try {
@@ -48,6 +99,8 @@ function resolvePythonCommand(): { cmd: string; prefixArgs: string[] } {
   const localAppData = process.env.LOCALAPPDATA || path.join(userProfile, 'AppData', 'Local');
   const explicit = [
     process.env.PYTHON_EXECUTABLE || '',
+    '/opt/wa-venv/bin/python',
+    path.join(process.cwd(), '.venv-wa', 'bin', 'python'),
     path.join(localAppData, 'Programs', 'Python', 'Python314', 'python.exe'),
     path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
     path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
@@ -147,9 +200,15 @@ export async function GET(req: NextRequest) {
     billingGroupName: 'bill',
   });
   const notifQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
-  const qrStatus = readJsonSafe(QR_STATUS_PATH, {
+  const pendingBroadcastCount = Array.isArray(notifQueue)
+    ? notifQueue.filter((j) => j?.kind === 'PUBLIC_BROADCAST').length
+    : 0;
+  const broadcastContacts = await collectAllWhatsappBroadcastContacts().catch(() => []);
+  const qrStatus = readJsonSafe<any>(QR_STATUS_PATH, {
     status: 'stopped',
     detail: 'Click Load / Start WhatsApp QR to launch local Chromium session.',
+    pairingCode: '',
+    loginMode: (cfg as any).loginMode || 'qr',
     events: [],
     pendingSilentChats: [],
     updatedAt: null,
@@ -163,7 +222,7 @@ export async function GET(req: NextRequest) {
   const botRunning = isPidRunning(pid);
 
   let effectiveStatus = qrStatus.status || 'stopped';
-  if (!botRunning && (effectiveStatus === 'connected' || effectiveStatus === 'qr_ready' || effectiveStatus === 'loading')) {
+  if (!botRunning && (effectiveStatus === 'connected' || effectiveStatus === 'qr_ready' || effectiveStatus === 'pairing_ready' || effectiveStatus === 'loading')) {
     effectiveStatus = 'stopped';
   }
 
@@ -186,6 +245,9 @@ export async function GET(req: NextRequest) {
     user,
     status: effectiveStatus,
     detail: qrStatus.detail || '',
+    pairingCode: botRunning && effectiveStatus === 'pairing_ready' ? qrStatus.pairingCode || '' : '',
+    loginMode: (cfg as any).loginMode || qrStatus.loginMode || 'qr',
+    pairingPhone: (cfg as any).pairingPhone || '',
     updatedAt: qrStatus.updatedAt || null,
     botRunning,
     mlModeEnabled: Boolean(cfg.mlModeEnabled),
@@ -195,6 +257,8 @@ export async function GET(req: NextRequest) {
     antiLeakFirewallAlwaysOn: true,
     antiBanHumanBehaviorActive: true,
     pendingNotificationCount: Array.isArray(notifQueue) ? notifQueue.length : 0,
+    pendingBroadcastCount,
+    broadcastContactsCount: broadcastContacts.length,
     qrImageDataUrl,
     events: Array.isArray(qrStatus.events) ? qrStatus.events : [],
     pendingSilentChats: Array.isArray(qrStatus.pendingSilentChats) ? qrStatus.pendingSilentChats : [],
@@ -238,12 +302,100 @@ export async function POST(req: NextRequest) {
 
     fs.mkdirSync(DATA_DIR, { recursive: true });
 
+    if (action === 'get_broadcast_numbers') {
+      const contacts = await collectAllWhatsappBroadcastContacts();
+      return NextResponse.json({ success: true, total: contacts.length, contacts });
+    }
+
+    if (action === 'clear_broadcast_queue') {
+      const queue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
+      const kept = queue.filter((j) => j?.kind !== 'PUBLIC_BROADCAST');
+      fs.writeFileSync(NOTIFICATION_QUEUE_PATH, JSON.stringify(kept, null, 2), 'utf-8');
+      return NextResponse.json({ success: true, clearedCount: queue.length - kept.length, remainingCount: kept.length });
+    }
+
+    if (action === 'send_public_broadcast') {
+      const messageText = String(body?.messageText || '').trim();
+      if (!messageText) {
+        return NextResponse.json({ error: 'Public broadcast message text is required.' }, { status: 400 });
+      }
+      const allContacts = await collectAllWhatsappBroadcastContacts();
+      const customRaw = String(body?.customNumbers || '');
+      const selectedPhones: string[] = Array.isArray(body?.selectedPhones)
+        ? body.selectedPhones.map((p: any) => normalizeBroadcastPhone(String(p))).filter(Boolean)
+        : [];
+
+      const finalMap = new Map<string, { phone: string; chatKey: string; name: string }>();
+      if (selectedPhones.length > 0) {
+        for (const sp of selectedPhones) {
+          const found = allContacts.find((c) => c.phone.slice(-10) === sp.slice(-10));
+          finalMap.set(sp.slice(-10), {
+            phone: sp,
+            chatKey: found?.chatKey || sp,
+            name: found?.name || sp,
+          });
+        }
+      } else {
+        for (const c of allContacts) {
+          finalMap.set(c.phone.slice(-10), { phone: c.phone, chatKey: c.chatKey, name: c.name });
+        }
+      }
+      for (const tok of customRaw.split(/[\s,;\n]+/)) {
+        const p = normalizeBroadcastPhone(tok);
+        if (p && !finalMap.has(p.slice(-10))) {
+          finalMap.set(p.slice(-10), { phone: p, chatKey: p, name: p });
+        }
+      }
+
+      if (finalMap.size === 0) {
+        return NextResponse.json({ error: 'No valid mobile numbers found to broadcast.' }, { status: 400 });
+      }
+
+      const existingQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
+      const existingKeys = new Set(
+        existingQueue
+          .filter((j) => j?.kind === 'PUBLIC_BROADCAST' && j?.messageText === messageText)
+          .map((j) => String(j.phone || '').slice(-10)),
+      );
+      const nowSec = Math.floor(Date.now() / 1000);
+      let queuedCount = 0;
+      let offsetSec = 0;
+      for (const [k10, item] of finalMap.entries()) {
+        if (existingKeys.has(k10)) continue;
+        existingQueue.push({
+          kind: 'PUBLIC_BROADCAST',
+          source: 'PUBLIC_BROADCAST_1BY1',
+          partyVerified100Pct: true,
+          chatKey: item.chatKey,
+          phone: item.phone,
+          name: item.name,
+          messageText,
+          notBeforeTs: nowSec + offsetSec,
+          queuedBy: getAuthenticatedUser(req).username,
+          queuedAt: new Date().toISOString(),
+        });
+        queuedCount++;
+        // Human stagger window (actual send loop adds variable 25-95s anti-ban gaps)
+        offsetSec += 35 + Math.floor(Math.random() * 40);
+      }
+
+      fs.writeFileSync(NOTIFICATION_QUEUE_PATH, JSON.stringify(existingQueue, null, 2), 'utf-8');
+      return NextResponse.json({
+        success: true,
+        queuedCount,
+        totalRecipients: finalMap.size,
+        totalQueueLength: existingQueue.length,
+      });
+    }
+
     if (action === 'set_config') {
-      const prev = readJsonSafe(BOT_CONFIG_PATH, {
+      const prev = readJsonSafe<any>(BOT_CONFIG_PATH, {
         mlModeEnabled: true,
         confidenceThreshold: 0.50,
         passiveLearnEnabled: true,
         billingGroupName: 'bill',
+        loginMode: 'qr',
+        pairingPhone: '',
       });
       const next = {
         mlModeEnabled: body.mlModeEnabled !== undefined ? Boolean(body.mlModeEnabled) : prev.mlModeEnabled,
@@ -255,6 +407,8 @@ export async function POST(req: NextRequest) {
           body.passiveLearnEnabled !== undefined ? Boolean(body.passiveLearnEnabled) : prev.passiveLearnEnabled,
         billingGroupName:
           body.billingGroupName !== undefined ? String(body.billingGroupName).trim() : (prev as any).billingGroupName || 'bill',
+        loginMode: body.loginMode === 'pairing' ? 'pairing' : body.loginMode === 'qr' ? 'qr' : prev.loginMode || 'qr',
+        pairingPhone: body.pairingPhone !== undefined ? String(body.pairingPhone).trim() : prev.pairingPhone || '',
       };
       fs.writeFileSync(BOT_CONFIG_PATH, JSON.stringify(next, null, 2), 'utf-8');
       return NextResponse.json({ success: true, config: next });
@@ -298,6 +452,22 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'start' || action === 'restart_qr') {
+      const prevCfg = readJsonSafe<any>(BOT_CONFIG_PATH, {
+        mlModeEnabled: true,
+        confidenceThreshold: 0.50,
+        passiveLearnEnabled: true,
+        billingGroupName: 'bill',
+        loginMode: 'qr',
+        pairingPhone: '',
+      });
+      const nextLoginMode = body?.loginMode === 'pairing' ? 'pairing' : body?.loginMode === 'qr' ? 'qr' : prevCfg.loginMode || 'qr';
+      const nextPairingPhone = body?.pairingPhone !== undefined ? String(body.pairingPhone).trim() : prevCfg.pairingPhone || '';
+      fs.writeFileSync(
+        BOT_CONFIG_PATH,
+        JSON.stringify({ ...prevCfg, loginMode: nextLoginMode, pairingPhone: nextPairingPhone }, null, 2),
+        'utf-8',
+      );
+
       if (action === 'restart_qr') {
         killBotIfRunning();
         if (body?.clearSession === true && fs.existsSync(SESSION_DIR)) {
@@ -314,7 +484,11 @@ export async function POST(req: NextRequest) {
           QR_STATUS_PATH,
           JSON.stringify({
             status: 'loading',
-            detail: 'Starting local WhatsApp Web Chromium session...',
+            detail: nextLoginMode === 'pairing'
+              ? `Starting WhatsApp Web session to request Pairing Code for ${nextPairingPhone}...`
+              : 'Starting local WhatsApp Web Chromium QR session...',
+            loginMode: nextLoginMode,
+            pairingCode: '',
             updatedAt: new Date().toISOString(),
             events: readJsonSafe<any>(QR_STATUS_PATH, { events: [] }).events || [],
           }),
@@ -322,7 +496,8 @@ export async function POST(req: NextRequest) {
         );
 
         const pySpec = resolvePythonCommand();
-        const port = req.nextUrl.port || '3099';
+        const urlPort = req.nextUrl.port && req.nextUrl.port !== '443' && req.nextUrl.port !== '80' ? req.nextUrl.port : '';
+        const port = process.env.PORT || urlPort || '3000';
         const logPath = path.join(DATA_DIR, 'whatsapp_bot.log');
         const logFd = fs.openSync(logPath, 'a');
         const child = spawn(pySpec.cmd, [...pySpec.prefixArgs, '-m', 'whatsapp_bot.whatsapp_qr_bot'], {
@@ -333,6 +508,8 @@ export async function POST(req: NextRequest) {
           env: {
             ...process.env,
             WHATSAPP_HEADLESS: process.env.WHATSAPP_HEADLESS || '1',
+            WHATSAPP_LOGIN_MODE: nextLoginMode,
+            WHATSAPP_PAIRING_PHONE: nextPairingPhone,
             LOCAL_APP_URL: process.env.LOCAL_APP_URL || `http://127.0.0.1:${port}`,
           },
         });

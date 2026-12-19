@@ -7,11 +7,14 @@ import {
   Bot,
   Brain,
   CheckCircle2,
+  Copy,
   EyeOff,
   Loader2,
   Lock,
   LogOut,
+  Megaphone,
   MessageSquare,
+  Phone,
   Power,
   QrCode,
   RefreshCw,
@@ -19,14 +22,18 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Users,
   VolumeX,
 } from 'lucide-react';
 
 interface WaState {
   isVercel: boolean;
   user?: { username: string; role: string; name?: string };
-  status: 'loading' | 'qr_ready' | 'connected' | 'stopped' | 'error' | 'local_only_redirect';
+  status: 'loading' | 'qr_ready' | 'pairing_ready' | 'connected' | 'stopped' | 'error' | 'local_only_redirect';
   detail: string;
+  pairingCode?: string;
+  loginMode?: 'qr' | 'pairing';
+  pairingPhone?: string;
   updatedAt: string | null;
   botRunning: boolean;
   mlModeEnabled: boolean;
@@ -36,6 +43,8 @@ interface WaState {
   antiBanHumanBehaviorActive?: boolean;
   billingGroupName?: string;
   pendingNotificationCount?: number;
+  pendingBroadcastCount?: number;
+  broadcastContactsCount?: number;
   qrImageDataUrl: string | null;
   events: Array<{
     ts: string;
@@ -85,6 +94,19 @@ export default function PrivateWhatsappQrPage() {
   const [testInput, setTestInput] = useState('');
   const [testOutput, setTestOutput] = useState<any>(null);
   const [testingMl, setTestingMl] = useState(false);
+
+  // Dual Login Mode (QR Code vs Phone Number Pairing Code)
+  const [selectedLoginMode, setSelectedLoginMode] = useState<'qr' | 'pairing'>('qr');
+  const [pairingPhoneInput, setPairingPhoneInput] = useState('');
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // 1-by-1 Anti-Ban Public Broadcast to All Mobile Numbers
+  const [broadcastMessage, setBroadcastMessage] = useState('');
+  const [customBroadcastNumbers, setCustomBroadcastNumbers] = useState('');
+  const [broadcastContacts, setBroadcastContacts] = useState<Array<{ phone: string; name: string; source: string }>>([]);
+  const [showBroadcastList, setShowBroadcastList] = useState(false);
+  const [sendingBroadcast, setSendingBroadcast] = useState(false);
+  const [broadcastFeedback, setBroadcastFeedback] = useState('');
 
   const fetchState = useCallback(async () => {
     try {
@@ -202,6 +224,53 @@ export default function PrivateWhatsappQrPage() {
       setTestOutput(data?.testResult || null);
     } finally {
       setTestingMl(false);
+    }
+  };
+
+  const handleLoadBroadcastNumbers = async () => {
+    try {
+      const res = await fetch('/api/local/whatsapp-qr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'get_broadcast_numbers' }),
+      });
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.contacts)) {
+        setBroadcastContacts(data.contacts);
+        setShowBroadcastList(true);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSendPublicBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!broadcastMessage.trim()) return;
+    setSendingBroadcast(true);
+    setBroadcastFeedback('');
+    try {
+      const res = await fetch('/api/local/whatsapp-qr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'send_public_broadcast',
+          messageText: broadcastMessage.trim(),
+          customNumbers: customBroadcastNumbers.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setBroadcastFeedback(
+          `✅ Queued ${data.queuedCount} numbers for 1-by-1 Anti-Ban sending (random 35–95s human cadence so WhatsApp never blocks).`,
+        );
+        setBroadcastMessage('');
+        await fetchState();
+      } else {
+        setBroadcastFeedback(`⚠️ ${data?.error || 'Could not queue broadcast.'}`);
+      }
+    } finally {
+      setSendingBroadcast(false);
     }
   };
 
@@ -446,10 +515,54 @@ export default function PrivateWhatsappQrPage() {
                   </button>
                 </div>
               </div>
+            ) : status === 'pairing_ready' && waState?.pairingCode ? (
+              <div className="text-center space-y-4">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 text-xs font-bold">
+                  <Phone className="w-4 h-4" /> Mode 2: Phone Number Pairing Code Ready
+                </div>
+                <div className="bg-slate-950 border-2 border-cyan-400/50 rounded-2xl p-6 shadow-xl space-y-3">
+                  <div className="text-3xl font-black font-mono tracking-[0.25em] text-white select-all">
+                    {waState.pairingCode}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(waState.pairingCode || '');
+                      setCopiedCode(true);
+                      setTimeout(() => setCopiedCode(false), 2000);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 text-xs font-bold cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" /> {copiedCode ? 'Copied!' : 'Copy Pairing Code'}
+                  </button>
+                </div>
+                <p className="text-xs text-slate-300 max-w-sm mx-auto leading-relaxed">
+                  फ़ोन में <strong>WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; Link with phone number instead</strong> में जाकर यह 8-अक्षर का कोड डालें।
+                </p>
+                <div className="flex gap-2 justify-center flex-wrap">
+                  <button
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setSelectedLoginMode('qr');
+                      handleBotAction('restart_qr', { clearSession: true, loginMode: 'qr', pairingPhone: '' });
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <QrCode className="w-3.5 h-3.5" /> Switch to QR Mode
+                  </button>
+                  <button
+                    disabled={actionBusy}
+                    onClick={() => handleBotAction('stop')}
+                    className="px-3 py-1.5 rounded-xl bg-rose-500/15 text-rose-300 text-xs font-bold cursor-pointer"
+                  >
+                    Stop
+                  </button>
+                </div>
+              </div>
             ) : status === 'qr_ready' && waState?.qrImageDataUrl ? (
               <div className="text-center space-y-4">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-bold">
-                  <QrCode className="w-4 h-4" /> Scan Live WhatsApp QR Code
+                  <QrCode className="w-4 h-4" /> Mode 1: Scan Live WhatsApp QR Code
                 </div>
                 <div className="bg-white p-4 rounded-2xl inline-block shadow-xl">
                   <img
@@ -459,12 +572,37 @@ export default function PrivateWhatsappQrPage() {
                   />
                 </div>
                 <p className="text-xs text-slate-300 max-w-sm mx-auto leading-relaxed">
-                  फ़ोन में <strong>WhatsApp &rarr; Linked Devices &rarr; Link a Device</strong> खोलकर इस QR को स्कैन करें। स्कैन होते ही ML Auto-Reply सिस्टम शुरू हो जाएगा।
+                  फ़ोन में <strong>WhatsApp &rarr; Linked Devices &rarr; Link a Device</strong> खोलकर इस QR को स्कैन करें, या नीचे Mobile Number Mode चुनें।
                 </p>
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-left">
+                  <div className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
+                    <Phone className="w-3.5 h-3.5" /> Switch to Mode 2: Link with Mobile Number Pairing Code
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={pairingPhoneInput}
+                      onChange={(e) => setPairingPhoneInput(e.target.value)}
+                      placeholder="+91 98XXXXXXXX"
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={actionBusy || !pairingPhoneInput.trim()}
+                      onClick={() => {
+                        setSelectedLoginMode('pairing');
+                        handleBotAction('restart_qr', { clearSession: true, loginMode: 'pairing', pairingPhone: pairingPhoneInput.trim() });
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      Get Code
+                    </button>
+                  </div>
+                </div>
                 <div className="flex gap-2 justify-center">
                   <button
                     disabled={actionBusy}
-                    onClick={() => handleBotAction('restart_qr')}
+                    onClick={() => handleBotAction('restart_qr', { loginMode: 'qr' })}
                     className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" /> Refresh QR
@@ -479,8 +617,8 @@ export default function PrivateWhatsappQrPage() {
                 </div>
               </div>
             ) : (
-              /* WHATSAPP LOADING PAGE */
-              <div className="py-8 text-center space-y-5">
+              /* WHATSAPP DUAL-MODE LOADING & LAUNCHER */
+              <div className="py-6 text-center space-y-5">
                 <div className="relative w-20 h-20 mx-auto">
                   <div className="absolute inset-0 rounded-full border-4 border-emerald-500/20" />
                   <div className="absolute inset-0 rounded-full border-4 border-emerald-400 border-t-transparent animate-spin" />
@@ -488,25 +626,68 @@ export default function PrivateWhatsappQrPage() {
                 </div>
                 <div className="space-y-1.5">
                   <h2 className="text-base font-black text-white">
-                    {status === 'stopped' ? 'WhatsApp Local Session Ready to Load' : 'WhatsApp Web Loading (Auto-Reply Ready)...'}
+                    {status === 'stopped' ? 'WhatsApp VPS Session — Choose Login Mode' : 'WhatsApp Web Loading (Auto-Reply Ready)...'}
                   </h2>
                   <p className="text-xs text-slate-400 max-w-xs mx-auto">
                     {status === 'stopped'
-                      ? 'Click below to launch Chromium QR & start live auto-reply (replies run alongside chat sync).'
-                      : waState?.detail || 'Connecting local machine Chromium & preparing scannable WhatsApp QR...'}
+                      ? 'QR Code या Mobile Number Pairing Code दोनों में से किसी भी एक मोड से लॉगिन करें।'
+                      : waState?.detail || 'Connecting VPS Chromium & preparing WhatsApp Web...'}
                   </p>
                 </div>
-                <div className="w-full max-w-xs mx-auto h-2 bg-slate-800 rounded-full overflow-hidden">
-                  <div className="h-full w-2/3 bg-gradient-to-r from-emerald-500 to-cyan-400 animate-pulse rounded-full" />
+                <div className="grid grid-cols-2 gap-2 max-w-sm mx-auto">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedLoginMode('qr')}
+                    className={`py-2 px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer ${
+                      selectedLoginMode === 'qr'
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    <QrCode className="w-3.5 h-3.5" /> Mode 1: QR Scan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedLoginMode('pairing')}
+                    className={`py-2 px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-1.5 cursor-pointer ${
+                      selectedLoginMode === 'pairing'
+                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    <Phone className="w-3.5 h-3.5" /> Mode 2: Phone Code
+                  </button>
                 </div>
+                {selectedLoginMode === 'pairing' && (
+                  <div className="max-w-sm mx-auto">
+                    <input
+                      type="text"
+                      value={pairingPhoneInput}
+                      onChange={(e) => setPairingPhoneInput(e.target.value)}
+                      placeholder="Enter WhatsApp Mobile No (e.g. +91 98XXXXXXXX)"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-cyan-500/40 text-xs text-white text-center outline-none focus:border-cyan-400"
+                    />
+                  </div>
+                )}
                 <div className="flex gap-2 justify-center">
                   <button
-                    disabled={actionBusy}
-                    onClick={() => handleBotAction('start')}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-2 cursor-pointer"
+                    disabled={actionBusy || (selectedLoginMode === 'pairing' && !pairingPhoneInput.trim())}
+                    onClick={() =>
+                      handleBotAction(status === 'stopped' ? 'start' : 'restart_qr', {
+                        loginMode: selectedLoginMode,
+                        pairingPhone: selectedLoginMode === 'pairing' ? pairingPhoneInput.trim() : '',
+                      })
+                    }
+                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
                   >
                     {actionBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Power className="w-4 h-4" />}
-                    <span>{status === 'stopped' ? 'Load WhatsApp QR on Local Machine' : 'Reload Loading Screen'}</span>
+                    <span>
+                      {selectedLoginMode === 'pairing'
+                        ? 'Connect via 8-Digit Phone Pairing Code'
+                        : status === 'stopped'
+                        ? 'Launch WhatsApp QR on VPS'
+                        : 'Reload WhatsApp QR'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -570,6 +751,86 @@ export default function PrivateWhatsappQrPage() {
 
           {/* Right Panel (7 cols): Logged-In Reply System, Silent Queue & Decision Feed */}
           <div className="lg:col-span-7 space-y-6">
+            {/* Public Message 1-by-1 Anti-Ban Broadcast Box */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h2 className="text-sm font-black text-white flex items-center gap-2">
+                  <Megaphone className="w-4 h-4 text-amber-400" />
+                  <span>Public Broadcast to ALL Mobile Numbers (1-by-1 Anti-Ban)</span>
+                </h2>
+                <div className="flex items-center gap-2 text-[11px] font-mono">
+                  <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-cyan-300">
+                    <Users className="w-3 h-3 inline mr-1" />
+                    {waState?.broadcastContactsCount ?? 0} Numbers Found
+                  </span>
+                  {(waState?.pendingBroadcastCount ?? 0) > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300">
+                      {waState?.pendingBroadcastCount} Pending in Queue
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <form onSubmit={handleSendPublicBroadcast} className="space-y-3">
+                <textarea
+                  rows={3}
+                  value={broadcastMessage}
+                  onChange={(e) => setBroadcastMessage(e.target.value)}
+                  placeholder="यहाँ कोई भी पब्लिक मैसेज लिखें — Send दबाते ही यह सभी WhatsApp व क्लाइंट मोबाइल नंबरों पर एक-एक करके (35–95s human anti-ban delay के साथ) भेजा जाएगा..."
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-amber-400"
+                />
+                <input
+                  type="text"
+                  value={customBroadcastNumbers}
+                  onChange={(e) => setCustomBroadcastNumbers(e.target.value)}
+                  placeholder="Optional extra mobile numbers (comma-separated, e.g. 9811XXXXXX, 9820XXXXXX)"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-amber-400"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={sendingBroadcast || !broadcastMessage.trim()}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{sendingBroadcast ? 'Queuing 1-by-1...' : 'Send Public Message (All Numbers 1-by-1)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLoadBroadcastNumbers}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
+                  >
+                    {showBroadcastList ? `Hide Numbers (${broadcastContacts.length})` : 'Preview All Numbers'}
+                  </button>
+                  {(waState?.pendingBroadcastCount ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleBotAction('clear_broadcast_queue')}
+                      className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-300 cursor-pointer"
+                    >
+                      Clear Queue
+                    </button>
+                  )}
+                </div>
+                {broadcastFeedback && (
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-amber-500/30 text-xs text-amber-200">
+                    {broadcastFeedback}
+                  </div>
+                )}
+              </form>
+
+              {showBroadcastList && broadcastContacts.length > 0 && (
+                <div className="max-h-40 overflow-y-auto p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {broadcastContacts.slice(0, 100).map((c) => (
+                    <div key={c.phone} className="flex items-center justify-between px-2 py-1 rounded bg-slate-900 text-slate-300">
+                      <span className="truncate mr-2">{c.name}</span>
+                      <span className="text-cyan-300 shrink-0">+{c.phone}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* Manual Reply & Passive ML Teach Box */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between">

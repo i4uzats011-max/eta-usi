@@ -37,6 +37,7 @@ BOT_CONFIG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot_config.json")
 BOT_PID_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot.pid")
 MANUAL_OUTBOX_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_manual_outbox.json")
 NOTIFICATION_QUEUE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_notification_queue.json")
+KNOWN_CHATS_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_known_chats.json")
 ANTI_BAN_HOURLY_CAP = 18
 ANTI_BAN_DAILY_CAP = 85
 
@@ -81,6 +82,8 @@ def _load_bot_config() -> Dict[str, Any]:
         "confidenceThreshold": 0.50,
         "passiveLearnEnabled": True,
         "billingGroupName": "bill",
+        "loginMode": os.environ.get("WHATSAPP_LOGIN_MODE", "qr"),
+        "pairingPhone": os.environ.get("WHATSAPP_PAIRING_PHONE", ""),
     }
     if os.path.exists(BOT_CONFIG_PATH):
         try:
@@ -90,6 +93,8 @@ def _load_bot_config() -> Dict[str, Any]:
                 cfg["confidenceThreshold"] = float(loaded.get("confidenceThreshold", 0.50))
                 cfg["passiveLearnEnabled"] = bool(loaded.get("passiveLearnEnabled", True))
                 cfg["billingGroupName"] = str(loaded.get("billingGroupName", "bill") or "bill").strip()
+                cfg["loginMode"] = str(loaded.get("loginMode", cfg["loginMode"]) or "qr").strip().lower()
+                cfg["pairingPhone"] = str(loaded.get("pairingPhone", cfg["pairingPhone"]) or "").strip()
         except Exception:
             pass
     return cfg
@@ -112,6 +117,8 @@ def _write_qr_status(
     qr_png_bytes: Optional[bytes] = None,
     events: Optional[List[Dict[str, Any]]] = None,
     pending_human: Optional[Dict[str, Any]] = None,
+    pairing_code: Optional[str] = None,
+    login_mode: str = "qr",
 ) -> None:
     os.makedirs(DATA_STORE_DIR, exist_ok=True)
     if qr_png_bytes:
@@ -140,6 +147,8 @@ def _write_qr_status(
         "status": status,
         "detail": detail,
         "hasQrImage": bool(qr_png_bytes or (status == "qr_ready" and os.path.exists(QR_IMAGE_PATH))),
+        "pairingCode": "" if status == "connected" else (pairing_code or ""),
+        "loginMode": login_mode or "qr",
         "pid": os.getpid(),
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "events": existing_events[-50:],
@@ -180,20 +189,20 @@ def _save_local_qa_log(chat_key: str, sender: str, q: str, ans: str, src: str, c
 
 
 def _call_local_whatsapp_ml(payload: Dict[str, Any]) -> Dict[str, Any]:
-    primary = (os.environ.get("LOCAL_APP_URL") or "http://127.0.0.1:3099").strip().rstrip("/")
-    candidates = list(dict.fromkeys([primary, "http://127.0.0.1:3099", "http://127.0.0.1:3000"]))
+    primary = (os.environ.get("LOCAL_APP_URL") or "http://127.0.0.1:3000").strip().rstrip("/")
+    candidates = list(dict.fromkeys([primary, "http://127.0.0.1:3000", "http://127.0.0.1:3099"]))
     data = json.dumps(payload).encode("utf-8")
     last_err: Optional[Exception] = None
     for base in candidates:
         url = f"{base}/api/local/whatsapp-ml"
         try:
             req = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
             last_err = exc
             continue
-    raise RuntimeError(f"Local Next.js ML Hub unreachable on 3099/3000 ({last_err})")
+    raise RuntimeError(f"Local Next.js ML Hub unreachable on 3000/3099 ({last_err})")
 
 
 def _locate_message_composer(page: Any) -> Any:
@@ -387,8 +396,8 @@ def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes
     return "loading", None
 
 
-def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Optional[str]]:
-    """Extracts contact title, combined trailing incoming messages, and any incoming image screenshot."""
+def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Optional[str], Optional[str], Optional[str]]:
+    """Extracts contact title, trailing incoming messages, image screenshot, and any PDF attachment."""
     header_title = "Client"
     for hsel in ("header span[dir='auto']", "header span[title]"):
         try:
@@ -404,7 +413,7 @@ def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Option
     in_msgs = page.locator("div.message-in")
     cnt = in_msgs.count()
     if cnt == 0:
-        return header_title, "", None
+        return header_title, "", None, None, None
 
     # Combine up to last 2 incoming bubbles if customer sent multiple short messages
     start_idx = max(0, cnt - 2)
@@ -421,12 +430,15 @@ def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Option
     try:
         last_any_cls = page.locator("div.message-in, div.message-out").last.get_attribute("class") or ""
         if "message-out" in last_any_cls:
-            return header_title, "", None
+            return header_title, "", None, None, None
     except Exception:
         pass
 
     q_text = " ".join(chunks).strip()
     img_b64: Optional[str] = None
+    pdf_b64: Optional[str] = None
+    pdf_name: Optional[str] = None
+
     try:
         last_in = in_msgs.last
         img_el = last_in.locator("img[src^='blob:']")
@@ -436,7 +448,32 @@ def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Option
     except Exception:
         img_b64 = None
 
-    return header_title, q_text, img_b64
+    # Extract trailing PDF attachment (downloads cleanly via Playwright and discards temp file)
+    try:
+        last_in = in_msgs.last
+        pdf_title_el = last_in.locator("[title$='.pdf' i], [title*='.pdf' i]")
+        doc_btn = last_in.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.pdf' i]")
+        if pdf_title_el.count() > 0 or doc_btn.count() > 0:
+            pdf_name = (pdf_title_el.first.get_attribute("title") if pdf_title_el.count() > 0 else "document.pdf") or "document.pdf"
+            dl_target = doc_btn.first if doc_btn.count() > 0 else pdf_title_el.first
+            with page.expect_download(timeout=12000) as dl_info:
+                dl_target.click()
+            dl = dl_info.value
+            dl_path = dl.path()
+            if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 12 * 1024 * 1024:
+                with open(dl_path, "rb") as pf:
+                    raw_pdf = pf.read()
+                if raw_pdf[:4] == b"%PDF" or pdf_name.lower().endswith(".pdf"):
+                    pdf_b64 = base64.b64encode(raw_pdf).decode("ascii")
+            try:
+                if dl_path and os.path.exists(dl_path):
+                    os.remove(dl_path)
+            except Exception:
+                pass
+    except Exception:
+        pdf_b64 = None
+
+    return header_title, q_text, img_b64, pdf_b64, pdf_name
 
 
 def _process_manual_outbox(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
@@ -477,11 +514,11 @@ def _process_manual_outbox(page: Any, state: Dict[str, Any], events: List[Dict[s
 
 
 def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> bool:
-    header_title, q_text, img_b64 = _extract_latest_incoming_from_open_chat(page)
-    if not q_text and not img_b64:
+    header_title, q_text, img_b64, pdf_b64, pdf_name = _extract_latest_incoming_from_open_chat(page)
+    if not q_text and not img_b64 and not pdf_b64:
         return False
 
-    msg_sig = f"{header_title}::{q_text[:100]}::{1 if img_b64 else 0}"
+    msg_sig = f"{header_title}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
     last_ts = state.get("last_reply_ts", {}).get(header_title, 0)
     if msg_sig in state.get("replied_sigs", {}) or (time.time() - last_ts <= 20):
         return False
@@ -492,6 +529,8 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
         "senderName": header_title,
         "messageText": q_text,
         "imageBase64": img_b64,
+        "pdfBase64": pdf_b64,
+        "pdfFileName": pdf_name,
     })
     state.setdefault("replied_sigs", {})[msg_sig] = time.time()
     conf_score = float(res.get("confidenceScore", 0))
@@ -698,8 +737,155 @@ def _sync_next_chat_batch_concurrently(
         print(f"[WHATSAPP-ML History Sync Note]: {exc}", flush=True)
 
 
+def _try_pair_with_phone_number(page: Any, raw_phone: str) -> tuple[bool, str]:
+    """Switches WhatsApp Web QR screen into Phone-Number Pairing Mode and extracts the 8-char linking code."""
+    digits = re.sub(r"\D", "", str(raw_phone or ""))
+    if len(digits) < 10:
+        return False, "Enter a valid 10+ digit mobile number with country code."
+    if len(digits) == 10:
+        digits = "91" + digits
+
+    try:
+        trigger_selectors = (
+            'span:has-text("phone number")',
+            'button:has-text("phone number")',
+            '[role="button"]:has-text("phone number")',
+            'span:has-text("फ़ोन नंबर")',
+            '[role="button"]:has-text("फ़ोन नंबर")',
+        )
+        for sel in trigger_selectors:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click()
+                time.sleep(1.5)
+                break
+
+        phone_input = None
+        for isel in (
+            'input[aria-label*="phone" i]',
+            'input[type="tel"]',
+            'form input[type="text"]',
+            'input[aria-label*="Type your phone" i]',
+        ):
+            loc = page.locator(isel).first
+            if loc.count() > 0 and loc.is_visible():
+                phone_input = loc
+                break
+
+        if phone_input is None:
+            return False, "Phone number pairing input box not visible yet on WhatsApp Web."
+
+        existing_val = ""
+        try:
+            existing_val = (phone_input.input_value() or "").strip()
+        except Exception:
+            pass
+
+        phone_input.click()
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        to_type = f"+{digits}" if not existing_val or existing_val.startswith("+") else digits[-10:]
+        page.keyboard.type(to_type, delay=45)
+        time.sleep(0.5)
+
+        for nsel in (
+            'button:has-text("Next")',
+            '[role="button"]:has-text("Next")',
+            'button:has-text("आगे")',
+        ):
+            nloc = page.locator(nsel).first
+            if nloc.count() > 0 and nloc.is_visible():
+                nloc.click()
+                break
+
+        deadline = time.time() + 9.0
+        while time.time() < deadline:
+            try:
+                code_attr = page.locator("[data-link-code]").first
+                if code_attr.count() > 0:
+                    raw_c = re.sub(r"[^A-Z0-9]", "", (code_attr.get_attribute("data-link-code") or "").upper())
+                    if len(raw_c) >= 8:
+                        return True, f"{raw_c[:4]}-{raw_c[4:8]}"
+            except Exception:
+                pass
+            try:
+                tiles = page.locator("[aria-details] span, [data-testid='link-with-phone-number-code'] span")
+                if tiles.count() >= 8:
+                    chars = "".join([re.sub(r"[^A-Z0-9]", "", t.upper()) for t in tiles.all_inner_texts()])
+                    if len(chars) >= 8:
+                        return True, f"{chars[:4]}-{chars[4:8]}"
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        return False, "Timed out waiting for WhatsApp 8-character pairing code (check number format)."
+    except Exception as exc:
+        return False, f"Pairing error: {str(exc)[:100]}"
+
+
+def _snapshot_known_chats_from_sidebar(page: Any) -> None:
+    """Saves visible chat names & mobile numbers from WhatsApp sidebar for 1-by-1 broadcast discovery."""
+    try:
+        rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
+        cnt = min(60, rows.count())
+        if cnt <= 0:
+            return
+        seen: Dict[str, Any] = {}
+        if os.path.exists(KNOWN_CHATS_PATH):
+            try:
+                old = json.load(open(KNOWN_CHATS_PATH, "r", encoding="utf-8"))
+                if isinstance(old, list):
+                    for item in old:
+                        k = str(item.get("chatKey") or item.get("phone") or "").strip()
+                        if k:
+                            seen[k] = item
+            except Exception:
+                pass
+        for idx in range(cnt):
+            try:
+                sp = rows.nth(idx).locator("span[title]").first
+                title = (sp.get_attribute("title") or "").strip() if sp.count() > 0 else ""
+                if not title:
+                    continue
+                digits = re.sub(r"\D", "", title)
+                phone = digits if len(digits) >= 10 else ""
+                seen[title] = {"chatKey": title, "phone": phone, "name": title, "source": "whatsapp_sidebar"}
+            except Exception:
+                continue
+        with open(KNOWN_CHATS_PATH, "w", encoding="utf-8") as fp:
+            json.dump(list(seen.values())[:500], fp, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _open_chat_by_phone_or_name(page: Any, target_chat: str, target_phone: str) -> tuple[bool, str]:
+    """Opens a WhatsApp chat via sidebar search first, falling back to /send?phone= for unsaved numbers."""
+    if target_chat and not target_chat.isdigit() and _open_chat_by_name(page, target_chat):
+        return True, "sidebar_name"
+    if target_phone and len(target_phone) >= 10 and _open_chat_by_name(page, target_phone[-10:]):
+        return True, "sidebar_phone"
+    if target_phone and len(target_phone) >= 10:
+        wa_digits = target_phone if len(target_phone) > 10 else f"91{target_phone}"
+        try:
+            page.goto(f"https://web.whatsapp.com/send?phone={wa_digits}", wait_until="domcontentloaded")
+            deadline = time.time() + 14.0
+            while time.time() < deadline:
+                if _locate_message_composer(page) is not None:
+                    return True, "send_url"
+                invalid_modal = page.locator('div[role="dialog"]:has-text("invalid"), div[data-animate-modal-body="true"]:has-text("invalid")')
+                if invalid_modal.count() > 0:
+                    ok_btn = invalid_modal.locator('button, [role="button"]').first
+                    if ok_btn.count() > 0:
+                        ok_btn.click()
+                    return False, "invalid_phone"
+                time.sleep(0.5)
+        except Exception:
+            return False, "send_url_failed"
+    return False, "not_found"
+
+
 def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
-    """Drains 100%-Party-Matched Sales Rate Notifications one at a time using variable non-uniform human delays."""
+    """Drains 100%-Party-Matched Sales Notifications & Public 1-by-1 Broadcasts using variable human anti-ban delays."""
     if not os.path.exists(NOTIFICATION_QUEUE_PATH):
         return
     now = time.time()
@@ -714,7 +900,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
     except Exception:
         return
 
-    sent_idx = -1
+    processed_idx = -1
     for i, job in enumerate(queue):
         if not job.get("partyVerified100Pct"):
             continue
@@ -724,25 +910,42 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
             msg_text = str(job.get("messageText") or "").strip()
             job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
             job_kind = str(job.get("kind") or "PARTY_RATE_NOTIFIED")
+            if not msg_text:
+                processed_idx = i
+                break
 
-            chat_opened = False
-            if target_chat and msg_text:
-                chat_opened = _open_chat_by_name(page, target_chat)
-            if not chat_opened and target_phone and msg_text:
-                chat_opened = _open_chat_by_name(page, target_phone[-10:])
+            chat_opened, open_reason = _open_chat_by_phone_or_name(page, target_chat, target_phone)
+            if not chat_opened and open_reason in ("invalid_phone", "not_found"):
+                events = _append_event(
+                    events,
+                    "BROADCAST_SKIPPED",
+                    target_chat or target_phone or "Unknown",
+                    f"Skipped ({open_reason})",
+                    msg_text[:80],
+                    1.0,
+                    job_source,
+                )
+                processed_idx = i
+                state["next_notif_allowed_ts"] = time.time() + random.uniform(4.0, 9.0)
+                _save_bot_state(state)
+                break
 
-            if chat_opened and msg_text:
-                time.sleep(random.uniform(2.0, 4.5))
+            if chat_opened:
+                time.sleep(random.uniform(2.5, 5.5))
                 if _human_type_and_send(page, msg_text):
                     _record_sent_timestamp(state)
                     state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
                     event_kind = (
-                        f"ACCOUNTING_{job_kind}"
+                        "PUBLIC_BROADCAST"
+                        if job_kind == "PUBLIC_BROADCAST"
+                        else f"ACCOUNTING_{job_kind}"
                         if job_source == "ACCOUNTING_AUTOMATION"
                         else "PARTY_RATE_NOTIFIED"
                     )
                     event_label = (
-                        f"Accounting ({job_kind}) -> {target_phone or target_chat}"
+                        f"Public Broadcast -> {target_phone or target_chat}"
+                        if job_kind == "PUBLIC_BROADCAST"
+                        else f"Accounting ({job_kind}) -> {target_phone or target_chat}"
                         if job_source == "ACCOUNTING_AUTOMATION"
                         else f"Receipt #{job.get('receipt', '')} Rate Update"
                     )
@@ -755,12 +958,13 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                         1.0,
                         job_source,
                     )
-                    sent_idx = i
+                    processed_idx = i
                     _save_bot_state(state)
+                    _write_qr_status("connected", "Connected · Live Reply & 1-by-1 Queue Active", events=events, pending_human=state.get("pending_human"))
                     break
 
-    if sent_idx >= 0:
-        queue.pop(sent_idx)
+    if processed_idx >= 0:
+        queue.pop(processed_idx)
         with open(NOTIFICATION_QUEUE_PATH, "w", encoding="utf-8") as fp:
             json.dump(queue, fp, ensure_ascii=False, indent=2)
 
@@ -803,6 +1007,8 @@ def run_whatsapp_qr_bot() -> None:
         with sync_playwright() as p:
             headless_mode = os.environ.get("WHATSAPP_HEADLESS", "1") != "0"
             launch_args = ["--disable-blink-features=AutomationControlled"]
+            if os.name != "nt":
+                launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
             if headless_mode:
                 launch_args.append("--headless=new")
             else:
@@ -810,6 +1016,7 @@ def run_whatsapp_qr_bot() -> None:
             context = p.chromium.launch_persistent_context(
                 user_data_dir=SESSION_DIR,
                 headless=headless_mode,
+                accept_downloads=True,
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 args=launch_args,
                 viewport={"width": 1280, "height": 860} if headless_mode else None,
@@ -819,16 +1026,66 @@ def run_whatsapp_qr_bot() -> None:
             page.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
             print("[WHATSAPP-ML] WhatsApp Web opened. Waiting for QR scan or existing session...", flush=True)
 
+            last_pairing_attempt_ts = 0.0
+            active_pairing_code = ""
+            last_sidebar_snapshot_ts = 0.0
+
             while True:
                 try:
                     cfg = _load_bot_config()
                     wa_status, qr_png = _detect_wa_page_state_and_capture_qr(page)
 
                     if wa_status != "connected":
+                        if cfg.get("loginMode") == "pairing" and cfg.get("pairingPhone") and wa_status in ("qr_ready", "loading"):
+                            if (not active_pairing_code) or (time.time() - last_pairing_attempt_ts >= 90):
+                                ok_pair, pair_res = _try_pair_with_phone_number(page, cfg["pairingPhone"])
+                                last_pairing_attempt_ts = time.time()
+                                if ok_pair:
+                                    active_pairing_code = pair_res
+                                    _write_qr_status(
+                                        "pairing_ready",
+                                        f"Enter pairing code {active_pairing_code} in WhatsApp > Linked Devices > Link with phone number",
+                                        events=events,
+                                        pending_human=state.get("pending_human"),
+                                        pairing_code=active_pairing_code,
+                                        login_mode="pairing",
+                                    )
+                                    time.sleep(2.5)
+                                    continue
+                                else:
+                                    active_pairing_code = ""
+                                    _write_qr_status(
+                                        "qr_ready" if qr_png else "loading",
+                                        f"{pair_res} (QR fallback active)",
+                                        qr_png_bytes=qr_png,
+                                        events=events,
+                                        pending_human=state.get("pending_human"),
+                                        login_mode="pairing",
+                                    )
+                                    time.sleep(3.0)
+                                    continue
+                            elif active_pairing_code:
+                                _write_qr_status(
+                                    "pairing_ready",
+                                    f"Enter pairing code {active_pairing_code} in WhatsApp > Linked Devices > Link with phone number",
+                                    events=events,
+                                    pending_human=state.get("pending_human"),
+                                    pairing_code=active_pairing_code,
+                                    login_mode="pairing",
+                                )
+                                time.sleep(2.5)
+                                continue
+
+                        active_pairing_code = ""
                         detail = "Scan this WhatsApp QR from Linked Devices on your phone." if wa_status == "qr_ready" else "Loading WhatsApp Web & syncing chats..."
-                        _write_qr_status(wa_status, detail, qr_png_bytes=qr_png, events=events, pending_human=state.get("pending_human"))
+                        _write_qr_status(wa_status, detail, qr_png_bytes=qr_png, events=events, pending_human=state.get("pending_human"), login_mode=cfg.get("loginMode", "qr"))
                         time.sleep(2.5)
                         continue
+
+                    active_pairing_code = ""
+                    if time.time() - last_sidebar_snapshot_ts >= 60:
+                        _snapshot_known_chats_from_sidebar(page)
+                        last_sidebar_snapshot_ts = time.time()
 
                     sync_label = "Live Auto-Reply + Syncing Chats" if not state.get("initial_history_synced") else "Connected · ML Mode Active"
                     _write_qr_status(

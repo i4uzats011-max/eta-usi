@@ -625,9 +625,17 @@ ${cargoContextString}
       lastUserMsg.includes('bill of lading') ||
       lastUserMsg.includes('destination port') ||
       lastUserMsg.includes('discharge port') ||
+      lastUserMsg.includes('clearance port') ||
+      lastUserMsg.includes('khatuwas') ||
+      lastUserMsg.includes('mundra') ||
+      lastUserMsg.includes('nhava sheva') ||
+      lastUserMsg.includes('pipavav') ||
+      lastUserMsg.includes('tughlakabad') ||
+      lastUserMsg.includes('dadri') ||
       lastUserMsg.includes('exact location') ||
       lastUserMsg.includes('kahan pe hai') ||
       lastUserMsg.includes('port') ||
+      /खाटूवास|क्लीयरेंस/.test(lastUserMsg) ||
       /\bussi[-_ ]?\d{1,5}\b/i.test(lastUserMsg)
     ) {
       const securityReply = userLang === 'hinglish'

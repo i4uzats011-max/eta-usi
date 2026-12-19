@@ -105,10 +105,10 @@ function extractQuerySignals(question: string) {
 function asksForRestrictedPublicContainer(text: string): boolean {
   const q = text.toLowerCase();
   return (
-    /\b(?:actual\s*container|real\s*container|original\s*container|iso\s*container|container\s*(?:no|number)|serial|b\/?l\s*(?:no|number)|bill\s*of\s*lading|discharge\s*port|destination\s*port|exact\s*location|gps)\b/i.test(
+    /\b(?:actual\s*container|real\s*container|original\s*container|iso\s*container|container\s*(?:no|number)|serial|b\/?l\s*(?:no|number)|bill\s*of\s*lading|discharge\s*port|destination\s*port|clearance\s*(?:port|station|icd)|khatuwas|cmlp|garhi\s*harsaru|tugh?lakabad|dadri|nhava\s*sheva|mundra|pipavav|jnpt|exact\s*location|gps)\b/i.test(
       q,
     ) ||
-    /(?:असली|वास्तविक|एक्चुअल)\s*कंटेनर/i.test(q) ||
+    /(?:असली|वास्तविक|एक्चुअल)\s*कंटेनर|(?:खाटूवास|क्लीयरेंस\s*(?:कहाँ|कहां|पोर्ट)|कौन\s*से\s*पोर्ट)/i.test(q) ||
     isRawInternalContainerQuery(text) ||
     /\bussi[-_ ]?\d{1,5}\b/i.test(text)
   );

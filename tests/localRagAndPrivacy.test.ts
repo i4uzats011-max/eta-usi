@@ -4,16 +4,25 @@ import { sanitizePublicChatbotOutput } from '../lib/mlAccessControlFirewall';
 import { isSafePublicUrl } from '../lib/webSearchTool';
 import { extractPdfTextWithFallback, extractRoughTextFromPdfBuffer } from '../lib/pdfExtractor';
 import { answerDatabaseRagQuestion } from '../lib/localRagQa';
+import { containsWhatsappCustomerPrivateData } from '../lib/whatsappVectorMlModel';
 
-test('sanitizePublicChatbotOutput masks internal USSI & ISO container numbers while keeping receipt numbers', () => {
+test('sanitizePublicChatbotOutput masks internal USSI, ISO container, BL, and Khatuwas/port names while keeping receipt numbers', () => {
   const out = sanitizePublicChatbotOutput(
-    'Receipt RS-21-505 and AS-14-101 are loaded in USSI-317 / MSCU1234567 with BL #BL123456.',
+    'Receipt RS-21-505 and AS-14-101 are loaded in USSI-317 / MSCU1234567 with BL #BL123456 clearing at Khatuwas and Nhava Sheva.',
   );
   assert.doesNotMatch(out, /USSI-317/i);
   assert.doesNotMatch(out, /MSCU1234567/);
   assert.doesNotMatch(out, /BL123456/);
+  assert.doesNotMatch(out, /Khatuwas|Nhava Sheva/i);
   assert.match(out, /RS-21-505/);
   assert.match(out, /AS-14-101/);
+});
+
+test('containsWhatsappCustomerPrivateData rejects container actuals, BL, Khatuwas, and ports', () => {
+  assert.equal(containsWhatsappCustomerPrivateData('Container USSI-317 ETA Monday').isPrivate, true);
+  assert.equal(containsWhatsappCustomerPrivateData('Clearance at Khatuwas ICD').isPrivate, true);
+  assert.equal(containsWhatsappCustomerPrivateData('MBL #HLCU123456').isPrivate, true);
+  assert.equal(containsWhatsappCustomerPrivateData('Shipment code BENVFS (14 CTN) Monday tak expected hai.').isPrivate, false);
 });
 
 test('isSafePublicUrl enforces SSRF protections against private and loopback URLs', () => {
@@ -47,4 +56,14 @@ test('answerDatabaseRagQuestion blocks actual container queries in public mode',
   assert.doesNotMatch(res.answer, /USSI-317/i);
   assert.equal(res.matchedCounts.shipments, 0);
   assert.equal(res.matchedCounts.containers, 0);
+
+  const portRes = await answerDatabaseRagQuestion({
+    question: 'Khatuwas mein clearance hota hai ya Nhava Sheva port pe?',
+    isAuthenticated: false,
+    userRole: 'public',
+    trackingToken: 'demo_token_scope',
+  });
+  assert.equal(portRes.securityBlocked, true);
+  assert.equal(portRes.provider, 'ml-firewall');
+  assert.doesNotMatch(portRes.answer, /Khatuwas|Nhava Sheva/i);
 });
