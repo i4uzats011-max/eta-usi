@@ -32,6 +32,7 @@ import { parseMetricNumber } from '@/lib/metricUtils';
 import { evaluateMetricsMismatch } from '@/lib/exceptionReport';
 
 import { computeReceiptUniqueKey } from '@/lib/receiptUniqueKey';
+import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
@@ -48,6 +49,7 @@ export async function POST(req: NextRequest) {
     const defaultWarehouseParam = (formData.get('warehouse') as string | null)?.trim() || '';
     const confirmSplit = (formData.get('confirmSplit') as string | null) === 'true';
     const confirmActual = (formData.get('confirmActual') as string | null) === 'true' || confirmSplit;
+    const autoInwardMissing = (formData.get('autoInwardMissing') as string | null) === 'true';
     const targetContainer = ((formData.get('targetContainer') as string | null) || '').trim().toUpperCase();
     const uploadType = ((formData.get('uploadType') as string | null) || 'stock').trim().toLowerCase();
 
@@ -914,15 +916,156 @@ export async function POST(req: NextRequest) {
 
     const whReceiptMap = new Map<string, any>();
     const receiptToAllDocsMap = new Map<string, any[]>();
-
-    existingWhReceipts.forEach((wh: any) => {
+    const registerWhDoc = (wh: any) => {
+      if (!wh || !wh.receipt) return;
       const exactKey = `${String(wh.warehouse).toLowerCase().trim()}___${String(wh.receipt).toLowerCase().trim()}`;
       whReceiptMap.set(exactKey, wh);
-
       const rKey = String(wh.receipt).toLowerCase().trim();
       if (!receiptToAllDocsMap.has(rKey)) receiptToAllDocsMap.set(rKey, []);
-      receiptToAllDocsMap.get(rKey)!.push(wh);
-    });
+      const arr = receiptToAllDocsMap.get(rKey)!;
+      if (!arr.some((d) => String(d._id) === String(wh._id))) arr.push(wh);
+    };
+
+    existingWhReceipts.forEach(registerWhDoc);
+
+    // 2B. Auto-recover missing receipts BEFORE throwing "Receipt Not in DB Stock":
+    //   1) Automatically search ALL 4 China Warehouse Portal accounts (RS-21, KS-29, AS-14, YW-55) live!
+    //   2) If `autoInwardMissing` was confirmed by user (for offline/walk-in/sub-UID receipts not on China Portal),
+    //      create the WarehouseReceipt stock entry directly from the uploaded Excel row so loading proceeds cleanly!
+    const missingReceiptMetas = Array.from(fileKeyToMeta.entries()).filter(
+      ([, m]) => !receiptToAllDocsMap.has(m.receipt.toLowerCase().trim())
+    );
+    const checkedOnChinaPortalNotFound = new Set<string>();
+
+    if (missingReceiptMetas.length > 0 && missingReceiptMetas.length <= 15) {
+      await Promise.all(
+        missingReceiptMetas.map(async ([, m]) => {
+          try {
+            const liveFetch = await fetchSingleReceiptFromChina(m.receipt, 'ALL');
+            if (liveFetch.success) {
+              const fetchedDocs = await WarehouseReceipt.find({
+                receipt: new RegExp(`^${m.receipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+              }).lean();
+              fetchedDocs.forEach(registerWhDoc);
+            } else {
+              checkedOnChinaPortalNotFound.add(m.receipt.toLowerCase().trim());
+            }
+          } catch {
+            checkedOnChinaPortalNotFound.add(m.receipt.toLowerCase().trim());
+          }
+        })
+      );
+    }
+
+    if (autoInwardMissing) {
+      const remarkCtxForAuto = await loadRemarkComputationContext().catch(() => ({}));
+      for (const [compoundKey, m] of missingReceiptMetas) {
+        if (receiptToAllDocsMap.has(m.receipt.toLowerCase().trim())) continue;
+        const firstRowIdx = (fileReceiptRows.get(compoundKey) || [1])[0] - 1;
+        const sampleRow = records[firstRowIdx] || {};
+        const totalQty = Math.max(1, fileQtyByKey.get(compoundKey) || 1);
+        const totalCbm = fileCbmByKey.get(compoundKey) || 0;
+        const totalWt = fileWeightByKey.get(compoundKey) || 0;
+        const rawDateVal = dateHeader && sampleRow[dateHeader] ? String(sampleRow[dateHeader]).trim() : '';
+        const inferredYmdFromCode = /^2[4-9][01]\d[0-3]\d\d{2,4}$/.test(m.receipt)
+          ? `20${m.receipt.slice(0, 2)}-${m.receipt.slice(2, 4)}-${m.receipt.slice(4, 6)}`
+          : '';
+        const cleanDate =
+          formatReceiptDate(rawDateVal) || inferredYmdFromCode || new Date().toISOString().slice(0, 10);
+        const rawComm =
+          (englishHeader && sampleRow[englishHeader] ? String(sampleRow[englishHeader]).trim() : '') ||
+          (commodityHeader && sampleRow[commodityHeader] ? String(sampleRow[commodityHeader]).trim() : '') ||
+          'General Goods';
+        const cleanComm = hasChineseCharacters(rawComm)
+          ? aiTranslationMap[rawComm] || translateCommodity(rawComm).english || rawComm
+          : rawComm;
+        const cleanMark = translateMark(
+          mainMarkHeader && sampleRow[mainMarkHeader] ? String(sampleRow[mainMarkHeader]).trim() : ''
+        );
+        const cleanSubMark = translateMark(
+          subMarkHeader && sampleRow[subMarkHeader] ? String(sampleRow[subMarkHeader]).trim() : ''
+        );
+        const cleanParty =
+          partyHeader && sampleRow[partyHeader] && String(sampleRow[partyHeader]).trim()
+            ? String(sampleRow[partyHeader]).trim()
+            : 'General Party';
+
+        const baseAutoPayload = {
+          receipt: m.receipt,
+          party: cleanParty,
+          warehouse: m.warehouse,
+          warehouseEntry: m.entry || m.warehouse,
+          date: cleanDate,
+          quantity: totalQty,
+          loadedQuantity: 0,
+          remainingQuantity: totalQty,
+          weight: String(Math.round(totalWt * 100) / 100),
+          loadedWeight: 0,
+          remainingWeight: Math.round(totalWt * 100) / 100,
+          volume: String(Math.round(totalCbm * 1000) / 1000),
+          loadedVolume: 0,
+          remainingVolume: Math.round(totalCbm * 1000) / 1000,
+          commodity: cleanComm,
+          chinese: hasChineseCharacters(rawComm) ? rawComm : '',
+          english: cleanComm,
+          packaging: 'Carton',
+          mainMarka: cleanMark,
+          subMarka: cleanSubMark,
+          status: 'Received in Warehouse',
+          stockstatus: 'In Stock',
+          notes: '[Auto-Inwarded from Container Loading Sheet — Offline / Unlinked on China Portal]',
+          remarks: '[Auto-Inwarded from Container Loading Sheet]',
+          isDelivered: false,
+          isVerified: false,
+          hasMismatch: false,
+        };
+        const comp = buildSimpleEnglishClearanceRemark(baseAutoPayload, {
+          isLoaded: true,
+          forceTodayWarehouseEvaluation: false,
+          receiptDate: cleanDate,
+          context: remarkCtxForAuto,
+        });
+        const createdWh = await WarehouseReceipt.create({
+          ...baseAutoPayload,
+          aiClearanceSummary: comp.remark,
+          aiClearanceDetails: comp.details,
+          clearanceRiskPct: comp.riskPct,
+          bisRequired: comp.bisRequired,
+          clearanceMovementStatus: comp.movementStatus,
+          cargoLocationStatus: comp.cargoLocationStatus,
+          items: [
+            {
+              itemName: cleanComm,
+              english: cleanComm,
+              chinese: baseAutoPayload.chinese,
+              quantity: totalQty,
+              packaging: 'Carton',
+              weight: baseAutoPayload.weight,
+              volume: baseAutoPayload.volume,
+              rate: '',
+              rateUnit: 'CTN',
+              cost: '',
+              remarks: baseAutoPayload.remarks,
+              mainMarka: cleanMark,
+              subMarka: cleanSubMark,
+            },
+          ],
+          balanceItem: {
+            name: cleanComm,
+            ctn: totalQty,
+            cbm: totalCbm,
+            weight: totalWt,
+          },
+          loadedItems: [],
+          uploadBatchId,
+          uploadedAt: new Date(),
+        });
+        registerWhDoc(createdWh.toObject());
+        try {
+          await indexSingleWarehouseReceipt(createdWh);
+        } catch {}
+      }
+    }
 
     // 3. Validation & Exception Detection: Check Receipt existence and evaluate metric discrepancies
     const validationErrors: string[] = [];
@@ -961,9 +1104,28 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // A. Check Receipt Existence in DB
+      // A. Check Receipt Existence in DB (after automatic live China Portal lookup across RS-21, KS-29, AS-14, YW-55)
       if (!wh) {
-        const errorMsg = `Receipt '${meta.receipt}' does not exist in '${meta.warehouse}' warehouse DB stock. Please fetch it from the China warehouse portal or inward stock first.`;
+        let nearbyHint = '';
+        if (/^\d{7,}$/.test(meta.receipt)) {
+          const dayPrefix = meta.receipt.slice(0, 7);
+          const nearbyDocs = await WarehouseReceipt.find({
+            receipt: new RegExp(`^${dayPrefix}`),
+          })
+            .select('receipt warehouse mainMarka quantity')
+            .limit(5)
+            .lean()
+            .catch(() => []);
+          if (nearbyDocs.length > 0) {
+            nearbyHint = ` Nearby same-day receipts in DB: ${nearbyDocs
+              .map((d: any) => `${d.receipt} (${d.mainMarka || d.warehouse}, ${d.quantity} CTN)`)
+              .join(', ')}.`;
+          }
+        }
+        const checkedPortalNote = checkedOnChinaPortalNotFound.has(rKey)
+          ? ` Checked live across all 4 China Portal accounts (RS-21, KS-29, AS-14, YW-55) and not found there either.`
+          : '';
+        const errorMsg = `Receipt '${meta.receipt}' does not exist in '${meta.warehouse}' DB stock or China Portal.${nearbyHint}`;
         validationErrors.push(errorMsg);
         for (const rNum of rows) {
           errorDetails.push({
@@ -971,7 +1133,7 @@ export async function POST(req: NextRequest) {
             receipt: meta.receipt,
             warehouse: meta.warehouse,
             errorType: 'Receipt Not in DB Stock',
-            reason: `Receipt #${meta.receipt} does not exist in ${meta.warehouse} warehouse inventory. Click 'Fetch from China' to ingest directly into DB.`,
+            reason: `Receipt #${meta.receipt} does not exist in ${meta.warehouse} warehouse inventory.${checkedPortalNote}${nearbyHint} Verify receipt # for a typo, or click 'Inward from Sheet & Upload' if loaded offline.`,
           });
         }
         continue;

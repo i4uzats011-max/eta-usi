@@ -4,6 +4,8 @@
  * for GZ (RS-21), YW (AS-14), and YW-55 (YW-55) warehouses.
  */
 
+import http from 'http';
+import https from 'https';
 import { CONFIG } from '@/lib/config';
 
 export type ChinaWarehouseKey = 'GZ' | 'YW' | 'YW-55' | 'KS-29' | 'GZ-SEA' | string;
@@ -84,19 +86,94 @@ export function getWarehouseCreds(wh: string): { UID: string; PASSWORD: string; 
   };
 }
 
-async function fetchWithRetry(url: string, init: RequestInit, retries: number = 3, timeoutMs: number = 30000): Promise<Response> {
+const ipv4HttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 12 });
+const ipv4HttpAgent = new http.Agent({ keepAlive: true, maxSockets: 12 });
+
+interface SimpleHttpResponse {
+  ok: boolean;
+  status: number;
+  headers: { get(name: string): string | null };
+  text(): Promise<string>;
+  json(): Promise<any>;
+}
+
+function requestIpv4Once(urlStr: string, init: RequestInit, timeoutMs: number): Promise<SimpleHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const isHttps = u.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const bodyStr = typeof init.body === 'string' ? init.body : init.body ? String(init.body) : '';
+    const rawHeaders: Record<string, string> = {};
+    if (init.headers) {
+      for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+        if (v !== undefined && v !== null) rawHeaders[k] = String(v);
+      }
+    }
+    if (bodyStr && !rawHeaders['Content-Length'] && !rawHeaders['content-length']) {
+      rawHeaders['Content-Length'] = String(Buffer.byteLength(bodyStr));
+    }
+
+    const req = lib.request(
+      {
+        hostname: u.hostname,
+        port: u.port ? Number(u.port) : isHttps ? 443 : 80,
+        path: `${u.pathname}${u.search}`,
+        method: init.method || 'GET',
+        family: 4, // Force IPv4 to avoid 10s IPv6 Happy-Eyeballs connect timeouts to zg.kuaisongkj.com
+        agent: isHttps ? ipv4HttpsAgent : ipv4HttpAgent,
+        headers: rawHeaders,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          const textBody = Buffer.concat(chunks).toString('utf-8');
+          const status = res.statusCode || 0;
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: {
+              get(name: string) {
+                const val = res.headers[name.toLowerCase()];
+                if (Array.isArray(val)) return val.join('; ');
+                return val !== undefined ? String(val) : null;
+              },
+            },
+            async text() {
+              return textBody;
+            },
+            async json() {
+              return JSON.parse(textBody);
+            },
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`China warehouse request timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', reject);
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  retries: number = 3,
+  timeoutMs: number = 20000
+): Promise<SimpleHttpResponse> {
   let lastError: any;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(url, {
-        ...init,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      return res;
+      return await requestIpv4Once(url, init, timeoutMs);
     } catch (err: any) {
       lastError = err;
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, attempt * 1500));
+        await new Promise((r) => setTimeout(r, attempt * 900));
       }
     }
   }

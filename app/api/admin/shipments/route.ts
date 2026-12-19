@@ -172,18 +172,11 @@ async function getDbCargoWatermark(): Promise<{ watermark: string; shCount: numb
   return { watermark, shCount, whCount };
 }
 
-async function getUnifiedEmployeeCargoRecords(forceFresh = false): Promise<{ records: any[]; watermark: string }> {
-  const { watermark } = await getDbCargoWatermark();
-  if (!forceFresh && unifiedCargoCache && unifiedCargoCache.watermark === watermark) {
-    return { records: unifiedCargoCache.records, watermark };
-  }
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  const [rawShipments, rawWhReceipts, allContainers]: [any[], any[], any[]] = await Promise.all([
-    Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).lean(),
-    WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).lean(),
-    getContainersForEnrichment(true),
-  ]);
-
+function buildUnifiedCargoRows(rawShipments: any[], rawWhReceipts: any[], allContainers: any[]): any[] {
   const cMap = buildContainerMap(allContainers);
 
   const whById = new Map<string, any>();
@@ -400,7 +393,7 @@ async function getUnifiedEmployeeCargoRecords(forceFresh = false): Promise<{ rec
   }
 
   // Sort newest first by date / updatedAt so newly added/synced DB receipts appear RIGHT ON TOP!
-  const combined = [...warehouseRows, ...enrichedShipments].sort((a, b) => {
+  return [...warehouseRows, ...enrichedShipments].sort((a, b) => {
     const da = String(a.date || '').slice(0, 10);
     const db = String(b.date || '').slice(0, 10);
     if (da && db && da !== db) return db.localeCompare(da);
@@ -408,6 +401,21 @@ async function getUnifiedEmployeeCargoRecords(forceFresh = false): Promise<{ rec
     const ub = b.updatedAt ? new Date(b.updatedAt).getTime() : b.uploadedAt ? new Date(b.uploadedAt).getTime() : 0;
     return ub - ua;
   });
+}
+
+async function getUnifiedEmployeeCargoRecords(forceFresh = false): Promise<{ records: any[]; watermark: string }> {
+  const { watermark } = await getDbCargoWatermark();
+  if (!forceFresh && unifiedCargoCache && unifiedCargoCache.watermark === watermark) {
+    return { records: unifiedCargoCache.records, watermark };
+  }
+
+  const [rawShipments, rawWhReceipts, allContainers]: [any[], any[], any[]] = await Promise.all([
+    Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).lean(),
+    WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).lean(),
+    getContainersForEnrichment(true),
+  ]);
+
+  const combined = buildUnifiedCargoRows(rawShipments, rawWhReceipts, allContainers);
 
   unifiedCargoCache = {
     watermark,
@@ -415,6 +423,34 @@ async function getUnifiedEmployeeCargoRecords(forceFresh = false): Promise<{ rec
     records: combined,
   };
   return { records: combined, watermark };
+}
+
+function buildReceiptSuggestItems(records: any[], qLower: string, maxResults = 100) {
+  const recMap = new Map<string, { value: string; count: number; hint?: string }>();
+  for (const rec of records) {
+    const val = String(rec.receipt || '').trim();
+    if (!val) continue;
+    if (qLower && !val.toLowerCase().includes(qLower)) continue;
+    const ex = recMap.get(val);
+    const whHint = rec.warehouse || rec.warehouseEntry || '';
+    const mkHint = rec.mainMarka || rec.subMarka || '';
+    const hintPiece = [whHint, mkHint, rec.stockstatus].filter(Boolean).join(' • ');
+    if (ex) {
+      ex.count += 1;
+    } else {
+      recMap.set(val, { value: val, count: 1, hint: hintPiece || undefined });
+    }
+  }
+  return Array.from(recMap.values())
+    .sort((a, b) => {
+      if (qLower) {
+        const aStarts = a.value.toLowerCase().startsWith(qLower) ? 0 : 1;
+        const bStarts = b.value.toLowerCase().startsWith(qLower) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+      }
+      return b.value.localeCompare(a.value, undefined, { numeric: true });
+    })
+    .slice(0, maxResults);
 }
 
 // GET: Returns unified data (Shipments + ALL WarehouseReceipts) for Admin & Employee View
@@ -477,7 +513,56 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const { records: allUnifiedRecords, watermark } = await getUnifiedEmployeeCargoRecords(fresh);
+    // FAST DIRECT RECEIPT SUGGESTIONS PATH (<300ms even when full cache is cold)
+    if (suggestType === 'receipt') {
+      const wm = await getDbCargoWatermark();
+      const qLower = suggestQ.toLowerCase();
+      if (!fresh && unifiedCargoCache && unifiedCargoCache.watermark === wm.watermark) {
+        const items = buildReceiptSuggestItems(unifiedCargoCache.records, qLower, 100);
+        return NextResponse.json({ success: true, type: 'receipt', items, watermark: wm.watermark });
+      }
+      const receiptFilter = suggestQ
+        ? { receipt: { $regex: escapeRegex(suggestQ), $options: 'i' } }
+        : { receipt: { $exists: true, $ne: '' } };
+      const suggestProj = { receipt: 1, warehouse: 1, warehouseEntry: 1, mainMarka: 1, subMarka: 1, stockstatus: 1 };
+      const [shDocs, whDocs]: [any[], any[]] = await Promise.all([
+        Shipment.find(receiptFilter, suggestProj).sort({ _id: -1 }).limit(300).lean(),
+        WarehouseReceipt.find(receiptFilter, suggestProj).sort({ _id: -1 }).limit(300).lean(),
+      ]);
+      const items = buildReceiptSuggestItems([...whDocs, ...shDocs], qLower, 100);
+      return NextResponse.json({ success: true, type: 'receipt', items, watermark: wm.watermark });
+    }
+
+    // FAST DIRECT RECEIPT FILTER / NUMERIC SEARCH PATH (<500ms when full cache is cold)
+    let allUnifiedRecords: any[] | null = null;
+    let watermark = '';
+    const isNumericReceiptSearch = Boolean(searchQuery && /^\d{5,}$/.test(searchQuery) && !hasStructuredFilters);
+    if (!suggestType && !metaOnly && !fetchAll && (receipts.length > 0 || isNumericReceiptSearch)) {
+      const wm = await getDbCargoWatermark();
+      watermark = wm.watermark;
+      if (!fresh && unifiedCargoCache && unifiedCargoCache.watermark === wm.watermark) {
+        allUnifiedRecords = unifiedCargoCache.records;
+      } else {
+        const dbFilter =
+          receipts.length > 0
+            ? { receipt: { $in: receipts.map((r) => new RegExp(`^${escapeRegex(r)}$`, 'i')) } }
+            : { receipt: { $regex: escapeRegex(searchQuery!), $options: 'i' } };
+        const [rawSh, rawWh, conts]: [any[], any[], any[]] = await Promise.all([
+          Shipment.find(dbFilter, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).lean(),
+          WarehouseReceipt.find(dbFilter, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).lean(),
+          getContainersForEnrichment(),
+        ]);
+        if (receipts.length > 0 || rawSh.length > 0 || rawWh.length > 0) {
+          allUnifiedRecords = buildUnifiedCargoRows(rawSh, rawWh, conts);
+        }
+      }
+    }
+
+    if (!allUnifiedRecords) {
+      const loaded = await getUnifiedEmployeeCargoRecords(fresh);
+      allUnifiedRecords = loaded.records;
+      watermark = loaded.watermark;
+    }
 
     // LIVE AUTOCOMPLETE SUGGESTIONS MODE: Search decrypted Marka, Receipt No, or Container No across ALL records
     if (suggestType) {
@@ -522,31 +607,7 @@ export async function GET(req: NextRequest) {
       }
 
       if (suggestType === 'receipt') {
-        const recMap = new Map<string, { value: string; count: number; hint?: string }>();
-        for (const rec of allUnifiedRecords) {
-          const val = String(rec.receipt || '').trim();
-          if (!val) continue;
-          if (qLower && !val.toLowerCase().includes(qLower)) continue;
-          const ex = recMap.get(val);
-          const whHint = rec.warehouse || rec.warehouseEntry || '';
-          const mkHint = rec.mainMarka || rec.subMarka || '';
-          const hintPiece = [whHint, mkHint, rec.stockstatus].filter(Boolean).join(' • ');
-          if (ex) {
-            ex.count += 1;
-          } else {
-            recMap.set(val, { value: val, count: 1, hint: hintPiece || undefined });
-          }
-        }
-        const items = Array.from(recMap.values())
-          .sort((a, b) => {
-            if (qLower) {
-              const aStarts = a.value.toLowerCase().startsWith(qLower) ? 0 : 1;
-              const bStarts = b.value.toLowerCase().startsWith(qLower) ? 0 : 1;
-              if (aStarts !== bStarts) return aStarts - bStarts;
-            }
-            return b.value.localeCompare(a.value, undefined, { numeric: true });
-          })
-          .slice(0, maxResults);
+        const items = buildReceiptSuggestItems(allUnifiedRecords, qLower, maxResults);
         return NextResponse.json({ success: true, type: 'receipt', items, watermark });
       }
 

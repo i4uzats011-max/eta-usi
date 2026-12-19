@@ -708,7 +708,7 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
         body: JSON.stringify({
           action: 'fetch_receipt',
           receipt: cleanReceipt,
-          warehouse: targetWh && targetWh !== 'ALL' ? targetWh : undefined,
+          warehouse: targetWh && targetWh !== 'ALL' ? targetWh : 'ALL',
         }),
       });
       const data = await res.json();
@@ -2816,7 +2816,8 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
   };
 
   // Upload and Ingest Chinese Excel into DB
-  const handleConfirmExcelUpload = async () => {
+  const handleConfirmExcelUpload = async (forceAutoInwardArg?: boolean | React.MouseEvent) => {
+    const forceAutoInwardMissing = forceAutoInwardArg === true;
     if (!excelFile) return;
 
     const userWhs = availableWarehouses.filter((w) => w !== 'ALL');
@@ -2853,6 +2854,9 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
       formData.append('warehouse', excelUploadWarehouse);
       formData.append('mode', 'append');
       formData.append('uploadType', excelUploadType);
+      if (forceAutoInwardMissing) {
+        formData.append('autoInwardMissing', 'true');
+      }
       if (Object.keys(excelColumnMapping).length > 0) {
         formData.append('mapping', JSON.stringify(excelColumnMapping));
       }
@@ -2913,6 +2917,9 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
         confirmedFormData.append('mode', 'append');
         confirmedFormData.append('confirmActual', 'true');
         confirmedFormData.append('confirmSplit', 'true');
+        if (forceAutoInwardMissing) {
+          confirmedFormData.append('autoInwardMissing', 'true');
+        }
         confirmedFormData.append('uploadType', excelUploadType);
         if (Object.keys(excelColumnMapping).length > 0) {
           confirmedFormData.append('mapping', JSON.stringify(excelColumnMapping));
@@ -6339,16 +6346,29 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
                             <td className="p-2 text-slate-700">{err.reason}</td>
                             <td className="p-2 text-right whitespace-nowrap">
                               {err.receipt && (
-                                <button
-                                  type="button"
-                                  disabled={isFetchingChinaReceipt}
-                                  onClick={() => handleQuickFetchFromChina(err.receipt!, err.warehouse || excelUploadWarehouse)}
-                                  className="px-2 py-1 bg-amber-500 hover:bg-amber-600 active:scale-95 disabled:opacity-50 text-white rounded text-[10px] font-bold shadow-sm inline-flex items-center gap-1 transition"
-                                  title={`Fetch receipt #${err.receipt} directly from China warehouse portal into DB`}
-                                >
-                                  <Zap className="w-3 h-3 text-amber-100" />
-                                  <span>{isFetchingChinaReceipt ? 'Fetching...' : '⚡ Fetch from China'}</span>
-                                </button>
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isFetchingChinaReceipt || isUploadingExcel}
+                                    onClick={() => handleQuickFetchFromChina(err.receipt!, err.warehouse || excelUploadWarehouse)}
+                                    className="px-2 py-1 bg-amber-500 hover:bg-amber-600 active:scale-95 disabled:opacity-50 text-white rounded text-[10px] font-bold shadow-sm inline-flex items-center gap-1 transition"
+                                    title={`Search receipt #${err.receipt} across all 4 China warehouse accounts (RS-21, KS-29, AS-14, YW-55)`}
+                                  >
+                                    <Zap className="w-3 h-3 text-amber-100" />
+                                    <span>{isFetchingChinaReceipt ? 'Fetching...' : '⚡ Fetch from China'}</span>
+                                  </button>
+                                  {excelFile && err.errorType === 'Receipt Not in DB Stock' && (
+                                    <button
+                                      type="button"
+                                      disabled={isUploadingExcel || isFetchingChinaReceipt}
+                                      onClick={() => handleConfirmExcelUpload(true)}
+                                      className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 active:scale-95 disabled:opacity-50 text-white rounded text-[10px] font-bold shadow-sm inline-flex items-center gap-1 transition"
+                                      title="Create missing receipt stock directly from this Excel sheet row (for offline/unlinked receipts) and complete upload"
+                                    >
+                                      <span>{isUploadingExcel ? 'Uploading...' : '✅ Inward from Sheet & Upload'}</span>
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </td>
                           </tr>

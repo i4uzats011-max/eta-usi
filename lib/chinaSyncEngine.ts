@@ -753,32 +753,43 @@ export async function fetchSingleReceiptFromChina(
   }
 
   const client = new ChinaWarehouseClient();
-  const whsToCheck: string[] = targetWh === 'ALL' ? ['RS-21', 'AS-14', 'YW-55', 'KS-29'] : [toCanonicalWarehouse(targetWh)];
+  const allPortalWhs = ['RS-21', 'KS-29', 'AS-14', 'YW-55'];
+  const primaryWhs: string[] =
+    targetWh === 'ALL' ? allPortalWhs : [toCanonicalWarehouse(targetWh)];
 
-  // Check ALL target warehouses in parallel so receipts sharing the same code across warehouses
-  // (e.g. 261212010 in AS-14 [MICKY] and KS-29 [GAS-BP]) are ALL refreshed from China Portal -> DB!
-  const whMatches = (
-    await Promise.all(
-      whsToCheck.map(async (wh) => {
-        try {
-          const cookie = await client.login(wh);
-          const res = await client.fetchBatch(wh, cookie, { code: cleanCode, limit: 20 });
-          const matchedRecords = res.records.filter(
-            (r) => r.code.trim().toLowerCase() === cleanCode.toLowerCase()
-          );
-          return matchedRecords.map((record) => ({ wh, record }));
-        } catch (err: any) {
-          console.warn(`[Single Fetch] Check in ${wh} failed:`, err.message);
-          return [] as Array<{ wh: string; record: ChinaWarehouseRecord }>;
-        }
-      })
-    )
-  ).flat();
+  const searchWarehouses = async (whList: string[]) =>
+    (
+      await Promise.all(
+        whList.map(async (wh) => {
+          try {
+            const cookie = await client.login(wh);
+            const res = await client.fetchBatch(wh, cookie, { code: cleanCode, limit: 20 });
+            const matchedRecords = res.records.filter(
+              (r) => r.code.trim().toLowerCase() === cleanCode.toLowerCase()
+            );
+            return matchedRecords.map((record) => ({ wh, record }));
+          } catch (err: any) {
+            console.warn(`[Single Fetch] Check in ${wh} failed:`, err.message);
+            return [] as Array<{ wh: string; record: ChinaWarehouseRecord }>;
+          }
+        })
+      )
+    ).flat();
+
+  // 1. Check requested warehouse(s) first; if not found and a single warehouse was passed (e.g. 'GZ' -> 'RS-21'),
+  //    automatically fallback to remaining China accounts ('KS-29', 'AS-14', 'YW-55') so cross-account GZ/YW receipts never fail!
+  let whMatches = await searchWarehouses(primaryWhs);
+  if (whMatches.length === 0 && targetWh !== 'ALL') {
+    const remainingWhs = allPortalWhs.filter((w) => !primaryWhs.includes(w));
+    if (remainingWhs.length > 0) {
+      whMatches = await searchWarehouses(remainingWhs);
+    }
+  }
 
   if (whMatches.length === 0) {
     return {
       success: false,
-      message: `Receipt #${cleanCode} not found in China warehouse portal (${targetWh}).`,
+      message: `Receipt #${cleanCode} does not exist on China warehouse portal across RS-21 (GZ), KS-29, AS-14 (YW), or YW-55.`,
       error: 'Not found',
     };
   }
