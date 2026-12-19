@@ -571,10 +571,55 @@ export function cosineSim(a: Record<string, number>, b: Record<string, number>):
 
 function detectWhatsappLanguage(text: string): 'hindi' | 'hinglish' | 'english' {
   if (/[\u0900-\u097F]/.test(text)) return 'hindi';
-  if (/\b(mera|meri|maal|kitna|kab|kahan|kya|bhai|sir|batao|rate|kaisa|aaya|milega)\b/i.test(text)) {
+  if (
+    /\b(mera|meri|maal|kitna|kitan|kitne|kitni|din|dina|dino|lagega|laga|lagenge|hoga|hogi|kab|kahan|kya|bhai|sir|batao|bata|dein|rate|kaisa|aaya|aayega|milega|samay|hai|hain)\b/i.test(
+      text,
+    )
+  ) {
     return 'hinglish';
   }
   return 'english';
+}
+
+export function computeRemainingDaysUntilEta(etaRaw?: string): number | null {
+  const raw = String(etaRaw || '').trim();
+  if (!raw) return null;
+  let targetUtcMs = NaN;
+  const isoM = raw.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+  const dmyM = raw.match(/\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b/);
+  if (isoM) {
+    targetUtcMs = Date.UTC(Number(isoM[1]), Number(isoM[2]) - 1, Number(isoM[3]));
+  } else if (dmyM) {
+    const yr = Number(dmyM[3]) < 100 ? 2000 + Number(dmyM[3]) : Number(dmyM[3]);
+    targetUtcMs = Date.UTC(yr, Number(dmyM[2]) - 1, Number(dmyM[1]));
+  } else {
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) {
+      targetUtcMs = Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate());
+    }
+  }
+  if (Number.isNaN(targetUtcMs)) return null;
+  // Use India Standard Time (UTC+05:30) current calendar date for consistent customer day-count
+  const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
+  const todayUtcMs = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate());
+  const diffDays = Math.round((targetUtcMs - todayUtcMs) / (24 * 3600 * 1000));
+  return diffDays >= 0 ? diffDays : null;
+}
+
+function formatRemainingDaysPhrase(daysLeft: number | null, lang: 'hindi' | 'hinglish' | 'english'): string {
+  if (daysLeft === null) return '';
+  if (daysLeft === 0) {
+    return lang === 'hindi'
+      ? ' (आज ही डिलीवरी संभावित)'
+      : lang === 'hinglish'
+      ? ' (aaj hi delivery expected hai)'
+      : ' (arriving today)';
+  }
+  return lang === 'hindi'
+    ? ` (लगभग ${daysLeft} दिन और लगेंगे)`
+    : lang === 'hinglish'
+    ? ` (karib ${daysLeft} din aur lagenge)`
+    : ` (approx ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} remaining)`;
 }
 
 /**
@@ -885,7 +930,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const profileMarkas: string[] = Array.isArray(chatProfile?.linkedMarkas) ? chatProfile.linkedMarkas : [];
 
   const isFollowUpTrackingQuestion =
-    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kab|kahan|update|receipt|shipment|container)\b|डिलीवरी|कब|स्टेटस/i.test(
+    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kab|kahan|kitna|kitan|kitne|kitni|din|dina|dino|days|day|how\s+long|how\s+many\s+days|lagega|laga|lagenge|time|samay|update|receipt|shipment|container|arrive|arrival|pahuchega|pahunch)\b|डिलीवरी|कब|स्टेटस|कितना|कितने|दिन|लगेगा|समय/i.test(
       combinedQuery,
     );
   const receiptMatch =
@@ -932,14 +977,16 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       const itemLabel = s.english || s.commodity || 'Cargo';
       const partyGreeting = partyCheck.matched100Pct ? `Haanji ${partyCheck.partyLabel || 'sir'}` : 'Haanji sir';
       const qtyLine = `${s.quantity || 0} CTN${s.cbm || s.volume ? ` / ${s.cbm || s.volume} CBM` : ''}`;
+      const recDaysLeft = !delivered ? computeRemainingDaysUntilEta(liveEta) : null;
+      const recDaysNote = formatRemainingDaysPhrase(recDaysLeft, userLang);
       candidateConf = partyCheck.matched100Pct ? 0.94 : 0.86;
       candidateSource = 'ML_DB_MATCH';
       candidateReply =
         userLang === 'hindi'
-          ? `${partyGreeting}, रसीद #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? `डिलीवर हो चुकी है (${s.deliveryDate || 'Completed'})` : `अभी ट्रांजिट में है, अपेक्षित ETA: ${liveEta || 'जल्द अपडेट होगा'}`}।`
+          ? `${partyGreeting}, रसीद #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? `डिलीवर हो चुकी है (${s.deliveryDate || 'Completed'})` : `अभी ट्रांजिट में है, अपेक्षित ETA: ${liveEta || 'जल्द अपडेट होगा'}${recDaysNote}`}।`
           : userLang === 'hinglish'
-          ? `${partyGreeting}, receipt #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? `deliver ho chuki hai (${s.deliveryDate || 'Done'})` : `abhi transit mein hai, expected ETA ${liveEta || 'jald confirm hoga'} hai`} 👍`
-          : `Hi, receipt #${s.receipt} (${itemLabel}, ${qtyLine}) is ${delivered ? `delivered (${s.deliveryDate || 'Completed'})` : `currently in transit with expected ETA: ${liveEta || 'updating shortly'}`}.`;
+          ? `${partyGreeting}, receipt #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? `deliver ho chuki hai (${s.deliveryDate || 'Done'})` : `abhi transit mein hai, expected ETA ${liveEta || 'jald confirm hoga'}${recDaysNote} hai`} 👍`
+          : `Hi, receipt #${s.receipt} (${itemLabel}, ${qtyLine}) is ${delivered ? `delivered (${s.deliveryDate || 'Completed'})` : `currently in transit with expected ETA: ${liveEta || 'updating shortly'}${recDaysNote}`}.`;
     } else if ((whDocs as any[]).length > 0) {
       const w = (whDocs as any[])[0];
       matchedReceipt = w.receipt;
@@ -1014,6 +1061,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       if (liveTrack.eta || liveTrack.isDelivered || liveTrack.status || effectiveDelDate) {
         // Keep exact shipment/container code queried by user (e.g. USSI-380) without substituting random words!
         queriedContainerTokenAllowed = contCode;
+        const contDaysLeft = !liveTrack.isDelivered ? computeRemainingDaysUntilEta(liveTrack.eta) : null;
+        const contDaysNote = formatRemainingDaysPhrase(contDaysLeft, userLang);
         candidateConf = partyCheck.matched100Pct ? 0.92 : 0.86;
         candidateSource = 'ML_DB_MATCH';
         candidateReply =
@@ -1021,18 +1070,18 @@ export async function analyzeAndRespondWhatsappQuery(params: {
             ? `जी सर, शिपमेंट ${contCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} अभी ${
                 liveTrack.isDelivered
                   ? `डिलीवर हो चुका है${effectiveDelDate ? ` — डिलीवरी तारीख (Date of Delivery): ${effectiveDelDate}` : ''}।`
-                  : `${liveTrack.status || 'ट्रांजिट'} में है — अपेक्षित डिलीवरी तारीख (ETA): ${liveTrack.eta || 'जल्द कन्फर्म होगी'}।`
+                  : `${liveTrack.status || 'ट्रांजिट'} में है — अपेक्षित डिलीवरी तारीख (ETA): ${liveTrack.eta || 'जल्द कन्फर्म होगी'}${contDaysNote}।`
               }`
             : userLang === 'hinglish'
             ? `Haanji sir, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} abhi ${
                 liveTrack.isDelivered
                   ? `deliver ho chuka hai${effectiveDelDate ? ` (Date of Delivery: ${effectiveDelDate})` : ''}.`
-                  : `${liveTrack.status || 'transit'} mein hai — expected delivery date (ETA): ${liveTrack.eta || 'jald update hogi'} 👍`
+                  : `${liveTrack.status || 'transit'} mein hai — expected delivery date (ETA): ${liveTrack.eta || 'jald update hogi'}${contDaysNote} 👍`
               }`
             : `Hi, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} is ${
                 liveTrack.isDelivered
                   ? `delivered${effectiveDelDate ? ` (Date of Delivery: ${effectiveDelDate})` : ''}.`
-                  : `currently ${liveTrack.status || 'in transit'} — expected delivery date (ETA): ${liveTrack.eta || 'updating shortly'}.`
+                  : `currently ${liveTrack.status || 'in transit'} — expected delivery date (ETA): ${liveTrack.eta || 'updating shortly'}${contDaysNote}.`
               }`;
       }
     }
@@ -1086,60 +1135,70 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
-  // 2. Check Learned Human Q&A Vector Memory + Local Ollama Conversational AI (Hindi/Hinglish/English + Image/PDF)
+  // 2. Check Learned Human Q&A Vector Memory + Retrieved RAG Chunks -> Local Ollama Conversational AI
   if (candidateConf < effectiveThreshold) {
-    const pastLearned = await WhatsappQaVector.find({
-      learnedFromHuman: true,
+    const ragPool = await WhatsappQaVector.find({
       replyText: { $ne: '' },
     })
-      .sort({ createdAt: -1 })
-      .limit(220)
-      .select('questionText replyText vectorWeights confidenceScore')
+      .sort({ learnedFromHuman: -1, createdAt: -1 })
+      .limit(240)
+      .select('questionText replyText imageSummary vectorWeights learnedFromHuman confidenceScore')
       .lean();
 
-    let bestSim = 0;
-    let bestDoc: any = null;
-    for (const doc of pastLearned as any[]) {
+    const rankedRag: Array<{ doc: any; sim: number }> = [];
+    for (const doc of ragPool as any[]) {
       if (containsWhatsappCustomerPrivateData(doc.replyText).isPrivate) continue;
       const sim = cosineSim(vec, doc.vectorWeights || {});
-      if (sim > bestSim) {
-        bestSim = sim;
-        bestDoc = doc;
-      }
+      if (sim > 0.12) rankedRag.push({ doc, sim });
     }
-    if (bestDoc && bestSim >= Math.max(0.65, effectiveThreshold - 0.10)) {
-      candidateConf = Math.max(bestSim, 0.82);
+    rankedRag.sort((a, b) => (b.doc.learnedFromHuman ? b.sim + 0.08 : b.sim) - (a.doc.learnedFromHuman ? a.sim + 0.08 : a.sim));
+    const topMatch = rankedRag[0];
+
+    if (topMatch && topMatch.doc.learnedFromHuman && topMatch.sim >= Math.max(0.65, effectiveThreshold - 0.10)) {
+      candidateConf = Math.max(topMatch.sim, 0.82);
       candidateSource = 'ML_VECTOR_MEMORY';
-      candidateReply = bestDoc.replyText;
+      candidateReply = topMatch.doc.replyText;
     } else {
-      // Local Ollama (gemma2:2b) + AI Gateway enriched conversational reply supporting general language, images & PDFs
+      // Local Ollama (gemma2:2b) + Retrieved RAG Memory + Customer Profile Chunks
       try {
         const tradeNews = await getLatestTradeNewsForContext().catch(() => []);
         const tradeBrief = Array.isArray(tradeNews)
           ? tradeNews.slice(0, 2).map((n: any) => n.title || n.headline || '').filter(Boolean).join(' | ')
           : '';
+        const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
+        const todayIst = `${istNow.getUTCFullYear()}-${String(istNow.getUTCMonth() + 1).padStart(2, '0')}-${String(istNow.getUTCDate()).padStart(2, '0')}`;
+        const retrievedSnippets = rankedRag
+          .slice(0, 4)
+          .map(
+            (r, idx) =>
+              `[RAG ${idx + 1}] Q: ${String(r.doc.questionText || '').slice(0, 120)} => A: ${String(r.doc.replyText || '').slice(0, 180)}`,
+          )
+          .join('\n');
+        const profileChunkText = Array.isArray(chatProfile?.profileChunks)
+          ? chatProfile.profileChunks.slice(-3).join(' | ').slice(0, 320)
+          : '';
         const profCtx = chatProfile
-          ? `Customer Profile: ${chatProfile.senderName || params.chatKey}, Markas: ${(chatProfile.linkedMarkas || []).slice(0, 4).join(', ') || 'Unknown'}, Recent Receipts: ${(chatProfile.linkedReceipts || []).slice(0, 4).join(', ') || 'None'}`
+          ? `Customer Profile: ${chatProfile.senderName || params.chatKey}, Linked Client: ${chatProfile.linkedClientParty || 'Public'}, Markas: ${(chatProfile.linkedMarkas || []).slice(0, 4).join(', ') || 'Unknown'}, Recent Receipts: ${(chatProfile.linkedReceipts || []).slice(0, 4).join(', ') || 'None'}${profileChunkText ? `\nCustomer History Notes: ${profileChunkText}` : ''}`
           : '';
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a polite, helpful human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics. Reply in natural short WhatsApp style (1-3 casual human sentences). MANDATORY LANGUAGE RULE: Reply strictly in ${
+              `You are a polite, helpful human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics (Today IST date: ${todayIst}). Reply in natural short WhatsApp style (1-3 casual human sentences) using the Retrieved RAG Knowledge and Recent Chat Thread Context whenever relevant. MANDATORY LANGUAGE RULE: Reply strictly in ${
                 userLang === 'hindi'
                   ? 'HINDI (Devanagari script)'
                   : userLang === 'hinglish'
                   ? 'HINGLISH (Roman Hindi+English)'
                   : 'ENGLISH ONLY (do NOT use Hindi or Devanagari characters)'
-              }. If image OCR or PDF document content is included, summarize the exact receipt/items/cartons helpful to the client. Always read Recent Chat Context so follow-up questions like "Date of delivery" or "status" stay accurately connected to the conversation. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
+              }. If image OCR or document content (PDF/Excel/Word/TXT) is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
             userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}${
-              recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(0, 1200)}` : ''
-            }\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
+              retrievedSnippets ? `\nRetrieved RAG Knowledge:\n${retrievedSnippets}` : ''
+            }${recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(0, 1200)}` : ''}\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
             temperature: 0.35,
             maxTokens: 200,
             actionContext: 'whatsapp_human_qa',
             preferLocal: true,
           }).catch(() => ({ text: '', provider: 'none' })),
-          new Promise<{ text: string; provider: string }>((res) => setTimeout(() => res({ text: '', provider: 'timeout' }), 12000)),
+          new Promise<{ text: string; provider: string }>((res) => setTimeout(() => res({ text: '', provider: 'timeout' }), 22000)),
         ]);
 
         const aiClean = String(aiRes?.text || '').trim();

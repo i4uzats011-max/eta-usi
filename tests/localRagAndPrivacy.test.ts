@@ -9,6 +9,7 @@ import { isSafePublicUrl } from '../lib/webSearchTool';
 import { extractPdfTextWithFallback, extractRoughTextFromPdfBuffer } from '../lib/pdfExtractor';
 import { answerDatabaseRagQuestion } from '../lib/localRagQa';
 import {
+  computeRemainingDaysUntilEta,
   containsWhatsappCustomerPrivateData,
   ingestWhatsappChatHistory,
   learnWhatsappHumanReply,
@@ -131,4 +132,11 @@ test('purgeWhatsappDiskMediaAndCaches permanently deletes images and documents w
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('computeRemainingDaysUntilEta computes non-negative remaining days from future ETA date', () => {
+  const futureDate = new Date(Date.now() + 5.5 * 3600 * 1000 + 12 * 24 * 3600 * 1000);
+  const iso = `${futureDate.getUTCFullYear()}-${String(futureDate.getUTCMonth() + 1).padStart(2, '0')}-${String(futureDate.getUTCDate()).padStart(2, '0')}`;
+  assert.equal(computeRemainingDaysUntilEta(iso), 12);
+  assert.equal(computeRemainingDaysUntilEta('2020-01-01'), null);
 });

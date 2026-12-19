@@ -525,10 +525,21 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                   const t = (s.innerText || '').trim();
                   if (t && !txtParts.includes(t)) txtParts.push(t);
                 }
+                if (txtParts.length === 0) {
+                  const copyEl = el.querySelector('[data-pre-plain-text], .copyable-text');
+                  if (copyEl && !copyEl.closest('[data-testid="quoted-message"]')) {
+                    const fallbackTxt = (copyEl.innerText || '').trim();
+                    if (fallbackTxt) txtParts.push(fallbackTxt);
+                  }
+                }
+                const prePlain = el.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || '';
+                const dataIdAttr = el.getAttribute('data-id') || el.closest('[data-id]')?.getAttribute('data-id') || '';
+                const msgUid = String(dataIdAttr || prePlain || ('idx_' + domIdx)).trim();
                 const docEl = el.querySelector('[title$=".pdf" i], [title*=".pdf" i], [title$=".xlsx" i], [title$=".xls" i], [title$=".csv" i], [title$=".docx" i], [title$=".doc" i], [title$=".txt" i], [title$=".jpg" i], [title$=".jpeg" i], [title$=".png" i], [title$=".webp" i]');
                 out.push({
                   domIdx,
                   usedDataId,
+                  msgUid,
                   dir,
                   text: txtParts.join(' ').trim(),
                   hasImg: !!el.querySelector('img[src^="blob:"]'),
@@ -645,6 +656,7 @@ def _extract_trailing_incoming_bubbles(page: Any, max_trailing: int = 5) -> tupl
         img_b64, pdf_b64, pdf_name = _extract_bubble_media(page, b)
         if q_text or img_b64 or pdf_b64:
             out_items.append({
+                "msg_uid": str(b.get("msgUid") or ""),
                 "text": q_text,
                 "img_b64": img_b64,
                 "pdf_b64": pdf_b64,
@@ -718,10 +730,13 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
 
     for idx_b, item in enumerate(trailing_items):
         q_text = item["text"]
+        msg_uid = str(item.get("msg_uid") or "")
         img_b64 = item["img_b64"]
         pdf_b64 = item["pdf_b64"]
         pdf_name = item["pdf_name"]
-        raw_sig = f"{header_title}::{q_text[:120]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
+        prior_burst_ctx = [str(p.get("text") or "").strip()[:180] for p in trailing_items[:idx_b] if str(p.get("text") or "").strip()]
+        item_recent_ctx = "\n".join(ctx_lines + [f"{header_title}: {t}" for t in prior_burst_ctx])
+        raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
         msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
         if raw_sig in state.get("replied_sigs", {}) or msg_sig in state.get("replied_sigs", {}):
             continue
@@ -732,7 +747,7 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
             "accountOwnerPhone": owner_phone,
             "senderName": header_title,
             "messageText": q_text,
-            "recentChatContext": recent_ctx_str,
+            "recentChatContext": item_recent_ctx,
             "imageBase64": img_b64,
             "pdfBase64": pdf_b64,
             "pdfFileName": pdf_name,
