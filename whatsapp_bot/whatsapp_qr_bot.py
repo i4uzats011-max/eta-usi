@@ -445,10 +445,91 @@ def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes
     return "loading", None
 
 
+def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
+    """
+    Universal 2026 WhatsApp Web chat-bubble reader.
+    Supports both legacy `.message-in`/`.message-out` classes AND modern `[data-id]` DOM nodes
+    using tail icons, check-marks, `You:` sender markers, and horizontal bubble alignment.
+    """
+    try:
+        items = page.evaluate(
+            """() => {
+              const main = document.querySelector('#main');
+              if (!main) return [];
+              const mainRect = main.getBoundingClientRect();
+              const hdrEl = main.querySelector('header span[dir="auto"], header span[title]');
+              const hdrName = ((hdrEl?.getAttribute('title') || hdrEl?.textContent || '')).trim().toLowerCase();
+
+              let nodes = Array.from(main.querySelectorAll('div.message-in, div.message-out'));
+              let usedDataId = false;
+              if (nodes.length === 0) {
+                nodes = Array.from(main.querySelectorAll('[data-id]'));
+                usedDataId = true;
+              }
+
+              const out = [];
+              nodes.forEach((el, domIdx) => {
+                const cls = String(el.className || '');
+                const hasTextEl = !!el.querySelector('.selectable-text, [data-pre-plain-text]');
+                const hasMedia = !!el.querySelector('img[src^="blob:"], [title*=".pdf" i], [data-testid="document-thumb"], button[aria-label*="Play voice" i], span[data-icon*="audio" i]');
+                if (usedDataId && !hasTextEl && !hasMedia) return;
+
+                let dir = 'in';
+                if (cls.includes('message-out')) {
+                  dir = 'out';
+                } else if (cls.includes('message-in')) {
+                  dir = 'in';
+                } else if (
+                  el.querySelector('[data-icon="tail-out"], [data-icon*="check"], [aria-label="You:"], [aria-label*=" Read "], [aria-label*=" Delivered "], [aria-label*=" Sent "]')
+                ) {
+                  dir = 'out';
+                } else if (el.querySelector('[data-icon="tail-in"]')) {
+                  dir = 'in';
+                } else {
+                  const pre = el.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || '';
+                  const sender = pre.includes(']') ? pre.split(']').pop().replace(/:\\s*$/, '').trim().toLowerCase() : '';
+                  if (sender === 'you') {
+                    dir = 'out';
+                  } else if (hdrName && sender && sender === hdrName) {
+                    dir = 'in';
+                  } else {
+                    const inner = el.querySelector('[data-pre-plain-text], .copyable-text') || el.firstElementChild || el;
+                    const r = inner.getBoundingClientRect();
+                    dir = ((r.x - mainRect.x) / Math.max(1, mainRect.width)) > 0.30 ? 'out' : 'in';
+                  }
+                }
+
+                const selEls = Array.from(el.querySelectorAll('span.selectable-text, .selectable-text'))
+                  .filter(s => !s.closest('[data-testid="quoted-message"]'));
+                const txtParts = [];
+                for (const s of selEls) {
+                  const t = (s.innerText || '').trim();
+                  if (t && !txtParts.includes(t)) txtParts.push(t);
+                }
+                const pdfEl = el.querySelector('[title$=".pdf" i], [title*=".pdf" i]');
+                out.push({
+                  domIdx,
+                  usedDataId,
+                  dir,
+                  text: txtParts.join(' ').trim(),
+                  hasImg: !!el.querySelector('img[src^="blob:"]'),
+                  hasPdf: !!(pdfEl || el.querySelector('[data-testid="document-thumb"]')),
+                  pdfName: pdfEl ? (pdfEl.getAttribute('title') || 'document.pdf') : 'document.pdf',
+                  hasVoice: !!el.querySelector('button[aria-label*="Play voice" i], span[data-icon*="audio" i]'),
+                });
+              });
+              return out;
+            }"""
+        )
+        return items if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
 def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Optional[str], Optional[str], Optional[str]]:
-    """Extracts contact title, trailing incoming messages, image screenshot, and any PDF attachment."""
+    """Extracts contact title, trailing incoming message, image screenshot, and any PDF attachment."""
     header_title = "Client"
-    for hsel in ("header span[dir='auto']", "header span[title]"):
+    for hsel in ("#main header span[dir='auto']", "#main header span[title]", "header span[dir='auto']", "header span[title]"):
         try:
             hloc = page.locator(hsel).first
             if hloc.count() > 0:
@@ -459,68 +540,55 @@ def _extract_latest_incoming_from_open_chat(page: Any) -> tuple[str, str, Option
         except Exception:
             continue
 
-    in_msgs = page.locator("div.message-in")
-    cnt = in_msgs.count()
-    if cnt == 0:
+    bubbles = _list_chat_bubbles_with_direction(page)
+    if not bubbles:
         return header_title, "", None, None, None
 
-    # Extract only the newest trailing incoming message (or last 2 if short caption + attachment)
-    start_idx = max(0, cnt - 1)
-    chunks: List[str] = []
-    for idx in range(start_idx, cnt):
-        msg_el = in_msgs.nth(idx)
-        txt_el = msg_el.locator("span.selectable-text")
-        if txt_el.count() > 0:
-            t = " ".join(txt_el.all_inner_texts()).strip()
-            if t:
-                chunks.append(t)
+    # Ignore if the very last bubble in chat is already OUR outgoing reply!
+    last_b = bubbles[-1]
+    if last_b.get("dir") == "out":
+        return header_title, "", None, None, None
 
-    # Ignore if the very last message bubble in chat is already OUR outgoing reply!
-    try:
-        last_any_cls = page.locator("div.message-in, div.message-out").last.get_attribute("class") or ""
-        if "message-out" in last_any_cls:
-            return header_title, "", None, None, None
-    except Exception:
-        pass
-
-    q_text = " ".join(chunks).strip()
+    q_text = str(last_b.get("text") or "").strip()
     img_b64: Optional[str] = None
     pdf_b64: Optional[str] = None
     pdf_name: Optional[str] = None
 
-    try:
-        last_in = in_msgs.last
-        img_el = last_in.locator("img[src^='blob:']")
-        if img_el.count() > 0:
-            raw_png = img_el.first.screenshot()
-            img_b64 = base64.b64encode(raw_png).decode("ascii")
-    except Exception:
-        img_b64 = None
+    dom_sel = "#main [data-id]" if last_b.get("usedDataId") else "#main div.message-in, #main div.message-out"
+    last_in_loc = page.locator(dom_sel).nth(int(last_b.get("domIdx", 0)))
 
-    # Extract trailing PDF attachment (downloads cleanly via Playwright and discards temp file)
-    try:
-        last_in = in_msgs.last
-        pdf_title_el = last_in.locator("[title$='.pdf' i], [title*='.pdf' i]")
-        doc_btn = last_in.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.pdf' i]")
-        if pdf_title_el.count() > 0 or doc_btn.count() > 0:
-            pdf_name = (pdf_title_el.first.get_attribute("title") if pdf_title_el.count() > 0 else "document.pdf") or "document.pdf"
-            dl_target = doc_btn.first if doc_btn.count() > 0 else pdf_title_el.first
-            with page.expect_download(timeout=12000) as dl_info:
-                dl_target.click()
-            dl = dl_info.value
-            dl_path = dl.path()
-            if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 12 * 1024 * 1024:
-                with open(dl_path, "rb") as pf:
-                    raw_pdf = pf.read()
-                if raw_pdf[:4] == b"%PDF" or pdf_name.lower().endswith(".pdf"):
-                    pdf_b64 = base64.b64encode(raw_pdf).decode("ascii")
-            try:
-                if dl_path and os.path.exists(dl_path):
-                    os.remove(dl_path)
-            except Exception:
-                pass
-    except Exception:
-        pdf_b64 = None
+    if last_b.get("hasImg"):
+        try:
+            img_el = last_in_loc.locator("img[src^='blob:']")
+            if img_el.count() > 0:
+                raw_png = img_el.first.screenshot()
+                img_b64 = base64.b64encode(raw_png).decode("ascii")
+        except Exception:
+            img_b64 = None
+
+    if last_b.get("hasPdf"):
+        try:
+            pdf_name = str(last_b.get("pdfName") or "document.pdf")
+            pdf_title_el = last_in_loc.locator("[title$='.pdf' i], [title*='.pdf' i]")
+            doc_btn = last_in_loc.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.pdf' i]")
+            if pdf_title_el.count() > 0 or doc_btn.count() > 0:
+                dl_target = doc_btn.first if doc_btn.count() > 0 else pdf_title_el.first
+                with page.expect_download(timeout=12000) as dl_info:
+                    dl_target.click()
+                dl = dl_info.value
+                dl_path = dl.path()
+                if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 12 * 1024 * 1024:
+                    with open(dl_path, "rb") as pf:
+                        raw_pdf = pf.read()
+                    if raw_pdf[:4] == b"%PDF" or pdf_name.lower().endswith(".pdf"):
+                        pdf_b64 = base64.b64encode(raw_pdf).decode("ascii")
+                try:
+                    if dl_path and os.path.exists(dl_path):
+                        os.remove(dl_path)
+                except Exception:
+                    pass
+        except Exception:
+            pdf_b64 = None
 
     return header_title, q_text, img_b64, pdf_b64, pdf_name
 
@@ -637,8 +705,8 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
             events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", res["replyText"], conf_score, str(res.get("replySource", "ML")))
             print(f"[REPLIED conf={conf_score}] {header_title}: {res['replyText'][:70]}", flush=True)
     else:
-        out_msgs = page.locator("div.message-out span.selectable-text")
-        last_out_prev = out_msgs.last.inner_text().strip() if out_msgs.count() > 0 else ""
+        out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
+        last_out_prev = out_texts[-1] if out_texts else ""
         q_disp = q_text or res.get("imageSummary", "") or "[Image Query]"
         state.setdefault("pending_human", {})[header_title] = {
             "question": q_disp,
@@ -717,20 +785,18 @@ def _sync_next_chat_batch_concurrently(
                 header_title = _extract_open_chat_title(page)
                 if not header_title or header_title == "WhatsApp Client":
                     continue
-                msg_nodes = page.locator("div.message-in, div.message-out")
-                cnt = msg_nodes.count()
-                start_i = max(0, cnt - 18)
+                bubbles_list = _list_chat_bubbles_with_direction(page)[-18:]
                 in_buf: List[str] = []
                 out_buf: List[str] = []
-                for mi in range(start_i, cnt):
-                    node = msg_nodes.nth(mi)
-                    cls = node.get_attribute("class") or ""
-                    direction = "out" if "message-out" in cls else "in"
-                    txt = node.locator("span.selectable-text").inner_text().strip() if node.locator("span.selectable-text").count() > 0 else ""
+                for b in bubbles_list:
+                    direction = "out" if b.get("dir") == "out" else "in"
+                    txt = str(b.get("text") or "").strip()
                     if not txt:
-                        if node.locator("img[src^='blob:']").count() > 0:
+                        if b.get("hasImg"):
                             txt = "[Image Attachment]"
-                        elif node.locator("button[aria-label*='Play voice' i], span[data-icon*='audio' i]").count() > 0:
+                        elif b.get("hasPdf"):
+                            txt = f"[PDF: {b.get('pdfName') or 'document.pdf'}]"
+                        elif b.get("hasVoice"):
                             txt = "[Voice Note]"
                     if not txt:
                         continue
@@ -1051,6 +1117,7 @@ def run_whatsapp_qr_bot() -> None:
     state = _load_bot_state()
     events = _load_qr_status_events()
     last_passive_check_ts = 0.0
+    last_top_row_sig = ""
 
     with open(BOT_PID_PATH, "w", encoding="utf-8") as pid_fp:
         pid_fp.write(str(os.getpid()))
@@ -1195,12 +1262,18 @@ def run_whatsapp_qr_bot() -> None:
                         time.sleep(random.uniform(1.1, 1.9))
                         _handle_open_chat_if_needed(page, state, events, cfg)
                     else:
-                        # 0b. Monitor currently open chat (or open top active row once right after boot)
-                        if page.locator("div#main header").count() == 0:
-                            first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
-                            if first_row.count() > 0:
-                                first_row.click()
-                                time.sleep(0.8)
+                        # 0b. Monitor currently open chat AND switch when top sidebar preview updates (even if unread dot cleared on phone)
+                        first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
+                        row_sig = ""
+                        if first_row.count() > 0:
+                            try:
+                                row_sig = re.sub(r"\s+", " ", (first_row.inner_text() or "").strip())[:100]
+                            except Exception:
+                                row_sig = ""
+                        if (page.locator("div#main header").count() == 0 or (row_sig and row_sig != last_top_row_sig)) and first_row.count() > 0:
+                            first_row.click()
+                            last_top_row_sig = row_sig
+                            time.sleep(1.5)
                         _handle_open_chat_if_needed(page, state, events, cfg)
 
                     # 1. Process manual employee outbox & only drain broadcast queue when no unread incoming chat is waiting
@@ -1222,9 +1295,9 @@ def run_whatsapp_qr_bot() -> None:
                                 continue
                             try:
                                 if _open_chat_by_name(page, p_chat):
-                                    out_msgs = page.locator("div.message-out span.selectable-text")
-                                    if out_msgs.count() > 0:
-                                        last_human = out_msgs.last.inner_text().strip()
+                                    out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
+                                    if out_texts:
+                                        last_human = out_texts[-1]
                                         if last_human and last_human != p_info.get("last_seen_out", ""):
                                             _call_local_whatsapp_ml({
                                                 "action": "learn_human_reply",
