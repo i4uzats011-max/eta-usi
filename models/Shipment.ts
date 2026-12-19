@@ -337,6 +337,10 @@ ShipmentSchema.index({ uploadedAt: -1 });
 ShipmentSchema.index({ createdAt: -1 });
 ShipmentSchema.index({ mainMarka: 1 });
 ShipmentSchema.index({ subMarka: 1 });
+ShipmentSchema.index({ updatedAt: -1 });
+ShipmentSchema.index({ warehouseEntry: 1 });
+ShipmentSchema.index({ shippingLine: 1 });
+ShipmentSchema.index({ status: 1 });
 
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)

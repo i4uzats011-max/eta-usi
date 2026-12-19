@@ -361,6 +361,10 @@ WarehouseReceiptSchema.index({ chinaId: 1, createdAt: -1 });
 WarehouseReceiptSchema.index({ warehouse: 1, status: 1 });
 WarehouseReceiptSchema.index({ warehouse: 1, remainingQuantity: 1, date: 1 });
 WarehouseReceiptSchema.index({ party: 1, warehouse: 1 });
+WarehouseReceiptSchema.index({ updatedAt: -1 });
+WarehouseReceiptSchema.index({ warehouseEntry: 1 });
+WarehouseReceiptSchema.index({ stockstatus: 1 });
+WarehouseReceiptSchema.index({ subMarka: 1 });
 
 // Auto-calculate receiptUniqueKey (Warehouse Name + Receipt No. + Date + Marks), remainingQuantity, item totals, and status before save
 WarehouseReceiptSchema.pre('save', function (next) {
