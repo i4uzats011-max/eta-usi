@@ -200,7 +200,31 @@ function matchCondition(val: any, cond: any): boolean {
             break;
           case '$in': {
             const arr = Array.isArray(arg) ? arg : [];
-            if (Array.isArray(val)) {
+            if (arr.length > 16 && !arr.some((a) => a instanceof RegExp)) {
+              const strSet = new Set<string>();
+              let hasNull = false;
+              let hasBool = false;
+              const boolVals = new Set<boolean>();
+              for (const a of arr) {
+                const na = normVal(a);
+                if (na === null || na === undefined) hasNull = true;
+                else if (typeof na === 'boolean') {
+                  hasBool = true;
+                  boolVals.add(na);
+                } else strSet.add(String(na));
+              }
+              const checkOne = (item: any) => {
+                const nv = normVal(item);
+                if (nv === null || nv === undefined) return hasNull;
+                if (typeof nv === 'boolean') return hasBool && boolVals.has(nv);
+                return strSet.has(String(nv));
+              };
+              if (Array.isArray(val)) {
+                if (!val.some(checkOne)) return false;
+              } else if (!checkOne(val)) {
+                return false;
+              }
+            } else if (Array.isArray(val)) {
               if (!val.some((v) => arr.some((a) => (a instanceof RegExp ? a.test(String(v ?? '')) : eqVal(v, a))))) {
                 return false;
               }
@@ -975,6 +999,22 @@ function buildClauseFromObject(
   let fullyPushed = true;
   if (!f || typeof f !== 'object') return { clauses, fullyPushed };
 
+  const pushIdColEqOrIn = (colName: string, val: any): boolean => {
+    const id = extractIdStr(val);
+    if (id) {
+      clauses.push(`${colName} = ${pushParam(id)}`);
+      return true;
+    }
+    if (val && typeof val === 'object' && Array.isArray((val as any).$in)) {
+      const ids = (val as any).$in.map(extractIdStr).filter(Boolean) as string[];
+      if (ids.length === (val as any).$in.length && ids.length > 0) {
+        clauses.push(`${colName} = ANY(${pushParam(ids)}::text[])`);
+        return true;
+      }
+    }
+    return false;
+  };
+
   const pushLowerEqOrIn = (sqlExpr: string, v: any): boolean => {
     if (typeof v === 'string') {
       clauses.push(`${sqlExpr} = LOWER(${pushParam(v)})`);
@@ -1119,18 +1159,41 @@ function buildClauseFromObject(
     }
 
     if ((coreTable === 'accounting_receipt_mappings' || coreTable === 'accounting_vouchers') && k === 'ledgerId') {
-      const lid = extractIdStr(v);
-      if (lid) {
-        clauses.push(`ledger_id = ${pushParam(lid)}`);
-        continue;
-      }
+      if (pushIdColEqOrIn('ledger_id', v)) continue;
+      fullyPushed = false;
+      continue;
     }
 
     if (coreTable === 'shipments' && k === 'receiptId') {
-      const rid = extractIdStr(v);
-      if (rid) {
-        clauses.push(`receipt_id = ${pushParam(rid)}`);
+      if (pushIdColEqOrIn('receipt_id', v)) continue;
+      fullyPushed = false;
+      continue;
+    }
+
+    if (coreTable === 'warehouse_receipts' && k === 'quantity') {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        clauses.push(`quantity = ${pushParam(v)}`);
         continue;
+      }
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const ops: Array<[string, string]> = [
+          ['$gt', '>'],
+          ['$gte', '>='],
+          ['$lt', '<'],
+          ['$lte', '<='],
+        ];
+        const vKeys = Object.keys(v);
+        if (
+          vKeys.length > 0 &&
+          vKeys.every((vk) => ops.some(([m]) => m === vk) && typeof (v as any)[vk] === 'number' && Number.isFinite((v as any)[vk]))
+        ) {
+          for (const [m, sqlOp] of ops) {
+            if ((v as any)[m] !== undefined) {
+              clauses.push(`quantity ${sqlOp} ${pushParam((v as any)[m])}`);
+            }
+          }
+          continue;
+        }
       }
     }
 
@@ -1164,6 +1227,7 @@ function buildClauseFromObject(
       typeof v === 'object' &&
       Array.isArray((v as any).$in) &&
       (v as any).$in.length > 0 &&
+      (v as any).$in.length <= 25 &&
       (v as any).$in.every((x: any) => typeof x === 'string')
     ) {
       const arr = (v as any).$in as string[];

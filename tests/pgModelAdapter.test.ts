@@ -73,6 +73,19 @@ test('buildSqlPushdown pushes down $or case-insensitive filters and _id/-created
   assert.equal(isSimpleCreatedAtDescSort({ _id: -1 }), true);
   assert.equal(isSimpleCreatedAtDescSort({ createdAt: -1 }), true);
   assert.equal(isSimpleCreatedAtDescSort({ receipt: 1 }), false);
+
+  const manyIds = Array.from({ length: 40 }, (_, i) => `67641234abcd5678ef90${String(i).padStart(4, '0')}`);
+  const shPlan = buildSqlPushdown('shipments', {
+    $or: [{ receiptId: { $in: manyIds } }, { receipt: { $in: ['261109021', '261109022'] } }],
+  });
+  assert.equal(shPlan.fullyPushed, true);
+  assert.match(shPlan.whereSql, /receipt_id = ANY\(/);
+  assert.match(shPlan.whereSql, /LOWER\(receipt\) = ANY\(/);
+  assert.doesNotMatch(shPlan.whereSql, /raw_doc @>/);
+
+  const whQtyPlan = buildSqlPushdown('warehousereceipts', { quantity: { $gt: 0 } });
+  assert.equal(whQtyPlan.fullyPushed, true);
+  assert.match(whQtyPlan.whereSql, /quantity > \$1/);
 });
 
 test('PgQueryBuilder, PgActionChain, and pgCollection support .catch(), .finally(), .lean(), and dropIndex()', async () => {
