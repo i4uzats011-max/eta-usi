@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { CONFIG } from '@/lib/config';
+import { isPostgresEnabled, ensurePgSchema } from '@/lib/postgres';
 
 interface MongooseCache {
   conn: typeof mongoose | null;
@@ -18,6 +19,10 @@ if (!global.mongooseCache) {
 }
 
 export async function connectToDatabase() {
+  if (isPostgresEnabled()) {
+    await ensurePgSchema();
+    return null as any;
+  }
   const mongoUri = CONFIG.MONGO_URI;
   if (!mongoUri) {
     throw new Error('Please define the MONGO_URI in CONFIG or environment');
