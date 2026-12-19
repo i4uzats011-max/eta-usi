@@ -437,6 +437,7 @@ export function containsSensitiveInternalLeak(text: string): { isLeak: boolean; 
 export function sanitizePublicChatbotOutput(text: string): string {
   let clean = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   clean = clean.replace(/\b[A-Z]{4}\d{7}\b/g, '[Protected Container]');
+  clean = clean.replace(/\bUSSI[-_ ]?\d{1,5}\b/gi, '[Protected Container]');
   clean = clean.replace(/\b(?:BL|B\/L|Bill of Lading)\s*#?\s*[A-Z0-9\-_]{5,}\b/gi, '[Protected B/L]');
   clean = clean.replace(/\b(?:margin|profit|markup)\s*[:=]?\s*[+-]?\d+(?:\.\d+)?%/gi, '[Included in Quote]');
   clean = clean.replace(/\b(?:duty\s*\+\s*cha|cha\s*\+\s*line|risk\s*reserve|base\s*cost(?:ing)?|buying\s*rate|landed\s*cost)\b[^.\n]*/gi, '[Standard Inclusive Logistics]');

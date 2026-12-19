@@ -16,13 +16,15 @@ export async function executeDualAiCompletion(params: {
   temperature?: number;
   maxTokens?: number;
   actionContext?: string;
-}): Promise<{ text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini' | 'none' }> {
+  preferLocal?: boolean;
+}): Promise<{ text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini' | 'ollama' | 'none' }> {
   const res = await executeBalancedAiCompletion({
     systemPrompt: params.systemPrompt,
     userPrompt: params.userPrompt,
     temperature: params.temperature,
     maxTokens: params.maxTokens,
     actionContext: params.actionContext,
+    preferLocal: params.preferLocal,
   });
   return { text: res.text, provider: res.provider };
 }

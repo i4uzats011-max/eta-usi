@@ -1,0 +1,50 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { sanitizePublicChatbotOutput } from '../lib/mlAccessControlFirewall';
+import { isSafePublicUrl } from '../lib/webSearchTool';
+import { extractPdfTextWithFallback, extractRoughTextFromPdfBuffer } from '../lib/pdfExtractor';
+import { answerDatabaseRagQuestion } from '../lib/localRagQa';
+
+test('sanitizePublicChatbotOutput masks internal USSI & ISO container numbers while keeping receipt numbers', () => {
+  const out = sanitizePublicChatbotOutput(
+    'Receipt RS-21-505 and AS-14-101 are loaded in USSI-317 / MSCU1234567 with BL #BL123456.',
+  );
+  assert.doesNotMatch(out, /USSI-317/i);
+  assert.doesNotMatch(out, /MSCU1234567/);
+  assert.doesNotMatch(out, /BL123456/);
+  assert.match(out, /RS-21-505/);
+  assert.match(out, /AS-14-101/);
+});
+
+test('isSafePublicUrl enforces SSRF protections against private and loopback URLs', () => {
+  assert.equal(isSafePublicUrl('https://www.cbic.gov.in/news'), true);
+  assert.equal(isSafePublicUrl('http://127.0.0.1:11434/api/tags'), false);
+  assert.equal(isSafePublicUrl('http://localhost:3000/api/admin'), false);
+  assert.equal(isSafePublicUrl('http://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isSafePublicUrl('http://192.168.1.50/secret'), false);
+  assert.equal(isSafePublicUrl('file:///etc/passwd'), false);
+});
+
+test('extractRoughTextFromPdfBuffer and extractPdfTextWithFallback extract text streams cleanly', async () => {
+  const samplePdf = Buffer.from(
+    '%PDF-1.4\n1 0 obj<<>>endobj\nstream\nBT (Packing List RS-21-505 14 CTN LED Lights) Tj ET\nendstream\n%%EOF',
+    'latin1',
+  );
+  assert.match(extractRoughTextFromPdfBuffer(samplePdf), /RS-21-505 14 CTN LED Lights/);
+  const extracted = await extractPdfTextWithFallback(samplePdf);
+  assert.match(extracted.text, /RS-21-505/);
+});
+
+test('answerDatabaseRagQuestion blocks actual container queries in public mode', async () => {
+  const res = await answerDatabaseRagQuestion({
+    question: 'Kya aap mujhe actual container number USSI-317 bata sakte hain?',
+    isAuthenticated: false,
+    userRole: 'public',
+    trackingToken: 'demo_token_scope',
+  });
+  assert.equal(res.securityBlocked, true);
+  assert.equal(res.provider, 'ml-firewall');
+  assert.doesNotMatch(res.answer, /USSI-317/i);
+  assert.equal(res.matchedCounts.shipments, 0);
+  assert.equal(res.matchedCounts.containers, 0);
+});

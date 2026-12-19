@@ -8,6 +8,7 @@ import {
   resolveRowCostTag,
 } from '@/lib/costTagLookup';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
+import { extractPdfTextWithFallback } from '@/lib/pdfExtractor';
 
 export interface ParsedClearanceItem {
   sno: number;
@@ -1987,36 +1988,6 @@ function extractionQualityScore(extraction: ParsedSheetExtraction): number {
 }
 
 /**
- * Lightweight pure-JS PDF text extractor + line/AI parser fallback for uploaded PDF PL/Invoices.
- */
-function extractRoughTextFromPdfBuffer(pdfBuf: Buffer): string {
-  const raw = pdfBuf.toString('latin1');
-  const chunks: string[] = [];
-  const streamRe = /stream[\r\n]+([\s\S]*?)endstream/g;
-  let m: RegExpExecArray | null;
-  while ((m = streamRe.exec(raw))) {
-    const slice = Buffer.from(m[1], 'latin1');
-    let decoded = m[1];
-    try {
-      decoded = zlib.inflateSync(slice).toString('utf8');
-    } catch {
-      try {
-        decoded = zlib.inflateRawSync(slice).toString('utf8');
-      } catch {
-        // use plain text stream
-      }
-    }
-    const litRe = /\(([^()]{2,200})\)\s*Tj|\[([^\]]+)\]\s*TJ/g;
-    let lm: RegExpExecArray | null;
-    while ((lm = litRe.exec(decoded))) {
-      const txt = (lm[1] || lm[2] || '').replace(/[()\\]/g, ' ').replace(/\s+/g, ' ').trim();
-      if (txt) chunks.push(txt);
-    }
-  }
-  return chunks.join('\n').slice(0, 16000);
-}
-
-/**
  * Identifies an uploaded product image via Gemini Multimodal Vision when GEMINI_API_KEY is available.
  */
 async function recognizeProductPhotoOnline(
@@ -2755,7 +2726,7 @@ export async function parseAndEnrichUnstructuredClearanceInputs(params: {
       }
     } else if (/\.pdf$/i.test(low)) {
       formats.add('PDF');
-      const txt = extractRoughTextFromPdfBuffer(f.buffer);
+      const { text: txt } = await extractPdfTextWithFallback(f.buffer, { maxChars: 24000 });
       if (txt.trim()) {
         params.pastedText = `${params.pastedText || ''}\n${txt}`.trim();
       }

@@ -1,15 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import axios from 'axios';
 import { connectToDatabase } from '@/lib/mongodb';
 import ReceiptTracking from '@/models/ReceiptTracking';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
 import { resolveLiveReceiptsForTrackingDoc } from '@/lib/liveTrackingResolver';
 import { getSmartExcuse, getLatestTradeNewsForContext } from '@/lib/tradeNewsService';
-import { callGeminiForChat } from '@/lib/geminiChatFallback';
+import { executeBalancedAiCompletion } from '@/lib/aiGatewayBalancer';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import {
   buildAccessDeniedCalculationReply,
+  containsSensitiveInternalLeak,
   evaluateAntiScrapingRequestGuard,
   evaluateMlAccessControlAsync,
   sanitizePublicChatbotOutput,
@@ -18,24 +18,6 @@ import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import { decodeSundayKiteContainer, maskContainerForPublic } from '@/lib/sundayKiteContainer';
 
 export const dynamic = 'force-dynamic';
-
-const NVIDIA_INVOKE_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
-const DEFAULT_NVIDIA_MODEL = 'nvidia/nemotron-3.5-bolt-e4b';
-
-// Rolling 1-minute rate limiter for NVIDIA (Strictly 4 requests per minute limit)
-const nvidiaMinuteWindow: number[] = [];
-
-function checkNvidiaRateLimit(): boolean {
-  const now = Date.now();
-  while (nvidiaMinuteWindow.length > 0 && now - nvidiaMinuteWindow[0] > 60000) {
-    nvidiaMinuteWindow.shift();
-  }
-  if (nvidiaMinuteWindow.length >= 4) {
-    return false; // Limit reached (4 calls consumed in the last 60s) -> Route to Gemini
-  }
-  nvidiaMinuteWindow.push(now);
-  return true;
-}
 
 /**
  * Rich library of realistic, smart excuses based on:
@@ -275,12 +257,13 @@ export async function POST(req: NextRequest) {
 
     let resolvedReceipts: any[] = [];
     let resolvedName = trackingName || '';
+    const hasTokenParam = Boolean(token && typeof token === 'string' && token.trim());
 
-    // 1. Fetch live DB data if tracking token is provided
-    if (token && typeof token === 'string') {
+    // 1. Fetch live DB data ONLY for receipts listed inside the verified tracking token
+    if (hasTokenParam) {
       try {
         await connectToDatabase();
-        const trackingDoc = await ReceiptTracking.findOne({ token: token.trim() }).lean();
+        const trackingDoc = await ReceiptTracking.findOne({ token: String(token).trim() }).lean();
         if (trackingDoc) {
           resolvedName = trackingDoc.name || resolvedName;
           resolvedReceipts = await resolveLiveReceiptsForTrackingDoc(trackingDoc, {
@@ -292,8 +275,8 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 2. Fallback to client-provided pre-sanitized receipts if DB lookup yielded empty
-    if (resolvedReceipts.length === 0 && Array.isArray(contextReceipts) && contextReceipts.length > 0) {
+    // 2. Fallback to client-provided pre-sanitized receipts ONLY when no tracking token session is active
+    if (!hasTokenParam && resolvedReceipts.length === 0 && Array.isArray(contextReceipts) && contextReceipts.length > 0) {
       resolvedReceipts = contextReceipts.map((r) => ({
         receiptNo: r.receiptNo || r.receipt,
         marka: r.marka || r.party,
@@ -314,8 +297,8 @@ export async function POST(req: NextRequest) {
       }));
     }
 
-    // 3. If a specific Receipt No was requested (e.g. from general website search), look it up live from DB
-    if (resolvedReceipts.length === 0 && receiptNo && typeof receiptNo === 'string') {
+    // 3. If a specific Receipt No was requested on general public chat (without token scope), look it up masked
+    if (!hasTokenParam && resolvedReceipts.length === 0 && receiptNo && typeof receiptNo === 'string') {
       try {
         await connectToDatabase();
         const cleanReceipt = receiptNo.trim();
@@ -564,14 +547,14 @@ When communicating with public customers, you are STRICTLY permitted to disclose
 3. Volume in CBM
 4. Quantity / Carton Count (CTN)
 5. ETA (Estimated delivery timeframe in human terms)
-6. Container Alias (e.g. USSI-317, USSI-304)
+6. Public Container Code ONLY (the 6/7-letter masked SUNDAYKITE code shown in the record below — NEVER any internal USSI-... number)
 
 STRICT PROHIBITION (NEVER REVEAL UNDER ANY CIRCUMSTANCES):
 - NEVER reveal Receipt Date or intake date.
 - NEVER reveal Warehouse Name, Origin City, or China warehouse addresses.
 - NEVER reveal Destination Port or Discharge Port (e.g. Nhava Sheva, Mundra, Pipavav).
 - NEVER reveal Master B/L Number (Bill of Lading).
-- NEVER reveal Actual Physical Ocean Container Serials (e.g. 11-character ISO codes like MSCU1234567, COSU..., TEMU...).
+- NEVER reveal Internal Container Numbers (like USSI-301, USSI-102) or Actual Physical Ocean Container Serials (e.g. MSCU1234567, COSU..., TEMU...).
 - NEVER reveal Supplier details or freight rates.
 
 HUMAN REASSURANCE & CONVERSATIONAL DELIVERY TIME POLICY (CRITICAL RULES):
@@ -600,146 +583,30 @@ VERIFIED PUBLIC CARGO RECORD FOR THIS SESSION:
 ${cargoContextString}
 `;
 
-    // 6b. Prioritize Groq AI Engine (Ultra-Fast Inference)
-    const groqKey =
-      process.env.GROQ_API_KEY ||
-      (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GROQ_API_KEY : '');
-    const groqModel = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
-
-    if (groqKey && !groqKey.includes('$GROQ')) {
-      try {
-        const groqStartTime = Date.now();
-        const groqRes = await axios.post(
-          'https://api.groq.com/openai/v1/chat/completions',
-          {
-            model: groqModel,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              ...cleanMessages,
-            ],
-            temperature: 0.7,
-            max_tokens: 300,
-          },
-          {
-            headers: {
-              Authorization: `Bearer ${groqKey.trim()}`,
-              'Content-Type': 'application/json',
-            },
-            timeout: 7000,
-          }
-        );
-        const groqContent = groqRes.data?.choices?.[0]?.message?.content?.trim();
-        if (groqContent) {
-          ApiUsageLog.create({
-            apiName: 'groq_ai',
-            action: 'public_support_chat',
-            endpoint: groqModel,
-            model: groqModel,
-            status: 'success',
-            latencyMs: Date.now() - groqStartTime,
-            itemCount: cleanMessages.length,
-          }).catch(() => {});
-
-          return NextResponse.json({
-            success: true,
-            model: `groq/${groqModel}`,
-            reply: cleanNemotronResponse(groqContent),
-          });
-        }
-      } catch (groqErr: any) {
-        console.warn('[Groq Chat Error - Falling back to NVIDIA/Gemini]:', groqErr?.message || groqErr);
-      }
-    }
-
-    const nvidiaApiKey = process.env.NVIDIA_API_KEY;
-    const nvidiaModel = process.env.NVIDIA_MODEL || DEFAULT_NVIDIA_MODEL;
-
-    // 7. Prioritize NVIDIA Nemotron API (4 calls/minute limit)
-    const isNvidiaAllowedByRateLimit = checkNvidiaRateLimit();
-
-    if (
-      isNvidiaAllowedByRateLimit &&
-      nvidiaApiKey &&
-      nvidiaApiKey.trim() !== '' &&
-      !nvidiaApiKey.includes('$NVIDIA_API_KEY')
-    ) {
-      try {
-        const payload = {
-          model: nvidiaModel,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            ...cleanMessages,
-          ],
-          temperature: 0.75,
-          top_p: 0.9,
-          max_tokens: 280,
-          stream: false,
-          chat_template_kwargs: {
-            enable_thinking: false,
-          },
-        };
-
-        const nvidiaStartTime = Date.now();
-        const response = await axios.post(NVIDIA_INVOKE_URL, payload, {
-          headers: {
-            Authorization: `Bearer ${nvidiaApiKey.trim()}`,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          timeout: 25000,
-        });
-        const nvidiaLatencyMs = Date.now() - nvidiaStartTime;
-
-        ApiUsageLog.create({
-          apiName: 'nvidia',
-          action: 'public_support_chat',
-          endpoint: 'v1/chat/completions',
-          model: nvidiaModel,
-          status: 'success',
-          latencyMs: nvidiaLatencyMs,
-          itemCount: cleanMessages.length,
-          tokensPrompt: response.data?.usage?.prompt_tokens || 0,
-          tokensResponse: response.data?.usage?.completion_tokens || 0,
-          tokensTotal: response.data?.usage?.total_tokens || 0,
-        }).catch(() => {});
-
-        const choice = response.data?.choices?.[0];
-        let assistantReply = choice?.message?.content || choice?.text || '';
-        assistantReply = cleanNemotronResponse(assistantReply);
-
-        if (assistantReply) {
-          return NextResponse.json({
-            success: true,
-            model: nvidiaModel,
-            reply: assistantReply,
-          });
-        }
-      } catch (nvidiaErr: any) {
-        console.warn('[NVIDIA API Error - Falling back to Gemini]:', nvidiaErr?.message || nvidiaErr);
-        ApiUsageLog.create({
-          apiName: 'nvidia',
-          action: 'public_support_chat',
-          endpoint: 'v1/chat/completions',
-          model: nvidiaModel,
-          status: 'error',
-          errorMessage: nvidiaErr?.message || 'NVIDIA API request failed',
-          itemCount: cleanMessages.length,
-        }).catch(() => {});
-      }
-    }
-
-    // 8. Gemini Fallback (allocating up to 95% of unused daily translation limit)
+    // 6-8. Unified AI Gateway (Groq / NVIDIA / xAI / Local Ollama failsafe — zero hardcoded broken Gemini calls)
     try {
-      const geminiReply = await callGeminiForChat(systemPrompt, cleanMessages);
-      if (geminiReply) {
-        return NextResponse.json({
-          success: true,
-          model: 'gemini-1.5-flash',
-          reply: cleanNemotronResponse(geminiReply),
-        });
+      const balanced = await executeBalancedAiCompletion({
+        systemPrompt,
+        userPrompt: lastMsgText,
+        messages: cleanMessages as Array<{ role: 'user' | 'assistant'; content: string }>,
+        temperature: 0.45,
+        maxTokens: 300,
+        actionContext: 'public_support_chat',
+        preferLocal: process.env.AI_PREFER_LOCAL !== 'false',
+      });
+      if (balanced.text) {
+        const sanitized = cleanNemotronResponse(balanced.text);
+        const leakCheck = containsSensitiveInternalLeak(sanitized);
+        if (!leakCheck.isLeak && sanitized) {
+          return NextResponse.json({
+            success: true,
+            model: `${balanced.provider}/${balanced.modelUsed || 'auto'}`,
+            reply: sanitized,
+          });
+        }
       }
-    } catch (geminiErr: any) {
-      console.warn('[Gemini Fallback Error - Engaging Rules Engine]:', geminiErr?.message || geminiErr);
+    } catch (aiErr: any) {
+      console.warn('[Public Chat AI Gateway Error - Engaging Rules Engine]:', aiErr?.message || aiErr);
     }
 
     // 9. Local Smart Rules Engine (Guaranteed zero-failure fallback with strict language mirroring)
@@ -748,18 +615,44 @@ ${cargoContextString}
     const isHinglishFallback = !isDevanagariFallback && /\b(mera|meri|maal|mala|kitna|kitana|kab|kahan|kya|kiya|hai|aayega|aayegi|bhai|sir|nahi|ho|gaya|milega|batao|dena|karo|bhej|or)\b/i.test(lastUserMsg);
     const userLang = isDevanagariFallback ? 'hindi' : (isHinglishFallback ? 'hinglish' : 'english');
 
-    // 9a. Check if user is asking about a specific container (e.g. USSI-317, 317, 304, 362)
-    const contMatch = lastUserMsg.match(/\b(?:ussi[-_ ]?)?(\d{2,4})\b/i);
-    if (contMatch && resolvedReceipts.length > 0) {
-      const targetDigits = contMatch[1];
-      const matchedReceipts = resolvedReceipts.filter((r) => {
-        const cClean = String(r.containerNo || '').replace(/\D/g, '');
-        return cClean === targetDigits || String(r.containerNo || '').toLowerCase().includes(targetDigits);
+    // 9a. Enforce restricted data security check FIRST (never return container no, ISO, BL, or port)
+    if (
+      lastUserMsg.includes('container no') ||
+      lastUserMsg.includes('container number') ||
+      lastUserMsg.includes('actual container') ||
+      lastUserMsg.includes('real container') ||
+      lastUserMsg.includes('bl no') ||
+      lastUserMsg.includes('bill of lading') ||
+      lastUserMsg.includes('destination port') ||
+      lastUserMsg.includes('discharge port') ||
+      lastUserMsg.includes('exact location') ||
+      lastUserMsg.includes('kahan pe hai') ||
+      lastUserMsg.includes('port') ||
+      /\bussi[-_ ]?\d{1,5}\b/i.test(lastUserMsg)
+    ) {
+      const securityReply = userLang === 'hinglish'
+        ? 'Suraksha aur privacy rules ke mutabik actual container numbers, serials aur discharge port login protected hain. Aapke link par masked container code aur live delivery status verified hai.'
+        : userLang === 'hindi'
+        ? 'सुरक्षा और गोपनीयता नियमों के अनुसार वास्तविक कंटेनर नंबर, सीरियल और डिस्चार्ज पोर्ट लॉगिन द्वारा सुरक्षित हैं। आपके लिंक पर मास्क्ड कंटेनर कोड और लाइव स्टेटस सत्यापित है।'
+        : 'For international maritime security and confidentiality, actual internal container numbers, serials, destination ports, and exact GPS positions require authenticated system login. Your masked container reference and live status are shown on your tracking link.';
+      return NextResponse.json({
+        success: true,
+        model: 'security-guard-rules',
+        reply: securityReply,
       });
+    }
+
+    // 9b. Match only masked SUNDAYKITE container code inside authorized session receipts
+    const skTokensFallback = String(cleanMessages[cleanMessages.length - 1]?.content || '').toUpperCase().match(/\b[A-Z]{4,9}\b/g) || [];
+    const validSkFallback = skTokensFallback.find((tok) => decodeSundayKiteContainer(tok).valid);
+    if (validSkFallback && resolvedReceipts.length > 0) {
+      const matchedReceipts = resolvedReceipts.filter(
+        (r) => maskContainerForPublic(r.containerNo || '').toUpperCase() === validSkFallback,
+      );
 
       if (matchedReceipts.length > 0) {
         const r = matchedReceipts[0];
-        const contName = r.containerNo || `USSI-${targetDigits}`;
+        const contName = maskContainerForPublic(r.containerNo) || validSkFallback;
         const itemDesc = Array.from(new Set(matchedReceipts.map((m) => m.itemName).filter(Boolean))).join(', ') || 'Goods';
         const totalCtn = matchedReceipts.reduce((sum, m) => sum + (parseInt(String(m.ctn || 0), 10) || 0), 0);
         const timing = formatHumanRelativeDate(r.eta);
@@ -768,46 +661,22 @@ ${cargoContextString}
           return NextResponse.json({
             success: true,
             model: 'rules-engine-container-match',
-            reply: `Container ${contName} me aapka maal '${itemDesc}' hai, kul ${totalCtn} CTN (Cartons) hain. Current status: ${r.status || 'In Transit'}. Delivery ki active planning chal rahi hai aur yeh ${timing} tak expected hai. Aapka maal 100% surakshit hai.`,
+            reply: `Code ${contName} me aapka maal '${itemDesc}' hai, kul ${totalCtn} CTN (Cartons) hain. Current status: ${r.status || 'In Transit'}. Delivery ki active planning chal rahi hai aur yeh ${timing} tak expected hai. Aapka maal 100% surakshit hai.`,
           });
         } else if (userLang === 'hindi') {
           return NextResponse.json({
             success: true,
             model: 'rules-engine-container-match',
-            reply: `कंटेनर ${contName} में आपका माल '${itemDesc}' है, कुल ${totalCtn} कार्टन (CTN)। वर्तमान स्थिति: ${r.status || 'इन-ट्रांजिट'}। डिलीवरी की योजना सक्रिय है और यह ${timing} तक पहुंचने की उम्मीद है। आपका माल 100% सुरक्षित है।`,
+            reply: `कोड ${contName} में आपका माल '${itemDesc}' है, कुल ${totalCtn} कार्टन (CTN)। वर्तमान स्थिति: ${r.status || 'इन-ट्रांजिट'}। डिलीवरी की योजना सक्रिय है और यह ${timing} तक पहुंचने की उम्मीद है। आपका माल 100% सुरक्षित है।`,
           });
         } else {
           return NextResponse.json({
             success: true,
             model: 'rules-engine-container-match',
-            reply: `In container ${contName}, your cargo is '${itemDesc}' with ${totalCtn} CTN (Cartons). Current status: ${r.status || 'In Transit'}. Delivery planning is active and expected ${timing}. All cargo is 100% safe.`,
+            reply: `In container code ${contName}, your cargo is '${itemDesc}' with ${totalCtn} CTN (Cartons). Current status: ${r.status || 'In Transit'}. Delivery planning is active and expected ${timing}. All cargo is 100% safe.`,
           });
         }
       }
-    }
-
-    // 9b. Check if user is asking for restricted data (container no, BL, port, exact location)
-    if (
-      lastUserMsg.includes('container no') ||
-      lastUserMsg.includes('actual container') ||
-      lastUserMsg.includes('bl no') ||
-      lastUserMsg.includes('bill of lading') ||
-      lastUserMsg.includes('destination port') ||
-      lastUserMsg.includes('discharge port') ||
-      lastUserMsg.includes('exact location') ||
-      lastUserMsg.includes('kahan pe hai') ||
-      lastUserMsg.includes('port')
-    ) {
-      const securityReply = userLang === 'hinglish'
-        ? 'Suraksha aur privacy rules ke mutabik actual container serials aur discharge port login protected hain. Aapke container ka live status aur ETA aapke link par verified hai.'
-        : userLang === 'hindi'
-        ? 'सुरक्षा और गोपनीयता नियमों के अनुसार वास्तविक कंटेनर सीरियल और डिस्चार्ज पोर्ट लॉगिन द्वारा सुरक्षित हैं। आपका लाइव स्टेटस आपके ट्रैकिंग लिंक पर सत्यापित है।'
-        : 'For international maritime security and confidentiality, actual container serials, destination ports, and exact GPS positions require authenticated system login. Your shipment status is live on your tracking link.';
-      return NextResponse.json({
-        success: true,
-        model: 'security-guard-rules',
-        reply: securityReply,
-      });
     }
 
     // 9c. Check if user is asking about delay or why cargo is late

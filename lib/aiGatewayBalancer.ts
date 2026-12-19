@@ -2,9 +2,11 @@ import axios from 'axios';
 import crypto from 'crypto';
 import ApiUsageLog from '@/models/ApiUsageLog';
 
+export type AiProviderName = 'groq' | 'xai' | 'nvidia' | 'gemini' | 'ollama';
+
 export interface AiProviderRoute {
   routeId: string;
-  provider: 'groq' | 'xai' | 'nvidia' | 'gemini';
+  provider: AiProviderName;
   model: string;
   rpmLimit: number;
   otpmLimit: number;
@@ -78,6 +80,15 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     timeoutMs: 6500,
     priorityRank: 6,
   },
+  {
+    routeId: 'ollama::local',
+    provider: 'ollama',
+    model: process.env.OLLAMA_MODEL || 'gemma2:2b',
+    rpmLimit: 120,
+    otpmLimit: 120000,
+    timeoutMs: 20000,
+    priorityRank: 7,
+  },
 ];
 
 // Hard safety ceiling: never use more than 99% of any provider's RPM / output-token limit.
@@ -85,8 +96,33 @@ const USAGE_CEILING = 0.99;
 
 // Global per-instance telemetry & dedupe cache
 const runtimeState = new Map<string, RouteRuntimeMetrics>();
-const semanticPromptCache = new Map<string, { text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini'; cachedAt: number }>();
+const semanticPromptCache = new Map<string, { text: string; provider: AiProviderName; cachedAt: number }>();
 const PROMPT_CACHE_TTL_MS = 180_000;
+let cachedOllamaHealth: { url: string; ok: boolean; checkedAt: number } | null = null;
+
+function resolveOllamaBaseUrl(): string {
+  if (typeof window !== 'undefined') return '';
+  if (process.env.OLLAMA_ENABLED === 'false') return '';
+  return (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/$/, '');
+}
+
+export async function isOllamaReachable(forceRefresh = false): Promise<{ available: boolean; baseUrl: string; model: string }> {
+  const baseUrl = resolveOllamaBaseUrl();
+  const model = (process.env.OLLAMA_MODEL || 'gemma2:2b').trim();
+  if (!baseUrl) return { available: false, baseUrl: '', model };
+  if (!forceRefresh && cachedOllamaHealth && cachedOllamaHealth.url === baseUrl && Date.now() - cachedOllamaHealth.checkedAt < 45_000) {
+    return { available: cachedOllamaHealth.ok, baseUrl, model };
+  }
+  try {
+    const resp = await axios.get(`${baseUrl}/api/tags`, { timeout: 1200 });
+    const ok = resp.status >= 200 && resp.status < 300;
+    cachedOllamaHealth = { url: baseUrl, ok, checkedAt: Date.now() };
+    return { available: ok, baseUrl, model };
+  } catch {
+    cachedOllamaHealth = { url: baseUrl, ok: false, checkedAt: Date.now() };
+    return { available: false, baseUrl, model };
+  }
+}
 
 // Learned routing policy weights from tuneAiGatewayBalancerModel (50-iteration trainer)
 let learnedRoutingWeights = {
@@ -200,17 +236,37 @@ export function getAiGatewayStatusSnapshot() {
 export async function executeBalancedAiCompletion(params: {
   systemPrompt: string;
   userPrompt: string;
+  messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
   temperature?: number;
   maxTokens?: number;
   actionContext?: string;
   bypassCache?: boolean;
-}): Promise<{ text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini' | 'none'; modelUsed?: string; cacheHit?: boolean }> {
-  const { systemPrompt, userPrompt, temperature = 0.25, maxTokens = 650, actionContext = 'general', bypassCache = false } = params;
+  preferLocal?: boolean;
+  modelOverride?: string;
+}): Promise<{ text: string; provider: AiProviderName | 'none'; modelUsed?: string; cacheHit?: boolean }> {
+  const {
+    systemPrompt,
+    userPrompt,
+    messages,
+    temperature = 0.25,
+    maxTokens = 650,
+    actionContext = 'general',
+    bypassCache = false,
+    preferLocal = process.env.AI_PREFER_LOCAL === 'true',
+    modelOverride,
+  } = params;
   const boundedMaxTokens = Math.max(32, Math.min(900, maxTokens));
+  const chatMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> =
+    Array.isArray(messages) && messages.length > 0
+      ? [{ role: 'system', content: systemPrompt }, ...messages.filter((m) => m.role !== 'system')]
+      : [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ];
 
   const cacheKey = crypto
     .createHash('sha1')
-    .update(`${actionContext}::${boundedMaxTokens}::${systemPrompt.slice(0, 300)}::${userPrompt}`)
+    .update(`${actionContext}::${boundedMaxTokens}::${preferLocal ? 'local' : 'auto'}::${systemPrompt.slice(0, 300)}::${JSON.stringify(chatMessages.slice(-4))}`)
     .digest('hex');
 
   if (!bypassCache) {
@@ -228,17 +284,30 @@ export async function executeBalancedAiCompletion(params: {
   const geminiKey =
     process.env.GEMINI_API_KEY ||
     (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
+  const ollamaStatus = await isOllamaReachable();
 
-  // Rank eligible routes proactively by headroom + reliability + speed
+  // Rank eligible routes proactively by headroom + reliability + speed (with optional local-first preference)
   const rankedRoutes = DEFAULT_ROUTES
+    .map((r) =>
+      r.provider === 'ollama'
+        ? { ...r, model: modelOverride?.trim() || ollamaStatus.model }
+        : r
+    )
     .filter((r) => {
       if (r.provider === 'groq' && (!groqKey || groqKey.includes('$GROQ'))) return false;
       if (r.provider === 'xai' && (!xaiKey || xaiKey.includes('$XAI') || xaiKey.includes('$GROK'))) return false;
       if (r.provider === 'nvidia' && !nvidiaKey) return false;
       if (r.provider === 'gemini' && !geminiKey) return false;
+      if (r.provider === 'ollama' && !ollamaStatus.available) return false;
       return true;
     })
-    .map((r) => ({ route: r, check: getHeadroomScore(r, boundedMaxTokens) }))
+    .map((r) => {
+      const check = getHeadroomScore(r, boundedMaxTokens);
+      if (preferLocal && r.provider === 'ollama' && check.allowed) {
+        return { route: r, check: { ...check, score: check.score + 5 } };
+      }
+      return { route: r, check };
+    })
     .filter((x) => x.check.allowed)
     .sort((a, b) => b.check.score - a.check.score);
 
@@ -257,10 +326,7 @@ export async function executeBalancedAiCompletion(params: {
           'https://api.groq.com/openai/v1/chat/completions',
           {
             model: route.model,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
+            messages: chatMessages,
             temperature,
             max_tokens: effTokens,
           },
@@ -275,10 +341,7 @@ export async function executeBalancedAiCompletion(params: {
           'https://integrate.api.nvidia.com/v1/chat/completions',
           {
             model: route.model,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
+            messages: chatMessages,
             temperature,
             max_tokens: effTokens,
           },
@@ -293,10 +356,7 @@ export async function executeBalancedAiCompletion(params: {
           'https://api.x.ai/v1/chat/completions',
           {
             model: route.model,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
+            messages: chatMessages,
             temperature,
             max_tokens: effTokens,
           },
@@ -308,15 +368,32 @@ export async function executeBalancedAiCompletion(params: {
         text = resp.data?.choices?.[0]?.message?.content?.trim() || '';
       } else if (route.provider === 'gemini') {
         const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${route.model}:generateContent?key=${geminiKey}`;
+        const joinedUser = chatMessages.filter((m) => m.role !== 'system').map((m) => `${m.role}: ${m.content}`).join('\n');
         const resp = await axios.post(
           geminiUrl,
           {
-            contents: [{ parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
+            contents: [{ parts: [{ text: `${systemPrompt}\n\n${joinedUser}` }] }],
             generationConfig: { temperature, maxOutputTokens: effTokens },
           },
           { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
         );
         text = resp.data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+      } else if (route.provider === 'ollama' && ollamaStatus.baseUrl) {
+        const resp = await axios.post(
+          `${ollamaStatus.baseUrl}/api/chat`,
+          {
+            model: route.model,
+            messages: chatMessages,
+            stream: false,
+            keep_alive: '30m',
+            options: {
+              temperature,
+              num_predict: effTokens,
+            },
+          },
+          { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
+        );
+        text = resp.data?.message?.content?.trim() || '';
       }
 
       const latency = Date.now() - t0;
@@ -329,7 +406,16 @@ export async function executeBalancedAiCompletion(params: {
         semanticPromptCache.set(cacheKey, { text, provider: route.provider, cachedAt: Date.now() });
 
         ApiUsageLog.create({
-          apiName: route.provider === 'groq' ? 'groq_ai' : route.provider === 'xai' ? 'xai_grok' : route.provider === 'nvidia' ? 'nvidia_nemotron' : 'gemini_ai',
+          apiName:
+            route.provider === 'groq'
+              ? 'groq_ai'
+              : route.provider === 'xai'
+              ? 'xai_grok'
+              : route.provider === 'nvidia'
+              ? 'nvidia_nemotron'
+              : route.provider === 'ollama'
+              ? 'ollama_local'
+              : 'gemini_ai',
           action: actionContext,
           endpoint: `${route.model} (${actionContext})`,
           model: route.model,
@@ -353,10 +439,20 @@ export async function executeBalancedAiCompletion(params: {
       metrics.consecutiveErrors++;
       metrics.lastError = `HTTP ${status}: ${apiErr.slice(0, 140)}`;
       metrics.cooldownUntilMs = Date.now() + parseRetryAfterMs(apiErr, status);
+      if (route.provider === 'ollama') cachedOllamaHealth = null;
 
       console.warn(`[AIGateway] Route ${route.routeId} paused -> failing over cleanly [${status}]:`, apiErr.slice(0, 140));
       ApiUsageLog.create({
-        apiName: route.provider === 'groq' ? 'groq_ai' : route.provider === 'xai' ? 'xai_grok' : route.provider === 'nvidia' ? 'nvidia_nemotron' : 'gemini_ai',
+        apiName:
+          route.provider === 'groq'
+            ? 'groq_ai'
+            : route.provider === 'xai'
+            ? 'xai_grok'
+            : route.provider === 'nvidia'
+            ? 'nvidia_nemotron'
+            : route.provider === 'ollama'
+            ? 'ollama_local'
+            : 'gemini_ai',
         action: actionContext,
         endpoint: `${route.model} (${actionContext})`,
         model: route.model,
