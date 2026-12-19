@@ -89,9 +89,9 @@ async function main() {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const chunkSize = 25;
+      const chunkSize = 200;
       const setClause = updateCols.map((c) => `${c}=EXCLUDED.${c}`).join(', ');
-      const cursor = db.collection(mongoName).find({}).batchSize(50);
+      const cursor = db.collection(mongoName).find({}).batchSize(500);
       let batch = [];
       let processed = 0;
 
@@ -110,7 +110,7 @@ async function main() {
         );
         processed += batch.length;
         batch = [];
-        if (processed % 250 === 0 || processed === total) {
+        if (processed % 1000 === 0 || processed === total) {
           console.log(`[Migrate] ${pgTable}: ${processed}/${total}`);
         }
       };
@@ -408,7 +408,8 @@ async function main() {
           await client.query(
             `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
              SELECT * FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::timestamptz[], $5::timestamptz[])
-             ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
+             ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at
+             WHERE mongo_aux_docs.raw_doc IS DISTINCT FROM EXCLUDED.raw_doc`,
             [colNames, docIds, rawDocs, createdAts, updatedAts]
           );
           colNames = [];
@@ -417,14 +418,19 @@ async function main() {
           createdAts = [];
           updatedAts = [];
         };
-        for await (const d of db.collection(colName).find({}).batchSize(250)) {
+        let auxProcessed = 0;
+        for await (const d of db.collection(colName).find({}).batchSize(1000)) {
           colNames.push(colName);
           docIds.push(toStr(d._id));
           rawDocs.push(JSON.stringify(d));
           createdAts.push((toDateOrNull(d.createdAt) || new Date()).toISOString());
           updatedAts.push((toDateOrNull(d.updatedAt) || new Date()).toISOString());
-          if (docIds.length >= 250) {
+          auxProcessed++;
+          if (docIds.length >= 500) {
             await flushAux();
+            if (auxProcessed % 5000 === 0) {
+              console.log(`[Migrate] aux ${colName}: ${auxProcessed}/${colTotal}`);
+            }
           }
         }
         await flushAux();
