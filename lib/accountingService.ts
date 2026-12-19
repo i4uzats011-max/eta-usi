@@ -40,21 +40,48 @@ export async function generateNextVoucherNo(): Promise<string> {
   return `${prefix}${String(countToday + 1).padStart(3, '0')}`;
 }
 
+export type AccountingGroupNatureResolved = 'ASSETS' | 'LIABILITIES' | 'INCOME' | 'EXPENSES';
+
+export function inferPrimaryGroupNature(primaryGroupName: string): AccountingGroupNatureResolved {
+  const low = String(primaryGroupName || '').trim().toLowerCase();
+  if (/income|sales/.test(low)) return 'INCOME';
+  if (/expense|purchase|salary|charges|commission|logistics/.test(low)) return 'EXPENSES';
+  if (/creditor|liabilit|capital|loan\s*\(liabil|duties|provisions|suspense/.test(low)) return 'LIABILITIES';
+  return 'ASSETS';
+}
+
 export async function recalculateLedgerBalance(ledgerId: string | mongoose.Types.ObjectId) {
   const oid = typeof ledgerId === 'string' ? new mongoose.Types.ObjectId(ledgerId) : ledgerId;
-  const agg = await AccountingVoucher.aggregate([
-    { $match: { ledgerId: oid } },
-    {
-      $group: {
-        _id: '$ledgerId',
-        totalDebits: { $sum: { $ifNull: ['$debit', 0] } },
-        totalCredits: { $sum: { $ifNull: ['$credit', 0] } },
-      },
-    },
-  ]);
+  const oidStr = String(oid);
 
-  const totalDebits = Math.round((agg[0]?.totalDebits || 0) * 100) / 100;
-  const totalCredits = Math.round((agg[0]?.totalCredits || 0) * 100) / 100;
+  const relatedVouchers = await AccountingVoucher.find({
+    $or: [{ ledgerId: oid }, { contraLedgerId: oid }],
+  }).lean();
+
+  let totalDebits = 0;
+  let totalCredits = 0;
+  for (const v of relatedVouchers as any[]) {
+    const lines = Array.isArray(v.voucherLines) ? v.voucherLines : [];
+    if (lines.length >= 2) {
+      for (const ln of lines) {
+        if (String(ln.ledgerId) === oidStr) {
+          const amt = Math.max(0, Number(ln.amount) || 0);
+          if (ln.drCr === 'Cr') totalCredits += amt;
+          else totalDebits += amt;
+        }
+      }
+    } else if (String(v.ledgerId) === oidStr) {
+      totalDebits += Math.max(0, Number(v.debit) || 0);
+      totalCredits += Math.max(0, Number(v.credit) || 0);
+    } else if (String(v.contraLedgerId || '') === oidStr) {
+      // Opposite side of legacy/2-leg voucher
+      totalDebits += Math.max(0, Number(v.credit) || 0);
+      totalCredits += Math.max(0, Number(v.debit) || 0);
+    }
+  }
+
+  totalDebits = Math.round(totalDebits * 100) / 100;
+  totalCredits = Math.round(totalCredits * 100) / 100;
 
   const ledger = await AccountingLedger.findById(oid);
   if (!ledger) return null;

@@ -5,6 +5,7 @@ import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import { isAccountantAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import { recordEditLog } from '@/lib/auditLog';
 import AccountingLedger from '@/models/AccountingLedger';
+import AccountingGroup from '@/models/AccountingGroup';
 import AccountingReceiptMapping from '@/models/AccountingReceiptMapping';
 import AccountingVoucher from '@/models/AccountingVoucher';
 import {
@@ -43,16 +44,25 @@ export async function GET(req: NextRequest) {
     }
 
     const includeInactive = searchParams.get('includeInactive') === 'true';
-    const filter: Record<string, any> = includeInactive ? {} : { isActive: true };
+    const scope = String(searchParams.get('scope') || '').trim().toLowerCase(); // 'all' | 'active' | 'pending'
+    const showAll = includeInactive || scope === 'all' || scope === 'pending';
+    const filter: Record<string, any> =
+      scope === 'pending' ? { isActive: false } : showAll ? {} : { isActive: true };
 
     let ledgers: any[];
     let mappingCounts: any[];
 
     if (usePg) {
+      const whereSql =
+        scope === 'pending'
+          ? "WHERE COALESCE((raw_doc->>'isActive')::boolean, false) = false"
+          : showAll
+          ? ''
+          : "WHERE COALESCE((raw_doc->>'isActive')::boolean, true) = true";
       const [ledRes, mapRes] = await Promise.all([
         pgQuery<{ raw_doc: any }>(
           `SELECT raw_doc FROM accounting_ledgers
-           ${includeInactive ? '' : "WHERE COALESCE((raw_doc->>'isActive')::boolean, true) = true"}
+           ${whereSql}
            ORDER BY created_at DESC`
         ),
         pgQuery<{ _id: string; count: number; totalMappedAmount: number }>(
@@ -84,17 +94,49 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Group ledgers by partyGroupKey (Primary Mobile No.) to surface Same-Party Multi-Ledger relationships & warnings
+    // Group ledgers by non-empty partyGroupKey / allMobileGroupKeys to surface Same-Party Multi-Ledger relationships
     const partyGroupMap = new Map<string, any[]>();
+    const ledgerIdSeenByKey = new Map<string, Set<string>>();
+    const addToGroupKey = (k: string, l: any) => {
+      if (!k) return;
+      if (!partyGroupMap.has(k)) {
+        partyGroupMap.set(k, []);
+        ledgerIdSeenByKey.set(k, new Set());
+      }
+      const idStr = String(l._id);
+      if (!ledgerIdSeenByKey.get(k)!.has(idStr)) {
+        ledgerIdSeenByKey.get(k)!.add(idStr);
+        partyGroupMap.get(k)!.push(l);
+      }
+    };
     for (const l of ledgers as any[]) {
-      const gk = String(l.partyGroupKey || computePartyGroupKeyFromMobile(l.mobileNo));
-      if (!partyGroupMap.has(gk)) partyGroupMap.set(gk, []);
-      partyGroupMap.get(gk)!.push(l);
+      const cleanM = normalizePartyMobile(l.mobileNo);
+      const gk = cleanM ? String(l.partyGroupKey || computePartyGroupKeyFromMobile(cleanM)) : '';
+      addToGroupKey(gk, l);
+      if (Array.isArray(l.allMobileGroupKeys)) {
+        for (const ak of l.allMobileGroupKeys) addToGroupKey(String(ak || ''), l);
+      }
     }
 
     const enrichedLedgers = (ledgers as any[]).map((l) => {
-      const gk = String(l.partyGroupKey || computePartyGroupKeyFromMobile(l.mobileNo));
-      const groupMembers = partyGroupMap.get(gk) || [l];
+      const cleanPrimary = normalizePartyMobile(l.mobileNo);
+      const gk = cleanPrimary ? String(l.partyGroupKey || computePartyGroupKeyFromMobile(cleanPrimary)) : '';
+      const mergedMap = new Map<string, any>();
+      mergedMap.set(String(l._id), l);
+      const collectByKey = (k: string) => {
+        if (!k) return;
+        for (const m of partyGroupMap.get(k) || []) {
+          mergedMap.set(String(m._id), m);
+        }
+      };
+      collectByKey(gk);
+      if (Array.isArray(l.allMobileGroupKeys)) {
+        for (const ak of l.allMobileGroupKeys) collectByKey(String(ak || ''));
+      }
+      const groupMembers =
+        gk || (Array.isArray(l.allMobileGroupKeys) && l.allMobileGroupKeys.length > 0)
+          ? Array.from(mergedMap.values())
+          : [l];
       const siblingLedgers = groupMembers
         .filter((sib) => String(sib._id) !== String(l._id))
         .map((sib) => ({
@@ -107,7 +149,6 @@ export async function GET(req: NextRequest) {
         Math.round(groupMembers.reduce((sum, g) => sum + (Number(g.currentBalance) || 0), 0) * 100) / 100;
       const mapInfo = mappingMap.get(String(l._id)) || { count: 0, totalMappedAmount: 0 };
 
-      const cleanPrimary = normalizePartyMobile(l.mobileNo);
       const secondaryList = Array.from(
         new Set(
           [
@@ -122,7 +163,13 @@ export async function GET(req: NextRequest) {
       return {
         ...l,
         _id: String(l._id),
-        mobileNo: cleanPrimary || l.mobileNo,
+        mobileNo: cleanPrimary || '',
+        activationStatus: l.activationStatus || (cleanPrimary ? 'active' : 'pending_mobile'),
+        isActive: Boolean(cleanPrimary) && l.isActive !== false,
+        groupId: l.groupId || '',
+        groupName: l.groupName || l.primaryGroup || 'Sundry Debtors',
+        primaryGroup: l.primaryGroup || l.groupName || 'Sundry Debtors',
+        groupPath: String(l.groupPath || (l.primaryGroup ? `${l.primaryGroup}${l.groupName && l.groupName !== l.primaryGroup ? ` > ${l.groupName}` : ''}` : 'Sundry Debtors')),
         secondaryMobileNos: secondaryList,
         mappedReceiptsCount: mapInfo.count,
         totalMappedAmount: mapInfo.totalMappedAmount,
@@ -142,11 +189,16 @@ export async function GET(req: NextRequest) {
       .filter((l) => l.currentBalance < 0)
       .reduce((s, l) => s + Math.abs(l.currentBalance), 0);
 
+    const activeCount = enrichedLedgers.filter((l) => l.activationStatus === 'active').length;
+    const pendingMobileCount = enrichedLedgers.length - activeCount;
+
     return NextResponse.json({
       success: true,
       ledgers: enrichedLedgers,
       summary: {
         totalLedgers: enrichedLedgers.length,
+        activeCount,
+        pendingMobileCount,
         uniquePartyCount,
         multiLedgerPartyCount,
         totalReceivable: Math.round(totalReceivable * 100) / 100,
@@ -171,31 +223,80 @@ export async function POST(req: NextRequest) {
 
     const ledgerName = String(body.ledgerName || '').trim();
     const rawMobile = String(body.mobileNo || '').trim();
-    const cleanMobile = normalizePartyMobile(rawMobile);
+    const allowPendingMobile = body.allowPendingMobile === true || rawMobile === '';
+    const cleanMobile = rawMobile ? normalizePartyMobile(rawMobile) : '';
 
     if (!ledgerName) {
       return NextResponse.json({ error: 'Ledger Name is mandatory.' }, { status: 400 });
     }
-    if (!cleanMobile || !isValidPartyMobile(cleanMobile)) {
+
+    // Ensure Unique Ledger Name (Tally rule)
+    const existingAll: any[] = await AccountingLedger.find({}).lean();
+    const dupName = existingAll.find(
+      (ex) => String(ex.ledgerName || '').trim().toLowerCase() === ledgerName.toLowerCase()
+    );
+    if (dupName) {
       return NextResponse.json(
-        { error: 'Valid Primary Mobile No. (10–15 digits) is strictly mandatory for every ledger.' },
+        { error: `Ledger "${ledgerName}" already exists (${dupName.ledgerCode || 'Master'}). Ledger Name must be unique.` },
+        { status: 409 }
+      );
+    }
+
+    if (rawMobile && (!cleanMobile || !isValidPartyMobile(cleanMobile))) {
+      return NextResponse.json(
+        { error: 'Valid Primary Mobile No. (10–15 digits) is required when activating a ledger.' },
+        { status: 400 }
+      );
+    }
+    if (!rawMobile && body.allowPendingMobile === false) {
+      return NextResponse.json(
+        { error: 'Valid Primary Mobile No. (10–15 digits) is required to create an active ledger.' },
         { status: 400 }
       );
     }
 
-    // Validate multiple Secondary Mobile Nos. (if provided)
+    // Validate multiple Secondary Mobile Nos. (if provided and Primary exists)
     const rawSecondariesInput =
       body.secondaryMobileNos !== undefined ? body.secondaryMobileNos : body.alternateMobileNo || [];
-    const secParsed = parseAndValidateSecondaryMobiles(rawSecondariesInput, cleanMobile);
+    const secParsed = cleanMobile
+      ? parseAndValidateSecondaryMobiles(rawSecondariesInput, cleanMobile)
+      : { valid: true, cleanSecondaries: [] as string[], error: '' };
     if (!secParsed.valid) {
       return NextResponse.json({ error: secParsed.error }, { status: 400 });
     }
 
+    // Resolve Group hierarchy from AccountingGroup if specified
+    let groupDoc: any = null;
+    if (body.groupId) {
+      groupDoc = await AccountingGroup.findById(String(body.groupId)).lean();
+    } else if (body.groupName) {
+      groupDoc = await AccountingGroup.findOne({ groupNameLower: String(body.groupName).trim().toLowerCase() }).lean();
+    } else {
+      groupDoc = await AccountingGroup.findOne({ groupNameLower: 'sundry debtors' }).lean();
+    }
+
+    const resolvedGroupId = groupDoc ? String(groupDoc._id) : String(body.groupId || '');
+    const resolvedGroupName = groupDoc?.groupName || String(body.groupName || body.primaryGroup || 'Sundry Debtors').trim();
+    const resolvedPrimaryGroup = groupDoc?.primaryGroupName || String(body.primaryGroup || resolvedGroupName).trim();
+    const resolvedGroupPath = (
+      Array.isArray(groupDoc?.pathNames) && groupDoc.pathNames.length > 0
+        ? groupDoc.pathNames
+        : [resolvedPrimaryGroup, ...(resolvedGroupName !== resolvedPrimaryGroup ? [resolvedGroupName] : [])]
+    ).join(' > ');
+
     // Check if another ledger already uses Primary or any Secondary Mobile No.
-    const dupCheck = await findSamePartyLedgersByMobile(cleanMobile, null, secParsed.cleanSecondaries);
+    const dupCheck = cleanMobile
+      ? await findSamePartyLedgersByMobile(cleanMobile, null, secParsed.cleanSecondaries)
+      : {
+          hasSameMobile: false,
+          partyGroupKey: '',
+          warningMessage: '',
+          relatedLedgers: [] as any[],
+          combinedBalance: 0,
+        };
 
     // Allowed to use same Mobile No. across multiple ledgers, BUT show mandatory warning first!
-    if (dupCheck.hasSameMobile && body.allowDuplicateMobile !== true) {
+    if (cleanMobile && dupCheck.hasSameMobile && body.allowDuplicateMobile !== true) {
       return NextResponse.json(
         {
           requiresMobileWarningConfirm: true,
@@ -227,10 +328,17 @@ export async function POST(req: NextRequest) {
       dupCheck.relatedLedgers[0]?.ledgerName ||
       ledgerName;
 
+    const isActivated = Boolean(cleanMobile);
+
     const created = await AccountingLedger.create({
       ledgerCode,
       ledgerName,
       partyName,
+      groupId: resolvedGroupId,
+      groupName: resolvedGroupName,
+      primaryGroup: resolvedPrimaryGroup,
+      groupPath: resolvedGroupPath,
+      activationStatus: isActivated ? 'active' : allowPendingMobile ? 'pending_mobile' : 'active',
       mobileNo: cleanMobile,
       secondaryMobileNos: secParsed.cleanSecondaries,
       alternateMobileNo: secParsed.cleanSecondaries[0] || '',
@@ -240,13 +348,14 @@ export async function POST(req: NextRequest) {
       address: String(body.address || '').trim(),
       notes: String(body.notes || '').trim(),
       openingBalance: signedOpening,
+      openingType: openingType === 'CR' ? 'Cr' : 'Dr',
       totalDebits: 0,
       totalCredits: 0,
       currentBalance: signedOpening,
-      whatsappAutoNotify: body.whatsappAutoNotify !== false,
+      whatsappAutoNotify: isActivated && body.whatsappAutoNotify !== false,
       preferredWhatsappChatKey: String(body.preferredWhatsappChatKey || '').trim(),
       duplicateMobileAcknowledged: dupCheck.hasSameMobile,
-      isActive: true,
+      isActive: isActivated,
       createdBy: user.username,
       lastModifiedBy: user.username,
     });
@@ -299,11 +408,20 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({ error: 'Ledger not found.' }, { status: 404 });
     }
 
-    const nextMobile =
-      body.mobileNo !== undefined ? normalizePartyMobile(body.mobileNo) : normalizePartyMobile(ledger.mobileNo);
-    if (!nextMobile || !isValidPartyMobile(nextMobile)) {
+    const nextMobileRaw =
+      body.mobileNo !== undefined ? String(body.mobileNo || '').trim() : String(ledger.mobileNo || '').trim();
+    const nextMobile = nextMobileRaw ? normalizePartyMobile(nextMobileRaw) : '';
+    const keepPending = !nextMobile && body.allowPendingMobile === true;
+
+    if (nextMobileRaw && (!nextMobile || !isValidPartyMobile(nextMobile))) {
       return NextResponse.json(
-        { error: 'Valid Primary Mobile No. (10–15 digits) is mandatory for every ledger.' },
+        { error: 'Valid Primary Mobile No. (10–15 digits) is mandatory to activate a ledger.' },
+        { status: 400 }
+      );
+    }
+    if (!nextMobile && !keepPending) {
+      return NextResponse.json(
+        { error: 'Primary Mobile No. (10–15 digits) is mandatory to activate this ledger.' },
         { status: 400 }
       );
     }
@@ -315,7 +433,7 @@ export async function PUT(req: NextRequest) {
 
     let nextSecondaries = existingSec.filter((s) => s !== nextMobile);
     let secondariesChanged = false;
-    if (body.secondaryMobileNos !== undefined || body.alternateMobileNo !== undefined) {
+    if (nextMobile && (body.secondaryMobileNos !== undefined || body.alternateMobileNo !== undefined)) {
       const secInput =
         body.secondaryMobileNos !== undefined ? body.secondaryMobileNos : body.alternateMobileNo;
       const secParsed = parseAndValidateSecondaryMobiles(secInput, nextMobile);
@@ -324,12 +442,22 @@ export async function PUT(req: NextRequest) {
       }
       nextSecondaries = secParsed.cleanSecondaries;
       secondariesChanged = nextSecondaries.join(',') !== existingSec.join(',');
+    } else if (!nextMobile) {
+      nextSecondaries = [];
     }
 
     const mobileChanged = nextMobile !== prevMobile;
-    const dupCheck = await findSamePartyLedgersByMobile(nextMobile, ledgerId, nextSecondaries);
+    const dupCheck = nextMobile
+      ? await findSamePartyLedgersByMobile(nextMobile, ledgerId, nextSecondaries)
+      : {
+          hasSameMobile: false,
+          partyGroupKey: '',
+          warningMessage: '',
+          relatedLedgers: [] as any[],
+          combinedBalance: 0,
+        };
 
-    if (dupCheck.hasSameMobile && (mobileChanged || secondariesChanged) && body.allowDuplicateMobile !== true) {
+    if (nextMobile && dupCheck.hasSameMobile && (mobileChanged || secondariesChanged) && body.allowDuplicateMobile !== true) {
       return NextResponse.json(
         {
           requiresMobileWarningConfirm: true,
@@ -348,7 +476,23 @@ export async function PUT(req: NextRequest) {
     if (body.partyName !== undefined) {
       ledger.partyName = String(body.partyName).trim() || ledger.ledgerName;
     }
+    if (body.groupId !== undefined || body.groupName !== undefined) {
+      const gDoc: any = body.groupId
+        ? await AccountingGroup.findById(String(body.groupId)).lean()
+        : await AccountingGroup.findOne({ groupNameLower: String(body.groupName || '').trim().toLowerCase() }).lean();
+      if (gDoc) {
+        ledger.groupId = String(gDoc._id);
+        ledger.groupName = String(gDoc.groupName);
+        ledger.primaryGroup = String(gDoc.primaryGroupName);
+        ledger.groupPath = (Array.isArray(gDoc.pathNames) && gDoc.pathNames.length > 0
+          ? gDoc.pathNames
+          : [String(gDoc.primaryGroupName)]
+        ).join(' > ');
+      }
+    }
     ledger.mobileNo = nextMobile;
+    ledger.activationStatus = nextMobile ? 'active' : 'pending_mobile';
+    ledger.isActive = Boolean(nextMobile);
     ledger.secondaryMobileNos = nextSecondaries;
     ledger.alternateMobileNo = nextSecondaries[0] || '';
     ledger.partyGroupKey = dupCheck.partyGroupKey;

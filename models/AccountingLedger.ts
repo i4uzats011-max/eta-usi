@@ -7,12 +7,19 @@ import { computePartyGroupKeyFromMobile, normalizePartyMobile } from '@/lib/rece
 
 export interface IAccountingLedger extends Document {
   ledgerCode: string;                  // Unique system code e.g. LDG-0001
-  ledgerName: string;                  // Ledger title (e.g. "Ramesh Plastics - Yiwu")
+  ledgerName: string;                  // Unique Ledger title (e.g. "1010 CARGO")
   partyName: string;                   // Master party name (shared across same-mobile ledgers)
-  mobileNo: string;                    // MANDATORY Primary Mobile No.
+  groupId?: string | null;             // Assigned AccountingGroup ID (Main or Nested Sub-Group)
+  groupName: string;                   // Assigned Group / User Sub-Group name (e.g. "KANIKA-SALES", "SALARY")
+  primaryGroup: string;                // Root Primary Group name (e.g. "Sundry Debtors", "Indirect Expenses")
+  groupPath: string;                   // Full hierarchy path e.g. "Sundry Debtors > KANIKA-SALES"
+  activationStatus: 'pending_mobile' | 'active'; // Active ONLY once Primary Mobile No. is entered
+  tallyGuid?: string;                  // Original Tally GUID from master import
+  openingType?: 'Dr' | 'Cr';           // Opening balance direction
+  mobileNo: string;                    // Primary Mobile No. (mandatory to activate live accounting/WhatsApp)
   secondaryMobileNos: string[];        // Multiple Secondary Mobile Nos. (encrypted array)
   alternateMobileNo?: string;          // Legacy first secondary alias for backward compatibility
-  partyGroupKey: string;               // Deterministic hash of normalized Primary Mobile No.
+  partyGroupKey: string;               // Deterministic hash of normalized Primary Mobile No. ('' if pending)
   allMobileGroupKeys: string[];        // Deterministic hashes of Primary + ALL Secondary Mobile Nos. for O(1) lookup
   defaultMarkas: string[];             // Default shipping marks associated with this ledger
   gstin?: string;
@@ -37,10 +44,17 @@ const AccountingLedgerSchema = new Schema<IAccountingLedger>(
     ledgerCode: { type: String, required: true, unique: true, index: true, trim: true },
     ledgerName: { type: String, required: true, trim: true },
     partyName: { type: String, default: '', trim: true },
-    mobileNo: { type: String, required: true, trim: true },
+    groupId: { type: String, default: null, index: true },
+    groupName: { type: String, default: 'Sundry Debtors', index: true, trim: true },
+    primaryGroup: { type: String, default: 'Sundry Debtors', index: true, trim: true },
+    groupPath: { type: String, default: 'Sundry Debtors', trim: true },
+    activationStatus: { type: String, enum: ['pending_mobile', 'active'], default: 'pending_mobile', index: true },
+    tallyGuid: { type: String, default: '', trim: true },
+    openingType: { type: String, enum: ['Dr', 'Cr'], default: 'Dr' },
+    mobileNo: { type: String, default: '', trim: true },
     secondaryMobileNos: { type: [String], default: [] },
     alternateMobileNo: { type: String, default: '', trim: true },
-    partyGroupKey: { type: String, required: true, index: true, trim: true },
+    partyGroupKey: { type: String, default: '', index: true, trim: true },
     allMobileGroupKeys: { type: [String], default: [], index: true },
     defaultMarkas: { type: [String], default: [] },
     gstin: { type: String, default: '', trim: true },
@@ -108,6 +122,12 @@ AccountingLedgerSchema.pre('validate', function (next) {
       this.mobileNo = cleanPrimary;
     }
     this.partyGroupKey = computePartyGroupKeyFromMobile(cleanPrimary);
+    this.activationStatus = 'active';
+    this.isActive = true;
+  } else {
+    this.partyGroupKey = '';
+    this.activationStatus = 'pending_mobile';
+    this.isActive = false;
   }
 
   const anyEncryptedSec = rawSecondaries.some((x) => typeof x === 'string' && isEncryptedValue(x));

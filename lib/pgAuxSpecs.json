@@ -785,5 +785,31 @@
       { "doc": "marka", "col": "marka", "type": "text", "idx": true, "filter": "lower" },
       { "doc": "partyLabel", "col": "party_label", "type": "text" }
     ]
+  },
+  {
+    "collection": "accountinggroups",
+    "table": "accounting_groups",
+    "cols": [
+      { "doc": "groupName", "col": "group_name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "groupNameLower", "col": "group_name_lower", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "parentGroupId", "col": "parent_group_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "parentGroupName", "col": "parent_group_name", "type": "text" },
+      { "doc": "primaryGroupName", "col": "primary_group_name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "groupNature", "col": "group_nature", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "level", "col": "level", "type": "bigint", "idx": true },
+      { "doc": "isPrimary", "col": "is_primary", "type": "bool", "idx": true }
+    ]
+  },
+  {
+    "collection": "accountingstockitems",
+    "table": "accounting_stock_items",
+    "cols": [
+      { "doc": "itemName", "col": "item_name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "itemNameLower", "col": "item_name_lower", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "hsnCode", "col": "hsn_code", "type": "text" },
+      { "doc": "category", "col": "category", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "defaultUnit", "col": "default_unit", "type": "text", "filter": "eq" },
+      { "doc": "isActive", "col": "is_active", "type": "bool", "idx": true }
+    ]
   }
 ]

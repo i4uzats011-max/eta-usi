@@ -617,6 +617,12 @@ function applyModelBusinessHooks(collectionName: string, doc: any): any {
     if (cleanPrimary) {
       if (!isEncryptedValue(d.mobileNo)) d.mobileNo = cleanPrimary;
       d.partyGroupKey = computePartyGroupKeyFromMobile(cleanPrimary);
+      d.activationStatus = 'active';
+      d.isActive = true;
+    } else {
+      d.partyGroupKey = '';
+      d.activationStatus = 'pending_mobile';
+      d.isActive = false;
     }
     const anyEncryptedSec = rawSecondaries.some((x: any) => typeof x === 'string' && isEncryptedValue(x));
     if (!anyEncryptedSec) d.secondaryMobileNos = plainSecondaries;

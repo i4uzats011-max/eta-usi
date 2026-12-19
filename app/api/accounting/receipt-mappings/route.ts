@@ -365,6 +365,15 @@ export async function POST(req: NextRequest) {
     if (!ledger) {
       return NextResponse.json({ error: 'Selected Ledger not found.' }, { status: 404 });
     }
+    if (!ledger.mobileNo || ledger.activationStatus === 'pending_mobile' || !ledger.isActive) {
+      return NextResponse.json(
+        {
+          error: `Ledger "${ledger.ledgerName}" is pending activation. Add its Primary Mobile No. in Account Master first before mapping receipts.`,
+          requiresMobileActivation: true,
+        },
+        { status: 400 }
+      );
+    }
 
     const entries = Array.isArray(body.receipts) ? body.receipts : [body];
     if (entries.length === 0) {

@@ -1220,3 +1220,41 @@ CREATE INDEX IF NOT EXISTS idx_whatsapp_chat_profiles_marka ON whatsapp_chat_pro
 CREATE INDEX IF NOT EXISTS idx_whatsapp_chat_profiles_created_at_desc ON whatsapp_chat_profiles (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_chat_profiles_updated_at_desc ON whatsapp_chat_profiles (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_whatsapp_chat_profiles_raw_doc_gin ON whatsapp_chat_profiles USING GIN (raw_doc);
+
+CREATE TABLE IF NOT EXISTS accounting_groups (
+  id TEXT PRIMARY KEY,
+  group_name TEXT,
+  group_name_lower TEXT,
+  parent_group_id TEXT,
+  parent_group_name TEXT,
+  primary_group_name TEXT,
+  group_nature TEXT,
+  level BIGINT,
+  is_primary BOOLEAN,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  raw_doc JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS idx_accounting_groups_name_lower ON accounting_groups (LOWER(group_name));
+CREATE INDEX IF NOT EXISTS idx_accounting_groups_lower_key ON accounting_groups (group_name_lower);
+CREATE INDEX IF NOT EXISTS idx_accounting_groups_parent_id ON accounting_groups (parent_group_id);
+CREATE INDEX IF NOT EXISTS idx_accounting_groups_primary_lower ON accounting_groups (LOWER(primary_group_name));
+CREATE INDEX IF NOT EXISTS idx_accounting_groups_nature ON accounting_groups (group_nature);
+CREATE INDEX IF NOT EXISTS idx_accounting_groups_raw_doc_gin ON accounting_groups USING GIN (raw_doc);
+
+CREATE TABLE IF NOT EXISTS accounting_stock_items (
+  id TEXT PRIMARY KEY,
+  item_name TEXT,
+  item_name_lower TEXT,
+  hsn_code TEXT,
+  category TEXT,
+  default_unit TEXT,
+  is_active BOOLEAN,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  raw_doc JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS idx_accounting_stock_items_name_lower ON accounting_stock_items (LOWER(item_name));
+CREATE INDEX IF NOT EXISTS idx_accounting_stock_items_lower_key ON accounting_stock_items (item_name_lower);
+CREATE INDEX IF NOT EXISTS idx_accounting_stock_items_is_active ON accounting_stock_items (is_active);
+CREATE INDEX IF NOT EXISTS idx_accounting_stock_items_raw_doc_gin ON accounting_stock_items USING GIN (raw_doc);

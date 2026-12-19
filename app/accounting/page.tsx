@@ -33,9 +33,14 @@ import {
   Calendar,
   Tag,
   Hash,
+  FolderTree,
+  BookOpen,
 } from 'lucide-react';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 import ChangePasswordModal from '@/components/ChangePasswordModal';
+import TallyChartOfAccounts from '@/components/TallyChartOfAccounts';
+import TallyVoucherModal, { TallyModalVoucherType } from '@/components/TallyVoucherModal';
+import TallyReportsPanel from '@/components/TallyReportsPanel';
 
 interface RelatedLedgerMini {
   _id: string;
@@ -63,6 +68,12 @@ interface LedgerItem {
   totalDebits: number;
   totalCredits: number;
   currentBalance: number;
+  activationStatus?: 'pending_mobile' | 'active';
+  isActive?: boolean;
+  groupId?: string;
+  groupName?: string;
+  primaryGroup?: string;
+  groupPath?: string | string[];
   whatsappAutoNotify: boolean;
   preferredWhatsappChatKey?: string;
   mappedReceiptsCount: number;
@@ -126,17 +137,20 @@ export default function AccountingProfilePage() {
   const [showPasswordModal, setShowPasswordModal] = useState(false);
 
   // Active Tab
-  const [activeTab, setActiveTab] = useState<'ledgers' | 'mapping' | 'statement' | 'whatsapp'>('ledgers');
+  const [activeTab, setActiveTab] = useState<'ledgers' | 'chart' | 'mapping' | 'statement' | 'reports' | 'whatsapp'>('ledgers');
 
   // Global feedback banners
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
   const [bannerWarning, setBannerWarning] = useState<string | null>(null);
 
-  // Ledgers state
+  // Ledgers & Tally Groups / Voucher state
   const [ledgers, setLedgers] = useState<LedgerItem[]>([]);
+  const [tallyGroups, setTallyGroups] = useState<Array<{ _id: string; groupName: string; pathNames?: string[] }>>([]);
   const [ledgerSummary, setLedgerSummary] = useState({
     totalLedgers: 0,
+    activeCount: 0,
+    pendingMobileCount: 0,
     uniquePartyCount: 0,
     multiLedgerPartyCount: 0,
     totalReceivable: 0,
@@ -144,11 +158,17 @@ export default function AccountingProfilePage() {
   });
   const [loadingLedgers, setLoadingLedgers] = useState(true);
   const [ledgerSearch, setLedgerSearch] = useState('');
-  const [ledgerFilter, setLedgerFilter] = useState<'all' | 'multi_mobile' | 'receivable' | 'payable'>('all');
+  const [ledgerFilter, setLedgerFilter] = useState<'active' | 'pending_mobile' | 'all' | 'multi_mobile' | 'receivable' | 'payable'>('active');
+
+  // Tally Prime Voucher Gateway Modal
+  const [showTallyVoucherModal, setShowTallyVoucherModal] = useState(false);
+  const [tallyModalType, setTallyModalType] = useState<TallyModalVoucherType>('SALE');
 
   // Create / Edit Ledger Modal
   const [showLedgerModal, setShowLedgerModal] = useState(false);
   const [editingLedger, setEditingLedger] = useState<LedgerItem | null>(null);
+  const [formAllowPendingMobile, setFormAllowPendingMobile] = useState(false);
+  const [formGroupId, setFormGroupId] = useState('');
   const [formMobile, setFormMobile] = useState('');
   const [formSecondaries, setFormSecondaries] = useState<string[]>([]);
   const [formLedgerName, setFormLedgerName] = useState('');
@@ -266,15 +286,23 @@ export default function AccountingProfilePage() {
   const fetchLedgers = useCallback(async () => {
     setLoadingLedgers(true);
     try {
-      const res = await fetch('/api/accounting/ledgers', { cache: 'no-store' });
-      const data = await res.json();
+      const [res, grpRes] = await Promise.all([
+        fetch('/api/accounting/ledgers?scope=all', { cache: 'no-store' }),
+        fetch('/api/accounting/groups', { cache: 'no-store' }),
+      ]);
+      const [data, grpData] = await Promise.all([res.json(), grpRes.json()]);
+      if (grpRes.ok && Array.isArray(grpData.groups)) {
+        setTallyGroups(grpData.groups);
+      }
       if (res.ok && data.success) {
-        setLedgers(data.ledgers || []);
+        const list: LedgerItem[] = data.ledgers || [];
+        setLedgers(list);
         if (data.summary) setLedgerSummary(data.summary);
-        if (!statementLedgerId && data.ledgers?.length > 0) {
-          setStatementLedgerId(data.ledgers[0]._id);
-          setWaTargetLedgerId(data.ledgers[0]._id);
-          setTargetMapLedgerId(data.ledgers[0]._id);
+        const firstActive = list.find((l) => Boolean(l.mobileNo) && l.activationStatus !== 'pending_mobile');
+        if (!statementLedgerId && firstActive) {
+          setStatementLedgerId(firstActive._id);
+          setWaTargetLedgerId(firstActive._id);
+          setTargetMapLedgerId(firstActive._id);
         }
       }
     } catch (err: any) {
@@ -427,8 +455,44 @@ export default function AccountingProfilePage() {
       .catch(() => {});
   }, [activeTab, waTargetLedgerId, waMode]);
 
-  const openCreateLedgerModal = () => {
+  // Tally Keyboard Shortcuts (F4, F6, F7, F8, F9, Alt+5 Payment)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (authChecking || showLedgerModal || showPasswordModal || showManualMapModal) return;
+      if (e.key === 'F4') {
+        e.preventDefault();
+        setTallyModalType('CONTRA');
+        setShowTallyVoucherModal(true);
+      } else if (e.altKey && e.key === '5') {
+        e.preventDefault();
+        setTallyModalType('PAYMENT');
+        setShowTallyVoucherModal(true);
+      } else if (e.key === 'F6') {
+        e.preventDefault();
+        setTallyModalType('RECEIPT');
+        setShowTallyVoucherModal(true);
+      } else if (e.key === 'F7') {
+        e.preventDefault();
+        setTallyModalType('JOURNAL');
+        setShowTallyVoucherModal(true);
+      } else if (e.key === 'F8') {
+        e.preventDefault();
+        setTallyModalType('SALE');
+        setShowTallyVoucherModal(true);
+      } else if (e.key === 'F9') {
+        e.preventDefault();
+        setTallyModalType('PURCHASE');
+        setShowTallyVoucherModal(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authChecking, showLedgerModal, showPasswordModal, showManualMapModal]);
+
+  const openCreateLedgerModal = (presetGroupId = '') => {
     setEditingLedger(null);
+    setFormAllowPendingMobile(false);
+    setFormGroupId(presetGroupId);
     setFormMobile('');
     setFormSecondaries([]);
     setFormLedgerName('');
@@ -453,6 +517,9 @@ export default function AccountingProfilePage() {
 
   const openEditLedgerModal = (l: LedgerItem) => {
     setEditingLedger(l);
+    const hasMobile = Boolean(l.mobileNo) && l.activationStatus !== 'pending_mobile';
+    setFormAllowPendingMobile(!hasMobile);
+    setFormGroupId(l.groupId || '');
     setFormMobile(l.mobileNo || '');
     setFormSecondaries(Array.isArray(l.secondaryMobileNos) ? [...l.secondaryMobileNos] : []);
     setFormLedgerName(l.ledgerName || '');
@@ -498,6 +565,8 @@ export default function AccountingProfilePage() {
           ledgerId: editingLedger?._id,
           ledgerName: formLedgerName.trim(),
           partyName: formPartyName.trim(),
+          groupId: formGroupId || undefined,
+          allowPendingMobile: formAllowPendingMobile || !formMobile.trim(),
           mobileNo: formMobile.trim(),
           secondaryMobileNos: formSecondaries.map((s) => s.trim()).filter(Boolean),
           defaultMarkas: formMarkas,
@@ -529,9 +598,12 @@ export default function AccountingProfilePage() {
       }
 
       setShowLedgerModal(false);
+      const isPending = data.ledger.activationStatus === 'pending_mobile' || !data.ledger.mobileNo;
       setBannerSuccess(
-        editingLedger
-          ? `Ledger "${data.ledger.ledgerName}" updated.`
+        isPending
+          ? `Ledger "${data.ledger.ledgerName}" saved in Profiling Mode (Pending Mobile). Add Mobile No. anytime to activate.`
+          : editingLedger
+          ? `Ledger "${data.ledger.ledgerName}" activated/updated (+91-${data.ledger.mobileNo}).`
           : `Ledger "${data.ledger.ledgerName}" (${data.ledger.ledgerCode}) created with Primary Mobile +91-${data.ledger.mobileNo}.`
       );
       if (data.samePartyWarning) {
@@ -742,10 +814,21 @@ export default function AccountingProfilePage() {
     router.replace('/accounting/login?logged_out=true');
   };
 
+  const activeLedgers = useMemo(
+    () =>
+      ledgers.filter(
+        (l) => Boolean(l.mobileNo) && l.activationStatus !== 'pending_mobile' && l.isActive !== false
+      ),
+    [ledgers]
+  );
+
   const filteredLedgers = useMemo(() => {
     const q = ledgerSearch.trim().toLowerCase();
     return ledgers.filter((l) => {
-      if (ledgerFilter === 'multi_mobile' && !l.hasMultipleLedgersOnSameMobile) return false;
+      const isAct = Boolean(l.mobileNo) && l.activationStatus !== 'pending_mobile' && l.isActive !== false;
+      if (ledgerFilter === 'active' && !isAct) return false;
+      if (ledgerFilter === 'pending_mobile' && isAct) return false;
+      if (ledgerFilter === 'multi_mobile' && (!isAct || !l.hasMultipleLedgersOnSameMobile)) return false;
       if (ledgerFilter === 'receivable' && l.currentBalance <= 0) return false;
       if (ledgerFilter === 'payable' && l.currentBalance >= 0) return false;
       if (!q) return true;
@@ -753,6 +836,8 @@ export default function AccountingProfilePage() {
         l.ledgerName.toLowerCase().includes(q) ||
         l.ledgerCode.toLowerCase().includes(q) ||
         l.mobileNo.toLowerCase().includes(q) ||
+        (l.groupName || '').toLowerCase().includes(q) ||
+        (l.primaryGroup || '').toLowerCase().includes(q) ||
         (l.secondaryMobileNos || []).some((sm) => sm.toLowerCase().includes(q)) ||
         (l.partyName || '').toLowerCase().includes(q) ||
         (l.defaultMarkas || []).some((m) => m.toLowerCase().includes(q))
@@ -926,7 +1011,7 @@ export default function AccountingProfilePage() {
               {ledgerSummary.totalLedgers}
             </span>
             <span className="text-[11px] text-indigo-300">
-              {ledgerSummary.uniquePartyCount} unique mobile parties
+              {ledgerSummary.activeCount || activeLedgers.length} active · {ledgerSummary.pendingMobileCount || Math.max(0, ledgers.length - activeLedgers.length)} pending mobile
             </span>
           </div>
 
@@ -965,17 +1050,51 @@ export default function AccountingProfilePage() {
           </div>
         </div>
 
+        {/* Tally Prime Quick Gateway Function Bar */}
+        <div className="bg-slate-900/90 border border-indigo-800/40 rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+            <span className="px-2 py-1 text-[10px] font-mono uppercase text-amber-300">Tally Gateway:</span>
+            {(
+              [
+                { type: 'CONTRA', label: 'F4 Contra', cls: 'bg-cyan-950/70 border-cyan-700/50 text-cyan-200 hover:bg-cyan-900/70' },
+                { type: 'PAYMENT', label: 'F5 Payment', cls: 'bg-rose-950/70 border-rose-700/50 text-rose-200 hover:bg-rose-900/70' },
+                { type: 'RECEIPT', label: 'F6 Receipt', cls: 'bg-emerald-950/70 border-emerald-700/50 text-emerald-200 hover:bg-emerald-900/70' },
+                { type: 'JOURNAL', label: 'F7 Journal', cls: 'bg-violet-950/70 border-violet-700/50 text-violet-200 hover:bg-violet-900/70' },
+                { type: 'SALE', label: 'F8 Sales + PDF', cls: 'bg-indigo-600 border-indigo-400 text-white hover:bg-indigo-500 shadow' },
+                { type: 'PURCHASE', label: 'F9 Purchase', cls: 'bg-amber-950/70 border-amber-700/50 text-amber-200 hover:bg-amber-900/70' },
+              ] as const
+            ).map((btn) => (
+              <button
+                key={btn.type}
+                type="button"
+                onClick={() => {
+                  setTallyModalType(btn.type);
+                  setShowTallyVoucherModal(true);
+                }}
+                className={`px-3 py-1.5 rounded-xl border transition cursor-pointer ${btn.cls}`}
+              >
+                {btn.label}
+              </button>
+            ))}
+          </div>
+          <span className="text-[10px] font-mono text-slate-400 hidden sm:inline">
+            Shortcuts: F4 Contra · Alt+5 Payment · F6 Receipt · F7 Journal · F8 Sales · F9 Purchase
+          </span>
+        </div>
+
         {/* Navigation Tabs */}
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
           {[
-            { id: 'ledgers', label: '1. Party Ledgers (Mobile Primary)', icon: <Users className="w-4 h-4" /> },
+            { id: 'ledgers', label: `1. Active Party Ledgers (${activeLedgers.length})`, icon: <Users className="w-4 h-4" /> },
+            { id: 'chart', label: `2. Master Groups & Profiling (${ledgers.length})`, icon: <FolderTree className="w-4 h-4" /> },
             {
               id: 'mapping',
-              label: `2. Map Receipts to Ledger (${receiptCounts.unmappedCount} Unmapped)`,
+              label: `3. Map Receipts (${receiptCounts.unmappedCount} Unmapped)`,
               icon: <Link2 className="w-4 h-4" />,
             },
-            { id: 'statement', label: '3. Khata Statement & Payments', icon: <IndianRupee className="w-4 h-4" /> },
-            { id: 'whatsapp', label: '4. WhatsApp Automation', icon: <MessageSquare className="w-4 h-4" /> },
+            { id: 'statement', label: '4. Khata Statement', icon: <IndianRupee className="w-4 h-4" /> },
+            { id: 'reports', label: '5. Tally Reports & P&L', icon: <BookOpen className="w-4 h-4" /> },
+            { id: 'whatsapp', label: '6. WhatsApp Automation', icon: <MessageSquare className="w-4 h-4" /> },
           ].map((t) => (
             <button
               key={t.id}
@@ -1013,6 +1132,8 @@ export default function AccountingProfilePage() {
                   onChange={(e) => setLedgerFilter(e.target.value as any)}
                   className="px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200"
                 >
+                  <option value="active">Active Ledgers ({activeLedgers.length})</option>
+                  <option value="pending_mobile">⏳ Pending Mobile ({Math.max(0, ledgers.length - activeLedgers.length)})</option>
                   <option value="all">All Ledgers ({ledgers.length})</option>
                   <option value="multi_mobile">⚠️ Same-Mobile Multi-Ledger Only</option>
                   <option value="receivable">Receivable (Lena &gt; 0)</option>
@@ -1020,7 +1141,7 @@ export default function AccountingProfilePage() {
                 </select>
 
                 <button
-                  onClick={openCreateLedgerModal}
+                  onClick={() => openCreateLedgerModal()}
                   className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
@@ -1074,10 +1195,21 @@ export default function AccountingProfilePage() {
 
                           <td className="py-3 px-4">
                             <div className="space-y-1">
-                              <div className="inline-flex items-center gap-1.5 font-mono font-bold text-emerald-300 bg-emerald-950/60 border border-emerald-700/50 px-2.5 py-1 rounded-lg">
-                                <Phone className="w-3.5 h-3.5 text-emerald-400" />
-                                <span>Primary: +91-{l.mobileNo}</span>
-                              </div>
+                              {l.mobileNo && l.activationStatus !== 'pending_mobile' ? (
+                                <div className="inline-flex items-center gap-1.5 font-mono font-bold text-emerald-300 bg-emerald-950/60 border border-emerald-700/50 px-2.5 py-1 rounded-lg">
+                                  <Phone className="w-3.5 h-3.5 text-emerald-400" />
+                                  <span>Primary: +91-{l.mobileNo}</span>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditLedgerModal(l)}
+                                  className="inline-flex items-center gap-1.5 font-mono font-bold text-amber-200 bg-amber-950/70 hover:bg-amber-900 border border-amber-600/50 px-2.5 py-1 rounded-lg cursor-pointer"
+                                >
+                                  <Phone className="w-3.5 h-3.5 text-amber-400" />
+                                  <span>⏳ Pending Mobile · Add to Activate</span>
+                                </button>
+                              )}
                               {Array.isArray(l.secondaryMobileNos) && l.secondaryMobileNos.length > 0 && (
                                 <div className="flex flex-wrap gap-1">
                                   {l.secondaryMobileNos.map((sm, idx) => (
@@ -1205,7 +1337,24 @@ export default function AccountingProfilePage() {
           </div>
         )}
 
-        {/* ───────────────── TAB 2: MAP RECEIPTS TO LEDGER ───────────────── */}
+        {/* ───────────────── TAB 2: TALLY ACCOUNT MASTER & GROUP TREE ───────────────── */}
+        {activeTab === 'chart' && (
+          <TallyChartOfAccounts
+            ledgers={ledgers}
+            onRefreshAll={fetchLedgers}
+            onActivateOrEditLedger={(l) => {
+              const full = ledgers.find((x) => x._id === l._id);
+              if (full) openEditLedgerModal(full);
+            }}
+            onCreateLedgerInGroup={(gid) => openCreateLedgerModal(gid)}
+            onBanner={(type, msg) => {
+              if (type === 'success') setBannerSuccess(msg);
+              else setBannerError(msg);
+            }}
+          />
+        )}
+
+        {/* ───────────────── TAB 3: MAP RECEIPTS TO LEDGER ───────────────── */}
         {activeTab === 'mapping' && (
           <div className="space-y-4">
             {/* Target Ledger & Batch Mapping Bar */}
@@ -1220,8 +1369,8 @@ export default function AccountingProfilePage() {
                     onChange={(e) => setTargetMapLedgerId(e.target.value)}
                     className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-indigo-600/50 text-xs text-white font-semibold"
                   >
-                    <option value="">-- Choose Ledger to Map Receipts --</option>
-                    {ledgers.map((l) => (
+                    <option value="">-- Choose Active Ledger to Map Receipts --</option>
+                    {activeLedgers.map((l) => (
                       <option key={l._id} value={l._id}>
                         {l.ledgerName} ({l.ledgerCode}) — 📱 {l.mobileNo}
                         {l.hasMultipleLedgersOnSameMobile ? ` [⚠️ ${l.sameMobileLedgerCount} Same-Mobile Ledgers]` : ''}
@@ -1542,8 +1691,8 @@ export default function AccountingProfilePage() {
                   onChange={(e) => setStatementLedgerId(e.target.value)}
                   className="px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white font-semibold min-w-[270px]"
                 >
-                  <option value="">-- Select Ledger --</option>
-                  {ledgers.map((l) => (
+                  <option value="">-- Select Active Ledger --</option>
+                  {activeLedgers.map((l) => (
                     <option key={l._id} value={l._id}>
                       {l.ledgerName} ({l.ledgerCode}) — 📱 {l.mobileNo} ({fmtINR(l.currentBalance)}{' '}
                       {l.currentBalance >= 0 ? 'Dr' : 'Cr'})
@@ -1573,7 +1722,17 @@ export default function AccountingProfilePage() {
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => {
-                    setVchLedgerId(statementLedgerId || ledgers[0]?._id || '');
+                    setTallyModalType('SALE');
+                    setShowTallyVoucherModal(true);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileText className="w-4 h-4" />
+                  <span>+ Tally Voucher (F4-F9 / Invoice PDF)</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setVchLedgerId(statementLedgerId || activeLedgers[0]?._id || '');
                     setVchType('PAYMENT_RECEIVED');
                     setShowVoucherModal(true);
                   }}
@@ -1687,7 +1846,18 @@ export default function AccountingProfilePage() {
           </div>
         )}
 
-        {/* ───────────────── TAB 4: WHATSAPP AUTOMATION ───────────────── */}
+        {/* ───────────────── TAB 5: TALLY REPORTS (DAY BOOK, TRIAL BALANCE, P&L, B/S) ───────────────── */}
+        {activeTab === 'reports' && (
+          <TallyReportsPanel
+            onRefreshAll={fetchLedgers}
+            onBanner={(type, msg) => {
+              if (type === 'success') setBannerSuccess(msg);
+              else setBannerError(msg);
+            }}
+          />
+        )}
+
+        {/* ───────────────── TAB 6: WHATSAPP AUTOMATION ───────────────── */}
         {activeTab === 'whatsapp' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Left: How Accounting WhatsApp Automation Works + Bot Status */}
@@ -1759,7 +1929,7 @@ export default function AccountingProfilePage() {
                     onChange={(e) => setWaTargetLedgerId(e.target.value)}
                     className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
                   >
-                    {ledgers.map((l) => (
+                    {activeLedgers.map((l) => (
                       <option key={l._id} value={l._id}>
                         {l.ledgerName} ({l.ledgerCode}) — 📱 +91-{l.mobileNo}
                       </option>
@@ -1902,16 +2072,48 @@ export default function AccountingProfilePage() {
             </div>
 
             <form onSubmit={handleSaveLedger} className="p-6 space-y-4 text-xs">
+              {/* Group Hierarchy Selector + Profiling Mode Toggle */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-mono uppercase text-amber-300 mb-1 font-bold">
+                    Under Tally Group / Sub-Group
+                  </label>
+                  <select
+                    value={formGroupId}
+                    onChange={(e) => setFormGroupId(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white"
+                  >
+                    <option value="">Sundry Debtors (Default)</option>
+                    {tallyGroups.map((g) => (
+                      <option key={g._id} value={g._id}>
+                        {g.pathNames && g.pathNames.length > 0 ? g.pathNames.join(' → ') : g.groupName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-700/40 flex items-center gap-2 cursor-pointer self-end">
+                  <input
+                    type="checkbox"
+                    checked={formAllowPendingMobile}
+                    onChange={(e) => setFormAllowPendingMobile(e.target.checked)}
+                  />
+                  <span className="text-[11px] text-amber-200 leading-tight">
+                    <b>Profiling Mode:</b> Save without Mobile first (activate later)
+                  </span>
+                </label>
+              </div>
+
               {/* 1. Primary Mobile No. FIRST */}
               <div>
                 <label className="block font-mono uppercase text-emerald-300 mb-1 font-bold">
-                  1. Primary Mobile No. (Mandatory) *
+                  1. Primary Mobile No. {formAllowPendingMobile ? '(Enter to Activate Ledger)' : '(Mandatory to Activate) *'}
                 </label>
                 <div className="relative">
                   <Phone className="w-4 h-4 text-emerald-400 absolute left-3.5 top-3" />
                   <input
                     type="tel"
-                    required
+                    required={!formAllowPendingMobile}
                     value={formMobile}
                     onChange={(e) => setFormMobile(e.target.value)}
                     placeholder="10-digit Primary WhatsApp / Mobile No. (e.g. 9876543210)"
@@ -2426,6 +2628,22 @@ export default function AccountingProfilePage() {
           </div>
         </div>
       )}
+
+      <TallyVoucherModal
+        isOpen={showTallyVoucherModal}
+        initialType={tallyModalType}
+        initialLedgerId={statementLedgerId}
+        activeLedgers={activeLedgers}
+        onClose={() => setShowTallyVoucherModal(false)}
+        onSaved={async () => {
+          await fetchLedgers();
+          if (activeTab === 'statement') await fetchStatement();
+        }}
+        onBanner={(type, msg) => {
+          if (type === 'success') setBannerSuccess(msg);
+          else setBannerError(msg);
+        }}
+      />
 
       <ChangePasswordModal
         isOpen={showPasswordModal}
