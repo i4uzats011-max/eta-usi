@@ -1,4 +1,5 @@
 import mongoose, { Schema, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { UserRole } from '@/lib/auth';
@@ -47,4 +48,4 @@ const RoleCredential: Model<IRoleCredential> =
   mongoose.models.RoleCredential ||
   mongoose.model<IRoleCredential>('RoleCredential', RoleCredentialSchema);
 
-export default RoleCredential;
+export default createPgAwareModel(RoleCredential);

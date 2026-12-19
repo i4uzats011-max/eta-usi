@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { ClearanceTemplateFormatId } from '@/models/ClearanceTemplate';
@@ -84,5 +85,5 @@ const ClearanceVectorDocSchema = new Schema<IClearanceVectorDoc>(
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.ClearanceVectorDoc) { ClearanceVectorDocSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ClearanceVectorDoc); }
-export default mongoose.models.ClearanceVectorDoc ||
-  mongoose.model<IClearanceVectorDoc>('ClearanceVectorDoc', ClearanceVectorDocSchema);
+export default createPgAwareModel(mongoose.models.ClearanceVectorDoc ||
+  mongoose.model<IClearanceVectorDoc>('ClearanceVectorDoc', ClearanceVectorDocSchema));

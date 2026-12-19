@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -91,4 +92,4 @@ const ReceiptTracking: Model<IReceiptTracking> =
   mongoose.models.ReceiptTracking ||
   mongoose.model<IReceiptTracking>('ReceiptTracking', ReceiptTrackingSchema);
 
-export default ReceiptTracking;
+export default createPgAwareModel(ReceiptTracking);

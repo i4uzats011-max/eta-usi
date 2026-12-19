@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -345,4 +346,4 @@ ShipmentSchema.index({ status: 1 });
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.Shipment) { ShipmentSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Shipment); }
-export default mongoose.models.Shipment || mongoose.model<IShipment>('Shipment', ShipmentSchema);
+export default createPgAwareModel(mongoose.models.Shipment || mongoose.model<IShipment>('Shipment', ShipmentSchema));

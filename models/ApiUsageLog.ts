@@ -1,4 +1,5 @@
 import mongoose, { Schema } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -46,5 +47,5 @@ ApiUsageLogSchema.index({ apiName: 1, createdAt: -1 });
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.ApiUsageLog) { ApiUsageLogSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ApiUsageLog); }
-export default mongoose.models.ApiUsageLog ||
-  mongoose.model('ApiUsageLog', ApiUsageLogSchema);
+export default createPgAwareModel(mongoose.models.ApiUsageLog ||
+  mongoose.model('ApiUsageLog', ApiUsageLogSchema));

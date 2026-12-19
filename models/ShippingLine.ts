@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -82,4 +83,4 @@ const ShippingLineSchema = new Schema<IShippingLine>(
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.ShippingLine) { ShippingLineSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ShippingLine); }
-export default mongoose.models.ShippingLine || mongoose.model<IShippingLine>('ShippingLine', ShippingLineSchema);
+export default createPgAwareModel(mongoose.models.ShippingLine || mongoose.model<IShippingLine>('ShippingLine', ShippingLineSchema));

@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -40,4 +41,4 @@ const EwayCredential: mongoose.Model<IEwayCredential> =
   (mongoose.models && mongoose.models.EwayCredential) ||
   mongoose.model<IEwayCredential>('EwayCredential', EwayCredentialSchema);
 
-export default EwayCredential;
+export default createPgAwareModel(EwayCredential);

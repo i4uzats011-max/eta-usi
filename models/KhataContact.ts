@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -34,5 +35,5 @@ const KhataContactSchema = new Schema<IKhataContact>(
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.KhataContact) { KhataContactSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.KhataContact); }
-export default mongoose.models.KhataContact ||
-  mongoose.model<IKhataContact>('KhataContact', KhataContactSchema);
+export default createPgAwareModel(mongoose.models.KhataContact ||
+  mongoose.model<IKhataContact>('KhataContact', KhataContactSchema));

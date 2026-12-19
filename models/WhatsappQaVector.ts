@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -64,5 +65,5 @@ WhatsappQaVectorSchema.index({ createdAt: -1 });
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.WhatsappQaVector) { WhatsappQaVectorSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.WhatsappQaVector); }
-export default (mongoose.models.WhatsappQaVector as mongoose.Model<IWhatsappQaVector>) ||
-  mongoose.model<IWhatsappQaVector>('WhatsappQaVector', WhatsappQaVectorSchema);
+export default createPgAwareModel((mongoose.models.WhatsappQaVector as mongoose.Model<IWhatsappQaVector>) ||
+  mongoose.model<IWhatsappQaVector>('WhatsappQaVector', WhatsappQaVectorSchema));

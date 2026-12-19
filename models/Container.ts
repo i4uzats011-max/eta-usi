@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { computeContainerStatus, hasActualContainerNumber } from '@/lib/containerStatus';
@@ -260,4 +261,4 @@ ContainerSchema.pre(['findOneAndUpdate', 'updateOne'], function (next) {
 if (MODEL_ENCRYPTION_CONFIG.Container) {
   ContainerSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Container);
 }
-export default mongoose.models.Container || mongoose.model<IContainer>('Container', ContainerSchema);
+export default createPgAwareModel(mongoose.models.Container || mongoose.model<IContainer>('Container', ContainerSchema));

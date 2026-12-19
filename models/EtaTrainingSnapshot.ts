@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -213,5 +214,5 @@ EtaTrainingSnapshotSchema.index({ container: 1, snapshotDate: 1 }, { unique: tru
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.EtaTrainingSnapshot) { EtaTrainingSnapshotSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.EtaTrainingSnapshot); }
-export default mongoose.models.EtaTrainingSnapshot ||
-  mongoose.model<IEtaTrainingSnapshot>('EtaTrainingSnapshot', EtaTrainingSnapshotSchema);
+export default createPgAwareModel(mongoose.models.EtaTrainingSnapshot ||
+  mongoose.model<IEtaTrainingSnapshot>('EtaTrainingSnapshot', EtaTrainingSnapshotSchema), 'eta_training_snapshots');

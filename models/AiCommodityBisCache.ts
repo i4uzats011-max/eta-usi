@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -48,5 +49,5 @@ AiCommodityBisCacheSchema.index({ verifiedAt: -1 });
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.AiCommodityBisCache) { AiCommodityBisCacheSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.AiCommodityBisCache); }
-export default mongoose.models.AiCommodityBisCache ||
-  mongoose.model<IAiCommodityBisCache>('AiCommodityBisCache', AiCommodityBisCacheSchema);
+export default createPgAwareModel(mongoose.models.AiCommodityBisCache ||
+  mongoose.model<IAiCommodityBisCache>('AiCommodityBisCache', AiCommodityBisCacheSchema));

@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -317,5 +318,5 @@ LoadingPlanPredictionSchema.index({ appliedContainer: 1, status: 1 });
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.LoadingPlanPrediction) { LoadingPlanPredictionSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.LoadingPlanPrediction); }
-export default mongoose.models.LoadingPlanPrediction ||
-  mongoose.model<ILoadingPlanPrediction>('LoadingPlanPrediction', LoadingPlanPredictionSchema);
+export default createPgAwareModel(mongoose.models.LoadingPlanPrediction ||
+  mongoose.model<ILoadingPlanPrediction>('LoadingPlanPrediction', LoadingPlanPredictionSchema));

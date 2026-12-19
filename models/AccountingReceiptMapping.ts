@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { decryptValue, isEncryptedValue } from '@/lib/cryptoEngine';
@@ -104,4 +105,4 @@ const AccountingReceiptMapping: mongoose.Model<IAccountingReceiptMapping> =
   mongoose.models.AccountingReceiptMapping ||
   mongoose.model<IAccountingReceiptMapping>('AccountingReceiptMapping', AccountingReceiptMappingSchema);
 
-export default AccountingReceiptMapping;
+export default createPgAwareModel(AccountingReceiptMapping);

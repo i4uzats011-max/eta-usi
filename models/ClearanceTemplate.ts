@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -68,5 +69,5 @@ const ClearanceTemplateSchema = new Schema<IClearanceTemplate>(
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.ClearanceTemplate) { ClearanceTemplateSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.ClearanceTemplate); }
-export default mongoose.models.ClearanceTemplate ||
-  mongoose.model<IClearanceTemplate>('ClearanceTemplate', ClearanceTemplateSchema);
+export default createPgAwareModel(mongoose.models.ClearanceTemplate ||
+  mongoose.model<IClearanceTemplate>('ClearanceTemplate', ClearanceTemplateSchema));

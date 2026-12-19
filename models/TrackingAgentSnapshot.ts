@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -53,4 +54,4 @@ const TrackingAgentSnapshot: Model<ITrackingAgentSnapshot> =
   mongoose.models.TrackingAgentSnapshot ||
   mongoose.model<ITrackingAgentSnapshot>('TrackingAgentSnapshot', TrackingAgentSnapshotSchema);
 
-export default TrackingAgentSnapshot;
+export default createPgAwareModel(TrackingAgentSnapshot, 'tracking_agent_snapshots');

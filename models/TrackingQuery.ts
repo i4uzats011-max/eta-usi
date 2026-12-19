@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -42,4 +43,4 @@ const TrackingQuery: Model<ITrackingQuery> =
   mongoose.models.TrackingQuery ||
   mongoose.model<ITrackingQuery>('TrackingQuery', TrackingQuerySchema);
 
-export default TrackingQuery;
+export default createPgAwareModel(TrackingQuery);

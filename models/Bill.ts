@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -342,4 +343,4 @@ const Bill: mongoose.Model<IBill> =
   (mongoose.models && mongoose.models.Bill) ||
   mongoose.model<IBill>('Bill', BillSchema);
 
-export default Bill;
+export default createPgAwareModel(Bill);

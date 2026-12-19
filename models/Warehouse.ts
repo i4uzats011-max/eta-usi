@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -54,4 +55,4 @@ const WarehouseSchema = new Schema<IWarehouse>(
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.Warehouse) { WarehouseSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.Warehouse); }
-export default mongoose.models.Warehouse || mongoose.model<IWarehouse>('Warehouse', WarehouseSchema);
+export default createPgAwareModel(mongoose.models.Warehouse || mongoose.model<IWarehouse>('Warehouse', WarehouseSchema));

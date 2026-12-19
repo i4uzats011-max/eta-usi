@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -74,4 +75,4 @@ if (MODEL_ENCRYPTION_CONFIG.UserLocation) { UserLocationSchema.plugin(mongooseEn
 const UserLocation: Model<IUserLocation> =
   mongoose.models.UserLocation || mongoose.model<IUserLocation>('UserLocation', UserLocationSchema);
 
-export default UserLocation;
+export default createPgAwareModel(UserLocation);

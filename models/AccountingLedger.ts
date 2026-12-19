@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { decryptValue, isEncryptedValue } from '@/lib/cryptoEngine';
@@ -140,4 +141,4 @@ const AccountingLedger: mongoose.Model<IAccountingLedger> =
   mongoose.models.AccountingLedger ||
   mongoose.model<IAccountingLedger>('AccountingLedger', AccountingLedgerSchema);
 
-export default AccountingLedger;
+export default createPgAwareModel(AccountingLedger);

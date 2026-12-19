@@ -1,4 +1,5 @@
 import mongoose, { Schema, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -115,4 +116,4 @@ if (MODEL_ENCRYPTION_CONFIG.VisitorLog) { VisitorLogSchema.plugin(mongooseEncryp
 const VisitorLog: Model<IVisitorLog> =
   mongoose.models.VisitorLog || mongoose.model<IVisitorLog>('VisitorLog', VisitorLogSchema);
 
-export default VisitorLog;
+export default createPgAwareModel(VisitorLog);

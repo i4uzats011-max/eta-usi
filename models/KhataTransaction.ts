@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -97,5 +98,5 @@ const KhataTransactionSchema = new Schema<IKhataTransaction>(
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.KhataTransaction) { KhataTransactionSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.KhataTransaction); }
-export default mongoose.models.KhataTransaction ||
-  mongoose.model<IKhataTransaction>('KhataTransaction', KhataTransactionSchema);
+export default createPgAwareModel(mongoose.models.KhataTransaction ||
+  mongoose.model<IKhataTransaction>('KhataTransaction', KhataTransactionSchema));

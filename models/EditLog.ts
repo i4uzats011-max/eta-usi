@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -49,4 +50,4 @@ if (MODEL_ENCRYPTION_CONFIG.EditLog) { EditLogSchema.plugin(mongooseEncryptPlugi
 const EditLog: Model<IEditLog> =
   mongoose.models.EditLog || mongoose.model<IEditLog>('EditLog', EditLogSchema);
 
-export default EditLog;
+export default createPgAwareModel(EditLog, 'edit_logs');

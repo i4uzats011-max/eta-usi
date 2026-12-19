@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -71,4 +72,4 @@ UploadHistorySchema.index({ warehouse: 1, uploadType: 1 });
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.UploadHistory) { UploadHistorySchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.UploadHistory); }
-export default mongoose.models.UploadHistory || mongoose.model<IUploadHistory>('UploadHistory', UploadHistorySchema);
+export default createPgAwareModel(mongoose.models.UploadHistory || mongoose.model<IUploadHistory>('UploadHistory', UploadHistorySchema));

@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -71,4 +72,4 @@ const SalesMessage: Model<ISalesMessage> =
   mongoose.models.SalesMessage ||
   mongoose.model<ISalesMessage>('SalesMessage', SalesMessageSchema);
 
-export default SalesMessage;
+export default createPgAwareModel(SalesMessage);

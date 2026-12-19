@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -219,5 +220,5 @@ const DraftLoadingPlanSchema = new Schema<IDraftLoadingPlan>(
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.DraftLoadingPlan) { DraftLoadingPlanSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.DraftLoadingPlan); }
-export default mongoose.models.DraftLoadingPlan ||
-  mongoose.model<IDraftLoadingPlan>('DraftLoadingPlan', DraftLoadingPlanSchema);
+export default createPgAwareModel(mongoose.models.DraftLoadingPlan ||
+  mongoose.model<IDraftLoadingPlan>('DraftLoadingPlan', DraftLoadingPlanSchema));

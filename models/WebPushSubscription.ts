@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -36,4 +37,4 @@ const WebPushSubscription: Model<IWebPushSubscription> =
   mongoose.models.WebPushSubscription ||
   mongoose.model<IWebPushSubscription>('WebPushSubscription', WebPushSubscriptionSchema);
 
-export default WebPushSubscription;
+export default createPgAwareModel(WebPushSubscription);

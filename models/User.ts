@@ -1,4 +1,5 @@
 import mongoose, { Schema, Model } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { UserRole } from '@/lib/auth';
@@ -154,4 +155,4 @@ UserSchema.index({ role: 1, adminAccessGranted: 1 });
 if (MODEL_ENCRYPTION_CONFIG.User) { UserSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.User); }
 const User: Model<IUser> = mongoose.models.User || mongoose.model<IUser>('User', UserSchema);
 
-export default User;
+export default createPgAwareModel(User);

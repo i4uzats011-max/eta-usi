@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 import { LoadingRiskTier, LoadingZone } from '@/models/DraftLoadingPlan';
@@ -79,5 +80,5 @@ FrozenLoadingPlanSchema.index({ status: 1, frozen_at: -1 });
 
 // End-to-End Application-Layer Encryption (AES-256-GCM + Blind Indexes)
 if (MODEL_ENCRYPTION_CONFIG.FrozenLoadingPlan) { FrozenLoadingPlanSchema.plugin(mongooseEncryptPlugin, MODEL_ENCRYPTION_CONFIG.FrozenLoadingPlan); }
-export default mongoose.models.FrozenLoadingPlan ||
-  mongoose.model<IFrozenLoadingPlan>('FrozenLoadingPlan', FrozenLoadingPlanSchema);
+export default createPgAwareModel(mongoose.models.FrozenLoadingPlan ||
+  mongoose.model<IFrozenLoadingPlan>('FrozenLoadingPlan', FrozenLoadingPlanSchema));

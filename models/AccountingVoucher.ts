@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document } from 'mongoose';
+import { createPgAwareModel } from '@/lib/pgModelAdapter';
 import { mongooseEncryptPlugin } from '@/lib/mongooseEncryptPlugin';
 import { MODEL_ENCRYPTION_CONFIG } from '@/lib/encryptionConfig';
 
@@ -84,4 +85,4 @@ const AccountingVoucher: mongoose.Model<IAccountingVoucher> =
   mongoose.models.AccountingVoucher ||
   mongoose.model<IAccountingVoucher>('AccountingVoucher', AccountingVoucherSchema);
 
-export default AccountingVoucher;
+export default createPgAwareModel(AccountingVoucher);
