@@ -572,7 +572,7 @@ export function cosineSim(a: Record<string, number>, b: Record<string, number>):
 function detectWhatsappLanguage(text: string): 'hindi' | 'hinglish' | 'english' {
   if (/[\u0900-\u097F]/.test(text)) return 'hindi';
   if (
-    /\b(mera|meri|maal|kitna|kitan|kitne|kitni|din|dina|dino|lagega|laga|lagenge|hoga|hogi|kab|kahan|kya|bhai|sir|batao|bata|dein|rate|kaisa|aaya|aayega|milega|samay|hai|hain)\b/i.test(
+    /\b(mera|meri|maal|kitna|kitan|kitne|kitni|din|dina|dino|lagega|laga|lagenge|hoga|hogi|kab|kahan|kya|bhai|dost|sir|batao|bata|dein|rate|kaisa|aaya|aayega|milega|samay|hai|hain|kyun|late|hafta|mahina|agle)\b/i.test(
       text,
     )
   ) {
@@ -581,7 +581,7 @@ function detectWhatsappLanguage(text: string): 'hindi' | 'hinglish' | 'english' 
   return 'english';
 }
 
-export function computeRemainingDaysUntilEta(etaRaw?: string): number | null {
+function parseEtaUtcMidnightMs(etaRaw?: string): { targetUtcMs: number; etaYear: number; etaMonth: number; etaDay: number } | null {
   const raw = String(etaRaw || '').trim();
   if (!raw) return null;
   let targetUtcMs = NaN;
@@ -599,27 +599,123 @@ export function computeRemainingDaysUntilEta(etaRaw?: string): number | null {
     }
   }
   if (Number.isNaN(targetUtcMs)) return null;
-  // Use India Standard Time (UTC+05:30) current calendar date for consistent customer day-count
+  const dt = new Date(targetUtcMs);
+  return {
+    targetUtcMs,
+    etaYear: dt.getUTCFullYear(),
+    etaMonth: dt.getUTCMonth(),
+    etaDay: dt.getUTCDate(),
+  };
+}
+
+export function computeRemainingDaysUntilEta(etaRaw?: string): number | null {
+  const parsed = parseEtaUtcMidnightMs(etaRaw);
+  if (!parsed) return null;
+  // Use India Standard Time (UTC+05:30) current calendar date
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayUtcMs = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate());
-  const diffDays = Math.round((targetUtcMs - todayUtcMs) / (24 * 3600 * 1000));
+  const diffDays = Math.round((parsed.targetUtcMs - todayUtcMs) / (24 * 3600 * 1000));
   return diffDays >= 0 ? diffDays : null;
 }
 
-function formatRemainingDaysPhrase(daysLeft: number | null, lang: 'hindi' | 'hinglish' | 'english'): string {
-  if (daysLeft === null) return '';
-  if (daysLeft === 0) {
+/**
+ * Formats future cargo ETA into a flexible, diplomatic week / Monday / next-month window
+ * so public WhatsApp replies never over-promise an exact date or day count.
+ */
+export function formatDiplomaticEtaWindow(etaRaw?: string, lang: 'hindi' | 'hinglish' | 'english' = 'hinglish'): string {
+  const parsed = parseEtaUtcMidnightMs(etaRaw);
+  if (!parsed) {
     return lang === 'hindi'
-      ? ' (आज ही डिलीवरी संभावित)'
+      ? 'जल्द ही आने की उम्मीद है'
       : lang === 'hinglish'
-      ? ' (aaj hi delivery expected hai)'
-      : ' (arriving today)';
+      ? 'jald hi aane ki umeed hai'
+      : 'expected soon';
   }
-  return lang === 'hindi'
-    ? ` (लगभग ${daysLeft} दिन और लगेंगे)`
-    : lang === 'hinglish'
-    ? ` (karib ${daysLeft} din aur lagenge)`
-    : ` (approx ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} remaining)`;
+  const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
+  const todayUtcMs = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate());
+  const diffDays = Math.round((parsed.targetUtcMs - todayUtcMs) / (24 * 3600 * 1000));
+
+  if (diffDays <= 3) {
+    return lang === 'hindi'
+      ? 'इस हफ्ते के अंत या पहले मंडे के आसपास आ जाएगा'
+      : lang === 'hinglish'
+      ? 'is week ke end ya pehle Monday ke aaspaas aa jayega'
+      : 'around the end of this week or early Monday';
+  }
+  if (diffDays <= 10) {
+    return lang === 'hindi'
+      ? 'अगले मंडे या दूसरे हफ्ते के आसपास आ जाएगा'
+      : lang === 'hinglish'
+      ? 'agle Monday ya doosre week ke aaspaas aa jayega'
+      : 'around next Monday or the following week';
+  }
+  if (diffDays <= 19) {
+    return lang === 'hindi'
+      ? 'दूसरे या तीसरे मंडे के आसपास आ जाएगा'
+      : lang === 'hinglish'
+      ? 'doosre ya teesre Monday ke aaspaas aa jayega'
+      : 'around the 2nd or 3rd Monday / week';
+  }
+
+  const monthDiff = (parsed.etaYear - istNow.getUTCFullYear()) * 12 + (parsed.etaMonth - istNow.getUTCMonth());
+  const dayOfMonth = parsed.etaDay;
+  const weekIdx = dayOfMonth <= 7 ? 1 : dayOfMonth <= 14 ? 2 : dayOfMonth <= 22 ? 3 : 4;
+
+  if (monthDiff === 1) {
+    if (lang === 'hindi') {
+      const wLabels: Record<number, string> = {
+        1: 'अगले महीने के पहले हफ्ते (पहले मंडे) के आसपास आ जाएगा',
+        2: 'अगले महीने के दूसरे हफ्ते (दूसरे मंडे) के आसपास आ जाएगा',
+        3: 'अगले महीने के तीसरे–चौथे हफ्ते (तीसरे मंडे) के आसपास आ जाएगा',
+        4: 'अगले महीने के चौथे हफ्ते के आसपास आ जाएगा',
+      };
+      return wLabels[weekIdx];
+    }
+    if (lang === 'hinglish') {
+      const wLabels: Record<number, string> = {
+        1: 'agle mahine ke pehle week (1st Monday) ke aaspaas aa jayega',
+        2: 'agle mahine ke doosre week (2nd Monday) ke aaspaas aa jayega',
+        3: 'agle mahine ke teesre–chauthe week (3rd Monday) ke aaspaas aa jayega',
+        4: 'agle mahine ke chauthe week ke aaspaas aa jayega',
+      };
+      return wLabels[weekIdx];
+    }
+    const wLabelsEn: Record<number, string> = {
+      1: 'around the 1st week (1st Monday) of next month',
+      2: 'around the 2nd week (2nd Monday) of next month',
+      3: 'around the 3rd–4th week of next month',
+      4: 'around the 4th week of next month',
+    };
+    return wLabelsEn[weekIdx];
+  }
+
+  if (lang === 'hindi') return 'लगभग अगले महीने के आसपास आने की उम्मीद है';
+  if (lang === 'hinglish') return 'agle kuch hafton / agle mahine ke aaspaas aane ki umeed hai';
+  return 'expected within the coming weeks / next month window';
+}
+
+function pickDiplomaticDelayReason(seedText: string, lang: 'hindi' | 'hinglish' | 'english'): string {
+  const sum = Array.from(seedText || 'cargo').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  const idx = sum % 3;
+  if (lang === 'hindi') {
+    return [
+      'अभी वेसल शेड्यूल रोटेशन और रूटीन क्लियरेंस कतार की वजह से थोड़ा अतिरिक्त समय लग रहा है',
+      'सीज़नल कार्गो रश और सामान्य चेकिंग प्रक्रिया के कारण मूवमेंट हल्का धीमा चल रहा है',
+      'कार्गो की सुरक्षित हैंडलिंग और आगे डिस्पैच शेड्यूल अपडेट होने से थोड़ा समय लग रहा है',
+    ][idx];
+  }
+  if (lang === 'hinglish') {
+    return [
+      'abhi line schedule thoda rotate hua hai aur routine clearance queue ki wajah se thoda extra time lag raha hai',
+      'seasonal cargo rush aur regular inspection backlog ke chalte movement thoda slow chal raha hai',
+      'cargo safety handling aur dispatch schedule update hone ki wajah se thoda time lag raha hai',
+    ][idx];
+  }
+  return [
+    'due to minor carrier schedule adjustments and routine customs queue timing',
+    'due to seasonal cargo volume and standard clearance inspection sequencing',
+    'as safe cargo handling and dispatch scheduling are taking a bit of extra queue time',
+  ][idx];
 }
 
 /**
@@ -947,8 +1043,13 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       });
   const profileMarkas: string[] = Array.isArray(chatProfile?.linkedMarkas) ? chatProfile.linkedMarkas : [];
 
+  const isDelayOrTimingFollowUp =
+    /\b(late|delay|delayed|reason|why|kyun|bahana|slow|itna\s+time|kitna|kitan|kitne|dina|din|lagega|laga|lagenge|ruka|time|samay|kab|monday|week|hafta|mahina)\b|देरी|लेट|क्यों|कारण|कितना|दिन|लगेगा|समय|कब/i.test(
+      combinedQuery,
+    );
   const isFollowUpTrackingQuestion =
-    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kab|kahan|kitna|kitan|kitne|kitni|din|dina|dino|days|day|how\s+long|how\s+many\s+days|lagega|laga|lagenge|time|samay|update|receipt|shipment|container|arrive|arrival|pahuchega|pahunch)\b|डिलीवरी|कब|स्टेटस|कितना|कितने|दिन|लगेगा|समय/i.test(
+    isDelayOrTimingFollowUp ||
+    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kahan|update|receipt|shipment|container|arrive|arrival|pahuchega|pahunch)\b|डिलीवरी|स्टेटस/i.test(
       combinedQuery,
     );
   const receiptMatch =
@@ -993,18 +1094,18 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       }
 
       const itemLabel = s.english || s.commodity || 'Cargo';
-      const partyGreeting = partyCheck.matched100Pct ? `Haanji ${partyCheck.partyLabel || 'sir'}` : 'Haanji sir';
+      const partyGreeting = partyCheck.matched100Pct ? `Haanji ${partyCheck.partyLabel || 'dost'}` : 'Haanji sir';
       const qtyLine = `${s.quantity || 0} CTN${s.cbm || s.volume ? ` / ${s.cbm || s.volume} CBM` : ''}`;
-      const recDaysLeft = !delivered ? computeRemainingDaysUntilEta(liveEta) : null;
-      const recDaysNote = formatRemainingDaysPhrase(recDaysLeft, userLang);
+      const recWindow = !delivered ? formatDiplomaticEtaWindow(liveEta, userLang) : '';
+      const recDelayReason = !delivered && isDelayOrTimingFollowUp ? pickDiplomaticDelayReason(String(s.receipt || combinedQuery), userLang) : '';
       candidateConf = partyCheck.matched100Pct ? 0.94 : 0.86;
       candidateSource = 'ML_DB_MATCH';
       candidateReply =
         userLang === 'hindi'
-          ? `${partyGreeting}, रसीद #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? `डिलीवर हो चुकी है (${s.deliveryDate || 'Completed'})` : `अभी ट्रांजिट में है, अपेक्षित ETA: ${liveEta || 'जल्द अपडेट होगा'}${recDaysNote}`}।`
+          ? `${partyGreeting}, रसीद #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? 'डिलीवर हो चुकी है 🙂।' : `अभी ट्रांजिट में है — ${recDelayReason ? `${recDelayReason}, ` : ''}उम्मीद है ${recWindow} 🙂।`}`
           : userLang === 'hinglish'
-          ? `${partyGreeting}, receipt #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? `deliver ho chuki hai (${s.deliveryDate || 'Done'})` : `abhi transit mein hai, expected ETA ${liveEta || 'jald confirm hoga'}${recDaysNote} hai`} 👍`
-          : `Hi, receipt #${s.receipt} (${itemLabel}, ${qtyLine}) is ${delivered ? `delivered (${s.deliveryDate || 'Completed'})` : `currently in transit with expected ETA: ${liveEta || 'updating shortly'}${recDaysNote}`}.`;
+          ? `${partyGreeting}, receipt #${s.receipt} (${itemLabel}, ${qtyLine}) ${delivered ? 'deliver ho chuki hai 👍' : `abhi transit mein hai — ${recDelayReason ? `${recDelayReason}, ` : ''}umeed hai ${recWindow} 👍`}`
+          : `Hi! Receipt #${s.receipt} (${itemLabel}, ${qtyLine}) is ${delivered ? 'already delivered 🙂.' : `currently in transit — ${recDelayReason ? `${recDelayReason}, ` : ''}it should arrive ${recWindow}.`}`;
     } else if ((whDocs as any[]).length > 0) {
       const w = (whDocs as any[])[0];
       matchedReceipt = w.receipt;
@@ -1079,27 +1180,27 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       if (liveTrack.eta || liveTrack.isDelivered || liveTrack.status || effectiveDelDate) {
         // Keep exact shipment/container code queried by user (e.g. USSI-380) without substituting random words!
         queriedContainerTokenAllowed = contCode;
-        const contDaysLeft = !liveTrack.isDelivered ? computeRemainingDaysUntilEta(liveTrack.eta) : null;
-        const contDaysNote = formatRemainingDaysPhrase(contDaysLeft, userLang);
+        const contWindow = !liveTrack.isDelivered ? formatDiplomaticEtaWindow(liveTrack.eta, userLang) : '';
+        const contDelayReason = !liveTrack.isDelivered && isDelayOrTimingFollowUp ? pickDiplomaticDelayReason(contCode, userLang) : '';
         candidateConf = partyCheck.matched100Pct ? 0.92 : 0.86;
         candidateSource = 'ML_DB_MATCH';
         candidateReply =
           userLang === 'hindi'
-            ? `जी सर, शिपमेंट ${contCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} अभी ${
+            ? `जी बिल्कुल, शिपमेंट ${contCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} ${
                 liveTrack.isDelivered
-                  ? `डिलीवर हो चुका है${effectiveDelDate ? ` — डिलीवरी तारीख (Date of Delivery): ${effectiveDelDate}` : ''}।`
-                  : `${liveTrack.status || 'ट्रांजिट'} में है — अपेक्षित डिलीवरी तारीख (ETA): ${liveTrack.eta || 'जल्द कन्फर्म होगी'}${contDaysNote}।`
+                  ? 'डिलीवर हो चुका है 🙂।'
+                  : `अभी ट्रांजिट में है — ${contDelayReason ? `${contDelayReason}; ` : ''}अनुमान है कि ${contWindow} 🙂।`
               }`
             : userLang === 'hinglish'
-            ? `Haanji sir, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} abhi ${
+            ? `Bilkul sir, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} ${
                 liveTrack.isDelivered
-                  ? `deliver ho chuka hai${effectiveDelDate ? ` (Date of Delivery: ${effectiveDelDate})` : ''}.`
-                  : `${liveTrack.status || 'transit'} mein hai — expected delivery date (ETA): ${liveTrack.eta || 'jald update hogi'}${contDaysNote} 👍`
+                  ? 'deliver ho chuka hai 👍🙂'
+                  : `abhi transit mein hai — ${contDelayReason ? `${contDelayReason}; ` : ''}umeed hai ${contWindow} 👍`
               }`
-            : `Hi, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} is ${
+            : `Hi! Shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} is ${
                 liveTrack.isDelivered
-                  ? `delivered${effectiveDelDate ? ` (Date of Delivery: ${effectiveDelDate})` : ''}.`
-                  : `currently ${liveTrack.status || 'in transit'} — expected delivery date (ETA): ${liveTrack.eta || 'updating shortly'}${contDaysNote}.`
+                  ? 'delivered 🙂.'
+                  : `currently in transit — ${contDelayReason ? `${contDelayReason}; ` : ''}it is expected to arrive ${contWindow}.`
               }`;
       }
     }
@@ -1201,7 +1302,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful, trustworthy friend/business partner — polite, upbeat, concise (1-3 warm WhatsApp sentences), never stiff or robotic — using the Retrieved RAG Knowledge and Recent Chat Thread Context whenever relevant. MANDATORY LANGUAGE RULE: Reply strictly in ${
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful, trustworthy friend/business partner — polite, upbeat, concise (1-3 warm WhatsApp sentences), never stiff or robotic — using the Retrieved RAG Knowledge and Recent Chat Thread Context whenever relevant. DIPLOMATIC TIMELINE RULE: NEVER state exact future calendar dates (like '19 Jan' or '2027-01-19') or exact remaining day counts (like '30 days'); always explain transit times diplomatically in approximate windows like 'agle Monday ke aaspaas', 'doosre ya chauthe week mein', or 'agle mahine ke teesre week ke aaspaas'. If the user asks why a shipment is delayed or slow, give a polite realistic logistics reason (carrier schedule rotation, routine inspection queue, seasonal cargo rush, dispatch sequencing) without ever disclosing port/ICD names (Khatuwas, Nhava Sheva, Mundra, TKD), B/L numbers, ISO codes, or buying costs. MANDATORY LANGUAGE RULE: Reply strictly in ${
                 userLang === 'hindi'
                   ? 'HINDI (Devanagari script)'
                   : userLang === 'hinglish'

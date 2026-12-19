@@ -12,6 +12,7 @@ import {
   analyzeAndRespondWhatsappQuery,
   computeRemainingDaysUntilEta,
   containsWhatsappCustomerPrivateData,
+  formatDiplomaticEtaWindow,
   ingestWhatsappChatHistory,
   learnWhatsappHumanReply,
 } from '../lib/whatsappVectorMlModel';
@@ -140,6 +141,10 @@ test('computeRemainingDaysUntilEta computes non-negative remaining days from fut
   const iso = `${futureDate.getUTCFullYear()}-${String(futureDate.getUTCMonth() + 1).padStart(2, '0')}-${String(futureDate.getUTCDate()).padStart(2, '0')}`;
   assert.equal(computeRemainingDaysUntilEta(iso), 12);
   assert.equal(computeRemainingDaysUntilEta('2020-01-01'), null);
+
+  const dip = formatDiplomaticEtaWindow(iso, 'hinglish');
+  assert.doesNotMatch(dip, /\b12\s*din|\b20\d{2}-\d{2}-\d{2}\b/i);
+  assert.match(dip, /Monday|week|mahine/i);
 });
 
 test('WhatsApp confidential query stays silent if unopened, and safely acknowledges without leaks if opened', async () => {
