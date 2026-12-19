@@ -26,6 +26,8 @@ test('containsWhatsappCustomerPrivateData rejects container actuals, BL, Khatuwa
   assert.equal(containsWhatsappCustomerPrivateData('Container USSI-317 ETA Monday').isPrivate, true);
   assert.equal(containsWhatsappCustomerPrivateData('Clearance at Khatuwas ICD').isPrivate, true);
   assert.equal(containsWhatsappCustomerPrivateData('MBL #HLCU123456').isPrivate, true);
+  assert.equal(containsWhatsappCustomerPrivateData('Our buying rate is low and profit margin 18%').isPrivate, true);
+  assert.equal(containsWhatsappCustomerPrivateData('Estimated freight rate for Shoes is ₹62–₹83/kg.').isPrivate, false);
   assert.equal(containsWhatsappCustomerPrivateData('Shipment code BENVFS (14 CTN) Monday tak expected hai.').isPrivate, false);
 });
 

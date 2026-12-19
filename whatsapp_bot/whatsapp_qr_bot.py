@@ -1055,13 +1055,15 @@ def run_whatsapp_qr_bot() -> None:
     with open(BOT_PID_PATH, "w", encoding="utf-8") as pid_fp:
         pid_fp.write(str(os.getpid()))
 
-    def _cleanup(*_args: Any) -> None:
+    def _cleanup(signum: Optional[int] = None, *_args: Any) -> None:
         _write_qr_status("stopped", "WhatsApp QR bot stopped.", events=events, pending_human=state.get("pending_human"))
         try:
             if os.path.exists(BOT_PID_PATH):
                 os.remove(BOT_PID_PATH)
         except Exception:
             pass
+        if signum is not None:
+            raise SystemExit(0)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -1193,7 +1195,12 @@ def run_whatsapp_qr_bot() -> None:
                         time.sleep(random.uniform(1.1, 1.9))
                         _handle_open_chat_if_needed(page, state, events, cfg)
                     else:
-                        # 0b. Monitor currently open chat immediately
+                        # 0b. Monitor currently open chat (or open top active row once right after boot)
+                        if page.locator("div#main header").count() == 0:
+                            first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
+                            if first_row.count() > 0:
+                                first_row.click()
+                                time.sleep(0.8)
                         _handle_open_chat_if_needed(page, state, events, cfg)
 
                     # 1. Process manual employee outbox & only drain broadcast queue when no unread incoming chat is waiting

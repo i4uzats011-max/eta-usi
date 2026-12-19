@@ -159,7 +159,7 @@ function killBotIfRunning() {
     }
     if (process.platform !== 'win32') {
       try {
-        execFileSync('pkill', ['-f', 'whatsapp_bot.whatsapp_qr_bot'], { stdio: 'ignore' });
+        execFileSync('pkill', ['-9', '-f', 'whatsapp_bot.whatsapp_qr_bot'], { stdio: 'ignore' });
       } catch {
         // ignore when none running
       }

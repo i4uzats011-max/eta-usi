@@ -220,9 +220,6 @@ export function containsWhatsappCustomerPrivateData(text: string): { isPrivate: 
   if (containsSensitiveInternalLeak(s).isLeak) {
     return { isPrivate: true, reason: 'sensitive_internal_cost_or_credential' };
   }
-  if (/(?:₹|rs\.?|inr|\$|usd|rmb|cny)\s*\d|\d+(?:\.\d+)?\s*(?:\/\s*(?:kg|cbm|pcs)|per\s*(?:kg|cbm|ctn))/i.test(s)) {
-    return { isPrivate: true, reason: 'whatsapp_rate_or_cost_figure' };
-  }
   if (/\b(?:uss?i|mm)[-_ ]?\d{1,5}\b|\b[A-Z]{4}\d{7}\b|\b(?:container\s*(?:no|number|actual)|cont\.?\s*#)/i.test(s)) {
     return { isPrivate: true, reason: 'whatsapp_container_actual' };
   }
@@ -235,8 +232,8 @@ export function containsWhatsappCustomerPrivateData(text: string): { isPrivate: 
   if (/\b(?:via\s+(?:singapore|colombo|klang|jebel\s*ali|hong\s*kong)|transshipment|vessel\s*route|container\s*route|shipping\s*line|maersk|msc|cosco|hapag|evergreen|wan\s*hai|concor|rail\s*route)\b/i.test(s)) {
     return { isPrivate: true, reason: 'whatsapp_container_route' };
   }
-  if (/\b(?:rate|price|freight|cost|costing|quote|charges|bhav|margin|profit|duty|cha)\b/i.test(s)) {
-    return { isPrivate: true, reason: 'whatsapp_rate_cost_or_margin_word' };
+  if (/\b(?:buying\s*rate|actual\s*cost|our\s*cost|internal\s*cost|purchase\s*cost|margin|profit|duty\s*breakup|cha\s*cost|agent\s*rate)\b/i.test(s)) {
+    return { isPrivate: true, reason: 'whatsapp_internal_cost_or_margin_word' };
   }
   return { isPrivate: false, reason: '' };
 }
