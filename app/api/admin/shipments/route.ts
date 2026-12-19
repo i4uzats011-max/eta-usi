@@ -661,16 +661,18 @@ export async function GET(req: NextRequest) {
 
     // FAST DIRECT SUGGESTIONS PATH (<300ms even when full cache is cold)
     if (suggestType === 'receipt' || suggestType === 'container' || suggestType === 'marka') {
-      const wm = await getDbCargoWatermark();
       const qLower = suggestQ.toLowerCase();
-      if (!fresh && unifiedCargoCache && unifiedCargoCache.watermark === wm.watermark) {
-        const items =
-          suggestType === 'receipt'
-            ? buildReceiptSuggestItems(unifiedCargoCache.records, qLower, 100)
-            : suggestType === 'container'
-            ? buildContainerSuggestItems(unifiedCargoCache.records, qLower, 100)
-            : buildMarkaSuggestItems(unifiedCargoCache.records, qLower, 100);
-        return NextResponse.json({ success: true, type: suggestType, items, watermark: wm.watermark });
+      if (!fresh && unifiedCargoCache) {
+        const wm = await getDbCargoWatermark();
+        if (unifiedCargoCache.watermark === wm.watermark) {
+          const items =
+            suggestType === 'receipt'
+              ? buildReceiptSuggestItems(unifiedCargoCache.records, qLower, 100)
+              : suggestType === 'container'
+              ? buildContainerSuggestItems(unifiedCargoCache.records, qLower, 100)
+              : buildMarkaSuggestItems(unifiedCargoCache.records, qLower, 100);
+          return NextResponse.json({ success: true, type: suggestType, items, watermark: wm.watermark });
+        }
       }
 
       if (suggestType === 'receipt') {
@@ -683,7 +685,7 @@ export async function GET(req: NextRequest) {
           WarehouseReceipt.find(receiptFilter, suggestProj).sort({ _id: -1 }).limit(300).lean(),
         ]);
         const items = buildReceiptSuggestItems([...whDocs, ...shDocs], qLower, 100);
-        return NextResponse.json({ success: true, type: 'receipt', items, watermark: wm.watermark });
+        return NextResponse.json({ success: true, type: 'receipt', items });
       }
 
       if (suggestType === 'container') {
@@ -715,13 +717,16 @@ export async function GET(req: NextRequest) {
             .lean(),
         ]);
         const items = buildContainerSuggestItems([...shDocs, ...contDocs], qLower, 100);
-        return NextResponse.json({ success: true, type: 'container', items, watermark: wm.watermark });
+        return NextResponse.json({ success: true, type: 'container', items });
       }
 
       if (suggestType === 'marka') {
-        if (!fresh && suggestMarkaCache && suggestMarkaCache.watermark === wm.watermark) {
-          const items = buildMarkaSuggestItems(suggestMarkaCache.records, qLower, 100);
-          return NextResponse.json({ success: true, type: 'marka', items, watermark: wm.watermark });
+        if (!fresh && suggestMarkaCache) {
+          const wm = await getDbCargoWatermark();
+          if (suggestMarkaCache.watermark === wm.watermark) {
+            const items = buildMarkaSuggestItems(suggestMarkaCache.records, qLower, 100);
+            return NextResponse.json({ success: true, type: 'marka', items, watermark: wm.watermark });
+          }
         }
         const markaFilter = suggestQ
           ? {
@@ -736,11 +741,8 @@ export async function GET(req: NextRequest) {
           WarehouseReceipt.find(markaFilter, { mainMarka: 1, subMarka: 1 }).sort({ _id: -1 }).limit(300).lean(),
         ]);
         const combinedMarkas = [...whMarkas, ...shMarkas];
-        if (!suggestQ) {
-          suggestMarkaCache = { watermark: wm.watermark, records: combinedMarkas };
-        }
         const items = buildMarkaSuggestItems(combinedMarkas, qLower, 100);
-        return NextResponse.json({ success: true, type: 'marka', items, watermark: wm.watermark });
+        return NextResponse.json({ success: true, type: 'marka', items });
       }
     }
 
@@ -760,11 +762,14 @@ export async function GET(req: NextRequest) {
     const canFastGlobalSearch = Boolean(searchQuery && !hasStructuredFilters);
 
     if (!suggestType && !metaOnly && !fetchAll && (hasIndexableStructuredFilter || canFastGlobalSearch)) {
-      const wm = await getDbCargoWatermark();
-      watermark = wm.watermark;
-      if (!fresh && unifiedCargoCache && unifiedCargoCache.watermark === wm.watermark) {
-        allUnifiedRecords = unifiedCargoCache.records;
-      } else if (hasIndexableStructuredFilter) {
+      if (!fresh && unifiedCargoCache) {
+        const wm = await getDbCargoWatermark();
+        watermark = wm.watermark;
+        if (unifiedCargoCache.watermark === wm.watermark) {
+          allUnifiedRecords = unifiedCargoCache.records;
+        }
+      }
+      if (!allUnifiedRecords && hasIndexableStructuredFilter) {
         const shConds: any[] = [];
         const whConds: any[] = [];
 
