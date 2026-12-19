@@ -10,6 +10,7 @@ const mongoose = require('mongoose');
 const { Pool } = require('pg');
 
 const DRY_RUN = !process.argv.includes('--execute');
+const FULL_SYNC = process.argv.includes('--full');
 
 function toStr(v, fallback = '') {
   if (v === null || v === undefined) return fallback;
@@ -73,6 +74,26 @@ async function main() {
     'bills',
   ]);
 
+  const findDeltaIds = async (mongoName, pgRows) => {
+    const pgMap = new Map(
+      pgRows.map((r) => [String(r.id), r.updated_at ? new Date(r.updated_at).getTime() : 0])
+    );
+    const missingOrNewer = [];
+    for await (const d of db.collection(mongoName).find({}, { projection: { _id: 1, updatedAt: 1 } }).batchSize(5000)) {
+      const idStr = toStr(d._id);
+      if (!pgMap.has(idStr)) {
+        missingOrNewer.push(d._id);
+      } else if (d.updatedAt) {
+        const mTime = new Date(d.updatedAt).getTime();
+        const pTime = pgMap.get(idStr) || 0;
+        if (Number.isFinite(mTime) && mTime > pTime + 1000) {
+          missingOrNewer.push(d._id);
+        }
+      }
+    }
+    return missingOrNewer;
+  };
+
   const batchUpsertTable = async (mongoName, pgTable, cols, mapRow) => {
     const updateCols = cols.filter((c) => c !== 'id' && c !== 'created_at');
     const total = await db.collection(mongoName).countDocuments({});
@@ -81,17 +102,23 @@ async function main() {
       return;
     }
     counts[mongoName] = { mongo: total, pg: 0 };
-    console.log(`[Migrate] Streaming ${total} docs from ${mongoName} -> ${pgTable}...`);
     if (total === 0) {
       console.log(`[Migrate] ${mongoName} -> ${pgTable}: 0/0`);
       return;
     }
     const client = await pool.connect();
     try {
-      await client.query('BEGIN');
+      const existingRes = await client.query(`SELECT id, updated_at FROM ${pgTable}`);
+      let deltaIds = null;
+      if (!FULL_SYNC && existingRes.rows.length > 0) {
+        deltaIds = await findDeltaIds(mongoName, existingRes.rows);
+        console.log(`[Migrate] ${mongoName} -> ${pgTable}: ${existingRes.rows.length} in PG, ${deltaIds.length} new/updated to sync...`);
+      } else {
+        console.log(`[Migrate] Streaming ${total} docs from ${mongoName} -> ${pgTable}...`);
+      }
+
       const chunkSize = 200;
       const setClause = updateCols.map((c) => `${c}=EXCLUDED.${c}`).join(', ');
-      const cursor = db.collection(mongoName).find({}).batchSize(500);
       let batch = [];
       let processed = 0;
 
@@ -110,18 +137,29 @@ async function main() {
         );
         processed += batch.length;
         batch = [];
-        if (processed % 1000 === 0 || processed === total) {
-          console.log(`[Migrate] ${pgTable}: ${processed}/${total}`);
+        if (processed % 1000 === 0) {
+          console.log(`[Migrate] ${pgTable}: ${processed}/${deltaIds ? deltaIds.length : total}`);
         }
       };
 
-      for await (const doc of cursor) {
-        batch.push(doc);
-        if (batch.length >= chunkSize) {
+      await client.query('BEGIN');
+      if (deltaIds === null) {
+        const cursor = db.collection(mongoName).find({}).batchSize(500);
+        for await (const doc of cursor) {
+          batch.push(doc);
+          if (batch.length >= chunkSize) await flushBatch();
+        }
+        await flushBatch();
+      } else if (deltaIds.length > 0) {
+        for (let i = 0; i < deltaIds.length; i += 200) {
+          const idChunk = deltaIds.slice(i, i + 200);
+          for await (const doc of db.collection(mongoName).find({ _id: { $in: idChunk } }).batchSize(200)) {
+            batch.push(doc);
+            if (batch.length >= chunkSize) await flushBatch();
+          }
           await flushBatch();
         }
       }
-      await flushBatch();
 
       await client.query('COMMIT');
       const res = await client.query(`SELECT COUNT(*)::int AS cnt FROM ${pgTable}`);
@@ -386,6 +424,65 @@ async function main() {
     ]
   );
 
+  // Backfill any relational columns from raw_doc on core tables in case older runs skipped partial updateCols
+  if (!DRY_RUN) {
+    await pool.query(`
+      UPDATE warehouse_receipts SET
+        warehouse_entry = COALESCE(raw_doc->>'warehouseEntry', warehouse_entry),
+        phone = COALESCE(raw_doc->>'phone', phone),
+        date = COALESCE(raw_doc->>'date', date),
+        weight = COALESCE(raw_doc->>'weight', weight),
+        loaded_weight = COALESCE(raw_doc->>'loadedWeight', loaded_weight),
+        remaining_weight = COALESCE(raw_doc->>'remainingWeight', remaining_weight),
+        volume = COALESCE(raw_doc->>'volume', volume),
+        loaded_volume = COALESCE(raw_doc->>'loadedVolume', loaded_volume),
+        remaining_volume = COALESCE(raw_doc->>'remainingVolume', remaining_volume),
+        commodity = COALESCE(raw_doc->>'commodity', commodity),
+        chinese = COALESCE(raw_doc->>'chinese', chinese),
+        english = COALESCE(raw_doc->>'english', english),
+        packaging = COALESCE(raw_doc->>'packaging', packaging),
+        delivery_date = COALESCE(raw_doc->>'deliveryDate', delivery_date),
+        is_labbler_goods = COALESCE((raw_doc->>'isLabblerGoods')::boolean, is_labbler_goods),
+        sales_person = COALESCE(raw_doc->>'salesPerson', sales_person),
+        sales_status = COALESCE(raw_doc->>'salesStatus', sales_status),
+        loading_hold = COALESCE((raw_doc->>'loadingHold')::boolean, loading_hold),
+        china_id = COALESCE(raw_doc->>'chinaId', china_id),
+        items = COALESCE(raw_doc->'items', items)
+      WHERE raw_doc IS NOT NULL;
+    `);
+    await pool.query(`
+      UPDATE shipments SET
+        receipt_id = COALESCE(NULLIF(raw_doc->>'receiptId', ''), receipt_id),
+        bl_number = COALESCE(raw_doc->>'blNumber', bl_number),
+        shipping_line = COALESCE(raw_doc->>'shippingLine', shipping_line),
+        warehouse = COALESCE(raw_doc->>'warehouse', warehouse),
+        warehouse_entry = COALESCE(raw_doc->>'warehouseEntry', warehouse_entry),
+        date = COALESCE(raw_doc->>'date', date),
+        loading_date = COALESCE(raw_doc->>'loadingDate', loading_date),
+        original_total_quantity = COALESCE(raw_doc->>'originalTotalQuantity', original_total_quantity),
+        is_split = COALESCE((raw_doc->>'isSplit')::boolean, is_split),
+        weight = COALESCE(raw_doc->>'weight', weight),
+        volume = COALESCE(raw_doc->>'volume', volume),
+        commodity = COALESCE(raw_doc->>'commodity', commodity),
+        chinese = COALESCE(raw_doc->>'chinese', chinese),
+        english = COALESCE(raw_doc->>'english', english),
+        packaging = COALESCE(raw_doc->>'packaging', packaging),
+        party = COALESCE(raw_doc->>'party', party),
+        phone = COALESCE(raw_doc->>'phone', phone),
+        eta = COALESCE(raw_doc->>'eta', eta),
+        raw_eta = COALESCE(raw_doc->>'rawEta', raw_eta),
+        port_date = COALESCE(raw_doc->>'portDate', port_date),
+        destination_date = COALESCE(raw_doc->>'destinationDate', destination_date),
+        delivery_date = COALESCE(raw_doc->>'deliveryDate', delivery_date),
+        stockstatus = COALESCE(raw_doc->>'stockstatus', stockstatus),
+        rate = COALESCE(raw_doc->>'rate', rate),
+        rate_fixed = COALESCE((raw_doc->>'rateFixed')::boolean, rate_fixed),
+        upload_batch_id = COALESCE(raw_doc->>'uploadBatchId', upload_batch_id)
+      WHERE raw_doc IS NOT NULL;
+    `);
+    console.log('[Migrate] Core relational columns backfilled from raw_doc.');
+  }
+
   // Migrate all remaining auxiliary/ML collections into mongo_aux_docs
   let auxTotal = 0;
   const auxCounts = {};
@@ -397,6 +494,15 @@ async function main() {
     if (!DRY_RUN && colTotal > 0) {
       const client = await pool.connect();
       try {
+        const existingAux = await client.query(
+          `SELECT doc_id AS id, updated_at FROM mongo_aux_docs WHERE collection_name = $1`,
+          [colName]
+        );
+        let deltaIds = null;
+        if (!FULL_SYNC && existingAux.rows.length > 0) {
+          deltaIds = await findDeltaIds(colName, existingAux.rows);
+        }
+
         await client.query('BEGIN');
         let colNames = [];
         let docIds = [];
@@ -418,29 +524,37 @@ async function main() {
           createdAts = [];
           updatedAts = [];
         };
-        let auxProcessed = 0;
-        for await (const d of db.collection(colName).find({}).batchSize(1000)) {
+        const pushAuxDoc = async (d) => {
           colNames.push(colName);
           docIds.push(toStr(d._id));
           rawDocs.push(JSON.stringify(d));
           createdAts.push((toDateOrNull(d.createdAt) || new Date()).toISOString());
           updatedAts.push((toDateOrNull(d.updatedAt) || new Date()).toISOString());
-          auxProcessed++;
-          if (docIds.length >= 500) {
-            await flushAux();
-            if (auxProcessed % 5000 === 0) {
-              console.log(`[Migrate] aux ${colName}: ${auxProcessed}/${colTotal}`);
+          if (docIds.length >= 250) await flushAux();
+        };
+
+        if (deltaIds === null) {
+          for await (const d of db.collection(colName).find({}).batchSize(1000)) {
+            await pushAuxDoc(d);
+          }
+          await flushAux();
+        } else if (deltaIds.length > 0) {
+          for (let i = 0; i < deltaIds.length; i += 200) {
+            const idChunk = deltaIds.slice(i, i + 200);
+            for await (const d of db.collection(colName).find({ _id: { $in: idChunk } }).batchSize(200)) {
+              await pushAuxDoc(d);
             }
+            await flushAux();
           }
         }
-        await flushAux();
         await client.query('COMMIT');
         const auxCntRes = await client.query(
           `SELECT COUNT(*)::int AS cnt FROM mongo_aux_docs WHERE collection_name = $1`,
           [colName]
         );
         auxCounts[colName].pg = auxCntRes.rows[0].cnt;
-        console.log(`[Migrate] aux ${colName}: ${auxCounts[colName].pg}/${colTotal} docs`);
+        const deltaNote = deltaIds === null ? 'full' : `delta=${deltaIds.length}`;
+        console.log(`[Migrate] aux ${colName}: ${auxCounts[colName].pg}/${colTotal} docs (${deltaNote})`);
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
