@@ -1,0 +1,90 @@
+name: Deploy Cargo Logistics (eta-usi) to Hostinger VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via Native OpenSSH to Hostinger VPS
+        env:
+          RAW_HOST: ${{ secrets.SERVER_HOST }}
+          RAW_USER: ${{ secrets.SERVER_USER }}
+          RAW_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -uo pipefail
+          HOST="${RAW_HOST:-200.97.180.55}"
+          USER_NAME="${RAW_USER:-root}"
+
+          if [ -z "$RAW_KEY" ]; then
+            echo "::error::Missing Repository Secret SSH_PRIVATE_KEY."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$RAW_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          if ! ssh-keygen -y -f ~/.ssh/deploy_key >/tmp/pub.out 2>/tmp/keygen.err; then
+            KEY_ERR=$(tr '\n' ' ' < /tmp/keygen.err)
+            echo "::error::SSH_PRIVATE_KEY format invalid (len=${#RAW_KEY}): ${KEY_ERR}"
+            exit 1
+          fi
+
+          DEPLOY_OK=0
+          for attempt in 1 2 3; do
+            echo "Attempt $attempt connecting to ${USER_NAME}@${HOST}..."
+            if ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=30 -i ~/.ssh/deploy_key "${USER_NAME}@${HOST}" 'bash -s' << 'REMOTE_EOF' 2>/tmp/ssh.err
+            set -euo pipefail
+            export PATH="$HOME/.nvm/versions/node/$(ls -1 $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+            # Stop and remove previous Easyaccount deployment from PM2 & port 3000
+            pm2 delete easyaccount >/dev/null 2>&1 || true
+            pm2 delete eta-usi >/dev/null 2>&1 || true
+            pkill -9 -f "next-server" >/dev/null 2>&1 || true
+            fuser -k 3000/tcp >/dev/null 2>&1 || true
+            sleep 1
+
+            # Clone or update eta-usi
+            if [ ! -d "$HOME/eta-usi/.git" ]; then
+              git clone https://github.com/i4uzats011-max/eta-usi.git "$HOME/eta-usi"
+            fi
+            cd "$HOME/eta-usi"
+            git fetch origin main
+            git reset --hard origin/main
+
+            if [ ! -f ".env" ]; then
+              echo "::warning::~/eta-usi/.env not found! Please copy your .env file to ~/eta-usi/.env on the VPS."
+            fi
+
+            npm install --legacy-peer-deps
+            npm run build
+
+            pm2 start npm --name "eta-usi" -- start
+            pm2 save
+
+            for i in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:3000/ > /dev/null; then
+                echo "LIVE_BUILD_VERIFIED_ON_PORT_3000"
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "Server failed to respond on port 3000" >&2
+            exit 1
+          REMOTE_EOF
+            then
+              DEPLOY_OK=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$DEPLOY_OK" -ne 1 ]; then
+            SSH_ERR=$(tail -n 8 /tmp/ssh.err | tr '\n' ' ')
+            echo "::error::SSH connection/command failed for ${USER_NAME}@${HOST}: ${SSH_ERR}"
+            exit 1
+          fi
