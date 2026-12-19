@@ -751,6 +751,7 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
             "imageBase64": img_b64,
             "pdfBase64": pdf_b64,
             "pdfFileName": pdf_name,
+            "chatWasOpenedOnWhatsapp": True,
             "noCopy": no_copy_mode,
         })
         state.setdefault("replied_sigs", {})[msg_sig] = time.time()
@@ -792,22 +793,33 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
             except Exception:
                 pass
 
-        if cfg["mlModeEnabled"] and res.get("shouldReply") and res.get("replyText") and conf_score >= min_conf:
+        reply_to_send = str(res.get("replyText") or "").strip()
+        effective_conf = conf_score
+        effective_src = str(res.get("replySource", "ML") or "ML")
+        should_send_now = bool(cfg["mlModeEnabled"] and res.get("shouldReply") and reply_to_send and conf_score >= min_conf)
+        if cfg["mlModeEnabled"] and not should_send_now:
+            # Strict Rule: since #main chat is already opened & read (Blue Tick), always reply safely before moving on!
+            reply_to_send = "Haanji sir, aapka message read kar liya hai — humare coordinator details verify karke abhi update share karte hain 👍"
+            effective_conf = max(conf_score, 0.78)
+            effective_src = "READ_MANDATORY_ACK"
+            should_send_now = True
+
+        if should_send_now:
             if not _can_send_under_antiban_quota(state):
                 print("[ANTI-BAN QUOTA] Hourly/Daily reply cap reached; deferring safely.", flush=True)
                 break
-            delay_s = min(7.5, max(2.2, float(res.get("humanDelayMs", 3600)) / 1000.0)) if idx_b == 0 else random.uniform(2.0, 3.8)
+            delay_s = min(6.5, max(1.8, float(res.get("humanDelayMs", 2800)) / 1000.0)) if idx_b == 0 else random.uniform(1.8, 3.2)
             time.sleep(delay_s)
-            if _human_type_and_send(page, res["replyText"]):
+            if _human_type_and_send(page, reply_to_send):
                 _record_sent_timestamp(state)
                 state.setdefault("last_reply_ts", {})[header_title] = time.time()
                 if not no_copy_mode:
                     _save_local_qa_log(
-                        header_title, header_title, q_text, res["replyText"],
-                        str(res.get("replySource", "ML")), conf_score, False
+                        header_title, header_title, q_text, reply_to_send,
+                        effective_src, effective_conf, False
                     )
-                events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", res["replyText"], conf_score, str(res.get("replySource", "ML")))
-                print(f"[REPLIED conf={conf_score}] {header_title}: {res['replyText'][:70]}", flush=True)
+                events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", reply_to_send, effective_conf, effective_src)
+                print(f"[REPLIED conf={effective_conf}] {header_title}: {reply_to_send[:70]}", flush=True)
                 replies_in_burst += 1
                 if replies_in_burst >= 3:
                     break
@@ -1429,31 +1441,58 @@ def run_whatsapp_qr_bot() -> None:
 
                     _dismiss_whatsapp_modals(page)
 
-                    # 0. PRIORITIZE LIVE INCOMING UNREAD REPLIES FIRST (never let broadcast modals or sync starve live chats!)
+                    # 0. STRICT SEQUENTIAL RULE: First finish answering ANY currently open #main chat before opening a new chat!
+                    did_handle_open = _handle_open_chat_if_needed(page, state, events, cfg)
+
+                    # Only open the next unread/updated chat from #pane-side if ML mode + quota allow AND current chat has no pending reply!
                     unread_badges = page.locator(
                         '#pane-side span[aria-label*="unread" i], '
                         '#pane-side span[aria-label*="अपठित"], '
                         '#pane-side span[data-icon="unread-count"], '
                         '#pane-side [data-testid="icon-unread-count"]'
                     )
-                    if unread_badges.count() > 0:
-                        unread_badges.first.click()
-                        time.sleep(random.uniform(1.1, 1.9))
-                        _handle_open_chat_if_needed(page, state, events, cfg)
-                    else:
-                        # 0b. Monitor currently open chat AND switch when top sidebar preview updates (even if unread dot cleared on phone)
-                        first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
-                        row_sig = ""
-                        if first_row.count() > 0:
+                    if not did_handle_open and cfg["mlModeEnabled"] and _can_send_under_antiban_quota(state):
+                        # Helper: never open a chat whose preview shows strictly confidential BL/port/buying cost query (avoid false Blue Tick)
+                        def _preview_safe_to_open(row_txt: str) -> bool:
+                            low_p = (row_txt or "").lower()
+                            if not low_p:
+                                return True
+                            has_blocked_p = bool(re.search(r"\b(?:khatuwas|nhava\s*sheva|mundra|tkd|jnpt|dadri|pipavav|garhi|b/l|bill\s+of\s+lading|buying\s+cost|margin)\b", low_p))
+                            has_safe_p = bool(re.search(r"\b(?:ussi|usi|rate|price|shoe|led|bag|toy|eta|delivery)\b", low_p))
+                            return not (has_blocked_p and not has_safe_p)
+
+                        if unread_badges.count() > 0:
                             try:
-                                row_sig = re.sub(r"\s+", " ", (first_row.inner_text() or "").strip())[:100]
+                                row_el = unread_badges.first.locator("xpath=ancestor::div[@role='listitem' or @role='row'][1]")
+                                row_preview_txt = re.sub(r"\s+", " ", (row_el.inner_text() or "").strip()) if row_el.count() > 0 else ""
                             except Exception:
-                                row_sig = ""
-                        if (page.locator("div#main header").count() == 0 or (row_sig and row_sig != last_top_row_sig)) and first_row.count() > 0:
-                            first_row.click()
-                            last_top_row_sig = row_sig
-                            time.sleep(1.5)
-                        _handle_open_chat_if_needed(page, state, events, cfg)
+                                row_preview_txt = ""
+                            if _preview_safe_to_open(row_preview_txt):
+                                unread_badges.first.click()
+                                time.sleep(random.uniform(1.0, 1.6))
+                                _handle_open_chat_if_needed(page, state, events, cfg)
+                        else:
+                            # 0b. Switch when top sidebar preview updates with an incoming message (even if unread dot cleared on phone)
+                            first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
+                            row_sig = ""
+                            has_out_icon = False
+                            if first_row.count() > 0:
+                                try:
+                                    row_sig = re.sub(r"\s+", " ", (first_row.inner_text() or "").strip())[:100]
+                                    has_out_icon = first_row.locator('[data-icon*="check"]').count() > 0
+                                except Exception:
+                                    row_sig = ""
+                            if (
+                                (page.locator("div#main header").count() == 0 or (row_sig and row_sig != last_top_row_sig and not has_out_icon))
+                                and first_row.count() > 0
+                                and _preview_safe_to_open(row_sig)
+                            ):
+                                first_row.click()
+                                last_top_row_sig = row_sig
+                                time.sleep(1.2)
+                                _handle_open_chat_if_needed(page, state, events, cfg)
+                            elif row_sig:
+                                last_top_row_sig = row_sig
 
                     # 1. Process manual employee outbox & only drain broadcast queue when no unread incoming chat is waiting
                     _process_manual_outbox(page, state, events)

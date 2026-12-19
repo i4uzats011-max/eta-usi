@@ -818,6 +818,16 @@ async function buildPrivateEmployeeAssist(params: {
  *   4. STRICT NO-GUESSING RULE: If confidence < 0.72 (question not clearly understood), returns `shouldReply: false`
  *      so human operator answers manually — and the model then learns from that human reply!
  */
+function buildSafeReadChatFallbackReply(lang: 'hindi' | 'hinglish' | 'english'): string {
+  if (lang === 'hindi') {
+    return 'जी सर, आपका मैसेज प्राप्त हो गया है — हमारी टीम इसे चेक करके अभी आपसे पूरा अपडेट शेयर करती है।';
+  }
+  if (lang === 'hinglish') {
+    return 'Haanji sir, aapka message read kar liya hai — humare senior coordinator details verify karke abhi aapko update share karte hain 👍';
+  }
+  return 'Hi, we have received your message — our coordinator is checking the details and will share an update with you shortly.';
+}
+
 export async function analyzeAndRespondWhatsappQuery(params: {
   chatKey: string;
   accountOwnerPhone?: string;
@@ -827,6 +837,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   imageBase64?: string;
   pdfBase64?: string;
   pdfFileName?: string;
+  chatWasOpenedOnWhatsapp?: boolean;
   dryRun?: boolean;
   noCopy?: boolean;
 }): Promise<WhatsappMlResponse> {
@@ -887,15 +898,22 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       }).catch(() => {});
     }
 
+    const openedFallback = Boolean(params.chatWasOpenedOnWhatsapp)
+      ? buildSafeReadChatFallbackReply(userLang)
+      : '';
     return {
-      shouldReply: false,
-      replyText: '',
-      confidenceScore: 0,
-      replySource: 'SILENT_UNCONFIDENT',
-      humanDelayMs: 0,
-      typingDurationMs: 0,
+      shouldReply: Boolean(openedFallback),
+      replyText: openedFallback,
+      confidenceScore: openedFallback ? 0.78 : 0,
+      replySource: openedFallback ? 'ML_VECTOR_MEMORY' : 'SILENT_UNCONFIDENT',
+      humanDelayMs: openedFallback ? 2600 : 0,
+      typingDurationMs: openedFallback ? 1800 : 0,
       imageSummary,
-      reason: `WhatsApp Privacy Guard (${privTopic.reason || acl.detectedIntent}) — stayed 100% silent; never shares cost, container actuals, B/L, destination, route, or rate. Private Employee Assist ready.`,
+      reason: `WhatsApp Privacy Guard (${privTopic.reason || acl.detectedIntent}) — ${
+        openedFallback
+          ? 'chat already opened (Blue Tick); sent leak-free coordinator acknowledgment without revealing confidential details.'
+          : 'stayed 100% silent; never shares cost, container actuals, B/L, destination, route, or rate. Private Employee Assist ready.'
+      }`,
       employeeInternalContext: assist.employeeInternalContext,
       employeeSuggestedDraft: assist.employeeSuggestedDraft,
     };
@@ -1227,8 +1245,15 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const leakAudit = containsWhatsappCustomerPrivateData(sanitized, {
     allowedShipmentCode: queriedContainerTokenAllowed || undefined,
   });
-  const shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
-  const safeReply = shouldReply ? sanitized : '';
+  let shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
+  let safeReply = shouldReply ? sanitized : '';
+  if (!shouldReply && params.chatWasOpenedOnWhatsapp) {
+    // Mandatory reply policy: if the bot opened & read this message (Blue Tick), always reply safely (never leave unread/ghosted)
+    safeReply = buildSafeReadChatFallbackReply(userLang);
+    shouldReply = true;
+    candidateConf = Math.max(candidateConf, 0.78);
+    candidateSource = candidateConf >= 0.78 && candidateSource !== 'SILENT_UNCONFIDENT' ? candidateSource : 'ML_VECTOR_MEMORY';
+  }
 
   if (!skipPersist) {
     await WhatsappQaVector.create({

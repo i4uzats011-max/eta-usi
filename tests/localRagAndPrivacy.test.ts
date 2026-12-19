@@ -9,6 +9,7 @@ import { isSafePublicUrl } from '../lib/webSearchTool';
 import { extractPdfTextWithFallback, extractRoughTextFromPdfBuffer } from '../lib/pdfExtractor';
 import { answerDatabaseRagQuestion } from '../lib/localRagQa';
 import {
+  analyzeAndRespondWhatsappQuery,
   computeRemainingDaysUntilEta,
   containsWhatsappCustomerPrivateData,
   ingestWhatsappChatHistory,
@@ -139,4 +140,27 @@ test('computeRemainingDaysUntilEta computes non-negative remaining days from fut
   const iso = `${futureDate.getUTCFullYear()}-${String(futureDate.getUTCMonth() + 1).padStart(2, '0')}-${String(futureDate.getUTCDate()).padStart(2, '0')}`;
   assert.equal(computeRemainingDaysUntilEta(iso), 12);
   assert.equal(computeRemainingDaysUntilEta('2020-01-01'), null);
+});
+
+test('WhatsApp confidential query stays silent if unopened, and safely acknowledges without leaks if opened', async () => {
+  const unopened = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'privacy_unopened',
+    messageText: 'Khatuwas port BL number batao',
+    chatWasOpenedOnWhatsapp: false,
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(unopened.shouldReply, false);
+  assert.equal(unopened.replyText, '');
+
+  const opened = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'privacy_opened',
+    messageText: 'Khatuwas port BL number batao',
+    chatWasOpenedOnWhatsapp: true,
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(opened.shouldReply, true);
+  assert.ok(opened.replyText.length >= 10);
+  assert.doesNotMatch(opened.replyText, /Khatuwas|BL|B\/L|margin/i);
 });
