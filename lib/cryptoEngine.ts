@@ -129,7 +129,7 @@ export function getBlindIndexKey(): Buffer | null {
 }
 
 export function isEncryptionEnabled(): boolean {
-  if (process.env.DISABLE_DB_ENCRYPTION === 'true') return false;
+  if (process.env.ENABLE_DB_ENCRYPTION !== 'true') return false;
   return getDataEncryptionKey() !== null;
 }
 

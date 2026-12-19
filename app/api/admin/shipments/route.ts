@@ -723,12 +723,22 @@ export async function GET(req: NextRequest) {
           const items = buildMarkaSuggestItems(suggestMarkaCache.records, qLower, 100);
           return NextResponse.json({ success: true, type: 'marka', items, watermark: wm.watermark });
         }
+        const markaFilter = suggestQ
+          ? {
+              $or: [
+                { mainMarka: { $regex: escapeRegex(suggestQ), $options: 'i' } },
+                { subMarka: { $regex: escapeRegex(suggestQ), $options: 'i' } },
+              ],
+            }
+          : { $or: [{ mainMarka: { $exists: true, $ne: '' } }, { subMarka: { $exists: true, $ne: '' } }] };
         const [shMarkas, whMarkas]: [any[], any[]] = await Promise.all([
-          Shipment.find({}, { mainMarka: 1, subMarka: 1 }).lean(),
-          WarehouseReceipt.find({}, { mainMarka: 1, subMarka: 1 }).lean(),
+          Shipment.find(markaFilter, { mainMarka: 1, subMarka: 1 }).sort({ _id: -1 }).limit(300).lean(),
+          WarehouseReceipt.find(markaFilter, { mainMarka: 1, subMarka: 1 }).sort({ _id: -1 }).limit(300).lean(),
         ]);
         const combinedMarkas = [...whMarkas, ...shMarkas];
-        suggestMarkaCache = { watermark: wm.watermark, records: combinedMarkas };
+        if (!suggestQ) {
+          suggestMarkaCache = { watermark: wm.watermark, records: combinedMarkas };
+        }
         const items = buildMarkaSuggestItems(combinedMarkas, qLower, 100);
         return NextResponse.json({ success: true, type: 'marka', items, watermark: wm.watermark });
       }
