@@ -11,6 +11,7 @@ import { computeBlindIndex } from '@/lib/cryptoEngine';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
+export const preferredRegion = 'bom1';
 
 // Lean field projection for fast admin/staff list views (excludes large nested payloads like jsonCargoData)
 const SHIPMENT_LIST_PROJECTION = {
