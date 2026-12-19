@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const mongoose = require('mongoose');
 const { Pool } = require('pg');
+const { getAuxSpec, upsertAuxBatchToQueryable } = require('../lib/pgAuxCore.js');
 
 const DRY_RUN = !process.argv.includes('--execute');
 const FULL_SYNC = process.argv.includes('--full');
@@ -57,6 +58,10 @@ async function main() {
     });
     const schemaSql = fs.readFileSync(path.join(process.cwd(), 'sql', '001_init_schema.sql'), 'utf8');
     await pool.query(schemaSql);
+    const auxSchemaPath = path.join(process.cwd(), 'sql', '002_aux_tables_restructure.sql');
+    if (fs.existsSync(auxSchemaPath)) {
+      await pool.query(fs.readFileSync(auxSchemaPath, 'utf8'));
+    }
     console.log('[Migrate] PostgreSQL schema ensured.');
   }
 
@@ -486,33 +491,44 @@ async function main() {
     console.log('[Migrate] Core relational columns backfilled from raw_doc.');
   }
 
-  // Migrate all remaining auxiliary/ML collections into mongo_aux_docs
+  // Migrate all remaining auxiliary/ML collections into dedicated native tables (or mongo_aux_docs fallback)
   let auxTotal = 0;
+  let dedicatedAuxPgTotal = 0;
   const auxCounts = {};
   for (const colName of collections) {
     if (coreCollections.has(colName)) continue;
     const colTotal = await db.collection(colName).countDocuments({});
     auxTotal += colTotal;
-    auxCounts[colName] = { mongo: colTotal, pg: DRY_RUN ? colTotal : 0 };
+    const auxSpec = getAuxSpec(colName);
+    auxCounts[colName] = { table: auxSpec ? auxSpec.table : 'mongo_aux_docs', mongo: colTotal, pg: DRY_RUN ? colTotal : 0 };
     if (!DRY_RUN && colTotal > 0) {
       const client = await pool.connect();
       try {
-        const existingAux = await client.query(
-          `SELECT doc_id AS id, updated_at FROM mongo_aux_docs WHERE collection_name = $1`,
-          [colName]
-        );
+        const existingAux = auxSpec
+          ? await client.query(`SELECT id, updated_at FROM ${auxSpec.table}`)
+          : await client.query(
+              `SELECT doc_id AS id, updated_at FROM mongo_aux_docs WHERE collection_name = $1`,
+              [colName]
+            );
         let deltaIds = null;
         if (!FULL_SYNC && existingAux.rows.length > 0) {
           deltaIds = await findDeltaIds(colName, existingAux.rows);
         }
 
         await client.query('BEGIN');
+        let dedicatedBuf = [];
         let colNames = [];
         let docIds = [];
         let rawDocs = [];
         let createdAts = [];
         let updatedAts = [];
         const flushAux = async () => {
+          if (auxSpec) {
+            if (dedicatedBuf.length === 0) return;
+            await upsertAuxBatchToQueryable(client, auxSpec, dedicatedBuf, { onlyIfRawChanged: true });
+            dedicatedBuf = [];
+            return;
+          }
           if (docIds.length === 0) return;
           await client.query(
             `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
@@ -528,11 +544,20 @@ async function main() {
           updatedAts = [];
         };
         const pushAuxDoc = async (d) => {
+          const id = toStr(d._id);
+          const rawJson = JSON.stringify(d);
+          const createdAt = toDateOrNull(d.createdAt) || new Date();
+          const updatedAt = toDateOrNull(d.updatedAt) || new Date();
+          if (auxSpec) {
+            dedicatedBuf.push({ id, doc: d, rawJson, createdAt, updatedAt });
+            if (dedicatedBuf.length >= 250) await flushAux();
+            return;
+          }
           colNames.push(colName);
-          docIds.push(toStr(d._id));
-          rawDocs.push(JSON.stringify(d));
-          createdAts.push((toDateOrNull(d.createdAt) || new Date()).toISOString());
-          updatedAts.push((toDateOrNull(d.updatedAt) || new Date()).toISOString());
+          docIds.push(id);
+          rawDocs.push(rawJson);
+          createdAts.push(createdAt.toISOString());
+          updatedAts.push(updatedAt.toISOString());
           if (docIds.length >= 250) await flushAux();
         };
 
@@ -551,13 +576,16 @@ async function main() {
           }
         }
         await client.query('COMMIT');
-        const auxCntRes = await client.query(
-          `SELECT COUNT(*)::int AS cnt FROM mongo_aux_docs WHERE collection_name = $1`,
-          [colName]
-        );
+        const auxCntRes = auxSpec
+          ? await client.query(`SELECT COUNT(*)::int AS cnt FROM ${auxSpec.table}`)
+          : await client.query(
+              `SELECT COUNT(*)::int AS cnt FROM mongo_aux_docs WHERE collection_name = $1`,
+              [colName]
+            );
         auxCounts[colName].pg = auxCntRes.rows[0].cnt;
+        if (auxSpec) dedicatedAuxPgTotal += auxCntRes.rows[0].cnt;
         const deltaNote = deltaIds === null ? 'full' : `delta=${deltaIds.length}`;
-        console.log(`[Migrate] aux ${colName}: ${auxCounts[colName].pg}/${colTotal} docs (${deltaNote})`);
+        console.log(`[Migrate] aux ${colName} -> ${auxCounts[colName].table}: ${auxCounts[colName].pg}/${colTotal} docs (${deltaNote})`);
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
@@ -579,7 +607,7 @@ async function main() {
   console.log(`[Parity Report] Auxiliary collections checked: ${Object.keys(auxCounts).length} (${auxTotal} Mongo docs)`);
   if (!DRY_RUN) {
     const pgAuxRes = await pool.query(`SELECT COUNT(*)::int AS cnt FROM mongo_aux_docs`);
-    console.log(`[Parity Report] PostgreSQL mongo_aux_docs total: ${pgAuxRes.rows[0].cnt}`);
+    console.log(`[Parity Report] Dedicated aux SQL rows: ${dedicatedAuxPgTotal}, fallback mongo_aux_docs rows: ${pgAuxRes.rows[0].cnt}`);
     if (mismatches > 0) {
       throw new Error(`Parity check failed with ${mismatches} collection mismatches!`);
     }

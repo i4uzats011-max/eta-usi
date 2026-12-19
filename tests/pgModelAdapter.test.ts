@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import mongoose from 'mongoose';
-import { matchesFilter, applySelect, buildSqlPushdown, isSimpleCreatedAtDescSort, getPgCollection, createPgAwareModel } from '../lib/pgModelAdapter';
+import {
+  matchesFilter,
+  applySelect,
+  buildSqlPushdown,
+  isSimpleCreatedAtDescSort,
+  getSqlOrderByDescCol,
+  getPgCollection,
+  createPgAwareModel,
+} from '../lib/pgModelAdapter';
+import { buildAuxRowParams, coerceAuxValue, getAuxDistinctCol, getAuxSpec } from '../lib/pgAuxRegistry';
 
 test('matchesFilter handles Date vs ISO string ranges cleanly', () => {
   const startOfToday = new Date('2026-12-19T00:00:00.000Z');
@@ -107,8 +116,18 @@ test('buildSqlPushdown pushes down $or case-insensitive filters and _id/-created
     apiName: 'gemini',
     createdAt: { $gte: new Date('2026-12-19T00:00:00.000Z') },
   });
+  assert.equal(auxLogPlan.table, 'api_usage_logs');
   assert.equal(auxLogPlan.fullyPushed, true);
-  assert.match(auxLogPlan.whereSql, /collection_name = \$1 AND \(raw_doc @> \$2::jsonb OR raw_doc @> \$3::jsonb\) AND created_at >= \$4/);
+  assert.equal(auxLogPlan.whereSql, 'WHERE api_name = $1 AND created_at >= $2');
+  assert.equal(auxLogPlan.params[0], 'gemini');
+
+  const unmappedFallbackPlan = buildSqlPushdown('unmapped_temp_collection', {
+    tag: 'test',
+    createdAt: { $gte: new Date('2026-12-19T00:00:00.000Z') },
+  });
+  assert.equal(unmappedFallbackPlan.table, 'mongo_aux_docs');
+  assert.equal(unmappedFallbackPlan.fullyPushed, true);
+  assert.match(unmappedFallbackPlan.whereSql, /collection_name = \$1 AND \(raw_doc @> \$2::jsonb OR raw_doc @> \$3::jsonb\) AND created_at >= \$4/);
 });
 
 test('PgQueryBuilder, PgActionChain, and pgCollection support .catch(), .finally(), .lean(), and dropIndex()', async () => {
@@ -139,4 +158,55 @@ test('PgQueryBuilder, PgActionChain, and pgCollection support .catch(), .finally
     if (prevUrl === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = prevUrl;
   }
+});
+
+test('Dedicated auxiliary tables push down edit_logs, customs_ml_vectors, distinct, and safe SQL coercions', () => {
+  const since = new Date('2026-12-19T00:00:00.000Z');
+  const editLogPlan = buildSqlPushdown('edit_logs', {
+    role: 'ml_model',
+    timestamp: { $gte: since },
+  });
+  assert.equal(editLogPlan.table, 'edit_logs');
+  assert.equal(editLogPlan.fullyPushed, true);
+  assert.equal(editLogPlan.whereSql, 'WHERE role = $1 AND timestamp_at >= $2');
+  assert.deepEqual(editLogPlan.params, ['ml_model', since]);
+  assert.equal(getSqlOrderByDescCol('edit_logs', { timestamp: -1 }), 'timestamp_at');
+
+  const vecPlan = buildSqlPushdown('customs_ml_vectors', {
+    warehouse: 'GZ',
+    vectorKey: { $in: ['K1', 'K2'] },
+  });
+  assert.equal(vecPlan.table, 'customs_ml_vectors');
+  assert.equal(vecPlan.fullyPushed, true);
+  assert.equal(vecPlan.whereSql, 'WHERE LOWER(warehouse) = $1 AND LOWER(vector_key) = ANY($2::text[])');
+  assert.equal(vecPlan.params[0], 'gz');
+  assert.deepEqual(vecPlan.params[1], ['k1', 'k2']);
+
+  assert.equal(coerceAuxValue('bigint', '12345.9'), 12345);
+  assert.equal(coerceAuxValue('bigint', '92233720368547758080'), null);
+  assert.equal(coerceAuxValue('num', ''), null);
+  assert.equal(coerceAuxValue('num', 'not-a-number'), null);
+  assert.equal(coerceAuxValue('bool', 'false'), false);
+  assert.equal(coerceAuxValue('bool', '1'), true);
+  assert.equal(coerceAuxValue('jsonb', [0.1, 0.2]), '[0.1,0.2]');
+
+  const vecSpec = getAuxSpec('customs_ml_vectors');
+  assert.ok(vecSpec);
+  const now = new Date('2026-12-19T12:00:00.000Z');
+  const row = buildAuxRowParams(
+    vecSpec,
+    'vec_1',
+    { vectorKey: 'vk1', warehouse: 'GZ', ctn: 'bad-num', vectorDim: '384', vector: [0.5, -0.5] },
+    '{"_id":"vec_1"}',
+    now,
+    now,
+  );
+  assert.equal(row.columns[0], 'id');
+  assert.equal(row.columns[row.columns.length - 1], 'raw_doc');
+  assert.equal(row.values[row.columns.indexOf('ctn')], null);
+  assert.equal(row.values[row.columns.indexOf('vector_dim')], '384');
+  assert.equal(row.values[row.columns.indexOf('vector')], '[0.5,-0.5]');
+
+  assert.deepEqual(getAuxDistinctCol(vecSpec, 'warehouse'), { col: 'warehouse', isText: true });
+  assert.equal(getAuxDistinctCol(vecSpec, 'vector'), null);
 });

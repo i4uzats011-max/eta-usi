@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
+const { getAllAuxSpecs } = require('../lib/pgAuxCore.js');
 
 const TABLES = [
   { name: 'users', pk: ['id'] },
@@ -22,6 +23,7 @@ const TABLES = [
   { name: 'accounting_receipt_mappings', pk: ['id'] },
   { name: 'accounting_vouchers', pk: ['id'] },
   { name: 'bills', pk: ['id'] },
+  ...getAllAuxSpecs().map((s) => ({ name: s.table, pk: ['id'] })),
   { name: 'mongo_aux_docs', pk: ['collection_name', 'doc_id'] },
 ];
 
@@ -45,6 +47,10 @@ async function main() {
   try {
     const schemaSql = fs.readFileSync(path.join(process.cwd(), 'sql', '001_init_schema.sql'), 'utf8');
     await dst.query(schemaSql);
+    const auxSchemaPath = path.join(process.cwd(), 'sql', '002_aux_tables_restructure.sql');
+    if (fs.existsSync(auxSchemaPath)) {
+      await dst.query(fs.readFileSync(auxSchemaPath, 'utf8'));
+    }
 
     const summary = {};
     for (const tbl of TABLES) {

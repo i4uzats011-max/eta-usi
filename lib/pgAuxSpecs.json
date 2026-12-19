@@ -1,0 +1,789 @@
+[
+  {
+    "collection": "customs_ml_vectors",
+    "table": "customs_ml_vectors",
+    "cols": [
+      { "doc": "vectorKey", "col": "vector_key", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "warehouse", "col": "warehouse", "type": "text", "idx": true, "filter": "lower", "distinct": true },
+      { "doc": "item_name", "col": "item_name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "uqc", "col": "uqc", "type": "text", "filter": "eq" },
+      { "doc": "recordType", "col": "record_type", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "shipment_id", "col": "shipment_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "ctn", "col": "ctn", "type": "num" },
+      { "doc": "net_wt", "col": "net_wt", "type": "num" },
+      { "doc": "gross_wt", "col": "gross_wt", "type": "num" },
+      { "doc": "cbm", "col": "cbm", "type": "num" },
+      { "doc": "gw_per_ctn", "col": "gw_per_ctn", "type": "num" },
+      { "doc": "cbm_per_ctn", "col": "cbm_per_ctn", "type": "num" },
+      { "doc": "tare_per_ctn", "col": "tare_per_ctn", "type": "num" },
+      { "doc": "clearance_rate", "col": "clearance_rate", "type": "num" },
+      { "doc": "vectorDim", "col": "vector_dim", "type": "bigint" },
+      { "doc": "vector", "col": "vector", "type": "jsonb" },
+      { "doc": "syncedAt", "col": "synced_at", "type": "date", "idx": true, "filter": "dateRange", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "apiusagelogs",
+    "table": "api_usage_logs",
+    "cols": [
+      { "doc": "apiName", "col": "api_name", "type": "text", "idx": true, "filter": "eq", "distinct": true },
+      { "doc": "model", "col": "model", "type": "text", "filter": "eq" },
+      { "doc": "action", "col": "action", "type": "text", "filter": "eq" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "endpoint", "col": "endpoint", "type": "text", "filter": "eq" },
+      { "doc": "itemCount", "col": "item_count", "type": "bigint" },
+      { "doc": "latencyMs", "col": "latency_ms", "type": "num" },
+      { "doc": "metadata", "col": "metadata", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "customs_ml_cost_tags",
+    "table": "customs_ml_cost_tags",
+    "cols": [
+      { "doc": "receipt", "col": "receipt", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "itemName", "col": "item_name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "container", "col": "container", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "sourceKind", "col": "source_kind", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "costTag", "col": "cost_tag", "type": "text" },
+      { "doc": "costTagDetails", "col": "cost_tag_details", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "edit_logs",
+    "table": "edit_logs",
+    "cols": [
+      { "doc": "username", "col": "username", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "role", "col": "role", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "action", "col": "action", "type": "text", "idx": true, "filter": "eq", "distinct": true },
+      { "doc": "entityType", "col": "entity_type", "type": "text", "idx": true, "filter": "eq", "distinct": true },
+      { "doc": "entityId", "col": "entity_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "description", "col": "description", "type": "text" },
+      { "doc": "ip", "col": "ip", "type": "text" },
+      { "doc": "userAgent", "col": "user_agent", "type": "text" },
+      { "doc": "details", "col": "details", "type": "jsonb" },
+      { "doc": "timestamp", "col": "timestamp_at", "type": "date", "idx": true, "filter": "dateRange", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "visitorlogs",
+    "table": "visitor_logs",
+    "cols": [
+      { "doc": "visitorId", "col": "visitor_id", "type": "text", "idx": true, "filter": "eq", "distinct": true },
+      { "doc": "ip", "col": "ip", "type": "text", "idx": true, "filter": "eq", "distinct": true },
+      { "doc": "path", "col": "path", "type": "text", "idx": true, "filter": "eq", "distinct": true },
+      { "doc": "country", "col": "country", "type": "text" },
+      { "doc": "countryCode", "col": "country_code", "type": "text" },
+      { "doc": "region", "col": "region", "type": "text" },
+      { "doc": "city", "col": "city", "type": "text" },
+      { "doc": "isp", "col": "isp", "type": "text" },
+      { "doc": "deviceType", "col": "device_type", "type": "text" },
+      { "doc": "brand", "col": "brand", "type": "text" },
+      { "doc": "deviceModel", "col": "device_model", "type": "text" },
+      { "doc": "os", "col": "os", "type": "text" },
+      { "doc": "browser", "col": "browser", "type": "text" },
+      { "doc": "isMobile", "col": "is_mobile", "type": "bool" },
+      { "doc": "isTablet", "col": "is_tablet", "type": "bool" },
+      { "doc": "isDesktop", "col": "is_desktop", "type": "bool" }
+    ]
+  },
+  {
+    "collection": "aicommoditybiscaches",
+    "table": "ai_commodity_bis_caches",
+    "cols": [
+      { "doc": "commodityKey", "col": "commodity_key", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "sampleName", "col": "sample_name", "type": "text" },
+      { "doc": "aiProvider", "col": "ai_provider", "type": "text", "filter": "eq" },
+      { "doc": "bisRequired", "col": "bis_required", "type": "bool", "idx": true },
+      { "doc": "bisStandard", "col": "bis_standard", "type": "text" },
+      { "doc": "baseRiskPct", "col": "base_risk_pct", "type": "num" },
+      { "doc": "bisEffectiveYm", "col": "bis_effective_ym", "type": "text" },
+      { "doc": "legalRequirementCategory", "col": "legal_requirement_category", "type": "text" },
+      { "doc": "verifiedAt", "col": "verified_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "customs_ml_party_profiles",
+    "table": "customs_ml_party_profiles",
+    "cols": [
+      { "doc": "partyProfileId", "col": "party_profile_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "markaPrefix", "col": "marka_prefix", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "lastCommodity", "col": "last_commodity", "type": "text" },
+      { "doc": "lastContainer", "col": "last_container", "type": "text" },
+      { "doc": "lastShipmentDate", "col": "last_shipment_date", "type": "text" },
+      { "doc": "tier", "col": "tier", "type": "text", "filter": "eq" },
+      { "doc": "partyProfileTag", "col": "party_profile_tag", "type": "text" },
+      { "doc": "resolvedPartyLabel", "col": "resolved_party_label", "type": "text" },
+      { "doc": "preferredWhatsappChatKey", "col": "preferred_whatsapp_chat_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "totalReceipts", "col": "total_receipts", "type": "bigint" },
+      { "doc": "deliveredCount", "col": "delivered_count", "type": "bigint" },
+      { "doc": "inContainerCount", "col": "in_container_count", "type": "bigint" },
+      { "doc": "inWarehouseCount", "col": "in_warehouse_count", "type": "bigint" },
+      { "doc": "confidence", "col": "confidence", "type": "num" },
+      { "doc": "isNewParty", "col": "is_new_party", "type": "bool" }
+    ]
+  },
+  {
+    "collection": "eta_training_snapshots",
+    "table": "eta_training_snapshots",
+    "cols": [
+      { "doc": "snapshotDate", "col": "snapshot_date", "type": "text", "idx": true, "filter": "eq", "distinct": true },
+      { "doc": "container", "col": "container", "type": "text", "idx": true, "filter": "lower", "distinct": true },
+      { "doc": "containerNumber", "col": "container_number", "type": "text", "filter": "lower" },
+      { "doc": "shippingLine", "col": "shipping_line", "type": "text", "filter": "lower" },
+      { "doc": "normalizedCarrier", "col": "normalized_carrier", "type": "text", "filter": "eq" },
+      { "doc": "warehouse", "col": "warehouse", "type": "text", "filter": "lower" },
+      { "doc": "containerStatus", "col": "container_status", "type": "text", "filter": "eq" },
+      { "doc": "rawEta", "col": "raw_eta", "type": "text" },
+      { "doc": "predictedEta", "col": "predicted_eta", "type": "text" },
+      { "doc": "modelPredictedEta", "col": "model_predicted_eta", "type": "text" },
+      { "doc": "actualDeliveryDate", "col": "actual_delivery_date", "type": "text" },
+      { "doc": "isDelivered", "col": "is_delivered", "type": "bool" },
+      { "doc": "etaErrorDays", "col": "eta_error_days", "type": "num" },
+      { "doc": "modelConfidence", "col": "model_confidence", "type": "num" }
+    ]
+  },
+  {
+    "collection": "uploadhistories",
+    "table": "upload_histories",
+    "cols": [
+      { "doc": "uploadId", "col": "upload_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "fileName", "col": "file_name", "type": "text" },
+      { "doc": "uploadType", "col": "upload_type", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "warehouse", "col": "warehouse", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "targetContainer", "col": "target_container", "type": "text", "filter": "lower" },
+      { "doc": "totalRowsInFile", "col": "total_rows_in_file", "type": "bigint" },
+      { "doc": "savedCount", "col": "saved_count", "type": "bigint" },
+      { "doc": "duplicateCount", "col": "duplicate_count", "type": "bigint" },
+      { "doc": "missingCount", "col": "missing_count", "type": "bigint" },
+      { "doc": "receipts", "col": "receipts", "type": "jsonb" },
+      { "doc": "uploadedAt", "col": "uploaded_at", "type": "date", "idx": true, "filter": "dateRange", "sortDesc": true },
+      { "doc": "deletedBy", "col": "deleted_by", "type": "text" },
+      { "doc": "deletedAt", "col": "deleted_at", "type": "date" }
+    ]
+  },
+  {
+    "collection": "itemhsns",
+    "table": "item_hsns",
+    "cols": [
+      { "doc": "itemName", "col": "item_name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "hsnCode", "col": "hsn_code", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "gstRate", "col": "gst_rate", "type": "num" },
+      { "doc": "category", "col": "category", "type": "text", "filter": "eq" },
+      { "doc": "source", "col": "source", "type": "text", "filter": "eq" },
+      { "doc": "usageCount", "col": "usage_count", "type": "bigint" },
+      { "doc": "description", "col": "description", "type": "text" }
+    ]
+  },
+  {
+    "collection": "markaaddresses",
+    "table": "marka_addresses",
+    "cols": [
+      { "doc": "marka", "col": "marka", "type": "text", "idx": true, "filter": "lower", "distinct": true },
+      { "doc": "buyerName", "col": "buyer_name", "type": "text" },
+      { "doc": "purchaserName", "col": "purchaser_name", "type": "text" },
+      { "doc": "gstin", "col": "gstin", "type": "text" },
+      { "doc": "buyerGstin", "col": "buyer_gstin", "type": "text" },
+      { "doc": "pan", "col": "pan", "type": "text" },
+      { "doc": "phone", "col": "phone", "type": "text" },
+      { "doc": "email", "col": "email", "type": "text" },
+      { "doc": "state", "col": "state", "type": "text" },
+      { "doc": "stateCode", "col": "state_code", "type": "text" },
+      { "doc": "buyerState", "col": "buyer_state", "type": "text" },
+      { "doc": "buyerStateCode", "col": "buyer_state_code", "type": "text" },
+      { "doc": "addresses", "col": "addresses", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "customs_ml_shipments",
+    "table": "customs_ml_shipments",
+    "cols": [
+      { "doc": "shipment_id", "col": "shipment_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "be_no", "col": "be_no", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "be_date", "col": "be_date", "type": "text" },
+      { "doc": "container_no", "col": "container_no", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "port_code", "col": "port_code", "type": "text", "filter": "eq" },
+      { "doc": "source_type", "col": "source_type", "type": "text", "filter": "eq" },
+      { "doc": "source_ref", "col": "source_ref", "type": "text" },
+      { "doc": "folder_sig", "col": "folder_sig", "type": "text", "filter": "eq" },
+      { "doc": "total_duty", "col": "total_duty", "type": "num" },
+      { "doc": "tot_ass_val", "col": "tot_ass_val", "type": "num" },
+      { "doc": "bl_cartons", "col": "bl_cartons", "type": "num" },
+      { "doc": "bl_gw", "col": "bl_gw", "type": "num" },
+      { "doc": "bl_cbm", "col": "bl_cbm", "type": "num" },
+      { "doc": "vectorDim", "col": "vector_dim", "type": "bigint" },
+      { "doc": "vector", "col": "vector", "type": "jsonb" },
+      { "doc": "syncedAt", "col": "synced_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "inventoryexceptionlogs",
+    "table": "inventory_exception_logs",
+    "cols": [
+      { "doc": "recordKey", "col": "record_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "receipt", "col": "receipt", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "warehouse", "col": "warehouse", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "sku", "col": "sku", "type": "text", "filter": "eq" },
+      { "doc": "itemName", "col": "item_name", "type": "text" },
+      { "doc": "party", "col": "party", "type": "text" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "exceptionType", "col": "exception_type", "type": "text", "filter": "eq" },
+      { "doc": "received", "col": "received", "type": "num" },
+      { "doc": "loaded", "col": "loaded", "type": "num" },
+      { "doc": "availableToLoad", "col": "available_to_load", "type": "num" },
+      { "doc": "variance", "col": "variance", "type": "num" },
+      { "doc": "firstDetectedAt", "col": "first_detected_at", "type": "date" },
+      { "doc": "lastDetectedAt", "col": "last_detected_at", "type": "date", "sortDesc": true },
+      { "doc": "resolvedAt", "col": "resolved_at", "type": "date" },
+      { "doc": "resolvedBy", "col": "resolved_by", "type": "text" }
+    ]
+  },
+  {
+    "collection": "courier_shipments",
+    "table": "courier_shipments",
+    "cols": [
+      { "doc": "trackingId", "col": "tracking_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "awb", "col": "awb", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "lrNumber", "col": "lr_number", "type": "text", "filter": "eq" },
+      { "doc": "orderId", "col": "order_id", "type": "text", "filter": "eq" },
+      { "doc": "courier", "col": "courier", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "name", "col": "name", "type": "text" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "statusCategory", "col": "status_category", "type": "text", "filter": "eq" },
+      { "doc": "location", "col": "location", "type": "text" },
+      { "doc": "amount", "col": "amount", "type": "num" },
+      { "doc": "retryCount", "col": "retry_count", "type": "bigint" },
+      { "doc": "lastAttemptFailed", "col": "last_attempt_failed", "type": "bool" },
+      { "doc": "deliveryDate", "col": "delivery_date", "type": "text" },
+      { "doc": "expectedDelivery", "col": "expected_delivery", "type": "text" },
+      { "doc": "lastCheckedAt", "col": "last_checked_at", "type": "date" }
+    ]
+  },
+  {
+    "collection": "userlocations",
+    "table": "user_locations",
+    "cols": [
+      { "doc": "username", "col": "username", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "name", "col": "name", "type": "text" },
+      { "doc": "role", "col": "role", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "latitude", "col": "latitude", "type": "num" },
+      { "doc": "longitude", "col": "longitude", "type": "num" },
+      { "doc": "accuracy", "col": "accuracy", "type": "num" },
+      { "doc": "isOnline", "col": "is_online", "type": "bool" },
+      { "doc": "platform", "col": "platform", "type": "text" },
+      { "doc": "vehicleNumber", "col": "vehicle_number", "type": "text" },
+      { "doc": "googleMapsUrl", "col": "google_maps_url", "type": "text" },
+      { "doc": "lastSeenAt", "col": "last_seen_at", "type": "date", "idx": true, "sortDesc": true },
+      { "doc": "history", "col": "history", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "chinasyncmismatches",
+    "table": "china_sync_mismatches",
+    "cols": [
+      { "doc": "receipt", "col": "receipt", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "warehouse", "col": "warehouse", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "mismatchType", "col": "mismatch_type", "type": "text", "filter": "eq" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "diffSummary", "col": "diff_summary", "type": "text" },
+      { "doc": "auditPeriod", "col": "audit_period", "type": "text" },
+      { "doc": "detectedAt", "col": "detected_at", "type": "date", "sortDesc": true },
+      { "doc": "resolvedAt", "col": "resolved_at", "type": "date" },
+      { "doc": "dbData", "col": "db_data", "type": "jsonb" },
+      { "doc": "portalData", "col": "portal_data", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "syncerrors",
+    "table": "sync_errors",
+    "cols": [
+      { "doc": "source", "col": "source", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "container", "col": "container", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "containerNumber", "col": "container_number", "type": "text", "filter": "lower" },
+      { "doc": "shippingLine", "col": "shipping_line", "type": "text", "filter": "lower" },
+      { "doc": "errorMessage", "col": "error_message", "type": "text" }
+    ]
+  },
+  {
+    "collection": "tradenews",
+    "table": "trade_news",
+    "cols": [
+      { "doc": "title", "col": "title", "type": "text" },
+      { "doc": "url", "col": "url", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "source", "col": "source", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "category", "col": "category", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "publishedAt", "col": "published_at", "type": "date", "idx": true, "sortDesc": true },
+      { "doc": "regulatoryRiskWeight", "col": "regulatory_risk_weight", "type": "num" },
+      { "doc": "carrierTags", "col": "carrier_tags", "type": "jsonb" },
+      { "doc": "affectedCategories", "col": "affected_categories", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "loadingplanpredictions",
+    "table": "loading_plan_predictions",
+    "cols": [
+      { "doc": "optionKey", "col": "option_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "predictionBatchId", "col": "prediction_batch_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "appliedContainer", "col": "applied_container", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "warehouseGroup", "col": "warehouse_group", "type": "text", "filter": "eq" },
+      { "doc": "suggestedPlanAlias", "col": "suggested_plan_alias", "type": "text" },
+      { "doc": "optionStrategyLabel", "col": "option_strategy_label", "type": "text" },
+      { "doc": "createdBy", "col": "created_by", "type": "text" },
+      { "doc": "planSequence", "col": "plan_sequence", "type": "bigint" },
+      { "doc": "items", "col": "items", "type": "jsonb" },
+      { "doc": "frozenAt", "col": "frozen_at", "type": "date" },
+      { "doc": "appliedAt", "col": "applied_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "customs_ml_unstructured_vectors",
+    "table": "customs_ml_unstructured_vectors",
+    "cols": [
+      { "doc": "vectorKey", "col": "vector_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "file_name", "col": "file_name", "type": "text" },
+      { "doc": "source_group", "col": "source_group", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "container_hint", "col": "container_hint", "type": "text", "filter": "lower" },
+      { "doc": "summary_text", "col": "summary_text", "type": "text" },
+      { "doc": "vectorDim", "col": "vector_dim", "type": "bigint" },
+      { "doc": "vector", "col": "vector", "type": "jsonb" },
+      { "doc": "syncedAt", "col": "synced_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "salesmessages",
+    "table": "sales_messages",
+    "cols": [
+      { "doc": "type", "col": "type", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "receiptNo", "col": "receipt_no", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "container", "col": "container", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "senderUsername", "col": "sender_username", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "senderName", "col": "sender_name", "type": "text" },
+      { "doc": "senderRole", "col": "sender_role", "type": "text" },
+      { "doc": "recipientUsername", "col": "recipient_username", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "recipientRole", "col": "recipient_role", "type": "text" },
+      { "doc": "message", "col": "message", "type": "text" },
+      { "doc": "isRead", "col": "is_read", "type": "bool", "idx": true },
+      { "doc": "isDeleted", "col": "is_deleted", "type": "bool" },
+      { "doc": "isEdited", "col": "is_edited", "type": "bool" }
+    ]
+  },
+  {
+    "collection": "shippinglines",
+    "table": "shipping_lines",
+    "cols": [
+      { "doc": "name", "col": "name", "type": "text", "idx": true, "filter": "lower", "distinct": true },
+      { "doc": "displayName", "col": "display_name", "type": "text" },
+      { "doc": "prefix", "col": "prefix", "type": "text" },
+      { "doc": "website", "col": "website", "type": "text" },
+      { "doc": "active", "col": "active", "type": "bool", "idx": true },
+      { "doc": "notes", "col": "notes", "type": "text" }
+    ]
+  },
+  {
+    "collection": "kids_quiz_records",
+    "table": "kids_quiz_records",
+    "cols": [
+      { "doc": "subject", "col": "subject", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "battleLevel", "col": "battle_level", "type": "text" },
+      { "doc": "totalRounds", "col": "total_rounds", "type": "bigint" },
+      { "doc": "p1", "col": "p1", "type": "jsonb" },
+      { "doc": "p2", "col": "p2", "type": "jsonb" },
+      { "doc": "logs", "col": "logs", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "clearancevectordocs",
+    "table": "clearance_vector_docs",
+    "cols": [
+      { "doc": "containerNo", "col": "container_no", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "isDelivered", "col": "is_delivered", "type": "bool" },
+      { "doc": "revisionCount", "col": "revision_count", "type": "bigint" },
+      { "doc": "updatedBy", "col": "updated_by", "type": "text" },
+      { "doc": "finalizedBy", "col": "finalized_by", "type": "text" },
+      { "doc": "finalizedAt", "col": "finalized_at", "type": "date" },
+      { "doc": "aiSummary", "col": "ai_summary", "type": "text" },
+      { "doc": "items", "col": "items", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "salesheadalertrules",
+    "table": "sales_head_alert_rules",
+    "cols": [
+      { "doc": "ruleKey", "col": "rule_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "name", "col": "name", "type": "text" },
+      { "doc": "ruleType", "col": "rule_type", "type": "text", "filter": "eq" },
+      { "doc": "severity", "col": "severity", "type": "text", "filter": "eq" },
+      { "doc": "active", "col": "active", "type": "bool", "idx": true },
+      { "doc": "blockAutoLoading", "col": "block_auto_loading", "type": "bool" },
+      { "doc": "keywords", "col": "keywords", "type": "jsonb" },
+      { "doc": "notes", "col": "notes", "type": "text" },
+      { "doc": "createdBy", "col": "created_by", "type": "text" }
+    ]
+  },
+  {
+    "collection": "port_registries",
+    "table": "port_registries",
+    "cols": [
+      { "doc": "portKey", "col": "port_key", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "displayName", "col": "display_name", "type": "text" },
+      { "doc": "shortName", "col": "short_name", "type": "text" },
+      { "doc": "customsCode", "col": "customs_code", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "portType", "col": "port_type", "type": "text", "filter": "eq" },
+      { "doc": "latitude", "col": "latitude", "type": "num" },
+      { "doc": "longitude", "col": "longitude", "type": "num" },
+      { "doc": "distanceFromDelhiKm", "col": "distance_from_delhi_km", "type": "num" },
+      { "doc": "defaultShipUnloadToRailDays", "col": "default_ship_unload_to_rail_days", "type": "num" },
+      { "doc": "isProvisionalCode", "col": "is_provisional_code", "type": "bool" },
+      { "doc": "aliases", "col": "aliases", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "courier_agent_logs",
+    "table": "courier_agent_logs",
+    "cols": [
+      { "doc": "source", "col": "source", "type": "text", "filter": "eq" },
+      { "doc": "checked", "col": "checked", "type": "bigint" },
+      { "doc": "updated", "col": "updated", "type": "bigint" },
+      { "doc": "failed", "col": "failed", "type": "bigint" },
+      { "doc": "ranAt", "col": "ran_at", "type": "date", "idx": true, "sortDesc": true },
+      { "doc": "changes", "col": "changes", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "rolecredentials",
+    "table": "role_credentials",
+    "cols": [
+      { "doc": "role", "col": "role", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "roleName", "col": "role_name", "type": "text" },
+      { "doc": "passwordHash", "col": "password_hash", "type": "text" },
+      { "doc": "updatedBy", "col": "updated_by", "type": "text" }
+    ]
+  },
+  {
+    "collection": "trackingqueries",
+    "table": "tracking_queries",
+    "cols": [
+      { "doc": "token", "col": "token", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "marka", "col": "marka", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "receiptNo", "col": "receipt_no", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "senderName", "col": "sender_name", "type": "text" },
+      { "doc": "senderPhone", "col": "sender_phone", "type": "text" },
+      { "doc": "message", "col": "message", "type": "text" },
+      { "doc": "reply", "col": "reply", "type": "text" },
+      { "doc": "repliedBy", "col": "replied_by", "type": "text" },
+      { "doc": "replyAt", "col": "reply_at", "type": "date" }
+    ]
+  },
+  {
+    "collection": "courier_upload_batches",
+    "table": "courier_upload_batches",
+    "cols": [
+      { "doc": "fileName", "col": "file_name", "type": "text" },
+      { "doc": "uploadedBy", "col": "uploaded_by", "type": "text" },
+      { "doc": "totalRows", "col": "total_rows", "type": "bigint" },
+      { "doc": "inserted", "col": "inserted", "type": "bigint" },
+      { "doc": "updated", "col": "updated", "type": "bigint" },
+      { "doc": "uploadedAt", "col": "uploaded_at", "type": "date", "idx": true, "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "sellers",
+    "table": "sellers",
+    "cols": [
+      { "doc": "name", "col": "name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "gstin", "col": "gstin", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "pan", "col": "pan", "type": "text" },
+      { "doc": "state", "col": "state", "type": "text" },
+      { "doc": "stateCode", "col": "state_code", "type": "text" },
+      { "doc": "city", "col": "city", "type": "text" },
+      { "doc": "pincode", "col": "pincode", "type": "text" },
+      { "doc": "phone", "col": "phone", "type": "text" },
+      { "doc": "email", "col": "email", "type": "text" },
+      { "doc": "isDefault", "col": "is_default", "type": "bool" }
+    ]
+  },
+  {
+    "collection": "webpushsubscriptions",
+    "table": "web_push_subscriptions",
+    "cols": [
+      { "doc": "endpoint", "col": "endpoint", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "token", "col": "token", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "active", "col": "active", "type": "bool", "idx": true },
+      { "doc": "userAgent", "col": "user_agent", "type": "text" },
+      { "doc": "keys", "col": "keys", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "finances",
+    "table": "finances",
+    "cols": [
+      { "doc": "title", "col": "title", "type": "text" },
+      { "doc": "entryType", "col": "entry_type", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "category", "col": "category", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "amount", "col": "amount", "type": "num" },
+      { "doc": "partyName", "col": "party_name", "type": "text" },
+      { "doc": "personName", "col": "person_name", "type": "text" },
+      { "doc": "paymentStatus", "col": "payment_status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "paymentMethod", "col": "payment_method", "type": "text" },
+      { "doc": "loanStatus", "col": "loan_status", "type": "text" },
+      { "doc": "loanDirection", "col": "loan_direction", "type": "text" },
+      { "doc": "linkedTaskId", "col": "linked_task_id", "type": "text" }
+    ]
+  },
+  {
+    "collection": "chinasyncmlstates",
+    "table": "china_sync_ml_states",
+    "cols": [
+      { "doc": "modelKey", "col": "model_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "version", "col": "version", "type": "text" },
+      { "doc": "sampleCount", "col": "sample_count", "type": "bigint" },
+      { "doc": "overfitGapPct", "col": "overfit_gap_pct", "type": "num" },
+      { "doc": "validationMaePct", "col": "validation_mae_pct", "type": "num" },
+      { "doc": "iterationsCompleted", "col": "iterations_completed", "type": "bigint" },
+      { "doc": "trainedSource", "col": "trained_source", "type": "text" },
+      { "doc": "trainedAt", "col": "trained_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "customs_ml_models",
+    "table": "customs_ml_models",
+    "cols": [
+      { "doc": "modelKey", "col": "model_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "modelsTrained", "col": "models_trained", "type": "bigint" },
+      { "doc": "triggerSource", "col": "trigger_source", "type": "text" },
+      { "doc": "metrics", "col": "metrics", "type": "jsonb" },
+      { "doc": "dataset", "col": "dataset", "type": "jsonb" },
+      { "doc": "trainedAt", "col": "trained_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "draftloadingplans",
+    "table": "draft_loading_plans",
+    "cols": [
+      { "doc": "plan_key", "col": "plan_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "split_mode", "col": "split_mode", "type": "text" },
+      { "doc": "target_cbm", "col": "target_cbm", "type": "num" },
+      { "doc": "warehouse_filter", "col": "warehouse_filter", "type": "text" },
+      { "doc": "trigger_source", "col": "trigger_source", "type": "text" },
+      { "doc": "containers", "col": "containers", "type": "jsonb" },
+      { "doc": "summary", "col": "summary", "type": "jsonb" },
+      { "doc": "computed_at", "col": "computed_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "exceptionmlmodelstates",
+    "table": "exception_ml_model_states",
+    "cols": [
+      { "doc": "modelKey", "col": "model_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "version", "col": "version", "type": "text" },
+      { "doc": "sampleCount", "col": "sample_count", "type": "bigint" },
+      { "doc": "overfitGapPct", "col": "overfit_gap_pct", "type": "num" },
+      { "doc": "validationMaePct", "col": "validation_mae_pct", "type": "num" },
+      { "doc": "iterationsCompleted", "col": "iterations_completed", "type": "bigint" },
+      { "doc": "trainedSource", "col": "trained_source", "type": "text" },
+      { "doc": "trainedAt", "col": "trained_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "frozenloadingplans",
+    "table": "frozen_loading_plans",
+    "cols": [
+      { "doc": "freeze_id", "col": "freeze_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "plan_name", "col": "plan_name", "type": "text" },
+      { "doc": "warehouse", "col": "warehouse", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "source", "col": "source", "type": "text" },
+      { "doc": "item_count", "col": "item_count", "type": "bigint" },
+      { "doc": "total_cartons", "col": "total_cartons", "type": "num" },
+      { "doc": "total_weight_kg", "col": "total_weight_kg", "type": "num" },
+      { "doc": "total_cbm", "col": "total_cbm", "type": "num" },
+      { "doc": "frozen_at", "col": "frozen_at", "type": "date", "sortDesc": true },
+      { "doc": "released_at", "col": "released_at", "type": "date" },
+      { "doc": "loaded_at", "col": "loaded_at", "type": "date" },
+      { "doc": "items", "col": "items", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "loadingplanmodelstates",
+    "table": "loading_plan_model_states",
+    "cols": [
+      { "doc": "modelKey", "col": "model_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "modelVersion", "col": "model_version", "type": "text" },
+      { "doc": "source", "col": "source", "type": "text" },
+      { "doc": "trainingPairCount", "col": "training_pair_count", "type": "bigint" },
+      { "doc": "confirmedFeedbackCount", "col": "confirmed_feedback_count", "type": "bigint" },
+      { "doc": "lastAutoLearnSource", "col": "last_auto_learn_source", "type": "text" },
+      { "doc": "lastAutoLearnedAt", "col": "last_auto_learned_at", "type": "date" },
+      { "doc": "trainedAt", "col": "trained_at", "type": "date", "sortDesc": true },
+      { "doc": "metrics", "col": "metrics", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "mlmetaorchestratorstates",
+    "table": "ml_meta_orchestrator_states",
+    "cols": [
+      { "doc": "hubKey", "col": "hub_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "version", "col": "version", "type": "text" },
+      { "doc": "iterationsCompleted", "col": "iterations_completed", "type": "bigint" },
+      { "doc": "metaOverfitGapPct", "col": "meta_overfit_gap_pct", "type": "num" },
+      { "doc": "metaBaselineErrorPct", "col": "meta_baseline_error_pct", "type": "num" },
+      { "doc": "metaFusedValErrorPct", "col": "meta_fused_val_error_pct", "type": "num" },
+      { "doc": "lastNightlySyncAt", "col": "last_nightly_sync_at", "type": "date" }
+    ]
+  },
+  {
+    "collection": "multisiteetatrackingmlstates",
+    "table": "multi_site_eta_tracking_ml_states",
+    "cols": [
+      { "doc": "modelKey", "col": "model_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "version", "col": "version", "type": "text" },
+      { "doc": "sampleCount", "col": "sample_count", "type": "bigint" },
+      { "doc": "overfitGapDays", "col": "overfit_gap_days", "type": "num" },
+      { "doc": "validationMaeDays", "col": "validation_mae_days", "type": "num" },
+      { "doc": "iterationsCompleted", "col": "iterations_completed", "type": "bigint" },
+      { "doc": "trainedSource", "col": "trained_source", "type": "text" },
+      { "doc": "trainedAt", "col": "trained_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "prayerlogs",
+    "table": "prayer_logs",
+    "cols": [
+      { "doc": "date", "col": "date", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "fajr", "col": "fajr", "type": "jsonb" },
+      { "doc": "dhuhr", "col": "dhuhr", "type": "jsonb" },
+      { "doc": "asr", "col": "asr", "type": "jsonb" },
+      { "doc": "maghrib", "col": "maghrib", "type": "jsonb" },
+      { "doc": "isha", "col": "isha", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "stockbalancemlmodels",
+    "table": "stock_balance_ml_models",
+    "cols": [
+      { "doc": "modelKey", "col": "model_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "version", "col": "version", "type": "text" },
+      { "doc": "sampleCount", "col": "sample_count", "type": "bigint" },
+      { "doc": "overfitGapPct", "col": "overfit_gap_pct", "type": "num" },
+      { "doc": "validationAccuracyPct", "col": "validation_accuracy_pct", "type": "num" },
+      { "doc": "iterationsCompleted", "col": "iterations_completed", "type": "bigint" },
+      { "doc": "trainedSource", "col": "trained_source", "type": "text" },
+      { "doc": "trainedAt", "col": "trained_at", "type": "date", "sortDesc": true }
+    ]
+  },
+  {
+    "collection": "tracking_agent_snapshots",
+    "table": "tracking_agent_snapshots",
+    "cols": [
+      { "doc": "snapshotKey", "col": "snapshot_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "totalTracked", "col": "total_tracked", "type": "bigint" },
+      { "doc": "successful", "col": "successful", "type": "bigint" },
+      { "doc": "failed", "col": "failed", "type": "bigint" },
+      { "doc": "durationMs", "col": "duration_ms", "type": "num" },
+      { "doc": "runAt", "col": "run_at", "type": "date", "sortDesc": true },
+      { "doc": "results", "col": "results", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "userconfigs",
+    "table": "user_configs",
+    "cols": [
+      { "doc": "username", "col": "username", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "soundEnabled", "col": "sound_enabled", "type": "bool" },
+      { "doc": "notificationsEnabled", "col": "notifications_enabled", "type": "bool" },
+      { "doc": "prayerConfig", "col": "prayer_config", "type": "jsonb" }
+    ]
+  },
+  {
+    "collection": "whatsappqavectors",
+    "table": "whatsapp_qa_vectors",
+    "cols": [
+      { "doc": "chatKey", "col": "chat_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "phoneNumber", "col": "phone_number", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "senderName", "col": "sender_name", "type": "text" },
+      { "doc": "messageType", "col": "message_type", "type": "text", "filter": "eq" },
+      { "doc": "matchedReceipt", "col": "matched_receipt", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "partyProfileId", "col": "party_profile_id", "type": "text", "filter": "eq" },
+      { "doc": "questionText", "col": "question_text", "type": "text" },
+      { "doc": "replyText", "col": "reply_text", "type": "text" },
+      { "doc": "replySource", "col": "reply_source", "type": "text", "filter": "eq" },
+      { "doc": "confidenceScore", "col": "confidence_score", "type": "num" },
+      { "doc": "wasRepliedByBot", "col": "was_replied_by_bot", "type": "bool" },
+      { "doc": "learnedFromHuman", "col": "learned_from_human", "type": "bool" }
+    ]
+  },
+  {
+    "collection": "clearancetemplates",
+    "table": "clearance_templates",
+    "cols": [
+      { "doc": "templateKey", "col": "template_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "name", "col": "name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "isDefault", "col": "is_default", "type": "bool" }
+    ]
+  },
+  {
+    "collection": "dailytasks",
+    "table": "daily_tasks",
+    "cols": [
+      { "doc": "title", "col": "title", "type": "text" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "assignedTo", "col": "assigned_to", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "dueDate", "col": "due_date", "type": "text" },
+      { "doc": "priority", "col": "priority", "type": "text" }
+    ]
+  },
+  {
+    "collection": "dispatchrequests",
+    "table": "dispatch_requests",
+    "cols": [
+      { "doc": "receipt", "col": "receipt", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "container", "col": "container", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "warehouse", "col": "warehouse", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "status", "col": "status", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "requestedBy", "col": "requested_by", "type": "text" }
+    ]
+  },
+  {
+    "collection": "ewaycredentials",
+    "table": "eway_credentials",
+    "cols": [
+      { "doc": "username", "col": "username", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "gstin", "col": "gstin", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "active", "col": "active", "type": "bool" }
+    ]
+  },
+  {
+    "collection": "khatacontacts",
+    "table": "khata_contacts",
+    "cols": [
+      { "doc": "name", "col": "name", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "phone", "col": "phone", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "gstin", "col": "gstin", "type": "text" },
+      { "doc": "balance", "col": "balance", "type": "num" }
+    ]
+  },
+  {
+    "collection": "khatatransactions",
+    "table": "khata_transactions",
+    "cols": [
+      { "doc": "contactId", "col": "contact_id", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "type", "col": "type", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "amount", "col": "amount", "type": "num" },
+      { "doc": "date", "col": "date", "type": "text" },
+      { "doc": "notes", "col": "notes", "type": "text" }
+    ]
+  },
+  {
+    "collection": "whatsapp_chat_profiles",
+    "table": "whatsapp_chat_profiles",
+    "cols": [
+      { "doc": "chatKey", "col": "chat_key", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "phoneNumber", "col": "phone_number", "type": "text", "idx": true, "filter": "eq" },
+      { "doc": "marka", "col": "marka", "type": "text", "idx": true, "filter": "lower" },
+      { "doc": "partyLabel", "col": "party_label", "type": "text" }
+    ]
+  }
+]

@@ -68,5 +68,10 @@ export async function ensurePgSchema(): Promise<void> {
   const schemaPath = path.join(process.cwd(), 'sql', '001_init_schema.sql');
   const sql = fs.readFileSync(schemaPath, 'utf8');
   await pgQuery(sql);
+  const auxSchemaPath = path.join(process.cwd(), 'sql', '002_aux_tables_restructure.sql');
+  if (fs.existsSync(auxSchemaPath)) {
+    const auxSql = fs.readFileSync(auxSchemaPath, 'utf8');
+    await pgQuery(auxSql);
+  }
   global.__pgSchemaReady = true;
 }

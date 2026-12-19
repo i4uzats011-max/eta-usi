@@ -8,6 +8,16 @@ import {
   normalizePartyMobile,
 } from '@/lib/receiptUniqueKey';
 import { decryptValue, isEncryptedValue } from '@/lib/cryptoEngine';
+import {
+  buildAuxRowParams,
+  getAuxDistinctCol,
+  getAuxOrderByDescCol,
+  getAuxSpec,
+  getTableForCollection,
+  tryPushAuxColumnFilter,
+  upsertAuxBatchToQueryable,
+  type AuxTableSpec,
+} from '@/lib/pgAuxRegistry';
 
 type CoreTableName =
   | 'users'
@@ -33,6 +43,10 @@ const COLLECTION_TO_CORE_TABLE: Record<string, CoreTableName> = {
   accountingvouchers: 'accounting_vouchers',
   bills: 'bills',
 };
+
+function resolveCoreTable(collectionName: string): CoreTableName | undefined {
+  return COLLECTION_TO_CORE_TABLE[collectionName] || COLLECTION_TO_CORE_TABLE[collectionName.toLowerCase()];
+}
 
 function genId(): string {
   return crypto.randomBytes(12).toString('hex');
@@ -890,9 +904,22 @@ function normalizeDocForPg(collectionName: string, doc: any) {
 async function upsertDocToPg(collectionName: string, doc: any): Promise<any> {
   await ensurePgSchema();
   const { cleanDoc, rawJson, createdAt, updatedAt } = normalizeDocForPg(collectionName, doc);
-  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
+  const coreTable = resolveCoreTable(collectionName);
 
   if (!coreTable) {
+    const auxSpec = getAuxSpec(collectionName);
+    if (auxSpec) {
+      const { columns, values } = buildAuxRowParams(auxSpec, cleanDoc._id, cleanDoc, rawJson, createdAt, updatedAt);
+      const updateCols = columns.filter((c) => c !== 'id' && c !== 'created_at');
+      const placeholders = columns.map((_, idx) => `$${idx + 1}`).join(',');
+      const setClause = updateCols.map((c) => `${c}=EXCLUDED.${c}`).join(', ');
+      await pgQuery(
+        `INSERT INTO ${auxSpec.table} (${columns.join(',')}) VALUES (${placeholders}) ON CONFLICT (id) DO UPDATE SET ${setClause}`,
+        values
+      );
+      return cleanDoc;
+    }
+
     await pgQuery(
       `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
        VALUES ($1,$2,$3,$4,$5)
@@ -917,28 +944,43 @@ async function batchUpsertDocsToPg(collectionName: string, docs: any[]): Promise
   if (!Array.isArray(docs) || docs.length === 0) return [];
   await ensurePgSchema();
   const prepared = docs.map((d) => normalizeDocForPg(collectionName, d));
-  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
+  const coreTable = resolveCoreTable(collectionName);
 
   if (!coreTable) {
-    const chunkSize = 200;
+    const auxSpec = getAuxSpec(collectionName);
     const pool = getPgPool();
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      for (let i = 0; i < prepared.length; i += chunkSize) {
-        const chunk = prepared.slice(i, i + chunkSize);
-        await client.query(
-          `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
-           SELECT * FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::timestamptz[], $5::timestamptz[])
-           ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
-          [
-            chunk.map(() => collectionName),
-            chunk.map((x) => x.cleanDoc._id),
-            chunk.map((x) => x.rawJson),
-            chunk.map((x) => x.createdAt.toISOString()),
-            chunk.map((x) => x.updatedAt.toISOString()),
-          ]
+      if (auxSpec) {
+        await upsertAuxBatchToQueryable(
+          client,
+          auxSpec,
+          prepared.map((x) => ({
+            id: x.cleanDoc._id,
+            doc: x.cleanDoc,
+            rawJson: x.rawJson,
+            createdAt: x.createdAt,
+            updatedAt: x.updatedAt,
+          }))
         );
+      } else {
+        const chunkSize = 200;
+        for (let i = 0; i < prepared.length; i += chunkSize) {
+          const chunk = prepared.slice(i, i + chunkSize);
+          await client.query(
+            `INSERT INTO mongo_aux_docs (collection_name, doc_id, raw_doc, created_at, updated_at)
+             SELECT * FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::timestamptz[], $5::timestamptz[])
+             ON CONFLICT (collection_name, doc_id) DO UPDATE SET raw_doc=EXCLUDED.raw_doc, updated_at=EXCLUDED.updated_at`,
+            [
+              chunk.map(() => collectionName),
+              chunk.map((x) => x.cleanDoc._id),
+              chunk.map((x) => x.rawJson),
+              chunk.map((x) => x.createdAt.toISOString()),
+              chunk.map((x) => x.updatedAt.toISOString()),
+            ]
+          );
+        }
       }
       await client.query('COMMIT');
     } catch (err) {
@@ -984,7 +1026,7 @@ async function batchUpsertDocsToPg(collectionName: string, docs: any[]): Promise
 }
 
 interface SqlPushdownPlan {
-  table: CoreTableName | 'mongo_aux_docs';
+  table: string;
   whereSql: string;
   params: any[];
   fullyPushed: boolean;
@@ -994,7 +1036,8 @@ function buildClauseFromObject(
   coreTable: CoreTableName | undefined,
   collectionName: string,
   f: any,
-  params: any[]
+  params: any[],
+  auxSpec?: AuxTableSpec | null
 ): { clauses: string[]; fullyPushed: boolean } {
   const pushParam = (v: any) => {
     params.push(v);
@@ -1048,7 +1091,7 @@ function buildClauseFromObject(
       const subSqls: string[] = [];
       let allOrPushed = true;
       for (const sub of v) {
-        const subRes = buildClauseFromObject(coreTable, collectionName, sub, params);
+        const subRes = buildClauseFromObject(coreTable, collectionName, sub, params, auxSpec);
         if (!subRes.fullyPushed || subRes.clauses.length === 0) {
           allOrPushed = false;
           break;
@@ -1066,7 +1109,7 @@ function buildClauseFromObject(
 
     if (k === '$and' && Array.isArray(v) && v.length > 0) {
       for (const sub of v) {
-        const subRes = buildClauseFromObject(coreTable, collectionName, sub, params);
+        const subRes = buildClauseFromObject(coreTable, collectionName, sub, params, auxSpec);
         clauses.push(...subRes.clauses);
         if (!subRes.fullyPushed) fullyPushed = false;
       }
@@ -1075,7 +1118,7 @@ function buildClauseFromObject(
 
     if (k === '_id') {
       const idStr = extractIdStr(v);
-      const idCol = coreTable ? 'id' : 'doc_id';
+      const idCol = coreTable || auxSpec ? 'id' : 'doc_id';
       if (idStr) {
         clauses.push(`${idCol} = ${pushParam(idStr)}`);
         continue;
@@ -1093,6 +1136,10 @@ function buildClauseFromObject(
 
     if (k.startsWith('$') || k.includes('.')) {
       fullyPushed = false;
+      continue;
+    }
+
+    if (!coreTable && auxSpec && tryPushAuxColumnFilter(auxSpec, k, v, params, clauses)) {
       continue;
     }
 
@@ -1317,8 +1364,9 @@ function buildClauseFromObject(
 }
 
 export function buildSqlPushdown(collectionName: string, filter: any): SqlPushdownPlan {
-  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
-  const table: CoreTableName | 'mongo_aux_docs' = coreTable || 'mongo_aux_docs';
+  const coreTable = resolveCoreTable(collectionName);
+  const auxSpec = coreTable ? null : getAuxSpec(collectionName);
+  const table = coreTable || auxSpec?.table || 'mongo_aux_docs';
   const clauses: string[] = [];
   const params: any[] = [];
   const pushParam = (v: any) => {
@@ -1326,11 +1374,11 @@ export function buildSqlPushdown(collectionName: string, filter: any): SqlPushdo
     return `$${params.length}`;
   };
 
-  if (!coreTable) {
+  if (!coreTable && !auxSpec) {
     clauses.push(`collection_name = ${pushParam(collectionName)}`);
   }
 
-  const res = buildClauseFromObject(coreTable, collectionName, filter, params);
+  const res = buildClauseFromObject(coreTable, collectionName, filter, params, auxSpec);
   clauses.push(...res.clauses);
 
   return {
@@ -1349,14 +1397,19 @@ export function getSqlOrderByDescCol(collectionName: string, sortSpec: any): str
     if (s.startsWith('-') && !s.includes(' ')) field = s.slice(1);
   } else if (typeof sortSpec === 'object') {
     const entries = Object.entries(sortSpec);
-    if (entries.length === 1 && (entries[0][1] === -1 || entries[0][1] === 'desc')) {
+    if (entries.length === 1 && (entries[0][1] === -1 || entries[0][1] === 'desc' || entries[0][1] === 'descending')) {
       field = entries[0][0];
     }
   }
   if (!field) return null;
   if (field === 'createdAt' || field === '_id') return 'created_at';
   if (field === 'updatedAt') return 'updated_at';
-  if (field === 'uploadedAt' && COLLECTION_TO_CORE_TABLE[collectionName] === 'warehouse_receipts') return 'uploaded_at';
+  const coreTable = resolveCoreTable(collectionName);
+  if (field === 'uploadedAt' && coreTable === 'warehouse_receipts') return 'uploaded_at';
+  if (!coreTable) {
+    const auxSpec = getAuxSpec(collectionName);
+    if (auxSpec) return getAuxOrderByDescCol(auxSpec, sortSpec);
+  }
   return null;
 }
 
@@ -1382,7 +1435,7 @@ async function fetchCandidatesFromPg(
       tailSql += ` OFFSET $${params.length + 1}`;
       params.push(opts.skipNum);
     }
-  } else if (!COLLECTION_TO_CORE_TABLE[collectionName] && !opts?.sortSpec) {
+  } else if (!resolveCoreTable(collectionName) && !opts?.sortSpec) {
     tailSql = ` ORDER BY created_at DESC`;
   }
 
@@ -1393,15 +1446,16 @@ async function fetchCandidatesFromPg(
 async function deleteIdsFromPg(collectionName: string, ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
   await ensurePgSchema();
-  const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
-  if (!coreTable) {
+  const coreTable = resolveCoreTable(collectionName);
+  const targetTable = coreTable || getTableForCollection(collectionName);
+  if (!targetTable) {
     const res = await pgQuery(
       `DELETE FROM mongo_aux_docs WHERE collection_name = $1 AND doc_id = ANY($2::text[])`,
       [collectionName, ids]
     );
     return res.rowCount || 0;
   }
-  const res = await pgQuery(`DELETE FROM ${coreTable} WHERE id = ANY($1::text[])`, [ids]);
+  const res = await pgQuery(`DELETE FROM ${targetTable} WHERE id = ANY($1::text[])`, [ids]);
   return res.rowCount || 0;
 }
 
@@ -2041,16 +2095,22 @@ export function createPgAwareModel<T = any>(mongooseModel: Model<T>, explicitCol
     },
     async distinct(field: string, filter: any = {}) {
       await ensurePgSchema();
-      const coreTable = COLLECTION_TO_CORE_TABLE[collectionName];
-      const sqlCol = coreTable ? DISTINCT_SQL_COLUMN_MAP[coreTable]?.[field] : undefined;
-      if (coreTable && sqlCol) {
+      const coreTable = resolveCoreTable(collectionName);
+      const auxSpec = coreTable ? null : getAuxSpec(collectionName);
+      const targetTable = coreTable || auxSpec?.table;
+      const coreDistinctCol = coreTable ? DISTINCT_SQL_COLUMN_MAP[coreTable]?.[field] : undefined;
+      const auxDistinct = !coreTable && auxSpec ? getAuxDistinctCol(auxSpec, field) : null;
+      const sqlCol = coreDistinctCol || auxDistinct?.col;
+      const checkNonEmpty = coreDistinctCol ? true : Boolean(auxDistinct?.isText);
+      if (targetTable && sqlCol) {
         const plan = buildSqlPushdown(collectionName, filter);
         if (plan.fullyPushed) {
-          const extraWhere = plan.whereSql
-            ? `${plan.whereSql} AND ${sqlCol} IS NOT NULL AND ${sqlCol} <> ''`
-            : `WHERE ${sqlCol} IS NOT NULL AND ${sqlCol} <> ''`;
-          const { rows } = await pgQuery<{ val: string }>(
-            `SELECT DISTINCT ${sqlCol} AS val FROM ${coreTable} ${extraWhere}`,
+          const nonEmptyCond = checkNonEmpty
+            ? `${sqlCol} IS NOT NULL AND ${sqlCol} <> ''`
+            : `${sqlCol} IS NOT NULL`;
+          const extraWhere = plan.whereSql ? `${plan.whereSql} AND ${nonEmptyCond}` : `WHERE ${nonEmptyCond}`;
+          const { rows } = await pgQuery<{ val: any }>(
+            `SELECT DISTINCT ${sqlCol} AS val FROM ${targetTable} ${extraWhere}`,
             plan.params
           );
           return rows.map((r) => r.val);
