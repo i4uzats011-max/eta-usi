@@ -540,6 +540,7 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                   domIdx,
                   usedDataId,
                   msgUid,
+                  prePlain,
                   dir,
                   text: txtParts.join(' ').trim(),
                   hasImg: !!el.querySelector('img[src^="blob:"]'),
@@ -657,6 +658,7 @@ def _extract_trailing_incoming_bubbles(page: Any, max_trailing: int = 5) -> tupl
         if q_text or img_b64 or pdf_b64:
             out_items.append({
                 "msg_uid": str(b.get("msgUid") or ""),
+                "pre_plain": str(b.get("prePlain") or ""),
                 "text": q_text,
                 "img_b64": img_b64,
                 "pdf_b64": pdf_b64,
@@ -710,15 +712,55 @@ def _process_manual_outbox(page: Any, state: Dict[str, Any], events: List[Dict[s
                     pass
 
 
-def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> bool:
+def _parse_pre_plain_epoch(pre_plain: str) -> Optional[float]:
+    """Parses WhatsApp data-pre-plain-text '[HH:MM, DD/MM/YYYY] Sender:' into epoch seconds."""
+    m = re.search(r"\[(\d{1,2}:\d{2}(?:\s*[APap][Mm])?),\s*(\d{1,2}/\d{1,2}/\d{2,4})\]", pre_plain or "")
+    if not m:
+        return None
+    time_part = re.sub(r"\s+", " ", m.group(1).strip()).upper()
+    date_part = m.group(2).strip()
+    now_ts = time.time()
+    candidates: List[float] = []
+    for fmt in ("%I:%M %p %d/%m/%Y", "%I:%M %p %m/%d/%Y", "%H:%M %d/%m/%Y", "%H:%M %m/%d/%Y", "%H:%M %d/%m/%y", "%H:%M %m/%d/%y"):
+        try:
+            dt = datetime.strptime(f"{time_part} {date_part}", fmt)
+            ts = dt.timestamp()
+            if abs(ts - now_ts) <= 86400 * 365:
+                candidates.append(ts)
+        except Exception:
+            continue
+    if not candidates:
+        return None
+    return min(candidates, key=lambda x: abs(x - now_ts))
+
+
+def _handle_open_chat_if_needed(
+    page: Any,
+    state: Dict[str, Any],
+    events: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    baseline_only: bool = False,
+    connected_ts: float = 0.0,
+) -> bool:
     header_title, trailing_items = _extract_trailing_incoming_bubbles(page, max_trailing=5)
     if not trailing_items:
+        return False
+
+    if baseline_only:
+        for item in trailing_items:
+            q_text = item["text"]
+            msg_uid = str(item.get("msg_uid") or "")
+            raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}:{item['pdf_name'] or ''}"
+            msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+            state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+        _save_bot_state(state)
         return False
 
     no_copy_mode = cfg.get("dataSyncMode") == "no_copy"
     owner_phone = str(state.get("account_owner_phone") or "")
     handled_any = False
     replies_in_burst = 0
+    seen_q_in_burst: set[str] = set()
 
     all_bubbles = _list_chat_bubbles_with_direction(page)
     ctx_lines: List[str] = []
@@ -731,6 +773,7 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
     for idx_b, item in enumerate(trailing_items):
         q_text = item["text"]
         msg_uid = str(item.get("msg_uid") or "")
+        pre_plain = str(item.get("pre_plain") or "")
         img_b64 = item["img_b64"]
         pdf_b64 = item["pdf_b64"]
         pdf_name = item["pdf_name"]
@@ -740,6 +783,19 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
         msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
         if raw_sig in state.get("replied_sigs", {}) or msg_sig in state.get("replied_sigs", {}):
             continue
+
+        msg_ts = _parse_pre_plain_epoch(pre_plain)
+        fresh_cutoff = max(connected_ts - 180.0, time.time() - 1200.0) if connected_ts > 0 else (time.time() - 1200.0)
+        if msg_ts is not None and msg_ts < fresh_cutoff:
+            state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+            continue
+
+        norm_q = re.sub(r"\s+", " ", q_text.strip().lower())
+        if norm_q and norm_q in seen_q_in_burst and not img_b64 and not pdf_b64:
+            state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+            continue
+        if norm_q:
+            seen_q_in_burst.add(norm_q)
 
         res = _call_local_whatsapp_ml({
             "action": "query",
@@ -808,9 +864,10 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
             if not _can_send_under_antiban_quota(state):
                 print("[ANTI-BAN QUOTA] Hourly/Daily reply cap reached; deferring safely.", flush=True)
                 break
-            delay_s = min(6.5, max(1.8, float(res.get("humanDelayMs", 2800)) / 1000.0)) if idx_b == 0 else random.uniform(1.8, 3.2)
+            delay_s = min(7.5, max(3.5, float(res.get("humanDelayMs", 3800)) / 1000.0)) if idx_b == 0 else random.uniform(2.5, 4.2)
             time.sleep(delay_s)
             if _human_type_and_send(page, reply_to_send):
+                time.sleep(1.0)
                 _record_sent_timestamp(state)
                 state.setdefault("last_reply_ts", {})[header_title] = time.time()
                 if not no_copy_mode:
@@ -901,12 +958,11 @@ def _sync_next_chat_batch_concurrently(
         for idx in range(cursor, end_idx):
             try:
                 item = rows.nth(idx)
+                if item.locator('span[aria-label*="unread" i], span[aria-label*="अपठित"], span[data-icon="unread-count"], [data-testid="icon-unread-count"]').count() > 0:
+                    continue
                 _human_mouse_hover(page, item)
                 item.click()
-                time.sleep(random.uniform(0.9, 1.6))
-                # Reply immediately if this chat has an unanswered incoming message while syncing!
-                if cfg.get("mlModeEnabled"):
-                    _handle_open_chat_if_needed(page, state, events, cfg)
+                time.sleep(random.uniform(0.9, 1.5))
                 header_title = _extract_open_chat_title(page)
                 if not header_title or header_title == "WhatsApp Client":
                     continue
@@ -1304,6 +1360,8 @@ def run_whatsapp_qr_bot() -> None:
     events = _load_qr_status_events()
     last_passive_check_ts = 0.0
     last_top_row_sig = ""
+    baseline_done = False
+    connected_session_ts = 0.0
 
     with open(BOT_PID_PATH, "w", encoding="utf-8") as pid_fp:
         pid_fp.write(str(os.getpid()))
@@ -1441,8 +1499,19 @@ def run_whatsapp_qr_bot() -> None:
 
                     _dismiss_whatsapp_modals(page)
 
-                    # 0. STRICT SEQUENTIAL RULE: First finish answering ANY currently open #main chat before opening a new chat!
-                    did_handle_open = _handle_open_chat_if_needed(page, state, events, cfg)
+                    if not baseline_done:
+                        connected_session_ts = time.time()
+                        try:
+                            fr0 = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
+                            if fr0.count() > 0:
+                                last_top_row_sig = re.sub(r"\s+", " ", (fr0.inner_text() or "").strip())[:100]
+                        except Exception:
+                            pass
+                        _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=True, connected_ts=connected_session_ts)
+                        baseline_done = True
+
+                    # 0. STRICT SEQUENTIAL RULE: First finish answering any NEW incoming bubble in open #main chat before opening a new chat!
+                    did_handle_open = _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts)
 
                     # Only open the next unread/updated chat from #pane-side if ML mode + quota allow AND current chat has no pending reply!
                     unread_badges = page.locator(
@@ -1457,6 +1526,8 @@ def run_whatsapp_qr_bot() -> None:
                             low_p = (row_txt or "").lower()
                             if not low_p:
                                 return True
+                            if re.search(r"\b(?:yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}/\d{1,2}/\d{2,4})\b|कल", low_p):
+                                return False
                             has_blocked_p = bool(re.search(r"\b(?:khatuwas|nhava\s*sheva|mundra|tkd|jnpt|dadri|pipavav|garhi|b/l|bill\s+of\s+lading|buying\s+cost|margin)\b", low_p))
                             has_safe_p = bool(re.search(r"\b(?:ussi|usi|rate|price|shoe|led|bag|toy|eta|delivery)\b", low_p))
                             return not (has_blocked_p and not has_safe_p)
@@ -1470,9 +1541,9 @@ def run_whatsapp_qr_bot() -> None:
                             if _preview_safe_to_open(row_preview_txt):
                                 unread_badges.first.click()
                                 time.sleep(random.uniform(1.0, 1.6))
-                                _handle_open_chat_if_needed(page, state, events, cfg)
+                                _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts)
                         else:
-                            # 0b. Switch when top sidebar preview updates with an incoming message (even if unread dot cleared on phone)
+                            # 0b. Switch ONLY when top sidebar preview updates with a new incoming message after baseline!
                             first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
                             row_sig = ""
                             has_out_icon = False
@@ -1483,14 +1554,16 @@ def run_whatsapp_qr_bot() -> None:
                                 except Exception:
                                     row_sig = ""
                             if (
-                                (page.locator("div#main header").count() == 0 or (row_sig and row_sig != last_top_row_sig and not has_out_icon))
+                                row_sig
+                                and row_sig != last_top_row_sig
+                                and not has_out_icon
                                 and first_row.count() > 0
                                 and _preview_safe_to_open(row_sig)
                             ):
                                 first_row.click()
                                 last_top_row_sig = row_sig
                                 time.sleep(1.2)
-                                _handle_open_chat_if_needed(page, state, events, cfg)
+                                _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts)
                             elif row_sig:
                                 last_top_row_sig = row_sig
 

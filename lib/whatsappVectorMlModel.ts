@@ -820,12 +820,12 @@ async function buildPrivateEmployeeAssist(params: {
  */
 function buildSafeReadChatFallbackReply(lang: 'hindi' | 'hinglish' | 'english'): string {
   if (lang === 'hindi') {
-    return 'जी सर, आपका मैसेज प्राप्त हो गया है — हमारी टीम इसे चेक करके अभी आपसे पूरा अपडेट शेयर करती है।';
+    return 'जी बिल्कुल दोस्त, आपका मैसेज मिल गया है — मैं टीम से कन्फर्म करके अभी आपसे सटीक अपडेट शेयर करता हूँ 🙂';
   }
   if (lang === 'hinglish') {
-    return 'Haanji sir, aapka message read kar liya hai — humare senior coordinator details verify karke abhi aapko update share karte hain 👍';
+    return 'Bilkul sir, aapka message mil gaya hai — main team se verify karke abhi aapko fast update share karta hoon 👍🙂';
   }
-  return 'Hi, we have received your message — our coordinator is checking the details and will share an update with you shortly.';
+  return 'Sure thing! Got your message — I am checking with our team right away and will share an exact update shortly 🙂';
 }
 
 export async function analyzeAndRespondWhatsappQuery(params: {
@@ -1201,7 +1201,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a polite, helpful human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics (Today IST date: ${todayIst}). Reply in natural short WhatsApp style (1-3 casual human sentences) using the Retrieved RAG Knowledge and Recent Chat Thread Context whenever relevant. MANDATORY LANGUAGE RULE: Reply strictly in ${
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Freight / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful, trustworthy friend/business partner — polite, upbeat, concise (1-3 warm WhatsApp sentences), never stiff or robotic — using the Retrieved RAG Knowledge and Recent Chat Thread Context whenever relevant. MANDATORY LANGUAGE RULE: Reply strictly in ${
                 userLang === 'hindi'
                   ? 'HINDI (Devanagari script)'
                   : userLang === 'hinglish'
