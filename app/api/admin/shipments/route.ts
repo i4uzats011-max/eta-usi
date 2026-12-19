@@ -195,6 +195,15 @@ const WH_COMPACT_PROJECTION = {
   updatedAt: 1,
 };
 
+// Strip large AI clearance & item blobs in compact mode (Employee View list never renders them)
+function toCompactEmployeeRow(row: any) {
+  if (!row || (row.aiClearanceDetails === undefined && row.aiClearanceSummary === undefined && row.items === undefined)) {
+    return row;
+  }
+  const { aiClearanceDetails: _acd, aiClearanceSummary: _acs, items: _items, ...rest } = row;
+  return rest;
+}
+
 // Short-TTL in-memory cache for Container lookup
 let cachedContainers: { data: any[]; expiresAt: number } | null = null;
 const CONTAINER_CACHE_TTL_MS = 30_000;
@@ -1151,7 +1160,8 @@ export async function GET(req: NextRequest) {
       const page = parsedPage && Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : Math.floor(skip / limit) + 1;
 
       const total = allUnifiedRecords.length;
-      const shipments = allUnifiedRecords.slice(skip, skip + limit);
+      const rawSlice = allUnifiedRecords.slice(skip, skip + limit);
+      const shipments = isCompact ? rawSlice.map(toCompactEmployeeRow) : rawSlice;
       const hasMore = skip + shipments.length < total;
       const nextBeforeId = hasMore && shipments.length > 0 ? String(shipments[shipments.length - 1]._id) : null;
 
@@ -1171,7 +1181,8 @@ export async function GET(req: NextRequest) {
 
     // Default fast initial preview: return newest 250 unified records (<15ms) so Employee View opens instantly populated!
     if (!searchQuery && !hasStructuredFilters) {
-      const preview = allUnifiedRecords.slice(0, 250);
+      const rawPreview = allUnifiedRecords.slice(0, 250);
+      const preview = isCompact ? rawPreview.map(toCompactEmployeeRow) : rawPreview;
       return NextResponse.json({
         shipments: preview,
         count: preview.length,
@@ -1241,7 +1252,8 @@ export async function GET(req: NextRequest) {
       if (matched.length >= searchLimit) break;
     }
 
-    return NextResponse.json({ shipments: matched, count: matched.length, watermark });
+    const finalMatched = isCompact ? matched.map(toCompactEmployeeRow) : matched;
+    return NextResponse.json({ shipments: finalMatched, count: finalMatched.length, watermark });
   } catch (error: any) {
     return NextResponse.json({ error: error?.message || 'Failed to fetch shipments' }, { status: 500 });
   }
