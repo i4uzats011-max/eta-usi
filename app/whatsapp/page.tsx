@@ -102,7 +102,7 @@ export default function PrivateWhatsappQrPage() {
   const [selectedLoginMode, setSelectedLoginMode] = useState<'qr' | 'pairing'>('qr');
   const [pairingPhoneInput, setPairingPhoneInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
-  const [selectedDataSyncMode, setSelectedDataSyncMode] = useState<'no_copy' | 'sync_all'>('sync_all');
+  const [selectedDataSyncMode, setSelectedDataSyncMode] = useState<'no_copy' | 'sync_all'>('no_copy');
   const [syncModeInitialized, setSyncModeInitialized] = useState(false);
 
   // 1-by-1 Anti-Ban Public Broadcast to All Mobile Numbers
@@ -380,6 +380,46 @@ export default function PrivateWhatsappQrPage() {
   }
 
   const status = waState?.status || 'loading';
+  const isModelDataShareConsented = selectedDataSyncMode === 'sync_all';
+
+  const handleToggleModelShareConsent = async (checked: boolean) => {
+    const nextMode: 'sync_all' | 'no_copy' = checked ? 'sync_all' : 'no_copy';
+    setSelectedDataSyncMode(nextMode);
+    setSyncModeInitialized(true);
+    if (status !== 'stopped' && status !== 'error') {
+      await handleBotAction(checked ? 'trigger_full_sync' : 'set_config', { dataSyncMode: nextMode });
+    }
+  };
+
+  const modelShareConsentBox = (
+    <label className="block max-w-sm mx-auto p-3 rounded-xl bg-slate-950 border border-slate-700/80 hover:border-cyan-500/50 transition text-left cursor-pointer space-y-1.5">
+      <div className="flex items-start gap-2.5">
+        <input
+          type="checkbox"
+          checked={isModelDataShareConsented}
+          disabled={actionBusy}
+          onChange={(e) => handleToggleModelShareConsent(e.target.checked)}
+          className="mt-0.5 w-4 h-4 accent-cyan-400 cursor-pointer shrink-0"
+        />
+        <div className="space-y-1">
+          <div className="text-[11px] font-black text-white">
+            Share WhatsApp data to train ML model &amp; sync contacts/chats/images/documents
+          </div>
+          <p className="text-[10px] leading-relaxed text-slate-300">
+            {isModelDataShareConsented ? (
+              <span className="text-emerald-300 font-bold">
+                ✅ टिक किया गया (Full Sync ON): लॉगिन होते ही कॉन्टैक्ट्स, चैट्स, इमेज और डॉक्यूमेंट्स (PDF/Excel/Word/TXT) मॉडल को सिखाने व क्लाइंट लिंकिंग के लिए सेव होंगे।
+              </span>
+            ) : (
+              <span className="text-amber-300">
+                🧪 अभी बिना टिक (Testing / Bot Only Mode): केवल QR स्कैन करें और बॉट लाइव जवाब देगा — सर्वर पर कोई चैट, कॉन्टैक्ट, इमेज या डॉक्यूमेंट कॉपी नहीं होगा (Zero DB Copy)।
+              </span>
+            )}
+          </p>
+        </div>
+      </div>
+    </label>
+  );
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-4 sm:p-6">
@@ -630,12 +670,18 @@ export default function PrivateWhatsappQrPage() {
                 <p className="text-xs text-slate-300 max-w-sm mx-auto leading-relaxed">
                   फ़ोन में <strong>WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr; Link with phone number instead</strong> में जाकर यह 8-अक्षर का कोड डालें।
                 </p>
+                {modelShareConsentBox}
                 <div className="flex gap-2 justify-center flex-wrap">
                   <button
                     disabled={actionBusy}
                     onClick={() => {
                       setSelectedLoginMode('qr');
-                      handleBotAction('restart_qr', { clearSession: true, loginMode: 'qr', pairingPhone: '' });
+                      handleBotAction('restart_qr', {
+                        clearSession: true,
+                        loginMode: 'qr',
+                        pairingPhone: '',
+                        dataSyncMode: selectedDataSyncMode,
+                      });
                     }}
                     className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer"
                   >
@@ -665,6 +711,7 @@ export default function PrivateWhatsappQrPage() {
                 <p className="text-xs text-slate-300 max-w-sm mx-auto leading-relaxed">
                   फ़ोन में <strong>WhatsApp &rarr; Linked Devices &rarr; Link a Device</strong> खोलकर इस QR को स्कैन करें, या नीचे Mobile Number Mode चुनें।
                 </p>
+                {modelShareConsentBox}
                 <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-left">
                   <div className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
                     <Phone className="w-3.5 h-3.5" /> Switch to Mode 2: Link with Mobile Number Pairing Code
@@ -682,7 +729,12 @@ export default function PrivateWhatsappQrPage() {
                       disabled={actionBusy || !pairingPhoneInput.trim()}
                       onClick={() => {
                         setSelectedLoginMode('pairing');
-                        handleBotAction('restart_qr', { clearSession: true, loginMode: 'pairing', pairingPhone: pairingPhoneInput.trim() });
+                        handleBotAction('restart_qr', {
+                          clearSession: true,
+                          loginMode: 'pairing',
+                          pairingPhone: pairingPhoneInput.trim(),
+                          dataSyncMode: selectedDataSyncMode,
+                        });
                       }}
                       className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs cursor-pointer disabled:opacity-50"
                     >
@@ -693,7 +745,7 @@ export default function PrivateWhatsappQrPage() {
                 <div className="flex gap-2 justify-center">
                   <button
                     disabled={actionBusy}
-                    onClick={() => handleBotAction('restart_qr', { loginMode: 'qr' })}
+                    onClick={() => handleBotAction('restart_qr', { loginMode: 'qr', dataSyncMode: selectedDataSyncMode })}
                     className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" /> Refresh QR
@@ -725,43 +777,13 @@ export default function PrivateWhatsappQrPage() {
                   </h2>
                   <p className={`text-xs max-w-xs mx-auto ${status === 'error' ? 'text-rose-300' : 'text-slate-400'}`}>
                     {status === 'stopped'
-                      ? 'Step 1: Data Privacy चुनें (Testing No-Copy vs Full Sync), फिर QR या Phone Code से लॉगिन करें।'
+                      ? 'नीचे केवल टेस्टिंग (Zero DB Copy) या मॉडल ट्रेनिंग सहमति टिक करके QR / Phone Code से लॉगिन करें।'
                       : waState?.detail || 'Launching Chromium on Hostinger VPS & rendering WhatsApp QR...'}
                   </p>
                 </div>
 
-                {/* Privacy & Data Sync Mode Selector (Default: Full Contact & Chat Sync tagged by Mobile) */}
-                <div className="max-w-sm mx-auto p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-left">
-                  <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-                    Scraping &amp; Profile Storage Mode
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDataSyncMode('sync_all')}
-                      className={`py-2 px-2.5 rounded-lg text-[11px] font-black border text-left cursor-pointer ${
-                        selectedDataSyncMode === 'sync_all'
-                          ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                          : 'bg-slate-900 border-slate-800 text-slate-400'
-                      }`}
-                    >
-                      <div>🏭 Full Sync &amp; Profiles</div>
-                      <div className="text-[9px] font-normal opacity-80">Scrape contacts/chats · Persists</div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDataSyncMode('no_copy')}
-                      className={`py-2 px-2.5 rounded-lg text-[11px] font-black border text-left cursor-pointer ${
-                        selectedDataSyncMode === 'no_copy'
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                          : 'bg-slate-900 border-slate-800 text-slate-400'
-                      }`}
-                    >
-                      <div>🧪 Temporary No-Copy</div>
-                      <div className="text-[9px] font-normal opacity-80">Live reply only · 0 DB copy</div>
-                    </button>
-                  </div>
-                </div>
+                {/* Explicit Model Data-Sharing Consent Checkbox (Default unchecked = No-Copy Bot-Only Testing) */}
+                {modelShareConsentBox}
 
                 <div className="grid grid-cols-2 gap-2 max-w-sm mx-auto">
                   <button

@@ -80,7 +80,7 @@ def _ensure_sqlite_wa_table() -> None:
 
 
 def _load_bot_config() -> Dict[str, Any]:
-    default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "sync_all") or "sync_all").strip().lower()
+    default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "no_copy") or "no_copy").strip().lower()
     cfg = {
         "mlModeEnabled": True,
         "confidenceThreshold": 0.50,
@@ -88,7 +88,7 @@ def _load_bot_config() -> Dict[str, Any]:
         "billingGroupName": "bill",
         "loginMode": os.environ.get("WHATSAPP_LOGIN_MODE", "qr"),
         "pairingPhone": os.environ.get("WHATSAPP_PAIRING_PHONE", ""),
-        "dataSyncMode": "no_copy" if default_sync == "no_copy" else "sync_all",
+        "dataSyncMode": "sync_all" if default_sync == "sync_all" else "no_copy",
     }
     if os.path.exists(BOT_CONFIG_PATH):
         try:
@@ -100,8 +100,8 @@ def _load_bot_config() -> Dict[str, Any]:
                 cfg["billingGroupName"] = str(loaded.get("billingGroupName", "bill") or "bill").strip()
                 cfg["loginMode"] = str(loaded.get("loginMode", cfg["loginMode"]) or "qr").strip().lower()
                 cfg["pairingPhone"] = str(loaded.get("pairingPhone", cfg["pairingPhone"]) or "").strip()
-                raw_sync = str(loaded.get("dataSyncMode", cfg["dataSyncMode"]) or "sync_all").strip().lower()
-                cfg["dataSyncMode"] = "no_copy" if raw_sync == "no_copy" else "sync_all"
+                raw_sync = str(loaded.get("dataSyncMode", cfg["dataSyncMode"]) or "no_copy").strip().lower()
+                cfg["dataSyncMode"] = "sync_all" if raw_sync == "sync_all" else "no_copy"
         except Exception:
             pass
     return cfg
@@ -126,7 +126,7 @@ def _write_qr_status(
     pending_human: Optional[Dict[str, Any]] = None,
     pairing_code: Optional[str] = None,
     login_mode: str = "qr",
-    data_sync_mode: str = "sync_all",
+    data_sync_mode: str = "no_copy",
     account_owner_phone: str = "",
 ) -> None:
     os.makedirs(DATA_STORE_DIR, exist_ok=True)
@@ -160,7 +160,7 @@ def _write_qr_status(
         "hasQrImage": bool(qr_png_bytes or (status == "qr_ready" and os.path.exists(QR_IMAGE_PATH))),
         "pairingCode": "" if status == "connected" else (pairing_code or ""),
         "loginMode": login_mode or "qr",
-        "dataSyncMode": "no_copy" if data_sync_mode == "no_copy" else "sync_all",
+        "dataSyncMode": "sync_all" if data_sync_mode == "sync_all" else "no_copy",
         "accountOwnerPhone": account_owner_phone or "",
         "pid": os.getpid(),
         "updatedAt": datetime.now(timezone.utc).isoformat(),
@@ -490,7 +490,7 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
               nodes.forEach((el, domIdx) => {
                 const cls = String(el.className || '');
                 const hasTextEl = !!el.querySelector('.selectable-text, [data-pre-plain-text]');
-                const hasMedia = !!el.querySelector('img[src^="blob:"], [title*=".pdf" i], [data-testid="document-thumb"], button[aria-label*="Play voice" i], span[data-icon*="audio" i]');
+                const hasMedia = !!el.querySelector('img[src^="blob:"], [title*=".pdf" i], [title*=".jpg" i], [title*=".jpeg" i], [title*=".png" i], [title*=".webp" i], [title*=".xlsx" i], [title*=".xls" i], [title*=".csv" i], [title*=".docx" i], [title*=".doc" i], [title*=".txt" i], [data-testid="document-thumb"], button[aria-label*="Play voice" i], span[data-icon*="audio" i]');
                 if (usedDataId && !hasTextEl && !hasMedia) return;
 
                 let dir = 'in';
@@ -525,15 +525,15 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                   const t = (s.innerText || '').trim();
                   if (t && !txtParts.includes(t)) txtParts.push(t);
                 }
-                const pdfEl = el.querySelector('[title$=".pdf" i], [title*=".pdf" i]');
+                const docEl = el.querySelector('[title$=".pdf" i], [title*=".pdf" i], [title$=".xlsx" i], [title$=".xls" i], [title$=".csv" i], [title$=".docx" i], [title$=".doc" i], [title$=".txt" i], [title$=".jpg" i], [title$=".jpeg" i], [title$=".png" i], [title$=".webp" i]');
                 out.push({
                   domIdx,
                   usedDataId,
                   dir,
                   text: txtParts.join(' ').trim(),
                   hasImg: !!el.querySelector('img[src^="blob:"]'),
-                  hasPdf: !!(pdfEl || el.querySelector('[data-testid="document-thumb"]')),
-                  pdfName: pdfEl ? (pdfEl.getAttribute('title') || 'document.pdf') : 'document.pdf',
+                  hasPdf: !!(docEl || el.querySelector('[data-testid="document-thumb"]')),
+                  pdfName: docEl ? (docEl.getAttribute('title') || 'document') : 'document.pdf',
                   hasVoice: !!el.querySelector('button[aria-label*="Play voice" i], span[data-icon*="audio" i]'),
                 });
               });
@@ -576,19 +576,32 @@ def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], 
     if b.get("hasPdf"):
         try:
             pdf_name = str(b.get("pdfName") or "document.pdf")
-            pdf_title_el = loc.locator("[title$='.pdf' i], [title*='.pdf' i]")
-            doc_btn = loc.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.pdf' i]")
-            if pdf_title_el.count() > 0 or doc_btn.count() > 0:
-                dl_target = doc_btn.first if doc_btn.count() > 0 else pdf_title_el.first
+            doc_title_el = loc.locator("[title$='.pdf' i], [title*='.pdf' i], [title$='.xlsx' i], [title$='.xls' i], [title$='.csv' i], [title$='.docx' i], [title$='.doc' i], [title$='.txt' i], [title$='.jpg' i], [title$='.jpeg' i], [title$='.png' i], [title$='.webp' i]")
+            doc_btn = loc.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.' i]")
+            if doc_title_el.count() > 0 or doc_btn.count() > 0:
+                dl_target = doc_btn.first if doc_btn.count() > 0 else doc_title_el.first
                 with page.expect_download(timeout=12000) as dl_info:
                     dl_target.click()
                 dl = dl_info.value
+                suggested = getattr(dl, "suggested_filename", "") or pdf_name
+                if suggested:
+                    pdf_name = str(suggested)
                 dl_path = dl.path()
                 if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 12 * 1024 * 1024:
                     with open(dl_path, "rb") as pf:
-                        raw_pdf = pf.read()
-                    if raw_pdf[:4] == b"%PDF" or pdf_name.lower().endswith(".pdf"):
-                        pdf_b64 = base64.b64encode(raw_pdf).decode("ascii")
+                        raw_bytes = pf.read()
+                    low_name = pdf_name.lower()
+                    is_img_doc = (
+                        low_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
+                        or raw_bytes[:3] == b"\xff\xd8\xff"
+                        or raw_bytes[:4] == b"\x89PNG"
+                    )
+                    if is_img_doc:
+                        if not img_b64:
+                            img_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                        pdf_b64 = None
+                    else:
+                        pdf_b64 = base64.b64encode(raw_bytes).decode("ascii")
                 try:
                     if dl_path and os.path.exists(dl_path):
                         os.remove(dl_path)
@@ -880,7 +893,8 @@ def _sync_next_chat_batch_concurrently(
                         if b.get("hasImg"):
                             txt = "[Image Attachment]"
                         elif b.get("hasPdf"):
-                            txt = f"[PDF: {b.get('pdfName') or 'document.pdf'}]"
+                            dname = str(b.get("pdfName") or "document.pdf")
+                            txt = f"[PDF: {dname}]" if dname.lower().endswith(".pdf") else f"[DOC: {dname}]"
                         elif b.get("hasVoice"):
                             txt = "[Voice Note]"
                     if not txt:

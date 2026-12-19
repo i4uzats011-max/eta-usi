@@ -13,11 +13,11 @@ import {
 function isServerNoCopyTestingMode(): boolean {
   try {
     const cfgPath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_bot_config.json');
-    if (!fs.existsSync(cfgPath)) return false;
+    if (!fs.existsSync(cfgPath)) return true;
     const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-    return raw?.dataSyncMode === 'no_copy';
+    return raw?.dataSyncMode !== 'sync_all';
   } catch {
-    return false;
+    return true;
   }
 }
 

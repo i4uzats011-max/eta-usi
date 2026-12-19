@@ -233,9 +233,9 @@ export async function GET(req: NextRequest) {
     billingGroupName: 'bill',
     loginMode: 'qr',
     pairingPhone: '',
-    dataSyncMode: 'sync_all',
+    dataSyncMode: 'no_copy',
   });
-  const dataSyncMode = (cfg as any).dataSyncMode === 'no_copy' ? 'no_copy' : 'sync_all';
+  const dataSyncMode = (cfg as any).dataSyncMode === 'sync_all' ? 'sync_all' : 'no_copy';
   const syncedProfiles = await (async () => {
     try {
       const [{ isPostgresEnabled }, { getPgCollection }] = await Promise.all([
@@ -453,16 +453,16 @@ export async function POST(req: NextRequest) {
         billingGroupName: 'bill',
         loginMode: 'qr',
         pairingPhone: '',
-        dataSyncMode: 'sync_all',
+        dataSyncMode: 'no_copy',
       });
       const nextDataSyncMode =
-        body.dataSyncMode === 'no_copy'
-          ? 'no_copy'
-          : body.dataSyncMode === 'sync_all'
+        body.dataSyncMode === 'sync_all'
           ? 'sync_all'
-          : prev.dataSyncMode === 'no_copy'
+          : body.dataSyncMode === 'no_copy'
           ? 'no_copy'
-          : 'sync_all';
+          : prev.dataSyncMode === 'sync_all'
+          ? 'sync_all'
+          : 'no_copy';
       const next = {
         mlModeEnabled: body.mlModeEnabled !== undefined ? Boolean(body.mlModeEnabled) : prev.mlModeEnabled,
         confidenceThreshold:
@@ -510,17 +510,12 @@ export async function POST(req: NextRequest) {
         );
       }
       await connectToDatabase().catch(() => {});
-      const [{ isPostgresEnabled }, { getPgCollection }] = await Promise.all([
+      const [{ isPostgresEnabled }, { getPgCollection }, { purgeWhatsappDiskMediaAndCaches }] = await Promise.all([
         import('@/lib/postgres'),
         import('@/lib/pgModelAdapter'),
+        import('@/lib/whatsappMediaCleanup'),
       ]);
-      const knownPath = path.join(DATA_DIR, 'whatsapp_known_chats.json');
-      if (fs.existsSync(knownPath)) fs.unlinkSync(knownPath);
-      const statePath = path.join(DATA_DIR, 'whatsapp_bot_state.json');
-      const botState = readJsonSafe<any>(statePath, {});
-      botState.sync_cursor = 0;
-      botState.initial_history_synced = false;
-      fs.writeFileSync(statePath, JSON.stringify(botState, null, 2), 'utf-8');
+      purgeWhatsappDiskMediaAndCaches({ rawTarget: '__ALL__', dataDir: DATA_DIR });
       await WhatsappQaVector.deleteMany({ chatKey: { $ne: 'employee_sandbox_test' } }).catch(() => {});
       if (isPostgresEnabled()) {
         await getPgCollection('whatsapp_chat_profiles').deleteMany({}).catch(() => {});
@@ -540,8 +535,8 @@ export async function POST(req: NextRequest) {
       const existing = readJsonSafe<any[]>(MANUAL_OUTBOX_PATH, []);
       existing.push({ chatKey, questionText, replyText, queuedBy: getAuthenticatedUser(req).username });
       fs.writeFileSync(MANUAL_OUTBOX_PATH, JSON.stringify(existing, null, 2), 'utf-8');
-      const cfgNow = readJsonSafe<any>(BOT_CONFIG_PATH, { dataSyncMode: 'sync_all' });
-      const noCopyFlag = cfgNow?.dataSyncMode === 'no_copy';
+      const cfgNow = readJsonSafe<any>(BOT_CONFIG_PATH, { dataSyncMode: 'no_copy' });
+      const noCopyFlag = cfgNow?.dataSyncMode !== 'sync_all';
       if (questionText && !noCopyFlag) {
         await connectToDatabase().catch(() => {});
         await learnWhatsappHumanReply({
@@ -578,18 +573,18 @@ export async function POST(req: NextRequest) {
         billingGroupName: 'bill',
         loginMode: 'qr',
         pairingPhone: '',
-        dataSyncMode: 'sync_all',
+        dataSyncMode: 'no_copy',
       });
       const nextLoginMode = body?.loginMode === 'pairing' ? 'pairing' : body?.loginMode === 'qr' ? 'qr' : prevCfg.loginMode || 'qr';
       const nextPairingPhone = body?.pairingPhone !== undefined ? String(body.pairingPhone).trim() : prevCfg.pairingPhone || '';
       const nextDataSyncMode =
-        body?.dataSyncMode === 'no_copy'
-          ? 'no_copy'
-          : body?.dataSyncMode === 'sync_all'
+        body?.dataSyncMode === 'sync_all'
           ? 'sync_all'
-          : prevCfg.dataSyncMode === 'no_copy'
+          : body?.dataSyncMode === 'no_copy'
           ? 'no_copy'
-          : 'sync_all';
+          : prevCfg.dataSyncMode === 'sync_all'
+          ? 'sync_all'
+          : 'no_copy';
       fs.writeFileSync(
         BOT_CONFIG_PATH,
         JSON.stringify(

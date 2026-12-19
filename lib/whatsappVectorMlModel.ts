@@ -16,8 +16,66 @@ import {
   evaluateMlAccessControlAsync,
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
+import zlib from 'zlib';
+import * as XLSX from 'xlsx';
 import { extractPdfTextWithFallback, extractTextFromImageBuffer } from '@/lib/pdfExtractor';
 import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
+
+function extractDocxXmlText(buf: Buffer): string {
+  // Parse ZIP local file entries cleanly for word/document.xml using built-in zlib
+  let offset = 0;
+  while (offset + 30 <= buf.length) {
+    if (buf.readUInt32LE(offset) !== 0x04034b50) break;
+    const compression = buf.readUInt16LE(offset + 8);
+    const compSize = buf.readUInt32LE(offset + 18);
+    const nameLen = buf.readUInt16LE(offset + 26);
+    const extraLen = buf.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    const dataStart = nameStart + nameLen + extraLen;
+    const entryName = buf.toString('utf8', nameStart, nameStart + nameLen);
+    const nextOffset = dataStart + (compSize || 0);
+    if (entryName === 'word/document.xml' && compSize > 0 && nextOffset <= buf.length) {
+      const payload = buf.subarray(dataStart, nextOffset);
+      const xmlBuf = compression === 8 ? zlib.inflateRawSync(payload) : compression === 0 ? payload : Buffer.alloc(0);
+      return xmlBuf.toString('utf8').replace(/<w:p[^>]*>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    if (compSize === 0) break;
+    offset = nextOffset;
+  }
+  return '';
+}
+
+async function extractAnyWhatsappDocumentText(fileBase64?: string, fileName?: string): Promise<string> {
+  if (!fileBase64) return '';
+  const safeName = String(fileName || 'document.pdf').trim() || 'document.pdf';
+  const cleanB64 = String(fileBase64).replace(/^data:[^;]+;base64,/, '');
+  const buf = Buffer.from(cleanB64, 'base64');
+  if (!buf.length) return '';
+  const low = safeName.toLowerCase();
+
+  if (buf.subarray(0, 4).toString('latin1') === '%PDF' || low.endsWith('.pdf')) {
+    const r = await extractPdfTextWithFallback(buf, { maxChars: 6000 });
+    return r?.text ? `PDF(${safeName}): ${r.text.slice(0, 2500)}` : '';
+  }
+  if (low.endsWith('.xlsx') || low.endsWith('.xls') || low.endsWith('.csv')) {
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    const parts: string[] = [];
+    for (const sheetName of wb.SheetNames.slice(0, 3)) {
+      const csv = XLSX.utils.sheet_to_csv(wb.Sheets[sheetName]);
+      if (csv.trim()) parts.push(`[Sheet ${sheetName}] ${csv.trim().slice(0, 900)}`);
+    }
+    return parts.length ? `SHEET(${safeName}): ${parts.join(' | ').slice(0, 2500)}` : '';
+  }
+  if (low.endsWith('.docx')) {
+    const txt = extractDocxXmlText(buf);
+    return txt ? `DOCX(${safeName}): ${txt.slice(0, 2500)}` : '';
+  }
+  if (low.endsWith('.txt') || low.endsWith('.json') || low.endsWith('.log') || buf.every((b) => b === 9 || b === 10 || b === 13 || b >= 32)) {
+    const txt = buf.toString('utf8').replace(/\s+/g, ' ').trim();
+    return txt ? `DOC(${safeName}): ${txt.slice(0, 2500)}` : '';
+  }
+  return '';
+}
 
 async function resolveLinkedClientForProfile(params: {
   phoneNumber?: string;
@@ -732,17 +790,11 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
   const rawText = String(params.messageText || '').trim();
   const recentCtx = String(params.recentChatContext || '').trim();
-  const [imageSummary, pdfExtractedText] = await Promise.all([
+  const [imageSummary, docExtractedText] = await Promise.all([
     understandWhatsappImage(params.imageBase64, rawText),
-    params.pdfBase64
-      ? extractPdfTextWithFallback(Buffer.from(String(params.pdfBase64).replace(/^data:application\/pdf;base64,/, ''), 'base64'), {
-          maxChars: 6000,
-        })
-          .then((r) => (r.text ? `PDF(${params.pdfFileName || 'document.pdf'}): ${r.text.slice(0, 2500)}` : ''))
-          .catch(() => '')
-      : Promise.resolve(''),
+    extractAnyWhatsappDocumentText(params.pdfBase64, params.pdfFileName).catch(() => ''),
   ]);
-  const attachmentSummary = [imageSummary, pdfExtractedText].filter(Boolean).join(' | ').trim();
+  const attachmentSummary = [imageSummary, docExtractedText].filter(Boolean).join(' | ').trim();
   const combinedQuery = [rawText, attachmentSummary].filter(Boolean).join(' ').trim();
 
   if (!combinedQuery || combinedQuery.length < 2) {
@@ -1128,12 +1180,14 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       phoneNumber: senderPhone,
       messageType: params.imageBase64
         ? 'image'
+        : params.pdfBase64
+        ? 'document'
         : shouldReply
         ? 'text'
         : etaQueryDetected
         ? 'eta_below_70_bg_train'
         : 'info_below_80_bg_train',
-      questionText: rawText || `[Image] ${imageSummary}`,
+      questionText: rawText || attachmentSummary || `[Image/Doc]`,
       imageSummary,
       normalizedTokens: tokens,
       vectorWeights: vec,

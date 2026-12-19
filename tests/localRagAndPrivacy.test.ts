@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { sanitizePublicChatbotOutput } from '../lib/mlAccessControlFirewall';
+import { purgeWhatsappDiskMediaAndCaches } from '../lib/whatsappMediaCleanup';
 import { isSafePublicUrl } from '../lib/webSearchTool';
 import { extractPdfTextWithFallback, extractRoughTextFromPdfBuffer } from '../lib/pdfExtractor';
 import { answerDatabaseRagQuestion } from '../lib/localRagQa';
@@ -99,4 +103,32 @@ test('WhatsApp noCopy testing mode skips persisting chat history and human repli
   });
   assert.equal(learnRes.noCopyMode, true);
   assert.equal(learnRes.learned, false);
+});
+
+test('purgeWhatsappDiskMediaAndCaches permanently deletes images and documents while preserving QR image', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-purge-test-'));
+  try {
+    const mediaSub = path.join(tmpDir, 'whatsapp_media', '919266120876');
+    fs.mkdirSync(mediaSub, { recursive: true });
+    fs.writeFileSync(path.join(mediaSub, 'receipt.jpg'), 'fake-jpg');
+    fs.writeFileSync(path.join(mediaSub, 'invoice.pdf'), '%PDF-1.4 fake');
+    fs.writeFileSync(path.join(tmpDir, 'whatsapp_qr_latest.png'), 'qr-keep');
+    fs.writeFileSync(
+      path.join(tmpDir, 'whatsapp_known_chats.json'),
+      JSON.stringify([{ chatKey: 'Client A', accountOwnerPhone: '919266120876' }]),
+    );
+
+    const res = purgeWhatsappDiskMediaAndCaches({
+      rawTarget: '919266120876',
+      deletedChatKeys: ['Client A'],
+      dataDir: tmpDir,
+    });
+    assert.equal(res.deletedMediaFiles, 2);
+    assert.equal(res.deletedKnownChats, 1);
+    assert.equal(fs.existsSync(path.join(mediaSub, 'receipt.jpg')), false);
+    assert.equal(fs.existsSync(path.join(mediaSub, 'invoice.pdf')), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'whatsapp_qr_latest.png')), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

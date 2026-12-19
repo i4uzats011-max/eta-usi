@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Database, Link2, MessageSquare, Phone, RefreshCw, ShieldAlert, Trash2, Users } from 'lucide-react';
+import { Database, FileText, Image as ImageIcon, Link2, MessageSquare, Phone, RefreshCw, ShieldAlert, Trash2, Users } from 'lucide-react';
 
 interface WaAccountBucket {
   accountOwnerPhone: string;
@@ -9,6 +9,8 @@ interface WaAccountBucket {
   withPhoneCount: number;
   clientLinkedCount: number;
   qaVectorsCount: number;
+  imagesCount?: number;
+  documentsCount?: number;
   knownSidebarCount: number;
   lastSyncedAt: string | null;
   profiles: Array<{
@@ -23,14 +25,23 @@ interface WaAccountBucket {
     profileChunks: string[];
     totalMessages: number;
   }>;
+  mediaDocs?: Array<{
+    chatKey: string;
+    senderName: string;
+    kind: 'document' | 'image';
+    title: string;
+    summary: string;
+    createdAt: string | null;
+  }>;
 }
 
 export default function DeveloperWhatsappDataPanel() {
   const [accounts, setAccounts] = useState<WaAccountBucket[]>([]);
-  const [totals, setTotals] = useState({ profiles: 0, vectors: 0, sidebar: 0 });
+  const [totals, setTotals] = useState({ profiles: 0, vectors: 0, images: 0, documents: 0, diskMedia: 0, sidebar: 0 });
   const [loading, setLoading] = useState(true);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [expandedDocsKey, setExpandedDocsKey] = useState<string | null>(null);
   const [banner, setBanner] = useState('');
 
   const loadData = useCallback(async () => {
@@ -43,6 +54,9 @@ export default function DeveloperWhatsappDataPanel() {
         setTotals({
           profiles: Number(data.totalProfiles || 0),
           vectors: Number(data.totalVectors || 0),
+          images: Number(data.totalImages || 0),
+          documents: Number(data.totalDocuments || 0),
+          diskMedia: Number(data.diskMediaFiles || 0),
           sidebar: Number(data.totalKnownSidebarContacts || 0),
         });
       }
@@ -58,11 +72,11 @@ export default function DeveloperWhatsappDataPanel() {
   const handleDeleteByMobile = async (accountOwnerPhone: string) => {
     const label =
       accountOwnerPhone === '__ALL__'
-        ? 'ALL WhatsApp accounts and synced chat/profile data'
+        ? 'ALL WhatsApp accounts, profiles, chat vectors, images & PDFs/documents'
         : accountOwnerPhone === 'untagged_legacy'
-        ? 'all untagged/legacy WhatsApp data'
-        : `ALL synced contacts, chats & profiles for WhatsApp number +${accountOwnerPhone}`;
-    if (!window.confirm(`Developer Manual Delete:\nPermanently delete ${label}?\n(Logout never auto-deletes data — only this manual Developer action removes it.)`)) {
+        ? 'all untagged/legacy WhatsApp data, images & documents'
+        : `ALL synced contacts, chats, profiles, images & PDFs/documents for WhatsApp number +${accountOwnerPhone}`;
+    if (!window.confirm(`Developer Manual Delete:\nPermanently delete ${label}?\n(Logout never auto-deletes data — only this manual Developer action permanently wipes all chats, images & documents.)`)) {
       return;
     }
     setDeletingKey(accountOwnerPhone);
@@ -76,7 +90,7 @@ export default function DeveloperWhatsappDataPanel() {
       const data = await res.json();
       if (res.ok && data?.success) {
         setBanner(
-          `✅ Deleted ${data.deletedProfiles} profiles, ${data.deletedVectors} chat vectors, and ${data.deletedKnownChats} scraped contacts for ${accountOwnerPhone}.`,
+          `✅ Permanently deleted ${data.deletedProfiles} profiles, ${data.deletedVectors} vectors (text + image OCR + PDFs), ${data.deletedKnownChats} contacts, ${data.deletedMediaFiles || 0} media files & ${data.clearedCacheEntries || 0} caches for ${accountOwnerPhone}.`,
         );
         await loadData();
       } else {
@@ -122,7 +136,7 @@ export default function DeveloperWhatsappDataPanel() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
         <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
           <div className="text-[10px] uppercase text-slate-400">Logged Accounts Tracked</div>
           <div className="text-xl font-black text-cyan-300 mt-1">{accounts.length}</div>
@@ -135,6 +149,13 @@ export default function DeveloperWhatsappDataPanel() {
           <div className="text-[10px] uppercase text-slate-400">Synced Chat Vectors &amp; Sidebar</div>
           <div className="text-xl font-black text-purple-300 mt-1">
             {totals.vectors} <span className="text-[11px] text-slate-500">({totals.sidebar} cached)</span>
+          </div>
+        </div>
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+          <div className="text-[10px] uppercase text-slate-400">Saved Images &amp; Documents</div>
+          <div className="text-xl font-black text-amber-300 mt-1">
+            {totals.images} img · {totals.documents} pdf{' '}
+            <span className="text-[11px] text-slate-500">({totals.diskMedia} disk)</span>
           </div>
         </div>
       </div>
@@ -152,6 +173,8 @@ export default function DeveloperWhatsappDataPanel() {
       <div className="space-y-3">
         {accounts.map((acc) => {
           const isExp = expandedKey === acc.accountOwnerPhone;
+          const isDocsExp = expandedDocsKey === acc.accountOwnerPhone;
+          const docsList = acc.mediaDocs || [];
           return (
             <div key={acc.accountOwnerPhone} className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -168,10 +191,12 @@ export default function DeveloperWhatsappDataPanel() {
                   <div className="text-[11px] text-slate-400 flex flex-wrap gap-3">
                     <span><Users className="w-3 h-3 inline mr-1" />{acc.profilesCount} Profiles ({acc.withPhoneCount} w/ Phone)</span>
                     <span><MessageSquare className="w-3 h-3 inline mr-1" />{acc.qaVectorsCount} Chat Vectors</span>
+                    <span><ImageIcon className="w-3 h-3 inline mr-1 text-amber-300" />{acc.imagesCount || 0} Images</span>
+                    <span><FileText className="w-3 h-3 inline mr-1 text-cyan-300" />{acc.documentsCount || 0} Docs/PDFs</span>
                     <span>Last Sync: {acc.lastSyncedAt ? new Date(acc.lastSyncedAt).toLocaleString() : '—'}</span>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setExpandedKey(isExp ? null : acc.accountOwnerPhone)}
@@ -181,12 +206,20 @@ export default function DeveloperWhatsappDataPanel() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setExpandedDocsKey(isDocsExp ? null : acc.accountOwnerPhone)}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-200 font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>{isDocsExp ? 'Hide Docs & Images' : `Docs & Images (${docsList.length})`}</span>
+                  </button>
+                  <button
+                    type="button"
                     disabled={deletingKey !== null}
                     onClick={() => handleDeleteByMobile(acc.accountOwnerPhone)}
                     className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>{deletingKey === acc.accountOwnerPhone ? 'Deleting...' : 'Delete Mobile Data'}</span>
+                    <span>{deletingKey === acc.accountOwnerPhone ? 'Deleting...' : 'Delete Data + Media'}</span>
                   </button>
                 </div>
               </div>
@@ -211,6 +244,29 @@ export default function DeveloperWhatsappDataPanel() {
                       {prof.profileSummaryText && <div className="text-[11px] text-slate-300">{prof.profileSummaryText}</div>}
                     </div>
                   ))}
+                </div>
+              )}
+
+              {isDocsExp && (
+                <div className="max-h-72 overflow-y-auto space-y-2 pt-2 border-t border-cyan-500/20">
+                  {docsList.length === 0 ? (
+                    <div className="text-[11px] text-slate-400 p-2">No images or PDF/document records stored for this number.</div>
+                  ) : (
+                    docsList.map((docItem, dIdx) => (
+                      <div key={`${docItem.chatKey}-${dIdx}`} className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-amber-200 flex items-center gap-1.5">
+                            {docItem.kind === 'document' ? <FileText className="w-3.5 h-3.5 text-cyan-400" /> : <ImageIcon className="w-3.5 h-3.5 text-amber-400" />}
+                            <span>{docItem.senderName}: {docItem.title}</span>
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {docItem.createdAt ? new Date(docItem.createdAt).toLocaleString() : '—'}
+                          </span>
+                        </div>
+                        {docItem.summary && <div className="text-[11px] text-slate-300">{docItem.summary}</div>}
+                      </div>
+                    ))
+                  )}
                 </div>
               )}
             </div>
