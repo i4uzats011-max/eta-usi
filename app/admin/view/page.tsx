@@ -1097,6 +1097,8 @@ export default function InternalEmployeeViewPage() {
 
   const lastWatermarkRef = useRef<string>('');
   const previewShipmentsRef = useRef<any[]>([]);
+  const bgAbortRef = useRef<AbortController | null>(null);
+  const hasActiveFilterRef = useRef<boolean>(false);
   const [isSyncingChinaStock, setIsSyncingChinaStock] = useState(false);
   const [receiptDetailModalItem, setReceiptDetailModalItem] = useState<any | null>(null);
 
@@ -1123,6 +1125,71 @@ export default function InternalEmployeeViewPage() {
     selectedWarehouseEntries,
     globalSearch,
   ]);
+
+  useEffect(() => {
+    hasActiveFilterRef.current = hasActiveServerFilter;
+  }, [hasActiveServerFilter]);
+
+  const startBackgroundLoad = useCallback(async () => {
+    bgAbortRef.current?.abort();
+    const controller = new AbortController();
+    bgAbortRef.current = controller;
+
+    try {
+      const accumulator: any[] = [];
+      const seen = new Set<string>();
+      const chunkLimit = 250;
+      let page = 1;
+      let hasMore = true;
+      let totalCount = 0;
+
+      setIsLoadingMore(true);
+
+      while (hasMore && !controller.signal.aborted) {
+        const res = await fetch(
+          `/api/admin/shipments?all=true&compact=true&page=${page}&limit=${chunkLimit}`,
+          { signal: controller.signal }
+        );
+        const data = await safeReadJson(res);
+        if (!res.ok) break;
+
+        const batch: any[] = data.shipments || [];
+        totalCount = data.total ?? totalCount;
+        if (data.watermark) lastWatermarkRef.current = String(data.watermark);
+
+        for (const item of batch) {
+          if (item?._id && !seen.has(item._id)) {
+            seen.add(item._id);
+            accumulator.push(item);
+          }
+        }
+
+        if (!hasActiveFilterRef.current && accumulator.length > 0) {
+          setShipments([...accumulator]);
+          setDbTotalCount(Math.max(totalCount, accumulator.length));
+          setLoadingProgress({ loaded: accumulator.length, total: Math.max(totalCount, accumulator.length) });
+        }
+
+        hasMore = Boolean(data.hasMore) && (batch.length > 0);
+        page += 1;
+      }
+
+      if (!controller.signal.aborted && accumulator.length > 0) {
+        setHasLoadedAll(true);
+        writeShipmentsIdbCache(accumulator, Math.max(totalCount, accumulator.length));
+        if (!hasActiveFilterRef.current) {
+          setShipments(accumulator);
+          setLoadingProgress({ loaded: accumulator.length, total: Math.max(totalCount, accumulator.length) });
+        }
+      }
+    } catch {
+      // Silent background failure — never disturb active user search or UI
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsLoadingMore(false);
+      }
+    }
+  }, []);
 
   const fetchInitialPreview = useCallback(async (alsoLoadAuxiliary = false) => {
     fetchAbortRef.current?.abort();
@@ -1431,6 +1498,7 @@ export default function InternalEmployeeViewPage() {
           setIsAuthenticated(true);
           setUserRole((data.role as 'admin' | 'staff' | 'developer') || 'staff');
           fetchInitialPreview(true);
+          startBackgroundLoad();
         } else if (active) {
           router.push('/admin/login');
         }
@@ -1440,8 +1508,9 @@ export default function InternalEmployeeViewPage() {
     return () => {
       active = false;
       fetchAbortRef.current?.abort();
+      bgAbortRef.current?.abort();
     };
-  }, [router, fetchInitialPreview]);
+  }, [router, fetchInitialPreview, startBackgroundLoad]);
 
   // Live MongoDB Watermark Auto-Sync: immediately reflects any new/updated WarehouseReceipt or Shipment in Employee View
   useEffect(() => {

@@ -811,6 +811,46 @@ export async function GET(req: NextRequest) {
       });
     }
 
+    // FAST PAGINATED FETCH-ALL PATH (<1.5s per chunk when full cache is cold — avoids 504 on background streaming)
+    if (fetchAll && !beforeIdParam) {
+      const wm = await getDbCargoWatermark();
+      if (!fresh && unifiedCargoCache && unifiedCargoCache.watermark === wm.watermark) {
+        allUnifiedRecords = unifiedCargoCache.records;
+        watermark = wm.watermark;
+      } else {
+        const parsedLimit = limitParam ? parseInt(limitParam, 10) : 250;
+        const limit = Math.max(1, Math.min(Number.isFinite(parsedLimit) ? parsedLimit : 250, 600));
+        const parsedPage = pageParam ? parseInt(pageParam, 10) : 1;
+        const parsedSkip = skipParam ? parseInt(skipParam, 10) : null;
+        const skip =
+          parsedSkip !== null && Number.isFinite(parsedSkip) && parsedSkip >= 0
+            ? parsedSkip
+            : Math.max(0, (Math.max(1, parsedPage) - 1) * limit);
+        const page = Math.floor(skip / limit) + 1;
+
+        const [rawSh, rawWh, conts]: [any[], any[], any[]] = await Promise.all([
+          Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).skip(skip).limit(limit).lean(),
+          WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).skip(skip).limit(limit).lean(),
+          getContainersForEnrichment(),
+        ]);
+        const shipments = buildUnifiedCargoRows(rawSh, rawWh, conts);
+        const total = wm.shCount + wm.whCount;
+        const hasMore = skip + limit < Math.max(wm.shCount, wm.whCount);
+        return NextResponse.json({
+          shipments,
+          count: shipments.length,
+          total,
+          watermark: wm.watermark,
+          page,
+          skip,
+          limit,
+          nextBeforeId: null,
+          totalPages: Math.max(1, Math.ceil(Math.max(wm.shCount, wm.whCount) / limit)),
+          hasMore,
+        });
+      }
+    }
+
     if (!allUnifiedRecords) {
       const loaded = await getUnifiedEmployeeCargoRecords(fresh);
       allUnifiedRecords = loaded.records;
