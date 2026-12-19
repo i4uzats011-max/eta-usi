@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
@@ -37,17 +38,31 @@ export async function GET(req: NextRequest) {
   const cartonsParam = searchParams.get('cartons')?.trim();
 
   try {
-    await connectToDatabase();
+    const usePg = isPostgresEnabled();
+    if (!usePg) {
+      await connectToDatabase();
+    }
 
     // Fetch WarehouseReceipt docs and Shipment count in parallel for sub-3s tracking response
     const receiptRegex = new RegExp(`^${receiptQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-    let [matchingWhItems, existingShipmentCount]: [any[], number] = await Promise.all([
-      WarehouseReceipt.find({ receipt: { $regex: receiptRegex } }).sort({ createdAt: -1 }).lean(),
-      Shipment.countDocuments({ receipt: { $regex: receiptRegex } }),
-    ]);
+    let [matchingWhItems, existingShipmentCount]: [any[], number] = usePg
+      ? await Promise.all([
+          pgQuery<{ raw_doc: any }>(
+            `SELECT raw_doc FROM warehouse_receipts WHERE LOWER(receipt) = LOWER($1) ORDER BY created_at DESC`,
+            [receiptQuery]
+          ).then((r) => r.rows.map((x) => x.raw_doc)),
+          pgQuery<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM shipments WHERE LOWER(receipt) = LOWER($1)`,
+            [receiptQuery]
+          ).then((r) => r.rows[0]?.cnt ?? 0),
+        ])
+      : await Promise.all([
+          WarehouseReceipt.find({ receipt: { $regex: receiptRegex } }).sort({ createdAt: -1 }).lean(),
+          Shipment.countDocuments({ receipt: { $regex: receiptRegex } }),
+        ]);
 
     // User Rule: If receipt not found in DB, search in China warehouse, update DB, then show results to public user!
-    if (matchingWhItems.length === 0 && existingShipmentCount === 0) {
+    if (!usePg && matchingWhItems.length === 0 && existingShipmentCount === 0) {
       try {
         const chinaResult = await fetchSingleReceiptFromChina(receiptQuery, 'ALL');
         if (chinaResult.success && chinaResult.receipt) {
@@ -126,7 +141,30 @@ export async function GET(req: NextRequest) {
     };
 
     let rawShipments: any[] = [];
-    if (whItem) {
+    if (usePg) {
+      const candidateSh = await pgQuery<{ raw_doc: any }>(
+        `SELECT raw_doc FROM shipments WHERE LOWER(receipt) = LOWER($1) ORDER BY created_at DESC`,
+        [receiptQuery]
+      ).then((r) => r.rows.map((x) => x.raw_doc));
+
+      if (whItem) {
+        const whAliases = getWarehouseAliasRegexes(selectedWarehouse || whItem.warehouse);
+        rawShipments = candidateSh.filter(
+          (sh) =>
+            (sh.receiptId && String(sh.receiptId) === String(whItem._id)) ||
+            (whAliases.length === 0 || whAliases.some((rx) => rx.test(String(sh.warehouse || ''))))
+        );
+        if (rawShipments.length === 0 && whItem.mainMarka) {
+          rawShipments = candidateSh.filter(
+            (sh) =>
+              isMarkaMatch(whItem.mainMarka, sh.mainMarka || sh.subMarka || sh.party) ||
+              (whItem.quantity && Number(sh.quantity) === Number(whItem.quantity))
+          );
+        }
+      } else {
+        rawShipments = candidateSh;
+      }
+    } else if (whItem) {
       const whAliases = getWarehouseAliasRegexes(selectedWarehouse || whItem.warehouse);
       rawShipments = await Shipment.find({
         $or: [
@@ -219,11 +257,18 @@ export async function GET(req: NextRequest) {
 
     // Collect all container aliases to resolve confirmed ETA from Container fleet
     const containerAliases = Array.from(new Set(rawShipments.map((s) => s.container).filter(Boolean)));
-    const containerDocs: any[] = await Container.find({
-      $or: containerAliases.map((c) => ({
-        container: new RegExp(`^${c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-\s]/g, '[-_\\s]?')}$`, 'i'),
-      })),
-    }).lean();
+    const containerDocs: any[] = usePg
+      ? containerAliases.length > 0
+        ? await pgQuery<{ raw_doc: any }>(
+            `SELECT raw_doc FROM containers WHERE REGEXP_REPLACE(UPPER(container), '[-_\\s]', '', 'g') = ANY($1::text[])`,
+            [containerAliases.map((c) => String(c).toUpperCase().replace(/[-\s_]/g, ''))]
+          ).then((r) => r.rows.map((x) => x.raw_doc))
+        : []
+      : await Container.find({
+          $or: containerAliases.map((c) => ({
+            container: new RegExp(`^${c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-\s]/g, '[-_\\s]?')}$`, 'i'),
+          })),
+        }).lean();
 
     const containerEtaMap = new Map<string, string>();
     containerDocs.forEach((c: any) => {

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import Bill from '@/models/Bill';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
@@ -44,8 +45,6 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    await connectToDatabase();
-
     const { searchParams } = new URL(req.url);
 
     const search = searchParams.get('search')?.trim() || '';
@@ -54,6 +53,54 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get('status')?.trim() || '';
     const page = parseInt(searchParams.get('page') || '1', 10);
     const limit = parseInt(searchParams.get('limit') || '100', 10);
+
+    if (isPostgresEnabled()) {
+      const conditions: string[] = [];
+      const params: any[] = [];
+      let idx = 1;
+
+      if (search) {
+        conditions.push(
+          `(bill_number ILIKE $${idx} OR party ILIKE $${idx} OR main_marka ILIKE $${idx} OR container_number ILIKE $${idx} OR COALESCE(raw_doc->>'receipt','') ILIKE $${idx} OR COALESCE(raw_doc->>'subMarka','') ILIKE $${idx} OR COALESCE(raw_doc->>'container','') ILIKE $${idx})`
+        );
+        params.push(`%${search}%`);
+        idx++;
+      }
+      if (marka) {
+        conditions.push(`(LOWER(main_marka) = LOWER($${idx}) OR LOWER(COALESCE(raw_doc->>'subMarka','')) = LOWER($${idx}))`);
+        params.push(marka);
+        idx++;
+      }
+      if (container) {
+        conditions.push(`(container_number ILIKE $${idx} OR COALESCE(raw_doc->>'container','') ILIKE $${idx})`);
+        params.push(`%${container}%`);
+        idx++;
+      }
+      if (status === 'pending') {
+        conditions.push(`COALESCE((raw_doc->>'isDispatched')::boolean, false) = false`);
+      } else if (status === 'dispatched' || status === 'delivered') {
+        conditions.push(`COALESCE((raw_doc->>'isDispatched')::boolean, false) = true`);
+      }
+
+      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const countRes = await pgQuery<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM bills ${whereSql}`, params);
+      const totalCount = countRes.rows[0]?.cnt ?? 0;
+
+      const rowsRes = await pgQuery<{ raw_doc: any }>(
+        `SELECT raw_doc FROM bills ${whereSql} ORDER BY created_at DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+        [...params, limit, (page - 1) * limit]
+      );
+
+      return NextResponse.json({
+        success: true,
+        bills: rowsRes.rows.map((r) => r.raw_doc),
+        totalCount,
+        page,
+        totalPages: Math.ceil(totalCount / limit),
+      });
+    }
+
+    await connectToDatabase();
 
     const query: any = {};
 

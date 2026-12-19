@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { signAdminToken, UserRole } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import User from '@/models/User';
 import {
   verifyRolePassword,
@@ -33,73 +34,135 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await connectToDatabase();
-
     let authenticatedRole: UserRole | null = null;
     let authenticatedUser: { id?: string; username?: string; name?: string; adminAccessGranted?: boolean } | null = null;
     let userRecord: any = null;
 
-    // Authenticate user with mandatory username and password
     const cleanUsername = username.trim().toLowerCase();
-    const user = await User.findOne({ username: cleanUsername });
 
-    if (user) {
-      if (!user.isActive) {
-        return NextResponse.json(
-          { error: 'This user account has been deactivated. Please contact the Developer Admin.' },
-          { status: 403 }
-        );
-      }
-
-      let isMatch = verifyPassword(password, user.passwordHash);
-      // Fallback for default developer password if unchanged
-      if (!isMatch && user.role === 'developer') {
-        isMatch = isDefaultRolePassword('developer', password);
-      }
-
-      if (isMatch) {
-        authenticatedRole = user.role;
-        userRecord = user;
-        authenticatedUser = {
-          id: user._id.toString(),
-          username: user.username,
-          name: user.name,
-          adminAccessGranted: user.role === 'developer' ? true : Boolean(user.adminAccessGranted),
-        };
-
-        // Update last login timestamp
-        user.lastLoginAt = new Date();
-        await user.save();
+    if (isPostgresEnabled()) {
+      const { rows } = await pgQuery<{
+        id: string;
+        username: string;
+        name: string;
+        role: UserRole;
+        password_hash: string;
+        is_active: boolean;
+        admin_access_granted: boolean;
+      }>(
+        `SELECT id, username, name, role, password_hash, is_active, admin_access_granted
+         FROM users WHERE LOWER(username) = $1 LIMIT 1`,
+        [cleanUsername]
+      );
+      const pgUser = rows[0];
+      if (pgUser) {
+        if (!pgUser.is_active) {
+          return NextResponse.json(
+            { error: 'This user account has been deactivated. Please contact the Developer Admin.' },
+            { status: 403 }
+          );
+        }
+        let isMatch = verifyPassword(password, pgUser.password_hash);
+        if (!isMatch && pgUser.role === 'developer') {
+          isMatch = isDefaultRolePassword('developer', password);
+        }
+        if (isMatch) {
+          authenticatedRole = pgUser.role;
+          authenticatedUser = {
+            id: pgUser.id,
+            username: pgUser.username,
+            name: pgUser.name,
+            adminAccessGranted: pgUser.role === 'developer' ? true : Boolean(pgUser.admin_access_granted),
+          };
+          await pgQuery(`UPDATE users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1`, [pgUser.id]);
+        } else {
+          return NextResponse.json({ error: 'Invalid username or password.' }, { status: 401 });
+        }
       } else {
-        return NextResponse.json(
-          { error: 'Invalid username or password.' },
-          { status: 401 }
-        );
+        const aliasRoleMap: Record<string, UserRole> = {
+          clearance: 'clearance_user',
+          clear: 'clearance_user',
+          saleshead: 'sales_head',
+          operationshead: 'operations_head',
+          accounting: 'accountant',
+          accounts: 'accountant',
+        };
+        const matchedRole = aliasRoleMap[cleanUsername] || ALL_ROLES.find((r) => r === cleanUsername);
+        if (matchedRole && (await verifyRolePassword(matchedRole, password))) {
+          authenticatedRole = matchedRole;
+          authenticatedUser = {
+            username: cleanUsername,
+            name: cleanUsername.toUpperCase(),
+            adminAccessGranted: matchedRole === 'developer',
+          };
+        } else {
+          return NextResponse.json({ error: 'Invalid username or password.' }, { status: 401 });
+        }
       }
     } else {
-      // Bootstrap / fallback check for role names or default aliases entered as username
-      const aliasRoleMap: Record<string, UserRole> = {
-        clearance: 'clearance_user',
-        clear: 'clearance_user',
-        saleshead: 'sales_head',
-        operationshead: 'operations_head',
-        accounting: 'accountant',
-        accounts: 'accountant',
-      };
-      const matchedRole =
-        aliasRoleMap[cleanUsername] || ALL_ROLES.find((r) => r === cleanUsername);
-      if (matchedRole && (await verifyRolePassword(matchedRole, password))) {
-        authenticatedRole = matchedRole;
-        authenticatedUser = {
-          username: cleanUsername,
-          name: cleanUsername.toUpperCase(),
-          adminAccessGranted: matchedRole === 'developer',
-        };
+      await connectToDatabase();
+
+      // Authenticate user with mandatory username and password
+      const user = await User.findOne({ username: cleanUsername });
+
+      if (user) {
+        if (!user.isActive) {
+          return NextResponse.json(
+            { error: 'This user account has been deactivated. Please contact the Developer Admin.' },
+            { status: 403 }
+          );
+        }
+
+        let isMatch = verifyPassword(password, user.passwordHash);
+        // Fallback for default developer password if unchanged
+        if (!isMatch && user.role === 'developer') {
+          isMatch = isDefaultRolePassword('developer', password);
+        }
+
+        if (isMatch) {
+          authenticatedRole = user.role;
+          userRecord = user;
+          authenticatedUser = {
+            id: user._id.toString(),
+            username: user.username,
+            name: user.name,
+            adminAccessGranted: user.role === 'developer' ? true : Boolean(user.adminAccessGranted),
+          };
+
+          // Update last login timestamp
+          user.lastLoginAt = new Date();
+          await user.save();
+        } else {
+          return NextResponse.json(
+            { error: 'Invalid username or password.' },
+            { status: 401 }
+          );
+        }
       } else {
-        return NextResponse.json(
-          { error: 'Invalid username or password.' },
-          { status: 401 }
-        );
+        // Bootstrap / fallback check for role names or default aliases entered as username
+        const aliasRoleMap: Record<string, UserRole> = {
+          clearance: 'clearance_user',
+          clear: 'clearance_user',
+          saleshead: 'sales_head',
+          operationshead: 'operations_head',
+          accounting: 'accountant',
+          accounts: 'accountant',
+        };
+        const matchedRole =
+          aliasRoleMap[cleanUsername] || ALL_ROLES.find((r) => r === cleanUsername);
+        if (matchedRole && (await verifyRolePassword(matchedRole, password))) {
+          authenticatedRole = matchedRole;
+          authenticatedUser = {
+            username: cleanUsername,
+            name: cleanUsername.toUpperCase(),
+            adminAccessGranted: matchedRole === 'developer',
+          };
+        } else {
+          return NextResponse.json(
+            { error: 'Invalid username or password.' },
+            { status: 401 }
+          );
+        }
       }
     }
 

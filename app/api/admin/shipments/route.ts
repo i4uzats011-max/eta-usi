@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
@@ -221,9 +222,11 @@ async function getContainersForEnrichment(bypassCache = false): Promise<any[]> {
   if (!bypassCache && cachedContainers && cachedContainers.expiresAt > now) {
     return cachedContainers.data;
   }
-  const data = await Container.find({})
-    .select('container containerNumber shippingLine isDelivered deliveryDate status destinationDate eta rawEta portDate railOutDate loadingDate shippedFrom shippedTo currentLocation remarks')
-    .lean();
+  const data = isPostgresEnabled()
+    ? await pgQuery<{ raw_doc: any }>(`SELECT raw_doc FROM containers`).then((r) => r.rows.map((x) => x.raw_doc))
+    : await Container.find({})
+        .select('container containerNumber shippingLine isDelivered deliveryDate status destinationDate eta rawEta portDate railOutDate loadingDate shippedFrom shippedTo currentLocation remarks')
+        .lean();
   cachedContainers = { data, expiresAt: now + CONTAINER_CACHE_TTL_MS };
   return data;
 }
@@ -237,6 +240,28 @@ function buildContainerMap(containers: any[]) {
 }
 
 async function getDbCargoWatermark(): Promise<{ watermark: string; shCount: number; whCount: number }> {
+  if (isPostgresEnabled()) {
+    const { rows } = await pgQuery<{
+      sh_count: number;
+      wh_count: number;
+      sh_ts: string | null;
+      wh_ts: string | null;
+      c_ts: string | null;
+    }>(`SELECT
+      (SELECT COUNT(*)::int FROM shipments) AS sh_count,
+      (SELECT COUNT(*)::int FROM warehouse_receipts) AS wh_count,
+      (SELECT MAX(updated_at) FROM shipments) AS sh_ts,
+      (SELECT MAX(updated_at) FROM warehouse_receipts) AS wh_ts,
+      (SELECT MAX(updated_at) FROM containers) AS c_ts`);
+    const row = rows[0];
+    const shCount = row?.sh_count ?? 0;
+    const whCount = row?.wh_count ?? 0;
+    const shTs = row?.sh_ts ? new Date(row.sh_ts).getTime() : 0;
+    const whTs = row?.wh_ts ? new Date(row.wh_ts).getTime() : 0;
+    const cTs = row?.c_ts ? new Date(row.c_ts).getTime() : 0;
+    const watermark = `${shCount}:${whCount}:${shTs}:${whTs}:${cTs}:pg`;
+    return { watermark, shCount, whCount };
+  }
   const [shCount, whCount, latestSh, latestWh, latestCont]: [number, number, any, any, any] = await Promise.all([
     Shipment.countDocuments({}),
     WarehouseReceipt.countDocuments({}),
@@ -488,11 +513,21 @@ async function getUnifiedEmployeeCargoRecords(forceFresh = false): Promise<{ rec
     return { records: unifiedCargoCache.records, watermark };
   }
 
-  const [rawShipments, rawWhReceipts, allContainers]: [any[], any[], any[]] = await Promise.all([
-    Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).lean(),
-    WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).lean(),
-    getContainersForEnrichment(true),
-  ]);
+  const [rawShipments, rawWhReceipts, allContainers]: [any[], any[], any[]] = isPostgresEnabled()
+    ? await Promise.all([
+        pgQuery<{ raw_doc: any }>(`SELECT raw_doc FROM shipments ORDER BY created_at DESC`).then((r) =>
+          r.rows.map((x) => x.raw_doc)
+        ),
+        pgQuery<{ raw_doc: any }>(`SELECT raw_doc FROM warehouse_receipts ORDER BY created_at DESC`).then((r) =>
+          r.rows.map((x) => x.raw_doc)
+        ),
+        getContainersForEnrichment(true),
+      ])
+    : await Promise.all([
+        Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).lean(),
+        WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).lean(),
+        getContainersForEnrichment(true),
+      ]);
 
   const combined = buildUnifiedCargoRows(rawShipments, rawWhReceipts, allContainers);
 
@@ -642,7 +677,9 @@ export async function GET(req: NextRequest) {
   );
 
   try {
-    await connectToDatabase();
+    if (!isPostgresEnabled()) {
+      await connectToDatabase();
+    }
 
     // ULTRA-FAST SUMMARY MODE (<10ms): Returns unified count + DB watermark for instant auto-sync on DB updates
     if (summaryOnly) {

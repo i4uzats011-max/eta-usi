@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import { formatGlobalDate } from '@/lib/dateUtils';
@@ -63,7 +64,10 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    await connectToDatabase();
+    const usePg = isPostgresEnabled();
+    if (!usePg) {
+      await connectToDatabase();
+    }
 
     const orConditions: any[] = [];
     if (skDecoded.valid && skDecoded.matchRegex) {
@@ -79,21 +83,73 @@ export async function GET(req: NextRequest) {
     }
 
     // 1. Check Container fleet model first (Admin configured containers)
-    const foundContainer: any = await Container.findOne({ $or: orConditions }).lean();
-
+    let foundContainer: any = null;
     let containerAlias = '';
     let etaStr = '';
     let foundShipment: any = null;
 
-    if (foundContainer) {
-      containerAlias = foundContainer.container;
-      etaStr = foundContainer.eta || foundContainer.destinationDate || 'Pending';
+    if (usePg) {
+      if (skDecoded.valid && skDecoded.matchRegex) {
+        const { rows } = await pgQuery<{ raw_doc: any }>(
+          `SELECT raw_doc FROM containers WHERE container ~* $1 LIMIT 1`,
+          [skDecoded.matchRegex.source]
+        );
+        foundContainer = rows[0]?.raw_doc || null;
+      } else {
+        const cleanNorm = containerQuery.trim().toUpperCase().replace(/[-\s_]/g, '');
+        const alphaMatch = containerQuery.trim().match(/^([a-zA-Z]+)[-_\s]*0*(\d+)$/i);
+        const zeroPat = alphaMatch ? `^${alphaMatch[1]}[-_\\s]*0*${alphaMatch[2]}$` : null;
+        const { rows } = await pgQuery<{ raw_doc: any }>(
+          `SELECT raw_doc FROM containers
+           WHERE REGEXP_REPLACE(UPPER(container), '[-_\\s]', '', 'g') = $1
+              OR UPPER(container_number) = UPPER($2)
+              ${zeroPat ? 'OR container ~* $3' : ''}
+           LIMIT 1`,
+          zeroPat ? [cleanNorm, containerQuery.trim(), zeroPat] : [cleanNorm, containerQuery.trim()]
+        );
+        foundContainer = rows[0]?.raw_doc || null;
+      }
+
+      if (foundContainer) {
+        containerAlias = foundContainer.container;
+        etaStr = foundContainer.eta || foundContainer.destinationDate || 'Pending';
+      } else {
+        if (skDecoded.valid && skDecoded.matchRegex) {
+          const { rows } = await pgQuery<{ raw_doc: any }>(
+            `SELECT raw_doc FROM shipments WHERE container ~* $1 ORDER BY created_at DESC LIMIT 1`,
+            [skDecoded.matchRegex.source]
+          );
+          foundShipment = rows[0]?.raw_doc || null;
+        } else {
+          const cleanNorm = containerQuery.trim().toUpperCase().replace(/[-\s_]/g, '');
+          const { rows } = await pgQuery<{ raw_doc: any }>(
+            `SELECT raw_doc FROM shipments
+             WHERE REGEXP_REPLACE(UPPER(container), '[-_\\s]', '', 'g') = $1
+                OR UPPER(container_number) = UPPER($2)
+                OR UPPER(bl_number) = UPPER($2)
+             ORDER BY created_at DESC LIMIT 1`,
+            [cleanNorm, containerQuery.trim()]
+          );
+          foundShipment = rows[0]?.raw_doc || null;
+        }
+        if (foundShipment) {
+          containerAlias = foundShipment.container;
+          etaStr = foundShipment.eta || 'Pending';
+        }
+      }
     } else {
-      // 2. Fallback to Shipment records
-      foundShipment = await Shipment.findOne({ $or: orConditions }).sort({ uploadedAt: -1 }).lean();
-      if (foundShipment) {
-        containerAlias = foundShipment.container;
-        etaStr = foundShipment.eta || 'Pending';
+      foundContainer = await Container.findOne({ $or: orConditions }).lean();
+
+      if (foundContainer) {
+        containerAlias = foundContainer.container;
+        etaStr = foundContainer.eta || foundContainer.destinationDate || 'Pending';
+      } else {
+        // 2. Fallback to Shipment records
+        foundShipment = await Shipment.findOne({ $or: orConditions }).sort({ uploadedAt: -1 }).lean();
+        if (foundShipment) {
+          containerAlias = foundShipment.container;
+          etaStr = foundShipment.eta || 'Pending';
+        }
       }
     }
 

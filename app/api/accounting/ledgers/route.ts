@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import mongoose from 'mongoose';
 import { connectToDatabase } from '@/lib/mongodb';
+import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import { isAccountantAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import { recordEditLog } from '@/lib/auditLog';
 import AccountingLedger from '@/models/AccountingLedger';
@@ -25,12 +26,13 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    await connectToDatabase();
+    const usePg = isPostgresEnabled();
     const { searchParams } = new URL(req.url);
 
     // Real-time mobile check endpoint for duplicate-mobile same-party warning (checks Primary + all Secondary Mobile Nos.)
     const checkMobile = searchParams.get('checkMobile');
     if (checkMobile !== null) {
+      await connectToDatabase();
       const excludeId = searchParams.get('excludeId');
       const secondaryParam = searchParams.get('secondaryMobiles') || '';
       const checkRes = await findSamePartyLedgersByMobile(checkMobile, excludeId, secondaryParam);
@@ -43,12 +45,34 @@ export async function GET(req: NextRequest) {
     const includeInactive = searchParams.get('includeInactive') === 'true';
     const filter: Record<string, any> = includeInactive ? {} : { isActive: true };
 
-    const [ledgers, mappingCounts] = await Promise.all([
-      AccountingLedger.find(filter).sort({ createdAt: -1 }).lean(),
-      AccountingReceiptMapping.aggregate([
-        { $group: { _id: '$ledgerId', count: { $sum: 1 }, totalMappedAmount: { $sum: '$totalChargeAmount' } } },
-      ]),
-    ]);
+    let ledgers: any[];
+    let mappingCounts: any[];
+
+    if (usePg) {
+      const [ledRes, mapRes] = await Promise.all([
+        pgQuery<{ raw_doc: any }>(
+          `SELECT raw_doc FROM accounting_ledgers
+           ${includeInactive ? '' : "WHERE COALESCE((raw_doc->>'isActive')::boolean, true) = true"}
+           ORDER BY created_at DESC`
+        ),
+        pgQuery<{ _id: string; count: number; totalMappedAmount: number }>(
+          `SELECT ledger_id AS _id, COUNT(*)::int AS count, COALESCE(SUM(COALESCE((raw_doc->>'totalChargeAmount')::numeric, amount, 0)), 0)::float AS "totalMappedAmount"
+           FROM accounting_receipt_mappings
+           WHERE ledger_id IS NOT NULL
+           GROUP BY ledger_id`
+        ),
+      ]);
+      ledgers = ledRes.rows.map((r) => r.raw_doc);
+      mappingCounts = mapRes.rows;
+    } else {
+      await connectToDatabase();
+      [ledgers, mappingCounts] = await Promise.all([
+        AccountingLedger.find(filter).sort({ createdAt: -1 }).lean(),
+        AccountingReceiptMapping.aggregate([
+          { $group: { _id: '$ledgerId', count: { $sum: 1 }, totalMappedAmount: { $sum: '$totalChargeAmount' } } },
+        ]),
+      ]);
+    }
 
     const mappingMap = new Map<string, { count: number; totalMappedAmount: number }>();
     for (const m of mappingCounts) {
