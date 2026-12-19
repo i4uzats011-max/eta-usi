@@ -1096,6 +1096,7 @@ export default function InternalEmployeeViewPage() {
   }, []);
 
   const lastWatermarkRef = useRef<string>('');
+  const previewShipmentsRef = useRef<any[]>([]);
   const [isSyncingChinaStock, setIsSyncingChinaStock] = useState(false);
   const [receiptDetailModalItem, setReceiptDetailModalItem] = useState<any | null>(null);
 
@@ -1123,14 +1124,56 @@ export default function InternalEmployeeViewPage() {
     globalSearch,
   ]);
 
+  const fetchInitialPreview = useCallback(async (alsoLoadAuxiliary = false) => {
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
+    setHasLoadedAll(false);
+    setError(null);
+    setIsLoading(true);
+    setIsLoadingMore(false);
+
+    if (alsoLoadAuxiliary) {
+      fetchTrackingLinks();
+      fetchContainerFleet();
+    }
+
+    try {
+      const res = await fetch('/api/admin/shipments?compact=true', { signal: controller.signal });
+      const data = await safeReadJson(res);
+      if (!res.ok) throw new Error(data.error || 'Failed to load shipments preview');
+      const rows: any[] = data.shipments || [];
+      const totalCount: number = data.total ?? rows.length;
+      if (data.watermark) {
+        lastWatermarkRef.current = String(data.watermark);
+      }
+      previewShipmentsRef.current = rows;
+      setShipments(rows);
+      setDbTotalCount(totalCount);
+      setLoadingProgress({ loaded: rows.length, total: totalCount });
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      setError(err.message || 'Error connecting to database');
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsLoading(false);
+      }
+    }
+  }, [fetchTrackingLinks, fetchContainerFleet]);
+
   const fetchFilteredShipments = useCallback(async () => {
     if (hasLoadedAll) return; // All records already in memory; filter locally
     if (!hasActiveServerFilter) {
       fetchAbortRef.current?.abort();
-      setShipments([]);
+      setShipments(previewShipmentsRef.current);
       setIsLoading(false);
       setIsLoadingMore(false);
-      setLoadingProgress(null);
+      setLoadingProgress(
+        previewShipmentsRef.current.length > 0
+          ? { loaded: previewShipmentsRef.current.length, total: dbTotalCount ?? previewShipmentsRef.current.length }
+          : null
+      );
       return;
     }
 
@@ -1295,6 +1338,7 @@ export default function InternalEmployeeViewPage() {
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
       if (!hadCachedSnapshot) {
+        setHasLoadedAll(false);
         setError(err.message || 'Error connecting to database');
       }
     } finally {
@@ -1386,7 +1430,7 @@ export default function InternalEmployeeViewPage() {
         if (data?.authenticated && active) {
           setIsAuthenticated(true);
           setUserRole((data.role as 'admin' | 'staff' | 'developer') || 'staff');
-          fetchAllShipments(true, false);
+          fetchInitialPreview(true);
         } else if (active) {
           router.push('/admin/login');
         }
@@ -1397,7 +1441,7 @@ export default function InternalEmployeeViewPage() {
       active = false;
       fetchAbortRef.current?.abort();
     };
-  }, [router, fetchAllShipments]);
+  }, [router, fetchInitialPreview]);
 
   // Live MongoDB Watermark Auto-Sync: immediately reflects any new/updated WarehouseReceipt or Shipment in Employee View
   useEffect(() => {
@@ -1415,7 +1459,11 @@ export default function InternalEmployeeViewPage() {
         }
         if (data?.watermark && lastWatermarkRef.current && String(data.watermark) !== lastWatermarkRef.current) {
           lastWatermarkRef.current = String(data.watermark);
-          fetchAllShipments(false, true);
+          if (hasLoadedAll) {
+            fetchAllShipments(false, true);
+          } else if (!hasActiveServerFilter) {
+            fetchInitialPreview(false);
+          }
         } else if (data?.watermark && !lastWatermarkRef.current) {
           lastWatermarkRef.current = String(data.watermark);
         }

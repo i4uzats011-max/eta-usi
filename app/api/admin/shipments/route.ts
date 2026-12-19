@@ -785,6 +785,32 @@ export async function GET(req: NextRequest) {
       }
     }
 
+    // FAST INITIAL PREVIEW PATH (<500ms when full cache is cold — avoids 504 on Employee View open)
+    if (!suggestType && !metaOnly && !fetchAll && !searchQuery && !hasStructuredFilters) {
+      const wm = await getDbCargoWatermark();
+      if (!fresh && unifiedCargoCache && unifiedCargoCache.watermark === wm.watermark) {
+        const preview = unifiedCargoCache.records.slice(0, 200);
+        return NextResponse.json({
+          shipments: preview,
+          count: preview.length,
+          total: unifiedCargoCache.records.length,
+          watermark: wm.watermark,
+        });
+      }
+      const [rawSh, rawWh, conts]: [any[], any[], any[]] = await Promise.all([
+        Shipment.find({}, SHIPMENT_LIST_PROJECTION).sort({ _id: -1 }).limit(200).lean(),
+        WarehouseReceipt.find({}, WH_UNIFIED_PROJECTION).sort({ _id: -1 }).limit(200).lean(),
+        getContainersForEnrichment(),
+      ]);
+      const preview = buildUnifiedCargoRows(rawSh, rawWh, conts).slice(0, 200);
+      return NextResponse.json({
+        shipments: preview,
+        count: preview.length,
+        total: wm.shCount + wm.whCount,
+        watermark: wm.watermark,
+      });
+    }
+
     if (!allUnifiedRecords) {
       const loaded = await getUnifiedEmployeeCargoRecords(fresh);
       allUnifiedRecords = loaded.records;
