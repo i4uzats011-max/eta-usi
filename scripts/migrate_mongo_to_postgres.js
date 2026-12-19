@@ -240,7 +240,7 @@ async function main() {
   await batchUpsertTable(
     'warehousereceipts',
     'warehouse_receipts',
-    ['id', 'receipt_unique_key', 'receipt', 'warehouse', 'warehouse_entry', 'party', 'phone', 'date', 'quantity', 'loaded_quantity', 'remaining_quantity', 'weight', 'loaded_weight', 'remaining_weight', 'volume', 'loaded_volume', 'remaining_volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'delivery_date', 'is_delivered', 'is_labbler_goods', 'sales_person', 'sales_status', 'loading_hold', 'china_id', 'china_stock_state', 'items', 'raw_doc', 'created_at', 'updated_at'],
+    ['id', 'receipt_unique_key', 'receipt', 'warehouse', 'warehouse_entry', 'party', 'phone', 'date', 'quantity', 'loaded_quantity', 'remaining_quantity', 'weight', 'loaded_weight', 'remaining_weight', 'volume', 'loaded_volume', 'remaining_volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'delivery_date', 'is_delivered', 'is_labbler_goods', 'sales_person', 'sales_status', 'loading_hold', 'china_id', 'china_stock_state', 'items', 'raw_doc', 'uploaded_at', 'created_at', 'updated_at'],
     (d) => [
       toStr(d._id),
       d.receiptUniqueKey ? toStr(d.receiptUniqueKey) : null,
@@ -277,6 +277,8 @@ async function main() {
       typeof d.chinaStockState === 'number' ? d.chinaStockState : null,
       JSON.stringify(Array.isArray(d.items) ? d.items : []),
       JSON.stringify(d),
+      toDateOrNull(d.uploadedAt),
+      toDateOrNull(d.createdAt) || new Date(),
       toDateOrNull(d.createdAt) || new Date(),
       toDateOrNull(d.updatedAt) || new Date(),
     ]
@@ -447,7 +449,8 @@ async function main() {
         sales_status = COALESCE(raw_doc->>'salesStatus', sales_status),
         loading_hold = COALESCE((raw_doc->>'loadingHold')::boolean, loading_hold),
         china_id = COALESCE(raw_doc->>'chinaId', china_id),
-        items = COALESCE(raw_doc->'items', items)
+        items = COALESCE(raw_doc->'items', items),
+        uploaded_at = NULLIF(raw_doc->>'uploadedAt', '')::timestamptz
       WHERE raw_doc IS NOT NULL;
     `);
     await pool.query(`

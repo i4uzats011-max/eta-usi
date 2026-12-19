@@ -697,7 +697,7 @@ function buildCoreRowParams(coreTable: CoreTableName, normalized: any, rawJson: 
       };
     case 'warehouse_receipts':
       return {
-        cols: ['id', 'receipt_unique_key', 'receipt', 'warehouse', 'warehouse_entry', 'party', 'phone', 'date', 'quantity', 'loaded_quantity', 'remaining_quantity', 'weight', 'loaded_weight', 'remaining_weight', 'volume', 'loaded_volume', 'remaining_volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'delivery_date', 'is_delivered', 'is_labbler_goods', 'sales_person', 'sales_status', 'loading_hold', 'china_id', 'china_stock_state', 'items', 'raw_doc', 'created_at', 'updated_at'],
+        cols: ['id', 'receipt_unique_key', 'receipt', 'warehouse', 'warehouse_entry', 'party', 'phone', 'date', 'quantity', 'loaded_quantity', 'remaining_quantity', 'weight', 'loaded_weight', 'remaining_weight', 'volume', 'loaded_volume', 'remaining_volume', 'commodity', 'chinese', 'english', 'packaging', 'main_marka', 'sub_marka', 'status', 'stockstatus', 'delivery_date', 'is_delivered', 'is_labbler_goods', 'sales_person', 'sales_status', 'loading_hold', 'china_id', 'china_stock_state', 'items', 'raw_doc', 'uploaded_at', 'created_at', 'updated_at'],
         vals: [
           normalized._id,
           normalized.receiptUniqueKey ? toStr(normalized.receiptUniqueKey) : null,
@@ -734,6 +734,7 @@ function buildCoreRowParams(coreTable: CoreTableName, normalized: any, rawJson: 
           typeof normalized.chinaStockState === 'number' ? normalized.chinaStockState : null,
           JSON.stringify(Array.isArray(normalized.items) ? normalized.items : []),
           rawJson,
+          toDateOrNull(normalized.uploadedAt),
           createdAt,
           updatedAt,
         ],
@@ -993,8 +994,12 @@ function buildClauseFromObject(
   coreTable: CoreTableName | undefined,
   collectionName: string,
   f: any,
-  pushParam: (v: any) => string
+  params: any[]
 ): { clauses: string[]; fullyPushed: boolean } {
+  const pushParam = (v: any) => {
+    params.push(v);
+    return `$${params.length}`;
+  };
   const clauses: string[] = [];
   let fullyPushed = true;
   if (!f || typeof f !== 'object') return { clauses, fullyPushed };
@@ -1039,10 +1044,11 @@ function buildClauseFromObject(
     if (v === undefined) continue;
 
     if (k === '$or' && Array.isArray(v) && v.length > 0) {
+      const savedLen = params.length;
       const subSqls: string[] = [];
       let allOrPushed = true;
       for (const sub of v) {
-        const subRes = buildClauseFromObject(coreTable, collectionName, sub, pushParam);
+        const subRes = buildClauseFromObject(coreTable, collectionName, sub, params);
         if (!subRes.fullyPushed || subRes.clauses.length === 0) {
           allOrPushed = false;
           break;
@@ -1053,13 +1059,14 @@ function buildClauseFromObject(
         clauses.push(`(${subSqls.join(' OR ')})`);
         continue;
       }
+      params.length = savedLen;
       fullyPushed = false;
       continue;
     }
 
     if (k === '$and' && Array.isArray(v) && v.length > 0) {
       for (const sub of v) {
-        const subRes = buildClauseFromObject(coreTable, collectionName, sub, pushParam);
+        const subRes = buildClauseFromObject(coreTable, collectionName, sub, params);
         clauses.push(...subRes.clauses);
         if (!subRes.fullyPushed) fullyPushed = false;
       }
@@ -1197,6 +1204,70 @@ function buildClauseFromObject(
       }
     }
 
+    if (coreTable === 'warehouse_receipts' && k === 'date') {
+      if (typeof v === 'string') {
+        clauses.push(`date = ${pushParam(v)}`);
+        continue;
+      }
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const ops: Array<[string, string]> = [
+          ['$gt', '>'],
+          ['$gte', '>='],
+          ['$lt', '<'],
+          ['$lte', '<='],
+        ];
+        const vKeys = Object.keys(v);
+        if (
+          vKeys.length > 0 &&
+          vKeys.every((vk) => ops.some(([m]) => m === vk) && typeof (v as any)[vk] === 'string')
+        ) {
+          for (const [m, sqlOp] of ops) {
+            if ((v as any)[m] !== undefined) {
+              clauses.push(`date ${sqlOp} ${pushParam((v as any)[m])}`);
+            }
+          }
+          continue;
+        }
+      }
+    }
+
+    if (k === 'createdAt' || k === 'updatedAt' || (coreTable === 'warehouse_receipts' && k === 'uploadedAt')) {
+      const tsCol = k === 'createdAt' ? 'created_at' : k === 'updatedAt' ? 'updated_at' : 'uploaded_at';
+      const exactDt = toDateOrNull(v);
+      if (exactDt) {
+        clauses.push(`${tsCol} = ${pushParam(exactDt)}`);
+        continue;
+      }
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const ops: Array<[string, string]> = [
+          ['$gt', '>'],
+          ['$gte', '>='],
+          ['$lt', '<'],
+          ['$lte', '<='],
+        ];
+        const vKeys = Object.keys(v);
+        const parsedOps: Array<[string, Date]> = [];
+        let ok = vKeys.length > 0;
+        for (const vk of vKeys) {
+          const sqlOp = ops.find(([m]) => m === vk)?.[1];
+          const dt = sqlOp ? toDateOrNull((v as any)[vk]) : null;
+          if (!sqlOp || !dt) {
+            ok = false;
+            break;
+          }
+          parsedOps.push([sqlOp, dt]);
+        }
+        if (ok) {
+          for (const [sqlOp, dt] of parsedOps) {
+            clauses.push(`${tsCol} ${sqlOp} ${pushParam(dt)}`);
+          }
+          continue;
+        }
+      }
+      fullyPushed = false;
+      continue;
+    }
+
     if ((coreTable === 'shipments' || coreTable === 'warehouse_receipts') && k === 'warehouse') {
       if (pushLowerEqOrIn('LOWER(warehouse)', v)) continue;
       fullyPushed = false;
@@ -1259,7 +1330,7 @@ export function buildSqlPushdown(collectionName: string, filter: any): SqlPushdo
     clauses.push(`collection_name = ${pushParam(collectionName)}`);
   }
 
-  const res = buildClauseFromObject(coreTable, collectionName, filter, pushParam);
+  const res = buildClauseFromObject(coreTable, collectionName, filter, params);
   clauses.push(...res.clauses);
 
   return {
@@ -1270,21 +1341,27 @@ export function buildSqlPushdown(collectionName: string, filter: any): SqlPushdo
   };
 }
 
-export function isSimpleCreatedAtDescSort(sortSpec: any): boolean {
-  if (!sortSpec) return false;
+export function getSqlOrderByDescCol(collectionName: string, sortSpec: any): string | null {
+  if (!sortSpec) return null;
+  let field: string | null = null;
   if (typeof sortSpec === 'string') {
     const s = sortSpec.trim();
-    return s === '-createdAt' || s === '-_id';
-  }
-  if (typeof sortSpec === 'object') {
+    if (s.startsWith('-') && !s.includes(' ')) field = s.slice(1);
+  } else if (typeof sortSpec === 'object') {
     const entries = Object.entries(sortSpec);
-    return (
-      entries.length === 1 &&
-      (entries[0][0] === 'createdAt' || entries[0][0] === '_id') &&
-      (entries[0][1] === -1 || entries[0][1] === 'desc')
-    );
+    if (entries.length === 1 && (entries[0][1] === -1 || entries[0][1] === 'desc')) {
+      field = entries[0][0];
+    }
   }
-  return false;
+  if (!field) return null;
+  if (field === 'createdAt' || field === '_id') return 'created_at';
+  if (field === 'updatedAt') return 'updated_at';
+  if (field === 'uploadedAt' && COLLECTION_TO_CORE_TABLE[collectionName] === 'warehouse_receipts') return 'uploaded_at';
+  return null;
+}
+
+export function isSimpleCreatedAtDescSort(sortSpec: any): boolean {
+  return getSqlOrderByDescCol('shipments', sortSpec) === 'created_at';
 }
 
 async function fetchCandidatesFromPg(
@@ -1296,9 +1373,10 @@ async function fetchCandidatesFromPg(
   const plan = buildSqlPushdown(collectionName, filter);
   let tailSql = '';
   const params = [...plan.params];
+  const orderCol = opts ? getSqlOrderByDescCol(collectionName, opts.sortSpec) : null;
 
-  if (plan.fullyPushed && opts && isSimpleCreatedAtDescSort(opts.sortSpec) && opts.limitNum !== null && opts.limitNum !== undefined && opts.limitNum >= 0) {
-    tailSql += ` ORDER BY created_at DESC LIMIT $${params.length + 1}`;
+  if (plan.fullyPushed && opts && orderCol && opts.limitNum !== null && opts.limitNum !== undefined && opts.limitNum >= 0) {
+    tailSql += ` ORDER BY ${orderCol} DESC NULLS LAST LIMIT $${params.length + 1}`;
     params.push(opts.limitNum);
     if (opts.skipNum && opts.skipNum > 0) {
       tailSql += ` OFFSET $${params.length + 1}`;
@@ -1441,7 +1519,7 @@ class PgQueryBuilder<R = any> implements PromiseLike<R> {
     const plan = buildSqlPushdown(this.collectionName, this.filter);
     const usedSqlSortLimit =
       plan.fullyPushed &&
-      isSimpleCreatedAtDescSort(this.sortSpec) &&
+      getSqlOrderByDescCol(this.collectionName, this.sortSpec) !== null &&
       this.limitNum !== null &&
       this.limitNum >= 0;
 

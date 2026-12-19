@@ -86,6 +86,29 @@ test('buildSqlPushdown pushes down $or case-insensitive filters and _id/-created
   const whQtyPlan = buildSqlPushdown('warehousereceipts', { quantity: { $gt: 0 } });
   assert.equal(whQtyPlan.fullyPushed, true);
   assert.match(whQtyPlan.whereSql, /quantity > \$1/);
+
+  // Mixed $or (one pushable branch + one unpushable branch) must roll back params cleanly
+  const mixedOrPlan = buildSqlPushdown('warehousereceipts', {
+    $or: [{ receipt: '261109021' }, { someCustomField: { $regex: 'abc' } }],
+  });
+  assert.equal(mixedOrPlan.fullyPushed, false);
+  assert.equal(mixedOrPlan.whereSql, '');
+  assert.equal(mixedOrPlan.params.length, 0);
+
+  // Full SQL pushdown for Stock Warehouse 15-day recent window query + timestamp ranges on aux logs
+  const whRecentPlan = buildSqlPushdown('warehousereceipts', {
+    quantity: { $gt: 0 },
+    $or: [{ date: { $gte: '2026-12-04' } }, { uploadedAt: { $gte: new Date('2026-12-04T00:00:00.000Z') } }],
+  });
+  assert.equal(whRecentPlan.fullyPushed, true);
+  assert.match(whRecentPlan.whereSql, /quantity > \$1 AND \(date >= \$2 OR uploaded_at >= \$3\)/);
+
+  const auxLogPlan = buildSqlPushdown('apiusagelogs', {
+    apiName: 'gemini',
+    createdAt: { $gte: new Date('2026-12-19T00:00:00.000Z') },
+  });
+  assert.equal(auxLogPlan.fullyPushed, true);
+  assert.match(auxLogPlan.whereSql, /collection_name = \$1 AND \(raw_doc @> \$2::jsonb OR raw_doc @> \$3::jsonb\) AND created_at >= \$4/);
 });
 
 test('PgQueryBuilder, PgActionChain, and pgCollection support .catch(), .finally(), .lean(), and dropIndex()', async () => {

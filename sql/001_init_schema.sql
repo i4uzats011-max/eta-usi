@@ -91,9 +91,12 @@ CREATE TABLE IF NOT EXISTS warehouse_receipts (
   china_stock_state INTEGER,
   items JSONB NOT NULL DEFAULT '[]'::jsonb,
   raw_doc JSONB NOT NULL DEFAULT '{}'::jsonb,
+  uploaded_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE warehouse_receipts ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
+UPDATE warehouse_receipts SET uploaded_at = NULLIF(raw_doc->>'uploadedAt', '')::timestamptz WHERE uploaded_at IS NULL AND NULLIF(raw_doc->>'uploadedAt', '') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_wh_receipt ON warehouse_receipts (receipt);
 CREATE INDEX IF NOT EXISTS idx_wh_lower_receipt ON warehouse_receipts (LOWER(receipt));
 CREATE INDEX IF NOT EXISTS idx_wh_warehouse_receipt ON warehouse_receipts (warehouse, receipt);
@@ -101,6 +104,9 @@ CREATE INDEX IF NOT EXISTS idx_wh_main_marka ON warehouse_receipts (main_marka);
 CREATE INDEX IF NOT EXISTS idx_wh_lower_main_marka ON warehouse_receipts (LOWER(main_marka));
 CREATE INDEX IF NOT EXISTS idx_wh_sub_marka ON warehouse_receipts (sub_marka);
 CREATE INDEX IF NOT EXISTS idx_wh_lower_sub_marka ON warehouse_receipts (LOWER(sub_marka));
+CREATE INDEX IF NOT EXISTS idx_wh_date ON warehouse_receipts (date);
+CREATE INDEX IF NOT EXISTS idx_wh_quantity ON warehouse_receipts (quantity);
+CREATE INDEX IF NOT EXISTS idx_wh_uploaded_at ON warehouse_receipts (uploaded_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wh_status ON warehouse_receipts (status);
 CREATE INDEX IF NOT EXISTS idx_wh_stockstatus ON warehouse_receipts (stockstatus);
 CREATE INDEX IF NOT EXISTS idx_wh_updated_at ON warehouse_receipts (updated_at DESC);
@@ -259,4 +265,5 @@ CREATE TABLE IF NOT EXISTS mongo_aux_docs (
 );
 CREATE INDEX IF NOT EXISTS idx_aux_collection ON mongo_aux_docs (collection_name);
 CREATE INDEX IF NOT EXISTS idx_aux_collection_created ON mongo_aux_docs (collection_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_aux_collection_updated ON mongo_aux_docs (collection_name, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_aux_raw_doc_gin ON mongo_aux_docs USING gin (raw_doc jsonb_path_ops);
