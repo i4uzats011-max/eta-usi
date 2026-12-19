@@ -15,6 +15,7 @@ jobs:
           RAW_HOST: ${{ secrets.SERVER_HOST }}
           RAW_USER: ${{ secrets.SERVER_USER }}
           RAW_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          RAW_ENV: ${{ secrets.ENV_FILE }}
         run: |
           set -uo pipefail
           HOST="${RAW_HOST:-200.97.180.55}"
@@ -38,7 +39,7 @@ jobs:
           DEPLOY_OK=0
           for attempt in 1 2 3; do
             echo "Attempt $attempt connecting to ${USER_NAME}@${HOST}..."
-            if ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=30 -i ~/.ssh/deploy_key "${USER_NAME}@${HOST}" 'bash -s' << 'REMOTE_EOF' 2>/tmp/ssh.err
+            if ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=30 -i ~/.ssh/deploy_key "${USER_NAME}@${HOST}" "RAW_ENV_B64=\"$(printf '%s' "$RAW_ENV" | base64 -w 0)\" bash -s" << 'REMOTE_EOF' 2>/tmp/ssh.err
             set -euo pipefail
             export PATH="$HOME/.nvm/versions/node/$(ls -1 $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
@@ -56,6 +57,10 @@ jobs:
             cd "$HOME/eta-usi"
             git fetch origin main
             git reset --hard origin/main
+
+            if [ -n "${RAW_ENV_B64:-}" ]; then
+              printf '%s' "$RAW_ENV_B64" | base64 -d > .env
+            fi
 
             if [ ! -f ".env" ]; then
               echo "::warning::~/eta-usi/.env not found! Please copy your .env file to ~/eta-usi/.env on the VPS."
