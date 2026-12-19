@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import fs from 'fs';
+import path from 'path';
 import { isAnyAuthenticated } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
 import {
@@ -7,6 +9,17 @@ import {
   learnWhatsappHumanReply,
   parseDispatcherWhatsappToAutoBill,
 } from '@/lib/whatsappVectorMlModel';
+
+function isServerNoCopyTestingMode(): boolean {
+  try {
+    const cfgPath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_bot_config.json');
+    if (!fs.existsSync(cfgPath)) return true;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+    return raw?.dataSyncMode !== 'sync_all';
+  } catch {
+    return true;
+  }
+}
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -39,10 +52,12 @@ export async function POST(req: NextRequest) {
     await connectToDatabase();
     const body = await req.json();
     const action = String(body?.action || 'query');
+    const noCopy = body?.noCopy !== undefined ? Boolean(body.noCopy) : isServerNoCopyTestingMode();
 
     if (action === 'ingest_chat_history') {
       const res = await ingestWhatsappChatHistory({
         items: Array.isArray(body?.items) ? body.items : [],
+        noCopy,
       });
       return NextResponse.json({ success: true, ...res });
     }
@@ -66,6 +81,7 @@ export async function POST(req: NextRequest) {
         questionText: String(body?.questionText || ''),
         humanReplyText: String(body?.humanReplyText || ''),
         imageSummary: String(body?.imageSummary || ''),
+        noCopy,
       });
       return NextResponse.json({ success: true, ...res });
     }
@@ -77,6 +93,7 @@ export async function POST(req: NextRequest) {
       imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,
       pdfBase64: body?.pdfBase64 ? String(body.pdfBase64) : undefined,
       pdfFileName: body?.pdfFileName ? String(body.pdfFileName) : undefined,
+      noCopy,
     });
 
     return NextResponse.json({ success: true, ...reply });

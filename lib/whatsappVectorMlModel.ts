@@ -28,6 +28,7 @@ async function upsertWhatsappChatProfile(params: {
   receipts?: string[];
   markas?: string[];
   topicSnippet?: string;
+  profileChunk?: string;
 }) {
   try {
     if (!params.chatKey || params.chatKey === 'employee_sandbox_test') return null;
@@ -35,11 +36,41 @@ async function upsertWhatsappChatProfile(params: {
       ? getPgCollection('whatsapp_chat_profiles')
       : (await import('mongoose')).default.connection?.db?.collection('whatsapp_chat_profiles');
     if (!chatProfilesCol) return null;
+
+    const existingDoc: any = await chatProfilesCol.findOne({ chatKey: params.chatKey }).catch(() => null);
+    const existingChunks: string[] = Array.isArray(existingDoc?.profileChunks) ? existingDoc.profileChunks : [];
+    const rawChunk = String(params.profileChunk || params.topicSnippet || '').replace(/\s+/g, ' ').trim();
+    const formattedChunk = rawChunk
+      ? `[${new Date().toISOString().slice(0, 10)}|${params.lang.toUpperCase()}]${
+          params.markas?.length ? ` Marka:${params.markas.join(',')}` : ''
+        }${params.receipts?.length ? ` Rcpt:${params.receipts.join(',')}` : ''} — ${rawChunk.slice(0, 260)}`
+      : '';
+    const mergedChunks = formattedChunk
+      ? Array.from(new Set([...existingChunks, formattedChunk])).slice(-24)
+      : existingChunks;
+
+    const mergedMarkas = Array.from(
+      new Set([...(Array.isArray(existingDoc?.linkedMarkas) ? existingDoc.linkedMarkas : []), ...(params.markas || [])])
+    ).slice(0, 25);
+    const mergedReceipts = Array.from(
+      new Set([...(Array.isArray(existingDoc?.linkedReceipts) ? existingDoc.linkedReceipts : []), ...(params.receipts || [])])
+    ).slice(0, 25);
+
+    const summaryParts = [
+      `Client: ${params.senderName || params.chatKey}${params.phoneNumber ? ` (+${params.phoneNumber})` : ''}`,
+      `Lang: ${params.lang}`,
+      mergedMarkas.length ? `Markas: ${mergedMarkas.join(', ')}` : '',
+      mergedReceipts.length ? `Receipts: ${mergedReceipts.join(', ')}` : '',
+      mergedChunks.length ? `Recent Context: ${mergedChunks.slice(-3).join(' || ')}` : '',
+    ].filter(Boolean);
+
     const setFields: Record<string, any> = {
       chatKey: params.chatKey,
       senderName: params.senderName || params.chatKey,
       preferredLanguage: params.lang,
       lastInteractionAt: new Date(),
+      profileChunks: mergedChunks,
+      profileSummaryText: summaryParts.join(' · ').slice(0, 1200),
     };
     if (params.phoneNumber) setFields.phoneNumber = params.phoneNumber;
 
@@ -602,7 +633,9 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   pdfBase64?: string;
   pdfFileName?: string;
   dryRun?: boolean;
+  noCopy?: boolean;
 }): Promise<WhatsappMlResponse> {
+  const skipPersist = Boolean(params.dryRun || params.noCopy);
   const rawText = String(params.messageText || '').trim();
   const [imageSummary, pdfExtractedText] = await Promise.all([
     understandWhatsappImage(params.imageBase64, rawText),
@@ -644,7 +677,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const privTopic = isWhatsappPrivateTopicQuery(combinedQuery);
   if (acl.detectedIntent.startsWith('BLOCKED_') || privTopic.blocked) {
     const assist = await buildPrivateEmployeeAssist({ combinedQuery, userLang });
-    if (!params.dryRun) {
+    if (!skipPersist) {
       await WhatsappQaVector.create({
         chatKey: params.chatKey,
         senderName: params.senderName || '',
@@ -683,16 +716,19 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   // Enforce 100% Strict Party Matching before sharing receipt documents/ETA!
   const entities = extractWhatsappStructuredEntities(combinedQuery);
   const senderPhone = extractWhatsappPhoneDigits(params.chatKey || params.senderName);
-  const chatProfile = await upsertWhatsappChatProfile({
-    chatKey: params.chatKey,
-    senderName: params.senderName,
-    phoneNumber: senderPhone,
-    lang: userLang,
-    containers: entities.containers,
-    receipts: entities.receipts,
-    markas: entities.markas,
-    topicSnippet: rawText,
-  });
+  const chatProfile = params.noCopy
+    ? null
+    : await upsertWhatsappChatProfile({
+        chatKey: params.chatKey,
+        senderName: params.senderName,
+        phoneNumber: senderPhone,
+        lang: userLang,
+        containers: entities.containers,
+        receipts: entities.receipts,
+        markas: entities.markas,
+        topicSnippet: rawText,
+        profileChunk: combinedQuery.slice(0, 260),
+      });
   const profileMarkas: string[] = Array.isArray(chatProfile?.linkedMarkas) ? chatProfile.linkedMarkas : [];
 
   const receiptMatch = combinedQuery.match(/\b((?:RS|AS|YW)[-_ ]?\d{1,4}[-_ ]?\d+|\d{6,10})\b/i);
@@ -890,7 +926,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
   const safeReply = shouldReply ? sanitized : '';
 
-  if (!params.dryRun) {
+  if (!skipPersist) {
     await WhatsappQaVector.create({
       chatKey: params.chatKey,
       senderName: params.senderName || '',
@@ -921,7 +957,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
 
   if (!shouldReply) {
     // Queue non-blocking background learning update on low-confidence inputs when enabled
-    if (thresholds.backgroundTrainOnLowConfidence && !params.dryRun) {
+    if (thresholds.backgroundTrainOnLowConfidence && !skipPersist) {
       tuneWhatsappVectorMlModel({ iterations: 5, triggerSource: 'low_conf_background_learn' }).catch(() => {});
     }
     const assist = await buildPrivateEmployeeAssist({ combinedQuery, userLang });
@@ -967,7 +1003,11 @@ export async function learnWhatsappHumanReply(params: {
   questionText: string;
   humanReplyText: string;
   imageSummary?: string;
+  noCopy?: boolean;
 }) {
+  if (params.noCopy) {
+    return { learned: false, noCopyMode: true };
+  }
   const q = String(params.questionText || '').trim();
   const ansRaw = String(params.humanReplyText || '').trim();
   if (!q || !ansRaw) return { learned: false };
@@ -1052,7 +1092,11 @@ export async function ingestWhatsappChatHistory(params: {
     replyText?: string;
     messageType?: 'text' | 'image' | 'document' | 'voice' | 'chat_history_sync';
   }>;
+  noCopy?: boolean;
 }) {
+  if (params.noCopy) {
+    return { stored: 0, skippedDup: 0, totalProcessed: 0, noCopyMode: true };
+  }
   const items = Array.isArray(params.items) ? params.items.slice(0, 300) : [];
   let stored = 0;
   let skippedDup = 0;
@@ -1115,6 +1159,7 @@ export async function ingestWhatsappChatHistory(params: {
       receipts: entities.receipts,
       markas: entities.markas,
       topicSnippet: qText,
+      profileChunk: `${qText}${safeReply ? ` -> Reply: ${safeReply}` : ''}`.slice(0, 260),
     });
     stored++;
   }

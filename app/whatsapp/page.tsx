@@ -34,6 +34,7 @@ interface WaState {
   pairingCode?: string;
   loginMode?: 'qr' | 'pairing';
   pairingPhone?: string;
+  dataSyncMode?: 'no_copy' | 'sync_all';
   updatedAt: string | null;
   botRunning: boolean;
   mlModeEnabled: boolean;
@@ -67,6 +68,7 @@ interface WaState {
   humanLearnedCount: number;
   recentVectors: Array<any>;
   syncedChats?: Array<any>;
+  syncedProfiles?: Array<any>;
 }
 
 export default function PrivateWhatsappQrPage() {
@@ -95,10 +97,12 @@ export default function PrivateWhatsappQrPage() {
   const [testOutput, setTestOutput] = useState<any>(null);
   const [testingMl, setTestingMl] = useState(false);
 
-  // Dual Login Mode (QR Code vs Phone Number Pairing Code)
+  // Dual Login Mode (QR Code vs Phone Number Pairing Code) & Privacy Data Mode (No-Copy Testing vs Full Sync)
   const [selectedLoginMode, setSelectedLoginMode] = useState<'qr' | 'pairing'>('qr');
   const [pairingPhoneInput, setPairingPhoneInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [selectedDataSyncMode, setSelectedDataSyncMode] = useState<'no_copy' | 'sync_all'>('no_copy');
+  const [syncModeInitialized, setSyncModeInitialized] = useState(false);
 
   // 1-by-1 Anti-Ban Public Broadcast to All Mobile Numbers
   const [broadcastMessage, setBroadcastMessage] = useState('');
@@ -121,6 +125,10 @@ export default function PrivateWhatsappQrPage() {
       if (res.ok && data.success) {
         setIsAuthenticated(true);
         setWaState(data);
+        if (!syncModeInitialized && (data.dataSyncMode === 'no_copy' || data.dataSyncMode === 'sync_all')) {
+          setSelectedDataSyncMode(data.dataSyncMode);
+          setSyncModeInitialized(true);
+        }
       }
     } catch {
       // ignore transient poll error
@@ -133,10 +141,10 @@ export default function PrivateWhatsappQrPage() {
     fetchState();
   }, [fetchState]);
 
-  // Poll live WhatsApp Web Loading / QR / Decision events every 2.5s ONLY once Employee is authenticated
+  // Poll live WhatsApp Web Loading / QR / Decision events every 1.6s when authenticated
   useEffect(() => {
     if (!isAuthenticated) return;
-    const timer = setInterval(fetchState, 2500);
+    const timer = setInterval(fetchState, 1600);
     return () => clearInterval(timer);
   }, [isAuthenticated, fetchState]);
 
@@ -618,22 +626,60 @@ export default function PrivateWhatsappQrPage() {
               </div>
             ) : (
               /* WHATSAPP DUAL-MODE LOADING & LAUNCHER */
-              <div className="py-6 text-center space-y-5">
-                <div className="relative w-20 h-20 mx-auto">
+              <div className="py-5 text-center space-y-4">
+                <div className="relative w-16 h-16 mx-auto">
                   <div className="absolute inset-0 rounded-full border-4 border-emerald-500/20" />
-                  <div className="absolute inset-0 rounded-full border-4 border-emerald-400 border-t-transparent animate-spin" />
-                  <MessageSquare className="w-8 h-8 text-emerald-400 absolute inset-0 m-auto" />
+                  <div className={`absolute inset-0 rounded-full border-4 border-emerald-400 border-t-transparent ${status === 'loading' ? 'animate-spin' : ''}`} />
+                  <MessageSquare className="w-7 h-7 text-emerald-400 absolute inset-0 m-auto" />
                 </div>
-                <div className="space-y-1.5">
+                <div className="space-y-1">
                   <h2 className="text-base font-black text-white">
-                    {status === 'stopped' ? 'WhatsApp VPS Session — Choose Login Mode' : 'WhatsApp Web Loading (Auto-Reply Ready)...'}
-                  </h2>
-                  <p className="text-xs text-slate-400 max-w-xs mx-auto">
                     {status === 'stopped'
-                      ? 'QR Code या Mobile Number Pairing Code दोनों में से किसी भी एक मोड से लॉगिन करें।'
-                      : waState?.detail || 'Connecting VPS Chromium & preparing WhatsApp Web...'}
+                      ? 'WhatsApp VPS Session — Mode & Privacy Setup'
+                      : status === 'error'
+                      ? 'WhatsApp Session Error'
+                      : 'WhatsApp Web Loading (Generating QR)...'}
+                  </h2>
+                  <p className={`text-xs max-w-xs mx-auto ${status === 'error' ? 'text-rose-300' : 'text-slate-400'}`}>
+                    {status === 'stopped'
+                      ? 'Step 1: Data Privacy चुनें (Testing No-Copy vs Full Sync), फिर QR या Phone Code से लॉगिन करें।'
+                      : waState?.detail || 'Launching Chromium on Hostinger VPS & rendering WhatsApp QR...'}
                   </p>
                 </div>
+
+                {/* Privacy & Data Sync Mode Selector (Safe Default: No-Copy Testing Mode) */}
+                <div className="max-w-sm mx-auto p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2 text-left">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                    Privacy &amp; Data Mode (Before Scanning)
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDataSyncMode('no_copy')}
+                      className={`py-2 px-2.5 rounded-lg text-[11px] font-black border text-left cursor-pointer ${
+                        selectedDataSyncMode === 'no_copy'
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      <div>🧪 Testing: Do Not Copy</div>
+                      <div className="text-[9px] font-normal opacity-80">Personal phone safe · 0 DB copy</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDataSyncMode('sync_all')}
+                      className={`py-2 px-2.5 rounded-lg text-[11px] font-black border text-left cursor-pointer ${
+                        selectedDataSyncMode === 'sync_all'
+                          ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                          : 'bg-slate-900 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      <div>🏭 Full Sync &amp; Profiles</div>
+                      <div className="text-[9px] font-normal opacity-80">Builds PostgreSQL profile chunks</div>
+                    </button>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-2 gap-2 max-w-sm mx-auto">
                   <button
                     type="button"
@@ -673,9 +719,10 @@ export default function PrivateWhatsappQrPage() {
                   <button
                     disabled={actionBusy || (selectedLoginMode === 'pairing' && !pairingPhoneInput.trim())}
                     onClick={() =>
-                      handleBotAction(status === 'stopped' ? 'start' : 'restart_qr', {
+                      handleBotAction(status === 'stopped' || status === 'error' ? 'start' : 'restart_qr', {
                         loginMode: selectedLoginMode,
                         pairingPhone: selectedLoginMode === 'pairing' ? pairingPhoneInput.trim() : '',
+                        dataSyncMode: selectedDataSyncMode,
                       })
                     }
                     className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
@@ -684,7 +731,7 @@ export default function PrivateWhatsappQrPage() {
                     <span>
                       {selectedLoginMode === 'pairing'
                         ? 'Connect via 8-Digit Phone Pairing Code'
-                        : status === 'stopped'
+                        : status === 'stopped' || status === 'error'
                         ? 'Launch WhatsApp QR on VPS'
                         : 'Reload WhatsApp QR'}
                     </span>
@@ -961,41 +1008,114 @@ export default function PrivateWhatsappQrPage() {
               </div>
             </div>
 
-            {/* Synced Full Chat History & Customer Profiling Viewer */}
+            {/* Synced Full Chat History & Customer Profile Knowledge Chunks */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <h2 className="text-sm font-black text-white flex items-center gap-2">
                   <MessageSquare className="w-4 h-4 text-cyan-400" />
-                  <span>Synced WhatsApp Chats &amp; Vector Profiling ({(waState?.syncedChats || []).length})</span>
+                  <span>
+                    Privacy Mode &amp; Profile Chunks ({(waState?.syncedProfiles || []).length} Profiles · {(waState?.syncedChats || []).length} Chats)
+                  </span>
                 </h2>
-                <span className="text-[11px] font-mono text-cyan-300">Post-QR Full History Sync</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-black border ${
+                      waState?.dataSyncMode === 'sync_all'
+                        ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                        : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                    }`}
+                  >
+                    {waState?.dataSyncMode === 'sync_all' ? '🏭 SYNC_ALL (Server Copy ON)' : '🔒 NO-COPY TESTING (0 DB Copy)'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      const nextMode = waState?.dataSyncMode === 'sync_all' ? 'no_copy' : 'sync_all';
+                      setSelectedDataSyncMode(nextMode);
+                      handleBotAction(nextMode === 'sync_all' ? 'trigger_full_sync' : 'set_config', {
+                        dataSyncMode: nextMode,
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-slate-200 cursor-pointer disabled:opacity-50"
+                  >
+                    {waState?.dataSyncMode === 'sync_all' ? 'Switch to No-Copy Mode' : 'Enable Full Sync & Profiles'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setSelectedDataSyncMode('no_copy');
+                      handleBotAction('clear_synced_data');
+                    }}
+                    className="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[10px] font-bold text-rose-300 cursor-pointer disabled:opacity-50"
+                  >
+                    Wipe Copied Data
+                  </button>
+                </div>
               </div>
-              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                {(waState?.syncedChats || []).map((sc: any, idx: number) => (
-                  <div key={sc._id || idx} className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-emerald-300">
-                        {sc.chatKey} {sc.phoneNumber ? `(${sc.phoneNumber})` : ''}
-                      </span>
-                      <span className="text-[10px] font-mono text-slate-400">
-                        {sc.messageType || 'chat'} {sc.partyVerifiedMatch ? '· 100% Party Verified' : ''}
-                      </span>
-                    </div>
-                    <div className="text-slate-300 break-words">{sc.questionText}</div>
-                    {sc.replyText && <div className="text-cyan-300/90 break-words">Reply: {sc.replyText}</div>}
-                    {(sc.extractedMarkas?.length > 0 || sc.extractedReceipts?.length > 0 || sc.extractedContainers?.length > 0) && (
-                      <div className="text-[10px] font-mono text-amber-300/90">
-                        Entities: {[...(sc.extractedMarkas || []), ...(sc.extractedReceipts || []), ...(sc.extractedContainers || [])].join(' · ')}
+
+              {waState?.dataSyncMode !== 'sync_all' ? (
+                <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200/90 space-y-1">
+                  <div className="font-bold text-amber-300">🔒 Personal Phone Safe Mode (Do Not Copy)</div>
+                  <div>
+                    आपका कोई भी WhatsApp मैसेज, चैट हिस्ट्री या प्रोफ़ाइल डेटा सर्वर डेटाबेस में कॉपी नहीं हो रहा है। लाइव AI रिप्लाई, PDF व इमेज OCR केवल अस्थायी मेमोरी से काम करेंगे। प्रोडक्शन नंबर जोड़ने पर &ldquo;Enable Full Sync &amp; Profiles&rdquo; दबाएँ।
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {(waState?.syncedProfiles || []).map((prof: any, pIdx: number) => (
+                    <div key={prof.chatKey || pIdx} className="p-3 rounded-xl bg-slate-950 border border-cyan-500/30 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-cyan-300">
+                          👤 {prof.senderName || prof.chatKey} {prof.phoneNumber ? `(+${prof.phoneNumber})` : ''}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-400">
+                          {(prof.profileChunks || []).length} Chunks · {prof.preferredLanguage || 'hinglish'}
+                        </span>
                       </div>
-                    )}
-                  </div>
-                ))}
-                {!(waState?.syncedChats?.length) && (
-                  <div className="py-6 text-center text-xs text-slate-500 font-mono">
-                    QR स्कैन करने के बाद यहाँ आपकी सभी पुरानी WhatsApp चैट और Customer Profile entities दिखाई देंगी।
-                  </div>
-                )}
-              </div>
+                      {prof.profileSummaryText && (
+                        <div className="text-[11px] text-slate-300 leading-relaxed">{prof.profileSummaryText}</div>
+                      )}
+                      {Array.isArray(prof.profileChunks) && prof.profileChunks.length > 0 && (
+                        <div className="space-y-1 pl-2 border-l-2 border-cyan-500/40">
+                          {prof.profileChunks.slice(-3).map((ch: string, cIdx: number) => (
+                            <div key={cIdx} className="text-[10px] font-mono text-slate-400 break-words">
+                              • {ch}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+
+                  {(waState?.syncedChats || []).map((sc: any, idx: number) => (
+                    <div key={sc._id || idx} className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-emerald-300">
+                          {sc.chatKey} {sc.phoneNumber ? `(${sc.phoneNumber})` : ''}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-400">
+                          {sc.messageType || 'chat'} {sc.partyVerifiedMatch ? '· 100% Party Verified' : ''}
+                        </span>
+                      </div>
+                      <div className="text-slate-300 break-words">{sc.questionText}</div>
+                      {sc.replyText && <div className="text-cyan-300/90 break-words">Reply: {sc.replyText}</div>}
+                      {(sc.extractedMarkas?.length > 0 || sc.extractedReceipts?.length > 0 || sc.extractedContainers?.length > 0) && (
+                        <div className="text-[10px] font-mono text-amber-300/90">
+                          Entities: {[...(sc.extractedMarkas || []), ...(sc.extractedReceipts || []), ...(sc.extractedContainers || [])].join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+
+                  {!(waState?.syncedProfiles?.length) && !(waState?.syncedChats?.length) && (
+                    <div className="py-6 text-center text-xs text-slate-500 font-mono">
+                      Full Sync Mode चालू है — WhatsApp कनेक्ट होते ही चैट्स और Customer Profile Chunks यहाँ लाइव दिखेंगे।
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -198,7 +198,28 @@ export async function GET(req: NextRequest) {
     confidenceThreshold: 0.50,
     passiveLearnEnabled: true,
     billingGroupName: 'bill',
+    loginMode: 'qr',
+    pairingPhone: '',
+    dataSyncMode: 'no_copy',
   });
+  const dataSyncMode = (cfg as any).dataSyncMode === 'sync_all' ? 'sync_all' : 'no_copy';
+  const syncedProfiles = await (async () => {
+    try {
+      const [{ isPostgresEnabled }, { getPgCollection }] = await Promise.all([
+        import('@/lib/postgres'),
+        import('@/lib/pgModelAdapter'),
+      ]);
+      if (!isPostgresEnabled()) return [];
+      const col = getPgCollection('whatsapp_chat_profiles');
+      return await col
+        .find({})
+        .sort({ lastInteractionAt: -1 })
+        .limit(25)
+        .toArray();
+    } catch {
+      return [];
+    }
+  })();
   const notifQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
   const pendingBroadcastCount = Array.isArray(notifQueue)
     ? notifQueue.filter((j) => j?.kind === 'PUBLIC_BROADCAST').length
@@ -248,6 +269,7 @@ export async function GET(req: NextRequest) {
     pairingCode: botRunning && effectiveStatus === 'pairing_ready' ? qrStatus.pairingCode || '' : '',
     loginMode: (cfg as any).loginMode || qrStatus.loginMode || 'qr',
     pairingPhone: (cfg as any).pairingPhone || '',
+    dataSyncMode,
     updatedAt: qrStatus.updatedAt || null,
     botRunning,
     mlModeEnabled: Boolean(cfg.mlModeEnabled),
@@ -265,7 +287,8 @@ export async function GET(req: NextRequest) {
     totalVectors,
     humanLearnedCount,
     recentVectors,
-    syncedChats,
+    syncedChats: dataSyncMode === 'sync_all' ? syncedChats : [],
+    syncedProfiles,
   });
 }
 
@@ -396,7 +419,16 @@ export async function POST(req: NextRequest) {
         billingGroupName: 'bill',
         loginMode: 'qr',
         pairingPhone: '',
+        dataSyncMode: 'no_copy',
       });
+      const nextDataSyncMode =
+        body.dataSyncMode === 'sync_all'
+          ? 'sync_all'
+          : body.dataSyncMode === 'no_copy'
+          ? 'no_copy'
+          : prev.dataSyncMode === 'sync_all'
+          ? 'sync_all'
+          : 'no_copy';
       const next = {
         mlModeEnabled: body.mlModeEnabled !== undefined ? Boolean(body.mlModeEnabled) : prev.mlModeEnabled,
         confidenceThreshold:
@@ -409,9 +441,52 @@ export async function POST(req: NextRequest) {
           body.billingGroupName !== undefined ? String(body.billingGroupName).trim() : (prev as any).billingGroupName || 'bill',
         loginMode: body.loginMode === 'pairing' ? 'pairing' : body.loginMode === 'qr' ? 'qr' : prev.loginMode || 'qr',
         pairingPhone: body.pairingPhone !== undefined ? String(body.pairingPhone).trim() : prev.pairingPhone || '',
+        dataSyncMode: nextDataSyncMode,
       };
       fs.writeFileSync(BOT_CONFIG_PATH, JSON.stringify(next, null, 2), 'utf-8');
       return NextResponse.json({ success: true, config: next });
+    }
+
+    if (action === 'trigger_full_sync') {
+      const prev = readJsonSafe<any>(BOT_CONFIG_PATH, {
+        mlModeEnabled: true,
+        confidenceThreshold: 0.50,
+        passiveLearnEnabled: true,
+        billingGroupName: 'bill',
+        loginMode: 'qr',
+        pairingPhone: '',
+        dataSyncMode: 'no_copy',
+      });
+      const nextCfg = { ...prev, dataSyncMode: 'sync_all' };
+      fs.writeFileSync(BOT_CONFIG_PATH, JSON.stringify(nextCfg, null, 2), 'utf-8');
+      const statePath = path.join(DATA_DIR, 'whatsapp_bot_state.json');
+      const botState = readJsonSafe<any>(statePath, {});
+      botState.sync_cursor = 0;
+      botState.initial_history_synced = false;
+      fs.writeFileSync(statePath, JSON.stringify(botState, null, 2), 'utf-8');
+      return NextResponse.json({ success: true, dataSyncMode: 'sync_all', resetSyncCursor: true });
+    }
+
+    if (action === 'clear_synced_data') {
+      await connectToDatabase().catch(() => {});
+      const [{ isPostgresEnabled }, { getPgCollection }] = await Promise.all([
+        import('@/lib/postgres'),
+        import('@/lib/pgModelAdapter'),
+      ]);
+      const knownPath = path.join(DATA_DIR, 'whatsapp_known_chats.json');
+      if (fs.existsSync(knownPath)) fs.unlinkSync(knownPath);
+      const statePath = path.join(DATA_DIR, 'whatsapp_bot_state.json');
+      const botState = readJsonSafe<any>(statePath, {});
+      botState.sync_cursor = 0;
+      botState.initial_history_synced = false;
+      fs.writeFileSync(statePath, JSON.stringify(botState, null, 2), 'utf-8');
+      await WhatsappQaVector.deleteMany({ chatKey: { $ne: 'employee_sandbox_test' } }).catch(() => {});
+      if (isPostgresEnabled()) {
+        await getPgCollection('whatsapp_chat_profiles').deleteMany({}).catch(() => {});
+      }
+      const prevCfg = readJsonSafe<any>(BOT_CONFIG_PATH, {});
+      fs.writeFileSync(BOT_CONFIG_PATH, JSON.stringify({ ...prevCfg, dataSyncMode: 'no_copy' }, null, 2), 'utf-8');
+      return NextResponse.json({ success: true, cleared: true, dataSyncMode: 'no_copy' });
     }
 
     if (action === 'manual_reply') {
@@ -424,13 +499,16 @@ export async function POST(req: NextRequest) {
       const existing = readJsonSafe<any[]>(MANUAL_OUTBOX_PATH, []);
       existing.push({ chatKey, questionText, replyText, queuedBy: getAuthenticatedUser(req).username });
       fs.writeFileSync(MANUAL_OUTBOX_PATH, JSON.stringify(existing, null, 2), 'utf-8');
-      if (questionText) {
+      const cfgNow = readJsonSafe<any>(BOT_CONFIG_PATH, { dataSyncMode: 'no_copy' });
+      const noCopyFlag = cfgNow?.dataSyncMode !== 'sync_all';
+      if (questionText && !noCopyFlag) {
         await connectToDatabase().catch(() => {});
         await learnWhatsappHumanReply({
           chatKey,
           senderName: getAuthenticatedUser(req).username,
           questionText,
           humanReplyText: replyText,
+          noCopy: noCopyFlag,
         }).catch(() => {});
       }
       return NextResponse.json({ success: true, queued: true });
@@ -459,12 +537,25 @@ export async function POST(req: NextRequest) {
         billingGroupName: 'bill',
         loginMode: 'qr',
         pairingPhone: '',
+        dataSyncMode: 'no_copy',
       });
       const nextLoginMode = body?.loginMode === 'pairing' ? 'pairing' : body?.loginMode === 'qr' ? 'qr' : prevCfg.loginMode || 'qr';
       const nextPairingPhone = body?.pairingPhone !== undefined ? String(body.pairingPhone).trim() : prevCfg.pairingPhone || '';
+      const nextDataSyncMode =
+        body?.dataSyncMode === 'sync_all'
+          ? 'sync_all'
+          : body?.dataSyncMode === 'no_copy'
+          ? 'no_copy'
+          : prevCfg.dataSyncMode === 'sync_all'
+          ? 'sync_all'
+          : 'no_copy';
       fs.writeFileSync(
         BOT_CONFIG_PATH,
-        JSON.stringify({ ...prevCfg, loginMode: nextLoginMode, pairingPhone: nextPairingPhone }, null, 2),
+        JSON.stringify(
+          { ...prevCfg, loginMode: nextLoginMode, pairingPhone: nextPairingPhone, dataSyncMode: nextDataSyncMode },
+          null,
+          2,
+        ),
         'utf-8',
       );
 
@@ -510,6 +601,7 @@ export async function POST(req: NextRequest) {
             WHATSAPP_HEADLESS: process.env.WHATSAPP_HEADLESS || '1',
             WHATSAPP_LOGIN_MODE: nextLoginMode,
             WHATSAPP_PAIRING_PHONE: nextPairingPhone,
+            WHATSAPP_DATA_SYNC_MODE: nextDataSyncMode,
             LOCAL_APP_URL: process.env.LOCAL_APP_URL || `http://127.0.0.1:${port}`,
           },
         });

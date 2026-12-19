@@ -4,7 +4,11 @@ import { sanitizePublicChatbotOutput } from '../lib/mlAccessControlFirewall';
 import { isSafePublicUrl } from '../lib/webSearchTool';
 import { extractPdfTextWithFallback, extractRoughTextFromPdfBuffer } from '../lib/pdfExtractor';
 import { answerDatabaseRagQuestion } from '../lib/localRagQa';
-import { containsWhatsappCustomerPrivateData } from '../lib/whatsappVectorMlModel';
+import {
+  containsWhatsappCustomerPrivateData,
+  ingestWhatsappChatHistory,
+  learnWhatsappHumanReply,
+} from '../lib/whatsappVectorMlModel';
 
 test('sanitizePublicChatbotOutput masks internal USSI, ISO container, BL, and Khatuwas/port names while keeping receipt numbers', () => {
   const out = sanitizePublicChatbotOutput(
@@ -66,4 +70,29 @@ test('answerDatabaseRagQuestion blocks actual container queries in public mode',
   assert.equal(portRes.securityBlocked, true);
   assert.equal(portRes.provider, 'ml-firewall');
   assert.doesNotMatch(portRes.answer, /Khatuwas|Nhava Sheva/i);
+});
+
+test('WhatsApp noCopy testing mode skips persisting chat history and human replies to DB', async () => {
+  const histRes: any = await ingestWhatsappChatHistory({
+    noCopy: true,
+    items: [
+      {
+        chatKey: 'personal_test_chat',
+        senderName: 'Test Contact',
+        messageText: 'Hello sir mera personal message copy mat karna',
+        replyText: 'Ok',
+      },
+    ],
+  });
+  assert.equal(histRes.noCopyMode, true);
+  assert.equal(histRes.stored, 0);
+
+  const learnRes: any = await learnWhatsappHumanReply({
+    noCopy: true,
+    chatKey: 'personal_test_chat',
+    questionText: 'LED light rate?',
+    humanReplyText: 'Please share packing details.',
+  });
+  assert.equal(learnRes.noCopyMode, true);
+  assert.equal(learnRes.learned, false);
 });

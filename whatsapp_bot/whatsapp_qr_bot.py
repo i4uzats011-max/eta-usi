@@ -77,6 +77,7 @@ def _ensure_sqlite_wa_table() -> None:
 
 
 def _load_bot_config() -> Dict[str, Any]:
+    default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "no_copy") or "no_copy").strip().lower()
     cfg = {
         "mlModeEnabled": True,
         "confidenceThreshold": 0.50,
@@ -84,6 +85,7 @@ def _load_bot_config() -> Dict[str, Any]:
         "billingGroupName": "bill",
         "loginMode": os.environ.get("WHATSAPP_LOGIN_MODE", "qr"),
         "pairingPhone": os.environ.get("WHATSAPP_PAIRING_PHONE", ""),
+        "dataSyncMode": "sync_all" if default_sync == "sync_all" else "no_copy",
     }
     if os.path.exists(BOT_CONFIG_PATH):
         try:
@@ -95,6 +97,8 @@ def _load_bot_config() -> Dict[str, Any]:
                 cfg["billingGroupName"] = str(loaded.get("billingGroupName", "bill") or "bill").strip()
                 cfg["loginMode"] = str(loaded.get("loginMode", cfg["loginMode"]) or "qr").strip().lower()
                 cfg["pairingPhone"] = str(loaded.get("pairingPhone", cfg["pairingPhone"]) or "").strip()
+                raw_sync = str(loaded.get("dataSyncMode", cfg["dataSyncMode"]) or "no_copy").strip().lower()
+                cfg["dataSyncMode"] = "sync_all" if raw_sync == "sync_all" else "no_copy"
         except Exception:
             pass
     return cfg
@@ -119,11 +123,14 @@ def _write_qr_status(
     pending_human: Optional[Dict[str, Any]] = None,
     pairing_code: Optional[str] = None,
     login_mode: str = "qr",
+    data_sync_mode: str = "no_copy",
 ) -> None:
     os.makedirs(DATA_STORE_DIR, exist_ok=True)
     if qr_png_bytes:
-        with open(QR_IMAGE_PATH, "wb") as img_fp:
+        tmp_img = QR_IMAGE_PATH + ".tmp"
+        with open(tmp_img, "wb") as img_fp:
             img_fp.write(qr_png_bytes)
+        os.replace(tmp_img, QR_IMAGE_PATH)
     elif status == "connected" and os.path.exists(QR_IMAGE_PATH):
         try:
             os.remove(QR_IMAGE_PATH)
@@ -149,13 +156,16 @@ def _write_qr_status(
         "hasQrImage": bool(qr_png_bytes or (status == "qr_ready" and os.path.exists(QR_IMAGE_PATH))),
         "pairingCode": "" if status == "connected" else (pairing_code or ""),
         "loginMode": login_mode or "qr",
+        "dataSyncMode": "sync_all" if data_sync_mode == "sync_all" else "no_copy",
         "pid": os.getpid(),
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "events": existing_events[-50:],
         "pendingSilentChats": pending_list,
     }
-    with open(QR_STATUS_PATH, "w", encoding="utf-8") as fp:
+    tmp_json = QR_STATUS_PATH + ".tmp"
+    with open(tmp_json, "w", encoding="utf-8") as fp:
         json.dump(payload, fp, ensure_ascii=False)
+    os.replace(tmp_json, QR_STATUS_PATH)
 
 
 def _append_event(events: List[Dict[str, Any]], kind: str, chat: str, question: str, reply: str, conf: float, source: str) -> List[Dict[str, Any]]:
@@ -523,6 +533,7 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
     if msg_sig in state.get("replied_sigs", {}) or (time.time() - last_ts <= 20):
         return False
 
+    no_copy_mode = cfg.get("dataSyncMode") != "sync_all"
     res = _call_local_whatsapp_ml({
         "action": "query",
         "chatKey": header_title,
@@ -531,6 +542,7 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
         "imageBase64": img_b64,
         "pdfBase64": pdf_b64,
         "pdfFileName": pdf_name,
+        "noCopy": no_copy_mode,
     })
     state.setdefault("replied_sigs", {})[msg_sig] = time.time()
     conf_score = float(res.get("confidenceScore", 0))
@@ -578,10 +590,11 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
         if _human_type_and_send(page, res["replyText"]):
             _record_sent_timestamp(state)
             state.setdefault("last_reply_ts", {})[header_title] = time.time()
-            _save_local_qa_log(
-                header_title, header_title, q_text, res["replyText"],
-                str(res.get("replySource", "ML")), conf_score, False
-            )
+            if not no_copy_mode:
+                _save_local_qa_log(
+                    header_title, header_title, q_text, res["replyText"],
+                    str(res.get("replySource", "ML")), conf_score, False
+                )
             events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", res["replyText"], conf_score, str(res.get("replySource", "ML")))
             print(f"[REPLIED conf={conf_score}] {header_title}: {res['replyText'][:70]}", flush=True)
     else:
@@ -609,7 +622,14 @@ def _handle_open_chat_if_needed(page: Any, state: Dict[str, Any], events: List[D
         print(f"[SILENT conf={conf_score}] No auto-reply to '{header_title}' — Employee Assist queued", flush=True)
 
     _save_bot_state(state)
-    _write_qr_status("connected", "Connected · ML Mode Active", events=events, pending_human=state.get("pending_human"))
+    _write_qr_status(
+        "connected",
+        "Connected · No-Copy Privacy Mode" if no_copy_mode else "Connected · ML Mode Active",
+        events=events,
+        pending_human=state.get("pending_human"),
+        login_mode=cfg.get("loginMode", "qr"),
+        data_sync_mode=cfg.get("dataSyncMode", "no_copy"),
+    )
     return True
 
 
@@ -623,12 +643,15 @@ def _sync_next_chat_batch_concurrently(
     """
     Incremental non-blocking post-login chat history sync (`batch_size` chats per tick)
     so live incoming unread chats ALWAYS get instant replies EVEN WHILE loading/syncing chats!
+    Runs ONLY when `dataSyncMode == 'sync_all'` (skipped in safe `no_copy` testing mode).
     """
+    if cfg.get("dataSyncMode") != "sync_all":
+        return
     if state.get("initial_history_synced"):
         return
     try:
         rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
-        total_scan = min(22, rows.count())
+        total_scan = min(45, rows.count())
         if total_scan <= 0:
             return
         cursor = int(state.get("sync_cursor", 0))
@@ -716,7 +739,7 @@ def _sync_next_chat_batch_concurrently(
                 except Exception:
                     pass
 
-            sync_res = _call_local_whatsapp_ml({"action": "ingest_chat_history", "items": history_batch})
+            sync_res = _call_local_whatsapp_ml({"action": "ingest_chat_history", "items": history_batch, "noCopy": False})
             events = _append_event(
                 events,
                 "HISTORY_SYNCED",
@@ -1079,21 +1102,35 @@ def run_whatsapp_qr_bot() -> None:
 
                         active_pairing_code = ""
                         detail = "Scan this WhatsApp QR from Linked Devices on your phone." if wa_status == "qr_ready" else "Loading WhatsApp Web & syncing chats..."
-                        _write_qr_status(wa_status, detail, qr_png_bytes=qr_png, events=events, pending_human=state.get("pending_human"), login_mode=cfg.get("loginMode", "qr"))
+                        _write_qr_status(
+                            wa_status,
+                            detail,
+                            qr_png_bytes=qr_png,
+                            events=events,
+                            pending_human=state.get("pending_human"),
+                            login_mode=cfg.get("loginMode", "qr"),
+                            data_sync_mode=cfg.get("dataSyncMode", "no_copy"),
+                        )
                         time.sleep(2.5)
                         continue
 
                     active_pairing_code = ""
-                    if time.time() - last_sidebar_snapshot_ts >= 60:
+                    is_sync_all = cfg.get("dataSyncMode") == "sync_all"
+                    if is_sync_all and (time.time() - last_sidebar_snapshot_ts >= 60):
                         _snapshot_known_chats_from_sidebar(page)
                         last_sidebar_snapshot_ts = time.time()
 
-                    sync_label = "Live Auto-Reply + Syncing Chats" if not state.get("initial_history_synced") else "Connected · ML Mode Active"
+                    if is_sync_all:
+                        sync_label = "Live Auto-Reply + Syncing Profiles" if not state.get("initial_history_synced") else "Connected · Full Sync & ML Active"
+                    else:
+                        sync_label = "Connected · Privacy No-Copy Testing Mode (Zero DB Save)"
                     _write_qr_status(
                         "connected",
                         sync_label if cfg["mlModeEnabled"] else "Connected · Manual Monitoring Mode (ML Auto-Reply OFF)",
                         events=events,
                         pending_human=state.get("pending_human"),
+                        login_mode=cfg.get("loginMode", "qr"),
+                        data_sync_mode=cfg.get("dataSyncMode", "no_copy"),
                     )
 
                     # 0. PRIORITIZE LIVE REPLIES & OUTBOX FIRST (never block replies waiting for chat history sync!)
@@ -1115,11 +1152,12 @@ def run_whatsapp_qr_bot() -> None:
                         # 1b. Monitor currently open chat immediately
                         _handle_open_chat_if_needed(page, state, events, cfg)
 
-                    # 1c. Incremental chat-history sync (2 chats per tick AFTER unread replies so loading/syncing & replying run together!)
-                    _sync_next_chat_batch_concurrently(page, state, events, cfg, batch_size=2)
+                    # 1c. Incremental chat-history sync ONLY when Production Sync Mode (`sync_all`) is enabled!
+                    if is_sync_all:
+                        _sync_next_chat_batch_concurrently(page, state, events, cfg, batch_size=2)
 
-                    # 2. Passive Human Learner every 45s (always clears search filter cleanly afterwards!)
-                    if cfg["passiveLearnEnabled"] and state.get("pending_human") and (time.time() - last_passive_check_ts >= 45):
+                    # 2. Passive Human Learner every 45s ONLY in Full Sync Mode (skipped in No-Copy Testing Mode!)
+                    if is_sync_all and cfg["passiveLearnEnabled"] and state.get("pending_human") and (time.time() - last_passive_check_ts >= 45):
                         last_passive_check_ts = time.time()
                         for p_chat, p_info in list(state.get("pending_human", {}).items()):
                             if time.time() - p_info.get("ts", 0) > 86400:
