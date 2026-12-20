@@ -19,6 +19,7 @@ export interface WhatsappFullAccessRegistryState {
   initialized: boolean;
   updatedAt: string;
   numbers: WhatsappFullAccessEntry[];
+  removedDefaults?: string[];
 }
 
 export const DEFAULT_VIP_FULL_ACCESS_NUMBERS: ReadonlyArray<{ phone: string; label: string }> = [
@@ -108,10 +109,32 @@ function sanitizeRegistryState(raw: any): WhatsappFullAccessRegistryState | null
       addedAt: String(item?.addedAt || raw.updatedAt || new Date().toISOString()),
     });
   }
+  const removedSet = new Set<string>(
+    Array.isArray(raw.removedDefaults)
+      ? raw.removedDefaults.map((x: any) => normalizeWhatsappAccessPhone(x).phone10).filter(Boolean)
+      : [],
+  );
+  // Auto-merge newly added default VIP numbers (e.g. Developer 9750419526) unless explicitly removed by admin
+  for (const def of DEFAULT_VIP_FULL_ACCESS_NUMBERS) {
+    const n = normalizeWhatsappAccessPhone(def.phone);
+    if (!n.valid || seen.has(n.phone10) || removedSet.has(n.phone10)) continue;
+    seen.add(n.phone10);
+    clean.push({
+      phone10: n.phone10,
+      normalizedPhone: n.normalizedPhone,
+      displayPhone: n.displayPhone,
+      label: def.label,
+      allWhatsappLogins: true,
+      noPrivacyRestrictions: true,
+      addedBy: 'system_default',
+      addedAt: new Date().toISOString(),
+    });
+  }
   return {
     initialized: true,
     updatedAt: String(raw.updatedAt || new Date().toISOString()),
     numbers: clean,
+    removedDefaults: Array.from(removedSet),
   };
 }
 
@@ -267,11 +290,13 @@ export async function addWhatsappFullAccessNumber(params: {
     addedAt: new Date().toISOString(),
   };
 
+  const nextRemoved = (reg.removedDefaults || []).filter((p) => p !== norm.phone10);
   const nextNumbers = [...reg.numbers, entry];
   await persistRegistryState({
     initialized: true,
     updatedAt: new Date().toISOString(),
     numbers: nextNumbers,
+    removedDefaults: nextRemoved,
   });
   return { ok: true, entry, numbers: nextNumbers };
 }
@@ -296,10 +321,13 @@ export async function removeWhatsappFullAccessNumber(phone: string): Promise<{
   const nextNumbers = reg.numbers.filter((n) => n.phone10 !== norm.phone10);
   const removed = nextNumbers.length !== reg.numbers.length;
   if (removed) {
+    const isDefaultNum = DEFAULT_VIP_FULL_ACCESS_NUMBERS.some((d) => normalizeWhatsappAccessPhone(d.phone).phone10 === norm.phone10);
+    const nextRemoved = Array.from(new Set([...(reg.removedDefaults || []), ...(isDefaultNum ? [norm.phone10] : [])]));
     await persistRegistryState({
       initialized: true,
       updatedAt: new Date().toISOString(),
       numbers: nextNumbers,
+      removedDefaults: nextRemoved,
     });
   }
   return { ok: true, removed, numbers: nextNumbers };
