@@ -18,6 +18,7 @@ import {
   containsWhatsappCustomerPrivateData,
   detectExtraCustomerLanguageName,
 } from '@/lib/whatsappVectorMlModel';
+import { scoreWhatsappImageFeatures } from '@/lib/whatsappImageMlModel';
 import { bumpAppCacheVersion } from '@/lib/redis';
 import Shipment from '@/models/Shipment';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
@@ -161,6 +162,31 @@ test(
         totalCost: 185000,
       },
       {
+        _id: 'sh_3',
+        receipt: '261215777',
+        warehouse: 'YIWU',
+        party: 'ECC IMPORTS',
+        mainMarka: 'ECC-DEL',
+        subMarka: 'ECC/MUM',
+        partyPhone: '9900000777',
+        phone: '9900000777',
+        english: 'Automotive Sensors',
+        commodity: 'Sensors',
+        quantity: 60,
+        weight: 420,
+        volume: 3.1,
+        cbm: 3.1,
+        container: 'USSI-380',
+        containerNumber: 'MSCU1234567',
+        blNumber: 'MBL-ECC-777',
+        shippingLine: 'MSC',
+        shippedFrom: 'NINGBO',
+        shippedTo: 'KHATUWAS',
+        eta: '2026-12-30',
+        isDelivered: false,
+        status: 'In Transit',
+      },
+      {
         _id: 'sh_2',
         receipt: '261215099',
         warehouse: 'GUANGZHOU',
@@ -187,6 +213,16 @@ test(
         status: 'In Transit',
         isDelivered: false,
         shippingLine: 'MSC',
+      },
+      {
+        _id: 'c_2',
+        container: 'USSI-383',
+        containerNumber: 'MSCU9876543',
+        eta: '2027-01-05',
+        deliveryDate: '2027-01-05',
+        status: 'In Transit',
+        isDelivered: false,
+        shippingLine: 'COSCO',
       },
     ];
 
@@ -291,7 +327,7 @@ test(
         assert.match(vipRes.replyText, /\/track\/tok_kks_existing/);
       }
 
-      // 2a. Non-VIP user querying Receipt #261215042 -> NO profile check required, existing link + Add Receipt guide returned
+      // 2a. Non-VIP user querying Receipt #261215042 -> NO profile check required, Item/Marka/WH/Container/Rate + existing link + Add Receipt guide returned
       const recRes = await analyzeAndRespondWhatsappQuery({
         chatKey: 'unknown_user_rec',
         senderPhone: '9811122233',
@@ -303,12 +339,20 @@ test(
       assert.equal(recRes.shouldReply, true);
       assert.equal(recRes.isVipFullAccess, false);
       assert.match(recRes.replyText, /261215042/);
+      assert.match(recRes.replyText, /LED Ceiling Lights/i);
+      assert.match(recRes.replyText, /120 CTN/);
+      assert.match(recRes.replyText, /850 KG/);
+      assert.match(recRes.replyText, /6\.4 CBM/);
+      assert.match(recRes.replyText, /Marka:\s*KKS/i);
+      assert.match(recRes.replyText, /WH:\s*YIWU/i);
+      assert.match(recRes.replyText, /Container:\s*USSI-380/i);
+      assert.match(recRes.replyText, /Rate:\s*68\/kg/i);
       assert.match(recRes.replyText, /\/track\/tok_kks_existing/);
       assert.match(recRes.replyText, /Add Receipt/i);
       assert.match(recRes.replyText, /Total Received CTN/i);
       assert.match(recRes.replyText, /Verify & Add/i);
-      assert.equal(containsWhatsappCustomerPrivateData(recRes.replyText).isPrivate, false);
-      assert.doesNotMatch(recRes.replyText, /MBL-SECRET-9988|KHATUWAS|185000/i);
+      assert.equal(containsWhatsappCustomerPrivateData(recRes.replyText, { allowedShipmentCodes: ['USSI-380'] }).isPrivate, false);
+      assert.doesNotMatch(recRes.replyText, /MBL-SECRET-9988|MSCU1234567|KHATUWAS|185000/i);
 
       // 2b. Non-VIP user querying Receipt #261215099 with NO existing link -> replies ETA without creating any link
       const recNoLink = await analyzeAndRespondWhatsappQuery({
@@ -323,19 +367,30 @@ test(
       assert.doesNotMatch(recNoLink.replyText, /\/track\//);
       assert.equal(receiptTrackingCreateCalls, 0);
 
-      // 3. Non-VIP Container Number query -> NO profile check, NO firewall false block, NO link attached
+      // 3. Non-VIP Container Number query -> ETA only using user's exact token (USSI 380 or code MORNING); NEVER actual ISO container
       const contRes = await analyzeAndRespondWhatsappQuery({
         chatKey: 'unknown_user_cont',
         senderPhone: '9811122233',
-        messageText: 'Container number USSI-380 kab aayega?',
+        messageText: 'Container number USSI 380 kab aayega?',
         dryRun: true,
         noCopy: true,
       });
       assert.equal(contRes.shouldReply, true);
       assert.equal(contRes.replySource, 'ML_DB_MATCH');
-      assert.match(contRes.replyText, /USSI-380/);
+      assert.match(contRes.replyText, /USSI 380/);
       assert.doesNotMatch(contRes.replyText, /\/track\//);
-      assert.doesNotMatch(contRes.replyText, /261215042|261215099|KKS TRADING|MBL-SECRET/i);
+      assert.doesNotMatch(contRes.replyText, /261215042|261215099|KKS TRADING|MBL-SECRET|MSCU1234567/i);
+
+      const codeContRes = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'unknown_user_code_cont',
+        senderPhone: '9811122233',
+        messageText: 'MORNING kab deliver hoga?',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(codeContRes.shouldReply, true);
+      assert.match(codeContRes.replyText, /MORNING/);
+      assert.doesNotMatch(codeContRes.replyText, /USSI-383|MSCU9876543|COSCO/i);
 
       // 4a. Non-VIP Marka query WITHOUT profile/phone/document match -> blocked cleanly, asks for receipt/container/slip
       const deniedMarka = await analyzeAndRespondWhatsappQuery({
@@ -421,6 +476,20 @@ test(
         noCopy: true,
       });
       assert.equal(privUnopened.shouldReply, false);
+
+      // 7. VIP lowercase/partial marka ("ecc" -> matches "ECC-DEL") returns full details without silent miss
+      const vipEccRes = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'Boss ECC',
+        senderName: 'Boss',
+        senderPhone: '9266120876',
+        messageText: 'ecc',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(vipEccRes.shouldReply, true);
+      assert.equal(vipEccRes.isVipFullAccess, true);
+      assert.equal(vipEccRes.replySource, 'VIP_FULL_ACCESS');
+      assert.match(vipEccRes.replyText, /261215777|ECC-DEL|MBL-ECC-777/);
     } finally {
       for (const [obj, key, orig] of patches.reverse()) {
         obj[key] = orig;
@@ -429,3 +498,31 @@ test(
     }
   }),
 );
+
+test('All-Image ML classifier categorizes receipt slips, carton marka marks, and product rate photos', () => {
+  const slipFeat = scoreWhatsappImageFeatures({
+    ocrText: 'YIWU WAREHOUSE RECEIPT #261215042 MARKA: KKS TOTAL 120 CTN 6.4 CBM',
+  });
+  assert.equal(slipFeat.category, 'RECEIPT_SLIP');
+  assert.equal(slipFeat.isAuthenticLogisticsDoc, true);
+  assert.ok(slipFeat.receiptNumbers.includes('261215042'));
+  assert.ok(slipFeat.markas.includes('KKS'));
+
+  const markaFeat = scoreWhatsappImageFeatures({
+    ocrText: 'SHIPPING MARK: ECC CARTONS: 40 CHALLAN PACKING LIST',
+  });
+  assert.equal(markaFeat.category, 'MARKA_SHIPPING_MARK');
+  assert.equal(markaFeat.isAuthenticLogisticsDoc, true);
+  assert.ok(markaFeat.markas.includes('ECC'));
+  assert.equal(markaFeat.cartons, 40);
+
+  const productFeat = scoreWhatsappImageFeatures({
+    parsedJson: {
+      category: 'PRODUCT_RATE_PHOTO',
+      itemName: 'Men Running Shoes',
+      visibleQuestion: 'Rate for shipping shoes from China?',
+    },
+  });
+  assert.equal(productFeat.category, 'PRODUCT_RATE_PHOTO');
+  assert.equal(productFeat.itemName, 'Men Running Shoes');
+});

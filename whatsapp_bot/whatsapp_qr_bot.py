@@ -885,13 +885,195 @@ def _extract_open_chat_title(page: Any) -> str:
     return "Client"
 
 
+def _load_vip_full_access_phones_10() -> set[str]:
+    """Loads active VIP full-access 10-digit numbers from the mirrored Developer Tab JSON plus core seeds."""
+    seeds = {"8383897299", "8882396146", "9266120876", "8168351462"}
+    try:
+        reg_path = os.path.join(os.path.dirname(KNOWN_CHATS_PATH), "whatsapp_full_access_numbers.json")
+        if os.path.exists(reg_path):
+            raw = json.load(open(reg_path, "r", encoding="utf-8"))
+            if isinstance(raw, list):
+                for entry in raw:
+                    d = re.sub(r"\D", "", str(entry.get("phone") if isinstance(entry, dict) else entry))
+                    if len(d) >= 10:
+                        seeds.add(d[-10:])
+    except Exception:
+        pass
+    return seeds
+
+
+def _normalize_sidebar_row_preview(row_txt: str) -> str:
+    """Normalizes sidebar row text ignoring trailing unread count badges so preview changes are detected reliably."""
+    s = re.sub(r"\b\d+\s+unread\s+messages?\b|\bअपठित\b", "", str(row_txt or ""), flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    # Strip trailing isolated unread badge count (e.g. " 1", " 2")
+    s = re.sub(r"(?:\s+\d{1,3})+$", "", s).strip()
+    return s.lower()[:140]
+
+
+def _is_row_locked_for_coordinator(
+    row_preview_txt: str,
+    state: Optional[Dict[str, Any]],
+    now_ts: float,
+) -> bool:
+    """Skips re-opening a chat that was intentionally marked Unread for a coordinator until its preview changes."""
+    if not state or not row_preview_txt:
+        return False
+    locks = state.get("coordinator_unread_locks")
+    if not isinstance(locks, dict) or not locks:
+        return False
+    cur_norm = _normalize_sidebar_row_preview(row_preview_txt)
+    if not cur_norm:
+        return False
+    for chat_title, info in list(locks.items()):
+        if not isinstance(info, dict):
+            continue
+        ts = float(info.get("ts") or 0)
+        if now_ts - ts > 86400.0:
+            locks.pop(chat_title, None)
+            continue
+        title_low = str(chat_title or "").strip().lower()
+        locked_norm = str(info.get("row_norm") or "").strip().lower()
+        locked_preview = str(info.get("preview") or "").strip().lower()
+        if locked_norm and cur_norm == locked_norm:
+            return True
+        if title_low and cur_norm.startswith(title_low) and locked_preview and locked_preview[:40] in cur_norm:
+            return True
+        # Also detect when our own READ_MANDATORY_ACK is still the top preview
+        if title_low and cur_norm.startswith(title_low) and (
+            "coordinator is checking" in cur_norm
+            or "हमारी टीम डिटेल्स चेक" in cur_norm
+            or "coordinator details verify" in cur_norm
+        ):
+            return True
+    return False
+
+
+def _find_sidebar_row_for_chat(page: Any, chat_title: str) -> tuple[Any, str]:
+    """Finds a visible sidebar row matching chat_title (or the currently selected sidebar row)."""
+    try:
+        sel_row = page.locator('#pane-side [aria-selected="true"]').first
+        if sel_row.count() > 0:
+            row_wrap = sel_row.locator("xpath=ancestor-or-self::div[@role='listitem' or @role='row'][1]").first
+            target = row_wrap if row_wrap.count() > 0 else sel_row
+            txt = re.sub(r"\s+", " ", (target.inner_text() or "").strip())
+            if not chat_title or chat_title.lower() in txt.lower():
+                return target, _normalize_sidebar_row_preview(txt)
+    except Exception:
+        pass
+    if not chat_title:
+        return None, ""
+    try:
+        rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
+        cnt = min(20, rows.count())
+        t_low = chat_title.strip().lower()
+        for i in range(cnt):
+            r = rows.nth(i)
+            txt = re.sub(r"\s+", " ", (r.inner_text() or "").strip())
+            if txt.lower().startswith(t_low) or f" {t_low} " in f" {txt.lower()} ":
+                return r, _normalize_sidebar_row_preview(txt)
+    except Exception:
+        pass
+    return None, ""
+
+
+def _mark_chat_unread_in_sidebar(page: Any, chat_title: str) -> tuple[bool, str]:
+    """
+    Marks a chat back as Unread in WhatsApp Web #pane-side so human coordinators
+    can immediately spot pending chats without getting lost after bot triage.
+    """
+    target_row, row_norm = _find_sidebar_row_for_chat(page, chat_title)
+    if target_row is None:
+        return False, row_norm
+    try:
+        target_row.scroll_into_view_if_needed()
+    except Exception:
+        pass
+
+    unread_menu_sels = (
+        '[role="menuitem"]:has-text("Mark as unread")',
+        '[role="menuitem"]:has-text("Mark unread")',
+        '[role="menuitem"]:has-text("अपठित")',
+        'div[role="button"]:has-text("Mark as unread")',
+        'li:has-text("Mark as unread")',
+        'li:has-text("अपठित")',
+    )
+    already_unread_sels = (
+        '[role="menuitem"]:has-text("Mark as read")',
+        '[role="menuitem"]:has-text("पठित")',
+        'li:has-text("Mark as read")',
+    )
+
+    try:
+        target_row.hover()
+        time.sleep(0.25)
+        target_row.click(button="right")
+        time.sleep(0.45)
+
+        for sel in already_unread_sels:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                page.keyboard.press("Escape")
+                time.sleep(0.2)
+                updated_row, updated_norm = _find_sidebar_row_for_chat(page, chat_title)
+                return True, updated_norm or row_norm
+
+        for sel in unread_menu_sels:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click()
+                time.sleep(0.45)
+                updated_row, updated_norm = _find_sidebar_row_for_chat(page, chat_title)
+                return True, updated_norm or row_norm
+
+        page.keyboard.press("Escape")
+        time.sleep(0.2)
+
+        # Fallback: hover chevron menu inside sidebar row
+        for chev_sel in (
+            'span[data-icon="down-context"]',
+            'span[data-icon="down"]',
+            'button[aria-label*="context menu" i]',
+        ):
+            chev = target_row.locator(chev_sel).first
+            if chev.count() > 0 and chev.is_visible():
+                chev.click()
+                time.sleep(0.4)
+                for sel in unread_menu_sels:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        loc.click()
+                        time.sleep(0.45)
+                        _, updated_norm = _find_sidebar_row_for_chat(page, chat_title)
+                        return True, updated_norm or row_norm
+                page.keyboard.press("Escape")
+                break
+    except Exception:
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+    # Keyboard shortcut fallback (Ctrl+Alt+Shift+U on WhatsApp Web)
+    try:
+        target_row.click()
+        time.sleep(0.25)
+        page.keyboard.press("Control+Alt+Shift+U")
+        time.sleep(0.45)
+        badge_now = target_row.locator('[aria-label*="unread" i], [aria-label*="अपठित"], [data-icon="unread-count"]').count()
+        _, updated_norm = _find_sidebar_row_for_chat(page, chat_title)
+        return (badge_now > 0), (updated_norm or row_norm)
+    except Exception:
+        return False, row_norm
+
+
 def _extract_open_chat_phone(
     page: Any,
     bubbles: Optional[List[Dict[str, Any]]] = None,
     header_title: str = "",
     state: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Resolves sender mobile digits for the active chat (works for both unsaved numbers and saved contacts)."""
+    """Resolves sender mobile digits for the active chat (works for both unsaved numbers, saved contacts, and @lid sessions)."""
     # 1. Check bubble data-id JIDs (e.g. false_918383897299@c.us_...)
     for b in reversed(bubbles or []):
         cand = re.sub(r"\D", "", str(b.get("senderPhone") or ""))
@@ -952,6 +1134,61 @@ def _extract_open_chat_phone(
                             if state is not None:
                                 state.setdefault("resolved_chat_phones", {})[header_title] = p[-10:]
                             return p[-10:]
+        except Exception:
+            pass
+
+    # 6. One-time Contact Info right-drawer inspection (catches saved contacts when WhatsApp Web uses @lid JIDs)
+    checked_map = state.setdefault("contact_info_checked", {}) if state is not None else {}
+    if header_title and (time.time() - float(checked_map.get(header_title, 0) or 0) > 86400.0):
+        checked_map[header_title] = time.time()
+        try:
+            owner_10 = re.sub(r"\D", "", str((state or {}).get("account_owner_phone") or ""))[-10:]
+            clicked_hdr = False
+            for h_sel in (
+                '#main header [data-testid="conversation-info-header-chat-title"]',
+                '#main header span[title]',
+                '#main header',
+            ):
+                loc = page.locator(h_sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click()
+                    clicked_hdr = True
+                    break
+            if clicked_hdr:
+                time.sleep(0.75)
+                try:
+                    drawer_txt = page.evaluate(
+                        """() => {
+                          const w = window.innerWidth || 1280;
+                          const out = [];
+                          const drawer = document.querySelector('[data-testid="chat-info-drawer"], [data-testid="contact-info-drawer"]');
+                          if (drawer) out.push(drawer.innerText || '');
+                          for (const el of document.querySelectorAll('section, aside, span[dir="auto"], a[href^="tel:"]')) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 40 && r.left > w * 0.58) {
+                              const t = el.innerText || el.getAttribute('href') || '';
+                              if (t) out.push(t);
+                            }
+                          }
+                          return out.join(' \\n ');
+                        }"""
+                    )
+                    txt_s = str(drawer_txt or "")
+                    if txt_s and not re.search(r"group\s*info|participants|members|created\s+by", txt_s, re.I):
+                        for m_d in re.finditer(r"(\+\d[\d\s\-]{7,16}\d|\b\d{10,13}\b)", txt_s):
+                            digs = re.sub(r"\D", "", m_d.group(0))
+                            if 10 <= len(digs) <= 15:
+                                d10 = digs[-10:]
+                                if d10 and d10 != owner_10:
+                                    if state is not None:
+                                        state.setdefault("resolved_chat_phones", {})[header_title] = d10
+                                    return d10
+                finally:
+                    try:
+                        page.keyboard.press("Escape")
+                        time.sleep(0.25)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -1459,6 +1696,10 @@ def _handle_open_chat_if_needed(
     handled_any = False
     replies_in_burst = 0
     seen_q_in_burst: set[str] = set()
+    needs_coordinator_unread = False
+    last_defer_q = ""
+    last_defer_sig = ""
+    last_handled_title = ""
 
     # Up to 3 rapid passes so any new questions arriving while Q1 was thinking are also answered sequentially 1-by-1!
     for pass_idx in range(3):
@@ -1482,15 +1723,23 @@ def _handle_open_chat_if_needed(
             state.setdefault("resolved_chat_phones", {})[header_title] = sender_phone
 
         if baseline_only:
+            # Preserve very fresh incoming bubbles (<300s old) so queries sent during deploy/restart are never swallowed
+            now_base = time.time()
+            marked_any_old = False
             for item in trailing_items:
+                msg_ts = _parse_pre_plain_epoch(str(item.get("pre_plain") or ""))
+                if msg_ts is not None and msg_ts >= (now_base - 300.0):
+                    continue
                 msg_sig = str(item.get("msg_sig") or "")
                 if not msg_sig:
                     q_text = item["text"]
                     msg_uid = str(item.get("msg_uid") or "")
                     raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}::{1 if item.get('audio_b64') else 0}:{item['pdf_name'] or ''}"
                     msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
-                state.setdefault("replied_sigs", {})[msg_sig] = time.time()
-            _save_bot_state(state)
+                state.setdefault("replied_sigs", {})[msg_sig] = now_base
+                marked_any_old = True
+            if marked_any_old:
+                _save_bot_state(state)
             return False
 
         ctx_lines: List[str] = []
@@ -1552,6 +1801,7 @@ def _handle_open_chat_if_needed(
             })
             state.setdefault("replied_sigs", {})[msg_sig] = time.time()
             handled_any = True
+            last_handled_title = header_title or last_handled_title
             conf_score = float(res.get("confidenceScore", 0))
             min_conf = float(cfg.get("confidenceThreshold", 0.50))
 
@@ -1625,6 +1875,20 @@ def _handle_open_chat_if_needed(
                         )
                     events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", reply_to_send, effective_conf, effective_src)
                     print(f"[REPLIED conf={effective_conf}] {header_title}: {reply_to_send[:70]}", flush=True)
+                    defers_to_coordinator = (
+                        effective_src == "READ_MANDATORY_ACK"
+                        or bool(
+                            re.search(
+                                r"(?:coordinator|हमारी\s+टीम|team).{0,35}(?:checking|check\s+karke|चेक\s+करके|verify\s+karke|will\s+update|अपडेट\s+(?:शेयर|देंगे)|जल्द\s+ही\s+बता)|our\s+coordinator\s+will\s+reply",
+                                reply_to_send,
+                                re.I,
+                            )
+                        )
+                    )
+                    if defers_to_coordinator:
+                        needs_coordinator_unread = True
+                        last_defer_q = q_text or res.get("imageSummary", "") or "[Image Query]"
+                        last_defer_sig = msg_sig
                     replies_in_burst += 1
                     if replies_in_burst >= 8:
                         break
@@ -1641,6 +1905,9 @@ def _handle_open_chat_if_needed(
                     "employeeSuggestedDraft": res.get("employeeSuggestedDraft", ""),
                     "ts": time.time(),
                 }
+                needs_coordinator_unread = True
+                last_defer_q = q_disp
+                last_defer_sig = msg_sig
                 events = _append_event(
                     events,
                     "NO_REPLY_SILENT",
@@ -1660,6 +1927,29 @@ def _handle_open_chat_if_needed(
             break
 
     if handled_any:
+        coord_target = last_handled_title or _extract_open_chat_title(page)
+        if needs_coordinator_unread and coord_target and not baseline_only:
+            marked_ok, locked_row_norm = _mark_chat_unread_in_sidebar(page, coord_target)
+            state.setdefault("coordinator_unread_locks", {})[coord_target] = {
+                "ts": time.time(),
+                "row_norm": locked_row_norm,
+                "msg_sig": last_defer_sig,
+                "preview": re.sub(r"\s+", " ", last_defer_q.strip())[:80],
+            }
+            if marked_ok:
+                events = _append_event(
+                    events,
+                    "COORDINATOR_MARKED_UNREAD",
+                    coord_target,
+                    last_defer_q or "[Pending Coordinator Reply]",
+                    "Marked chat Unread for coordinator follow-up",
+                    1.0,
+                    "COORDINATOR_HANDOFF",
+                )
+                print(f"[MARKED UNREAD FOR COORDINATOR] {coord_target}", flush=True)
+        elif coord_target and not needs_coordinator_unread:
+            state.get("coordinator_unread_locks", {}).pop(coord_target, None)
+
         _save_bot_state(state)
         _write_qr_status(
             "connected",
@@ -2392,8 +2682,25 @@ def run_whatsapp_qr_bot() -> None:
                         '#pane-side [data-testid="icon-unread-count"]'
                     )
                     if not did_handle_open and cfg["mlModeEnabled"] and _can_send_under_antiban_quota(state):
-                        # Only avoid previews that are explicit confidential B/L/port/cost probes (never block by date or weekday!)
+                        vip_phones_10 = _load_vip_full_access_phones_10()
+
+                        def _is_vip_preview_row(row_txt: str) -> bool:
+                            if not row_txt:
+                                return False
+                            for m in re.finditer(r"\d[\d\s\-]{8,14}\d", row_txt):
+                                d = re.sub(r"\D", "", m.group(0))
+                                if len(d) >= 10 and d[-10:] in vip_phones_10:
+                                    return True
+                            low_row = row_txt.lower()
+                            for c_name, c_phone in state.get("resolved_chat_phones", {}).items():
+                                if c_phone in vip_phones_10 and c_name and low_row.startswith(c_name.strip().lower()):
+                                    return True
+                            return False
+
+                        # Always allow VIP rows + non-blocked previews (non-VIP firewall still protects DB inside analyzer)
                         def _preview_safe_to_open(row_txt: str) -> bool:
+                            if _is_vip_preview_row(row_txt):
+                                return True
                             low_p = (row_txt or "").lower()
                             if not low_p:
                                 return True
@@ -2413,6 +2720,8 @@ def run_whatsapp_qr_bot() -> None:
                             except Exception:
                                 row_el = None
                                 row_preview_txt = ""
+                            if _is_row_locked_for_coordinator(row_preview_txt, state, now_unread_ts):
+                                continue
                             row_sig_k = hashlib.sha256((row_preview_txt[:80] or f"badge_{b_idx}").encode("utf-8")).hexdigest()[:16]
                             if float(skipped_unread_map.get(row_sig_k, 0)) > now_unread_ts:
                                 continue
@@ -2443,6 +2752,7 @@ def run_whatsapp_qr_bot() -> None:
                                 and row_sig != last_top_row_sig
                                 and not has_out_icon
                                 and first_row.count() > 0
+                                and not _is_row_locked_for_coordinator(row_sig, state, now_unread_ts)
                                 and _preview_safe_to_open(row_sig)
                             ):
                                 first_row.click()

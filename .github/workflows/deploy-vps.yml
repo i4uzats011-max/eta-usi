@@ -41,9 +41,9 @@ jobs:
           fi
 
           DEPLOY_OK=0
-          for attempt in 1 2 3; do
+          for attempt in 1 2 3 4 5; do
             echo "Attempt $attempt connecting to ${USER_NAME}@${HOST}..."
-            if ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=30 -i ~/.ssh/deploy_key "${USER_NAME}@${HOST}" "RAW_ENV_B64=\"$(printf '%s' "$RAW_ENV" | base64 -w 0)\" bash -s" << 'REMOTE_EOF' 2>/tmp/ssh.err
+            if ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=40 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -i ~/.ssh/deploy_key "${USER_NAME}@${HOST}" "RAW_ENV_B64=\"$(printf '%s' "$RAW_ENV" | base64 -w 0)\" bash -s" << 'REMOTE_EOF' 2>/tmp/ssh.err
             set -euo pipefail
             export PATH="$HOME/.nvm/versions/node/$(ls -1 $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
@@ -113,7 +113,7 @@ jobs:
               fi
             done
             if [ -n "$WA_PY" ] && { [ -d "ml_customs/data/whatsapp_session" ] || [ "$WAS_BOT_RUNNING" = "1" ]; }; then
-              WHATSAPP_HEADLESS=1 WHATSAPP_DATA_SYNC_MODE=sync_all LOCAL_APP_URL=http://127.0.0.1:3000 nohup "$WA_PY" -m whatsapp_bot.whatsapp_qr_bot >> ml_customs/data/whatsapp_bot.log 2>&1 < /dev/null &
+              WHATSAPP_HEADLESS=1 WHATSAPP_DATA_SYNC_MODE=sync_all LOCAL_APP_URL=http://127.0.0.1:3000 setsid nohup "$WA_PY" -m whatsapp_bot.whatsapp_qr_bot >> ml_customs/data/whatsapp_bot.log 2>&1 < /dev/null &
               echo $! > ml_customs/data/whatsapp_bot.pid
               echo "STARTED_WHATSAPP_BOT_PID=$(cat ml_customs/data/whatsapp_bot.pid)"
             fi
@@ -132,7 +132,7 @@ jobs:
               DEPLOY_OK=1
               break
             fi
-            sleep 5
+            sleep 10
           done
           if [ "$DEPLOY_OK" -ne 1 ]; then
             SSH_ERR=$(tail -n 8 /tmp/ssh.err | tr '\n' ' ')
