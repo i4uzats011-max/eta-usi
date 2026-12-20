@@ -25,9 +25,8 @@ export interface WhatsappFullAccessRegistryState {
 export const DEFAULT_VIP_FULL_ACCESS_NUMBERS: ReadonlyArray<{ phone: string; label: string }> = [
   { phone: '8383897299', label: 'VIP Full Access #1' },
   { phone: '8882396146', label: 'VIP Full Access #2' },
-  { phone: '9266120876', label: 'VIP Full Access #3' },
+  { phone: '9266120876', label: 'Developer / Owner VIP Full Access' },
   { phone: '8168351462', label: 'VIP Full Access #4' },
-  { phone: '9750419526', label: 'Developer / Owner VIP Full Access' },
 ];
 
 const LOCAL_REGISTRY_PATH = path.join(

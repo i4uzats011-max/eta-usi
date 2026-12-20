@@ -1392,6 +1392,33 @@ def _mark_existing_coordinator_ack_chats_unread(
     return marked_count
 
 
+def _is_open_chat_group(page: Any, bubbles: Optional[List[Dict[str, Any]]] = None, header_title: str = "") -> bool:
+    """Strictly detects whether the active WhatsApp chat is a Group chat (multiple members / @g.us) so personal phone auto-linking NEVER runs on groups."""
+    for b in (bubbles or []):
+        if "@g.us" in str(b.get("msgUid") or "").lower():
+            return True
+    try:
+        hdr_sub = page.evaluate(
+            """() => {
+              const hdr = document.querySelector('#main header');
+              return hdr ? (hdr.innerText || '') : '';
+            }"""
+        )
+        sub_s = str(hdr_sub or "")
+        if re.search(r"\b(?:participants|members|group\s*info|tap\s+here\s+for\s+group|click\s+here\s+for\s+group)\b", sub_s, re.I):
+            return True
+        # Group header subtitle usually lists 2+ comma-separated member names (e.g. "Alice, Bob, You")
+        for line in sub_s.splitlines()[1:]:
+            if line.count(",") >= 2 and not re.search(r"last\s+seen|online|typing", line, re.I):
+                return True
+    except Exception:
+        pass
+    t_low = str(header_title or "").lower()
+    if t_low.count("/") >= 2 or re.search(r"\b(group|team|dispatch|dispach|final\s+loading|cargo\s+system)\b", t_low):
+        return True
+    return False
+
+
 def _extract_open_chat_phone(
     page: Any,
     bubbles: Optional[List[Dict[str, Any]]] = None,
@@ -1462,12 +1489,74 @@ def _extract_open_chat_phone(
         except Exception:
             pass
 
+    # 5b. Fast WhatsApp Web IndexedDB contact lookup (resolves saved contacts in <50ms even with @lid JIDs!)
+    if header_title:
+        try:
+            idb_phone = page.evaluate(
+                """async (targetTitle) => {
+                  const norm = (s) => String(s || '').trim().toLowerCase().replace(/\\s+/g, ' ');
+                  const want = norm(targetTitle);
+                  if (!want || typeof indexedDB === 'undefined') return '';
+                  for (const dbName of ['model-storage', 'wawc']) {
+                    const db = await new Promise((resolve) => {
+                      try {
+                        const req = indexedDB.open(dbName);
+                        req.onsuccess = () => resolve(req.result);
+                        req.onerror = () => resolve(null);
+                        setTimeout(() => resolve(null), 1200);
+                      } catch { resolve(null); }
+                    });
+                    if (!db || !db.objectStoreNames) continue;
+                    try {
+                      for (const stName of ['contact', 'chat']) {
+                        if (!db.objectStoreNames.contains(stName)) continue;
+                        const rows = await new Promise((res) => {
+                          try {
+                            const tx = db.transaction(stName, 'readonly');
+                            const g = tx.objectStore(stName).getAll(undefined, 800);
+                            g.onsuccess = () => res(g.result || []);
+                            g.onerror = () => res([]);
+                          } catch { res([]); }
+                        });
+                        for (const r of rows) {
+                          if (!r || typeof r !== 'object') continue;
+                          const cands = [r.name, r.pushname, r.shortName, r.formattedTitle, r.verifiedName].map(norm);
+                          if (!cands.includes(want)) continue;
+                          const idFields = [r.phoneNumber, r.id, r.pnJid, r.wid, JSON.stringify(r)].filter(Boolean);
+                          for (const f of idFields) {
+                            const m = String(f).match(/(\\d{10,15})(?::\\d+)?@(?:c\\.us|s\\.whatsapp\\.net)/i);
+                            if (m && m[1]) return m[1];
+                          }
+                        }
+                      }
+                    } finally {
+                      try { db.close(); } catch {}
+                    }
+                  }
+                  return '';
+                }""",
+                header_title,
+            )
+            d_idb = re.sub(r"\D", "", str(idb_phone or ""))
+            owner_10 = re.sub(r"\D", "", str((state or {}).get("account_owner_phone") or ""))[-10:]
+            if 10 <= len(d_idb) <= 15 and d_idb[-10:] != owner_10:
+                if state is not None:
+                    state.setdefault("resolved_chat_phones", {})[header_title] = d_idb[-10:]
+                return d_idb[-10:]
+        except Exception:
+            pass
+
     # 6. One-time Contact Info right-drawer inspection (catches saved contacts when WhatsApp Web uses @lid JIDs)
     checked_map = state.setdefault("contact_info_checked", {}) if state is not None else {}
-    if header_title and (time.time() - float(checked_map.get(header_title, 0) or 0) > 86400.0):
+    if header_title and (time.time() - float(checked_map.get(header_title, 0) or 0) > 3600.0):
         checked_map[header_title] = time.time()
         try:
             owner_10 = re.sub(r"\D", "", str((state or {}).get("account_owner_phone") or ""))[-10:]
+            before_lines = set(
+                ln.strip()
+                for ln in str(page.evaluate("() => (document.querySelector('#app') || document.body).innerText || ''") or "").splitlines()
+                if ln.strip()
+            )
             clicked_hdr = False
             for h_sel in (
                 '#main header [data-testid="conversation-info-header-chat-title"]',
@@ -1480,32 +1569,13 @@ def _extract_open_chat_phone(
                     clicked_hdr = True
                     break
             if clicked_hdr:
-                time.sleep(0.75)
+                time.sleep(1.1)
                 try:
-                    drawer_txt = page.evaluate(
-                        """() => {
-                          const w = window.innerWidth || 1280;
-                          const out = [];
-                          const drawer = document.querySelector('[data-testid="chat-info-drawer"], [data-testid="contact-info-drawer"]');
-                          if (drawer) {
-                            out.push(drawer.innerText || '');
-                          } else {
-                            // Never read #main chat bubbles (which contain 10-digit receipt numbers!)
-                            for (const el of document.querySelectorAll('section, aside, a[href^="tel:"]')) {
-                              if (el.closest('#main')) continue;
-                              const r = el.getBoundingClientRect();
-                              if (r.width > 40 && r.left > w * 0.62) {
-                                const t = el.innerText || el.getAttribute('href') || '';
-                                if (t) out.push(t);
-                              }
-                            }
-                          }
-                          return out.join(' \\n ');
-                        }"""
-                    )
-                    txt_s = str(drawer_txt or "")
+                    after_txt = str(page.evaluate("() => (document.querySelector('#app') || document.body).innerText || ''") or "")
+                    new_lines = [ln.strip() for ln in after_txt.splitlines() if ln.strip() and ln.strip() not in before_lines]
+                    txt_s = "\n".join(new_lines)
                     if txt_s and not re.search(r"group\s*info|participants|members|created\s+by", txt_s, re.I):
-                        # Strictly match international +CC formatted phone numbers (never bare 10-digit receipt numbers or @lid IDs!)
+                        # Match international +CC formatted phone numbers from newly opened Contact Info drawer only!
                         for m_d in re.finditer(r"(\+\d{1,3}[\s\-]?\d[\d\s\-]{7,14}\d)", txt_s):
                             digs = re.sub(r"\D", "", m_d.group(0))
                             if 10 <= len(digs) <= 15:
@@ -2218,8 +2288,9 @@ def _handle_open_chat_if_needed(
         if not trailing_items:
             break
 
-        sender_phone = _extract_open_chat_phone(page, all_bubbles, header_title, state)
-        if sender_phone and header_title:
+        is_group_chat = _is_open_chat_group(page, all_bubbles, header_title)
+        sender_phone = "" if is_group_chat else _extract_open_chat_phone(page, all_bubbles, header_title, state)
+        if sender_phone and header_title and not is_group_chat:
             state.setdefault("resolved_chat_phones", {})[header_title] = sender_phone
 
         if baseline_only:
@@ -2303,6 +2374,7 @@ def _handle_open_chat_if_needed(
                 "audioBase64": audio_b64,
                 "audioMimeType": audio_mime,
                 "savedMediaFiles": saved_media_recs,
+                "isGroupChat": is_group_chat,
                 "chatWasOpenedOnWhatsapp": False,
                 "noCopy": no_copy_mode,
             })

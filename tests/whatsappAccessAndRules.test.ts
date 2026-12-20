@@ -75,11 +75,11 @@ function withPreservedRegistryFile(fn: () => Promise<void>) {
 }
 
 test(
-  'VIP full-access registry seeds all 5 designated numbers and supports dynamic Add/Remove across all logins',
+  'VIP full-access registry seeds all 4 designated numbers and supports dynamic Add/Remove across all logins',
   withPreservedRegistryFile(async () => {
     assert.deepEqual(
       DEFAULT_VIP_FULL_ACCESS_NUMBERS.map((n) => n.phone),
-      ['8383897299', '8882396146', '9266120876', '8168351462', '9750419526'],
+      ['8383897299', '8882396146', '9266120876', '8168351462'],
     );
 
     const normA = normalizeWhatsappAccessPhone('+91 83838-97299');
@@ -89,8 +89,8 @@ test(
     assert.equal(normalizeWhatsappAccessPhone('12345').valid, false);
 
     const initial = await getWhatsappFullAccessNumbers(true);
-    assert.equal(initial.length, 5);
-    for (const num of ['8383897299', '8882396146', '9266120876', '8168351462', '9750419526']) {
+    assert.equal(initial.length, 4);
+    for (const num of ['8383897299', '8882396146', '9266120876', '8168351462']) {
       const hit = await isWhatsappFullAccessPhone(num);
       assert.equal(hit.isVip, true, `Expected ${num} to be VIP`);
     }

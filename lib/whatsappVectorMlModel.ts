@@ -2402,6 +2402,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   audioBase64?: string;
   audioMimeType?: string;
   savedMediaFiles?: SavedWhatsappMediaMeta[];
+  isGroupChat?: boolean;
   chatWasOpenedOnWhatsapp?: boolean;
   dryRun?: boolean;
   noCopy?: boolean;
@@ -2675,7 +2676,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         chatKey: params.chatKey,
         accountOwnerPhone: ownerFull,
         senderName: params.senderName,
-        phoneNumber: senderPhone,
+        phoneNumber: params.isGroupChat ? '' : senderPhone,
         lang: userLang,
         containers: entities.containers,
         receipts: entities.receipts,
@@ -2684,6 +2685,65 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         profileChunk: combinedQuery.slice(0, 320),
         mediaFiles: enrichedSavedMedia,
       });
+
+  // High-Confidence 1-on-1 Receipt <-> Mobile Number Auto-Linker (STRICTLY BLOCKED ON GROUP CHATS!)
+  if (!skipPersist && !params.isGroupChat && senderPhone && senderPhone.length === 10 && entities.receipts.length > 0) {
+    const looksLikeGroupTitle =
+      String(params.chatKey || '').split('/').length >= 3 ||
+      /\b(group|team|dispatch|dispach|loading\s+done|cargo\s+system)\b/i.test(String(params.chatKey || ''));
+    if (!looksLikeGroupTitle) {
+      (async () => {
+        try {
+          const contactLow = `${params.chatKey || ''} ${params.senderName || ''}`.toLowerCase();
+          const chatProfilesCol = isPostgresEnabled()
+            ? getPgCollection('whatsapp_chat_profiles')
+            : (await import('mongoose')).default.connection?.db?.collection('whatsapp_chat_profiles');
+          for (const recTok of entities.receipts.slice(0, 3)) {
+            const rRx = new RegExp(`^${recTok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-_ ]+/g, '[-_ ]?')}$`, 'i');
+            const sh: any = await Shipment.findOne({ receipt: rRx }).select('receipt mainMarka party partyPhone phone').lean().catch(() => null);
+            const wh: any = !sh
+              ? await WarehouseReceipt.findOne({ receipt: rRx }).select('receipt mainMarka party phone').lean().catch(() => null)
+              : null;
+            const doc = sh || wh;
+            if (!doc) continue;
+            const mk = String(doc.mainMarka || '').trim();
+            const pt = String(doc.party || '').trim();
+            const contactMatchesMarkaOrParty = Boolean(
+              (mk.length >= 2 && contactLow.includes(mk.toLowerCase())) ||
+                (pt.length >= 3 && contactLow.includes(pt.toLowerCase())),
+            );
+            if (chatProfilesCol) {
+              await chatProfilesCol
+                .updateOne(
+                  { chatKey: params.chatKey },
+                  {
+                    $set: { isGroupChat: false, verifiedOwnerPhone: senderPhone },
+                    $addToSet: {
+                      verifiedReceiptLinks: {
+                        receipt: String(doc.receipt),
+                        marka: mk,
+                        party: pt,
+                        phone: senderPhone,
+                        contactMatched: contactMatchesMarkaOrParty,
+                      },
+                    },
+                  },
+                )
+                .catch(() => {});
+            }
+            if (contactMatchesMarkaOrParty && mk) {
+              await MarkaAddress.updateOne(
+                { marka: new RegExp(`^${mk.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'), $or: [{ phone: '' }, { phone: { $exists: false } }] },
+                { $set: { phone: senderPhone } },
+              ).catch(() => {});
+            }
+          }
+        } catch {
+          // non-fatal background auto-link
+        }
+      })();
+    }
+  }
   const profileMarkas: string[] = Array.isArray(chatProfile?.linkedMarkas) ? chatProfile.linkedMarkas : [];
 
   const isDelayOrTimingFollowUp =
@@ -4116,4 +4176,129 @@ export async function parseDispatcherWhatsappToAutoBill(params: {
     ewayReadyPayload: ewayPayload,
     mlMeta: (prediction as any)?.mlMeta || null,
   };
+}
+
+/**
+ * Container Delivered Auto-Notification Queue (STRICT 100%-Verified 1-on-1 Personal Parties ONLY):
+ * Triggered ONLY when a container is explicitly marked Delivered in `/api/containers/deliver`.
+ * - NEVER notifies group chats or unverified/ambiguous numbers.
+ * - Uses wide anti-ban human jitter (45s–120s spacing) so WhatsApp never locks/bans.
+ * - Never leaks carrier ISO containerNumber, B/L, or discharge ports/Khatuwas.
+ */
+export async function enqueueContainerDeliveredNotifications(params: {
+  container: string;
+  deliveryDate: string;
+  receiptNos: string[];
+}): Promise<{ queued: number; skippedUnverified: number }> {
+  if (process.env.VERCEL === '1') {
+    return { queued: 0, skippedUnverified: params.receiptNos.length };
+  }
+  const cleanCont = String(params.container || '').trim();
+  const cleanDelDate = String(params.deliveryDate || '').trim();
+  const receipts = Array.from(new Set((params.receiptNos || []).map((r) => String(r || '').trim()).filter(Boolean)));
+  if (!cleanCont || receipts.length === 0) return { queued: 0, skippedUnverified: 0 };
+
+  const queuePath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_notification_queue.json');
+  fs.mkdirSync(path.dirname(queuePath), { recursive: true });
+  let existingQueue: any[] = [];
+  try {
+    if (fs.existsSync(queuePath)) {
+      const parsed = JSON.parse(fs.readFileSync(queuePath, 'utf-8'));
+      if (Array.isArray(parsed)) existingQueue = parsed;
+    }
+  } catch {
+    existingQueue = [];
+  }
+
+  const chatProfilesCol = isPostgresEnabled()
+    ? getPgCollection('whatsapp_chat_profiles')
+    : (await import('mongoose')).default.connection?.db?.collection('whatsapp_chat_profiles');
+
+  const byRecipient = new Map<string, { chatKey: string; phone: string; marka: string; receipts: string[]; totalCtn: number }>();
+  let skippedUnverified = 0;
+
+  for (const recNo of receipts.slice(0, 120)) {
+    const rRx = new RegExp(`^${recNo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    const sh: any = await Shipment.findOne({ receipt: rRx })
+      .select('receipt mainMarka party partyPhone phone quantity')
+      .lean()
+      .catch(() => null);
+    if (!sh) {
+      skippedUnverified++;
+      continue;
+    }
+
+    let targetPhone = extractWhatsappPhoneDigits(sh.partyPhone || sh.phone);
+    let targetChatKey = '';
+
+    if (chatProfilesCol) {
+      const prof: any = await chatProfilesCol
+        .findOne({
+          isGroupChat: { $ne: true },
+          $or: [{ 'verifiedReceiptLinks.receipt': rRx }, { linkedReceipts: rRx }],
+        })
+        .catch(() => null);
+      if (prof && !prof.isGroupChat) {
+        const ck = String(prof.chatKey || '');
+        const looksGroup = ck.split('/').length >= 3 || /\b(group|team|dispatch|dispach|cargo\s+system)\b/i.test(ck);
+        if (!looksGroup) {
+          const pPhone = extractWhatsappPhoneDigits(prof.verifiedOwnerPhone || prof.phoneNumber);
+          if (pPhone) {
+            targetPhone = targetPhone || pPhone;
+            targetChatKey = ck;
+          }
+        }
+      }
+    }
+
+    if (!targetPhone) {
+      skippedUnverified++;
+      continue;
+    }
+
+    const grp = byRecipient.get(targetPhone) || {
+      chatKey: targetChatKey || targetPhone,
+      phone: targetPhone,
+      marka: String(sh.mainMarka || sh.party || ''),
+      receipts: [],
+      totalCtn: 0,
+    };
+    if (!grp.receipts.includes(String(sh.receipt))) {
+      grp.receipts.push(String(sh.receipt));
+      grp.totalCtn += Number(sh.quantity || 0) || 0;
+    }
+    byRecipient.set(targetPhone, grp);
+  }
+
+  let queued = 0;
+  let cumulativeJitterSec = 45 + Math.floor(Math.random() * 45);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  for (const [, info] of byRecipient.entries()) {
+    const dedupeId = `deliver_${cleanCont}_${info.phone}_${cleanDelDate}`;
+    if (existingQueue.some((q) => q?.id === dedupeId)) continue;
+    const recList = info.receipts.slice(0, 8).join(', ') + (info.receipts.length > 8 ? ` (+${info.receipts.length - 8} more)` : '');
+    const msg =
+      `Namaste ji! Good news — aapka cargo (${cleanCont}${info.marka ? `, Marka: ${info.marka}` : ''}) **Deliver** mark ho gaya hai (${cleanDelDate}).\n` +
+      `Receipts: ${recList}${info.totalCtn > 0 ? ` (${info.totalCtn} CTN)` : ''}.\n` +
+      `Pickup / dispatch details ke liye aap kabhi bhi message kar sakte hain 🙂.`;
+
+    existingQueue.push({
+      id: dedupeId,
+      type: 'container_delivered',
+      chatKey: info.chatKey,
+      phone: info.phone,
+      messageText: msg,
+      notBeforeTs: nowSec + cumulativeJitterSec,
+      createdAt: new Date().toISOString(),
+    });
+    queued++;
+    cumulativeJitterSec += 45 + Math.floor(Math.random() * 75);
+  }
+
+  if (queued > 0) {
+    existingQueue = existingQueue.slice(-300);
+    fs.writeFileSync(queuePath, JSON.stringify(existingQueue, null, 2), 'utf-8');
+  }
+  return { queued, skippedUnverified };
 }

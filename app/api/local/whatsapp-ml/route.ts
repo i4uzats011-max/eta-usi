@@ -102,6 +102,7 @@ export async function POST(req: NextRequest) {
       audioBase64: body?.audioBase64 ? String(body.audioBase64) : undefined,
       audioMimeType: body?.audioMimeType ? String(body.audioMimeType) : undefined,
       savedMediaFiles: Array.isArray(body?.savedMediaFiles) ? body.savedMediaFiles : undefined,
+      isGroupChat: Boolean(body?.isGroupChat),
       chatWasOpenedOnWhatsapp: Boolean(body?.chatWasOpenedOnWhatsapp),
       noCopy,
     });

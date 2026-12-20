@@ -9,6 +9,7 @@ import { getTodayIstYmd } from '@/lib/containerStatus';
 import { invalidateContainerCache } from '@/lib/redis';
 import { notifyWebPushOfDelivery } from '@/lib/webPushNotifier';
 import { notifyTelegramOfDelivery } from '@/lib/telegramNotifier';
+import { enqueueContainerDeliveredNotifications } from '@/lib/whatsappVectorMlModel';
 
 export const dynamic = 'force-dynamic';
 
@@ -390,6 +391,13 @@ export async function POST(req: NextRequest) {
       deliveryDate: formattedDelivery,
       receiptNos: deliveredReceiptNos,
     }).catch((err) => console.error('[Deliver] Telegram error:', err));
+
+    // Queue anti-ban WhatsApp delivery updates ONLY to 100%-verified 1-on-1 personal/receipt-linked parties (never groups!)
+    enqueueContainerDeliveredNotifications({
+      container: cleanAlias,
+      deliveryDate: formattedDelivery,
+      receiptNos: deliveredReceiptNos,
+    }).catch((err) => console.error('[Deliver] WhatsApp queue error:', err));
 
     return NextResponse.json({
       success: true,
