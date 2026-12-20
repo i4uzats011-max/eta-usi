@@ -49,6 +49,7 @@ function buildLiveSystemSnapshot() {
   const autoLoop = readJsonSafe<any>(path.join(DATA_DIR, 'vps_autonomous_loop_status.json'), null);
   const backupState = readJsonSafe<any>(path.join(DATA_DIR, 'supabase_backup_status.json'), null);
   const botStatus = readJsonSafe<any>(path.join(DATA_DIR, 'whatsapp_qr_status.json'), null);
+  const pytorchStatus = readJsonSafe<any>(path.join(DATA_DIR, 'pytorch_training_status.json'), null);
   const reasoningSnap = readReasoningTrailsAndDistillationSnapshot();
   const proposals = readAutonomousApprovalProposals();
   const instructions = readJsonSafe<Array<{ id: string; text: string; ts: string }>>(DEV_INSTRUCTIONS_PATH, []);
@@ -81,6 +82,7 @@ function buildLiveSystemSnapshot() {
         }
       : null,
     whatsappBot: botStatus ? { status: botStatus.status, updatedAt: botStatus.updatedAt } : null,
+    pytorchTrainer: pytorchStatus,
     distillation: reasoningSnap.distillation,
     rewards: reasoningSnap.rewards,
     recentTrailsCount: reasoningSnap.recentTrails.length,

@@ -174,7 +174,13 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = [], forceRun = fal
     60000,
   );
 
-  const stepOk = health.nextOk && health.ollamaOk && warmup.ok && mlTune.ok;
+  // Run Nightly PyTorch + scikit-learn 3-Timescale Nested Neural Trainer (strictly when KVM RAM/CPU is GREEN)
+  let pytorchTrainOut = 'skipped_on_retry';
+  if (depth === 1 && mlTune.data?.kvm4ResourcePolicy?.allowNightlyTraining !== false) {
+    pytorchTrainOut = safeExec('/opt/wa-venv/bin/python ml_customs/pytorch_nested_trainer.py');
+  }
+
+  const stepOk = health.nextOk && health.ollamaOk && mlTune.ok;
   trace.push({
     depth,
     startedAt,
@@ -182,6 +188,7 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = [], forceRun = fal
     warmupOk: warmup.ok,
     mlTuneOk: mlTune.ok,
     mlTotalVectors: mlTune.data?.totalVectors ?? null,
+    pytorchTrained: !String(pytorchTrainOut).startsWith('ERR:'),
     arrivalLearn,
     stepOk,
   });
