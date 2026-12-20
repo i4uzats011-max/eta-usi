@@ -187,6 +187,18 @@ export interface Kvm4ResourcePolicy {
  * Dynamically throttles Inference-Time Compute & Nightly Training under load so WhatsApp bot,
  * Postgres, Redis, and VIP Express replies NEVER OOM or lag — 100% autonomous on the VPS!
  */
+function getLinuxMemAvailableBytes(): number | null {
+  try {
+    if (process.platform !== 'linux' || !fs.existsSync('/proc/meminfo')) return null;
+    const raw = fs.readFileSync('/proc/meminfo', 'utf-8');
+    const m = raw.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+    if (!m) return null;
+    return Number(m[1]) * 1024;
+  } catch {
+    return null;
+  }
+}
+
 export function evaluateKvm4ResourcePolicy(override?: {
   cpuCores?: number;
   cpuLoad1m?: number;
@@ -196,7 +208,8 @@ export function evaluateKvm4ResourcePolicy(override?: {
   const cpuCores = Math.max(1, override?.cpuCores ?? (os.cpus()?.length || 4));
   const cpuLoad1m = Math.max(0, override?.cpuLoad1m ?? (os.loadavg?.()[0] || 0));
   const totalBytes = Math.max(1, override?.totalRamBytes ?? os.totalmem());
-  const freeBytes = Math.max(0, Math.min(totalBytes, override?.freeRamBytes ?? os.freemem()));
+  const detectedAvail = override?.freeRamBytes ?? (getLinuxMemAvailableBytes() ?? os.freemem());
+  const freeBytes = Math.max(0, Math.min(totalBytes, detectedAvail));
   const usedBytes = totalBytes - freeBytes;
 
   const cpuLoadPct = Number(Math.min(100, (cpuLoad1m / cpuCores) * 100).toFixed(1));
