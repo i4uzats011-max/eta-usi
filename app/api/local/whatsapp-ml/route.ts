@@ -93,6 +93,7 @@ export async function POST(req: NextRequest) {
       chatKey: String(body?.chatKey || 'unknown'),
       accountOwnerPhone,
       senderName: String(body?.senderName || ''),
+      senderPhone: body?.senderPhone ? String(body.senderPhone) : '',
       messageText: String(body?.messageText || ''),
       recentChatContext: body?.recentChatContext ? String(body.recentChatContext).slice(0, 1500) : '',
       imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,

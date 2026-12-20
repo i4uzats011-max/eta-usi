@@ -214,6 +214,25 @@ def _preserves_broadcast_facts(source_text: str, candidate_text: str) -> bool:
     return True
 
 
+_OLLAMA_REACHABLE_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": True}
+
+
+def _is_ollama_reachable(ollama_url: str) -> bool:
+    now = time.time()
+    if now - float(_OLLAMA_REACHABLE_CACHE.get("ts", 0.0)) < 60.0:
+        return bool(_OLLAMA_REACHABLE_CACHE.get("ok", True))
+    ok = False
+    try:
+        req = urllib.request.Request(f"{ollama_url}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            ok = 200 <= int(getattr(resp, "status", 200)) < 500
+    except Exception:
+        ok = False
+    _OLLAMA_REACHABLE_CACHE["ts"] = now
+    _OLLAMA_REACHABLE_CACHE["ok"] = ok
+    return ok
+
+
 def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> str:
     """Uses Local Ollama (gemma2:2b) + 7-language history-aware rotation + safe spacing/name/phone variation while keeping facts 100% intact."""
     base_tpl = str(job.get("templateText") or job.get("messageText") or "").strip()
@@ -279,6 +298,8 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
 
     ollama_url = str(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
     ollama_model = str(os.environ.get("OLLAMA_CHAT_MODEL") or "gemma2:2b").strip()
+    if not _is_ollama_reachable(ollama_url):
+        return fallback_msg
     try:
         sys_prompt = (
             f"Target style: {_STYLE_LABELS[style]}. {_STYLE_PROMPTS[style]} "
@@ -437,7 +458,10 @@ def _append_event(events: List[Dict[str, Any]], kind: str, chat: str, question: 
         "confidence": round(float(conf or 0), 3),
         "source": source,
     })
-    return events[-50:]
+    # Mutate in-place so the caller's events list reference never detaches once len > 50
+    if len(events) > 50:
+        del events[:-50]
+    return events
 
 
 def _save_local_qa_log(chat_key: str, sender: str, q: str, ans: str, src: str, conf: float, human: bool) -> None:
@@ -641,8 +665,10 @@ def _dismiss_whatsapp_modals(page: Any) -> bool:
 
 
 def _normalize_wa_digits(raw_phone: str) -> str:
-    """Normalizes 10-digit Indian (+91) and 11-digit China (+86) mobile numbers cleanly before /send?phone=."""
+    """Normalizes 10/11-digit Indian (+91) and 11-digit China (+86) mobile numbers cleanly before /send?phone=."""
     digits = re.sub(r"\D", "", str(raw_phone or ""))
+    if len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
     if len(digits) == 10 and digits[0] in "6789":
         return "91" + digits
     if len(digits) == 11 and re.match(r"^1[3-9]\d{9}$", digits):
@@ -676,14 +702,23 @@ def _clear_search_filter(page: Any) -> None:
 
 def _open_chat_by_name(page: Any, chat_name: str) -> bool:
     try:
-        search_box = page.locator('div[contenteditable="true"][data-tab="3"]').first
-        if search_box.count() > 0:
+        search_box = None
+        for s_sel in (
+            'div[contenteditable="true"][data-tab="3"]',
+            '#side div[contenteditable="true"][role="textbox"]',
+            'div[aria-label*="Search" i][contenteditable="true"]',
+        ):
+            loc = page.locator(s_sel).first
+            if loc.count() > 0:
+                search_box = loc
+                break
+        if search_box is not None:
             search_box.click()
             page.keyboard.press("Control+A")
             page.keyboard.press("Backspace")
             page.keyboard.type(chat_name[:40], delay=35)
-            time.sleep(1.4)
-            first_row = page.locator('#pane-side div[role="listitem"]').first
+            time.sleep(1.5)
+            first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
             if first_row.count() > 0:
                 first_row.click()
                 time.sleep(1.0)
@@ -730,6 +765,112 @@ def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes
     return "loading", None
 
 
+def _extract_open_chat_title(page: Any) -> str:
+    for hsel in (
+        "#main header span[dir='auto']",
+        "#main header span[title]",
+        "header span[dir='auto']",
+        "header span[title]",
+    ):
+        try:
+            hloc = page.locator(hsel).first
+            if hloc.count() > 0:
+                val = (hloc.get_attribute("title") or hloc.inner_text() or "").strip()
+                if val:
+                    return val
+        except Exception:
+            continue
+    return "Client"
+
+
+def _extract_open_chat_phone(
+    page: Any,
+    bubbles: Optional[List[Dict[str, Any]]] = None,
+    header_title: str = "",
+    state: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolves sender mobile digits for the active chat (works for both unsaved numbers and saved contacts)."""
+    # 1. Check bubble data-id JIDs (e.g. false_918383897299@c.us_...)
+    for b in reversed(bubbles or []):
+        cand = re.sub(r"\D", "", str(b.get("senderPhone") or ""))
+        if 10 <= len(cand) <= 15:
+            return cand[-10:] if len(cand) >= 10 else cand
+
+    # 2. Check #main header attributes or visible subtitle
+    try:
+        hdr_info = page.evaluate(
+            """() => {
+              const main = document.querySelector('#main');
+              if (!main) return '';
+              const hdr = main.querySelector('header');
+              if (!hdr) return '';
+              const pieces = [hdr.innerText || ''];
+              for (const el of hdr.querySelectorAll('[data-id],[title],[aria-label]')) {
+                const a = el.getAttribute('data-id') || el.getAttribute('title') || el.getAttribute('aria-label') || '';
+                if (a) pieces.push(a);
+              }
+              return pieces.join(' ');
+            }"""
+        )
+        m_jid = re.search(r"(\d{10,15})@(?:c\.us|s\.whatsapp\.net)", str(hdr_info or ""))
+        if m_jid:
+            return m_jid.group(1)[-10:]
+        m_tel = re.search(r"\+?\d[\d\s\-]{8,16}\d", str(hdr_info or ""))
+        if m_tel:
+            d = re.sub(r"\D", "", m_tel.group(0))
+            if 10 <= len(d) <= 15:
+                return d[-10:]
+    except Exception:
+        pass
+
+    # 3. Direct digits in header_title
+    m_hdr = re.search(r"\+?\d[\d\s\-]{8,16}\d", header_title or "")
+    if m_hdr:
+        d = re.sub(r"\D", "", m_hdr.group(0))
+        if 10 <= len(d) <= 15:
+            return d[-10:]
+
+    # 4. Cached resolved phone in bot state
+    if state and header_title:
+        cached_p = str(state.get("resolved_chat_phones", {}).get(header_title) or "").strip()
+        if cached_p:
+            return cached_p
+
+    # 5. Sidebar known contacts index
+    if header_title and os.path.exists(KNOWN_CHATS_PATH):
+        try:
+            known = json.load(open(KNOWN_CHATS_PATH, "r", encoding="utf-8"))
+            if isinstance(known, list):
+                low_t = header_title.strip().lower()
+                for item in known:
+                    c_name = str(item.get("name") or item.get("chatKey") or "").strip().lower()
+                    if c_name == low_t:
+                        p = re.sub(r"\D", "", str(item.get("phone") or ""))
+                        if len(p) >= 10:
+                            if state is not None:
+                                state.setdefault("resolved_chat_phones", {})[header_title] = p[-10:]
+                            return p[-10:]
+        except Exception:
+            pass
+
+    return ""
+
+
+def _build_localized_read_ack(lang: Optional[str]) -> str:
+    l = str(lang or "").strip().lower()
+    if l == "hindi":
+        return "नमस्ते, आपका मैसेज मिल गया है — हमारी टीम डिटेल्स चेक करके तुरंत अपडेट शेयर कर रही है 🙂"
+    if l == "english":
+        return "Hi! We received your message — our coordinator is checking the details and will update you shortly 🙂"
+    if l == "chinese":
+        return "您好，已收到您的消息 — 我们的客服正在核对详情，马上回复您 🙂"
+    if l == "tamil":
+        return "வணக்கம், உங்கள் செய்தி கிடைத்தது — எங்கள் குழு விவரங்களைச் சரிபார்த்து விரைவில் பதில் அளிக்கும் 🙂"
+    if l == "punjabi":
+        return "ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਤੁਹਾਡਾ ਸੁਨੇਹਾ ਮਿਲ ਗਿਆ ਹੈ — ਸਾਡੀ ਟੀਮ ਵੇਰਵੇ ਚੈੱਕ ਕਰਕੇ ਹੁਣੇ ਅਪਡੇਟ ਦਿੰਦੀ ਹੈ 🙂"
+    return "Haanji sir, aapka message read kar liya hai — humare coordinator details verify karke abhi update share karte hain 👍"
+
+
 def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
     """
     Universal 2026 WhatsApp Web chat-bubble reader.
@@ -748,14 +889,14 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
               let nodes = Array.from(main.querySelectorAll('div.message-in, div.message-out'));
               let usedDataId = false;
               if (nodes.length === 0) {
-                nodes = Array.from(main.querySelectorAll('[data-id]'));
+                nodes = Array.from(main.querySelectorAll('[data-testid="msg-container"], [data-id]'));
                 usedDataId = true;
               }
 
               const out = [];
               nodes.forEach((el, domIdx) => {
                 const cls = String(el.className || '');
-                const hasTextEl = !!el.querySelector('.selectable-text, [data-pre-plain-text]');
+                const hasTextEl = !!el.querySelector('.selectable-text, [data-testid="selectable-text"], [data-pre-plain-text]');
                 const hasMedia = !!el.querySelector('img[src^="blob:"], [title*=".pdf" i], [title*=".jpg" i], [title*=".jpeg" i], [title*=".png" i], [title*=".webp" i], [title*=".xlsx" i], [title*=".xls" i], [title*=".csv" i], [title*=".docx" i], [title*=".doc" i], [title*=".txt" i], [data-testid="document-thumb"], button[aria-label*="Play voice" i], span[data-icon*="audio" i]');
                 if (usedDataId && !hasTextEl && !hasMedia) return;
 
@@ -784,7 +925,7 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                   }
                 }
 
-                const selEls = Array.from(el.querySelectorAll('span.selectable-text, .selectable-text'))
+                const selEls = Array.from(el.querySelectorAll('span.selectable-text, .selectable-text, [data-testid="selectable-text"]'))
                   .filter(s => !s.closest('[data-testid="quoted-message"]'));
                 const txtParts = [];
                 for (const s of selEls) {
@@ -801,12 +942,15 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                 const prePlain = el.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || '';
                 const dataIdAttr = el.getAttribute('data-id') || el.closest('[data-id]')?.getAttribute('data-id') || '';
                 const msgUid = String(dataIdAttr || prePlain || ('idx_' + domIdx)).trim();
+                const jidM = String(dataIdAttr || '').match(/(?:^|_)(?:true|false)_(\\d{10,15})@(?:c\\.us|s\\.whatsapp\\.net)|(\\d{10,15})@(?:c\\.us|s\\.whatsapp\\.net)/i);
+                const senderPhone = (jidM && (jidM[1] || jidM[2])) ? (jidM[1] || jidM[2]) : '';
                 const docEl = el.querySelector('[title*="." i], [data-testid="document-thumb"] [title], [data-icon*="document" i]');
                 const docTitleText = docEl ? (docEl.getAttribute('title') || docEl.innerText || '').trim() : '';
                 out.push({
                   domIdx,
                   usedDataId,
                   msgUid,
+                  senderPhone,
                   prePlain,
                   dir,
                   text: txtParts.join(' ').trim(),
@@ -961,21 +1105,15 @@ def _extract_trailing_incoming_bubbles(
     page: Any,
     max_trailing: int = 10,
     bot_sent_prefixes: Optional[set[str]] = None,
+    replied_sigs: Optional[set[str]] = None,
+    bubbles: Optional[List[Dict[str, Any]]] = None,
+    skip_media_download: bool = False,
 ) -> tuple[str, List[Dict[str, Any]]]:
-    """Extracts contact title and unreplied trailing incoming bubbles (even when rapid questions arrived while bot sent an earlier reply)."""
-    header_title = "Client"
-    for hsel in ("#main header span[dir='auto']", "#main header span[title]", "header span[dir='auto']", "header span[title]"):
-        try:
-            hloc = page.locator(hsel).first
-            if hloc.count() > 0:
-                val = (hloc.get_attribute("title") or hloc.inner_text() or "").strip()
-                if val:
-                    header_title = val
-                    break
-        except Exception:
-            continue
+    """Extracts contact title and unreplied trailing incoming bubbles (skipping expensive media downloads for already-replied IDs)."""
+    header_title = _extract_open_chat_title(page)
 
-    bubbles = _list_chat_bubbles_with_direction(page)
+    if bubbles is None:
+        bubbles = _list_chat_bubbles_with_direction(page)
     if not bubbles:
         return header_title, []
 
@@ -994,12 +1132,27 @@ def _extract_trailing_incoming_bubbles(
     trailing = trailing[-max(1, max_trailing):]
 
     out_items: List[Dict[str, Any]] = []
+    replied_set = replied_sigs or set()
     for b in trailing:
         q_text = str(b.get("text") or "").strip()
-        img_b64, pdf_b64, pdf_name, audio_b64, audio_mime = _extract_bubble_media(page, b)
-        if q_text or img_b64 or pdf_b64 or audio_b64:
+        msg_uid = str(b.get("msgUid") or "")
+        pdf_name_hint = str(b.get("pdfName") or "")
+        raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if b.get('hasImg') else 0}::{1 if b.get('hasPdf') else 0}::{1 if b.get('hasVoice') else 0}:{pdf_name_hint if b.get('hasPdf') else ''}"
+        msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+        if raw_sig in replied_set or msg_sig in replied_set:
+            continue
+
+        if skip_media_download:
+            img_b64, pdf_b64, pdf_name, audio_b64, audio_mime = (None, None, pdf_name_hint or None, None, None)
+        else:
+            img_b64, pdf_b64, pdf_name, audio_b64, audio_mime = _extract_bubble_media(page, b)
+
+        if q_text or img_b64 or pdf_b64 or audio_b64 or b.get("hasImg") or b.get("hasPdf") or b.get("hasVoice"):
             out_items.append({
-                "msg_uid": str(b.get("msgUid") or ""),
+                "msg_uid": msg_uid,
+                "raw_sig": raw_sig,
+                "msg_sig": msg_sig,
+                "sender_phone": str(b.get("senderPhone") or ""),
                 "pre_plain": str(b.get("prePlain") or ""),
                 "text": q_text,
                 "img_b64": img_b64,
@@ -1085,6 +1238,7 @@ def _handle_open_chat_if_needed(
     cfg: Dict[str, Any],
     baseline_only: bool = False,
     connected_ts: float = 0.0,
+    from_unread: bool = False,
 ) -> bool:
     bot_sent_map = state.setdefault("bot_sent_out_sigs", {})
     no_copy_mode = cfg.get("dataSyncMode") == "no_copy"
@@ -1095,29 +1249,42 @@ def _handle_open_chat_if_needed(
 
     # Up to 3 rapid passes so any new questions arriving while Q1 was thinking are also answered sequentially 1-by-1!
     for pass_idx in range(3):
-        header_title, initial_check_items = _extract_trailing_incoming_bubbles(page, max_trailing=10)
+        all_bubbles = _list_chat_bubbles_with_direction(page)
+        header_title = _extract_open_chat_title(page)
         sent_prefixes = set(str(x) for x in bot_sent_map.get(header_title, []))
-        header_title, trailing_items = _extract_trailing_incoming_bubbles(page, max_trailing=10, bot_sent_prefixes=sent_prefixes)
+        replied_set = set(str(k) for k in state.get("replied_sigs", {}).keys())
+        header_title, trailing_items = _extract_trailing_incoming_bubbles(
+            page,
+            max_trailing=10,
+            bot_sent_prefixes=sent_prefixes,
+            replied_sigs=replied_set,
+            bubbles=all_bubbles,
+            skip_media_download=baseline_only,
+        )
         if not trailing_items:
             break
 
+        sender_phone = _extract_open_chat_phone(page, all_bubbles, header_title, state)
+        if sender_phone and header_title:
+            state.setdefault("resolved_chat_phones", {})[header_title] = sender_phone
+
         if baseline_only:
             for item in trailing_items:
-                q_text = item["text"]
-                msg_uid = str(item.get("msg_uid") or "")
-                raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}::{1 if item.get('audio_b64') else 0}:{item['pdf_name'] or ''}"
-                msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+                msg_sig = str(item.get("msg_sig") or "")
+                if not msg_sig:
+                    q_text = item["text"]
+                    msg_uid = str(item.get("msg_uid") or "")
+                    raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}::{1 if item.get('audio_b64') else 0}:{item['pdf_name'] or ''}"
+                    msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
                 state.setdefault("replied_sigs", {})[msg_sig] = time.time()
             _save_bot_state(state)
             return False
 
-        all_bubbles = _list_chat_bubbles_with_direction(page)
         ctx_lines: List[str] = []
         for cb in all_bubbles[:-len(trailing_items)][-6:]:
             c_txt = str(cb.get("text") or "").strip()
             if c_txt:
                 ctx_lines.append(f"{'Me' if cb.get('dir') == 'out' else header_title}: {c_txt[:180]}")
-        recent_ctx_str = "\n".join(ctx_lines)
 
         new_items_in_pass = 0
         for idx_b, item in enumerate(trailing_items):
@@ -1129,15 +1296,19 @@ def _handle_open_chat_if_needed(
             pdf_name = item["pdf_name"]
             audio_b64 = item.get("audio_b64")
             audio_mime = item.get("audio_mime")
+            item_phone = sender_phone or str(item.get("sender_phone") or "")
             prior_burst_ctx = [str(p.get("text") or "").strip()[:180] for p in trailing_items[:idx_b] if str(p.get("text") or "").strip()]
             item_recent_ctx = "\n".join(ctx_lines + [f"{header_title}: {t}" for t in prior_burst_ctx])
-            raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}::{1 if audio_b64 else 0}:{pdf_name or ''}"
-            msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+            raw_sig = str(item.get("raw_sig") or f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}::{1 if audio_b64 else 0}:{pdf_name or ''}")
+            msg_sig = str(item.get("msg_sig") or hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24])
             if raw_sig in state.get("replied_sigs", {}) or msg_sig in state.get("replied_sigs", {}):
                 continue
 
             msg_ts = _parse_pre_plain_epoch(pre_plain)
-            fresh_cutoff = max(connected_ts - 180.0, time.time() - 1200.0) if connected_ts > 0 else (time.time() - 1200.0)
+            if from_unread:
+                fresh_cutoff = time.time() - 259200.0
+            else:
+                fresh_cutoff = max(connected_ts - 600.0, time.time() - 7200.0) if connected_ts > 0 else (time.time() - 7200.0)
             if msg_ts is not None and msg_ts < fresh_cutoff:
                 state.setdefault("replied_sigs", {})[msg_sig] = time.time()
                 continue
@@ -1155,6 +1326,7 @@ def _handle_open_chat_if_needed(
                 "chatKey": header_title,
                 "accountOwnerPhone": owner_phone,
                 "senderName": header_title,
+                "senderPhone": item_phone,
                 "messageText": q_text,
                 "recentChatContext": item_recent_ctx,
                 "imageBase64": img_b64,
@@ -1186,6 +1358,7 @@ def _handle_open_chat_if_needed(
                         "action": "dispatcher_bill_parse",
                         "chatKey": header_title,
                         "senderName": header_title,
+                        "senderPhone": item_phone,
                         "messageText": q_text,
                         "imageBase64": img_b64,
                     })
@@ -1212,8 +1385,8 @@ def _handle_open_chat_if_needed(
             effective_conf = conf_score
             effective_src = str(res.get("replySource", "ML") or "ML")
             should_send_now = bool(cfg["mlModeEnabled"] and res.get("shouldReply") and reply_to_send and conf_score >= min_conf)
-            if cfg["mlModeEnabled"] and not should_send_now:
-                reply_to_send = "Haanji sir, aapka message read kar liya hai — humare coordinator details verify karke abhi update share karte hain 👍"
+            if cfg["mlModeEnabled"] and not should_send_now and not res.get("suppressAutoAck"):
+                reply_to_send = _build_localized_read_ack(res.get("detectedLang"))
                 effective_conf = max(conf_score, 0.78)
                 effective_src = "READ_MANDATORY_ACK"
                 should_send_now = True
@@ -1587,13 +1760,18 @@ def _open_chat_by_phone_or_name(page: Any, target_chat: str, target_phone: str) 
     _dismiss_whatsapp_modals(page)
     if target_chat and not target_chat.isdigit() and _open_chat_by_name(page, target_chat):
         return True, "sidebar_name"
-    if target_phone and len(target_phone) >= 10 and _open_chat_by_name(page, target_phone[-10:]):
-        return True, "sidebar_phone"
-    if target_phone and len(target_phone) >= 10:
-        wa_digits = _normalize_wa_digits(target_phone)
+    clean_digits = re.sub(r"\D", "", str(target_phone or ""))
+    if clean_digits and len(clean_digits) < 10:
+        return False, "invalid_phone"
+    wa_digits = _normalize_wa_digits(clean_digits) if clean_digits else ""
+    if clean_digits and len(clean_digits) >= 10:
+        if _open_chat_by_name(page, clean_digits[-10:]):
+            return True, "sidebar_phone"
+        if wa_digits and _open_chat_by_name(page, f"+{wa_digits}"):
+            return True, "sidebar_intl_phone"
         try:
             page.goto(f"https://web.whatsapp.com/send?phone={wa_digits}", wait_until="domcontentloaded")
-            deadline = time.time() + 12.0
+            deadline = time.time() + 24.0
             while time.time() < deadline:
                 if _locate_message_composer(page) is not None:
                     return True, "send_url"
@@ -1932,6 +2110,7 @@ def run_whatsapp_qr_bot() -> None:
 
                     # 0. STRICT SEQUENTIAL RULE: First finish answering any NEW incoming bubble in open #main chat before opening a new chat!
                     did_handle_open = _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts)
+                    handled_unread_this_tick = did_handle_open
 
                     # Only open the next unread/updated chat from #pane-side if ML mode + quota allow AND current chat has no pending reply!
                     unread_badges = page.locator(
@@ -1941,28 +2120,42 @@ def run_whatsapp_qr_bot() -> None:
                         '#pane-side [data-testid="icon-unread-count"]'
                     )
                     if not did_handle_open and cfg["mlModeEnabled"] and _can_send_under_antiban_quota(state):
-                        # Helper: never open a chat whose preview shows strictly confidential BL/port/buying cost query (avoid false Blue Tick)
+                        # Only avoid previews that are explicit confidential B/L/port/cost probes (never block by date or weekday!)
                         def _preview_safe_to_open(row_txt: str) -> bool:
                             low_p = (row_txt or "").lower()
                             if not low_p:
                                 return True
-                            if re.search(r"\b(?:yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}/\d{1,2}/\d{2,4})\b|कल", low_p):
-                                return False
                             has_blocked_p = bool(re.search(r"\b(?:khatuwas|nhava\s*sheva|mundra|tkd|jnpt|dadri|pipavav|garhi|b/l|bill\s+of\s+lading|buying\s+cost|margin)\b", low_p))
-                            has_safe_p = bool(re.search(r"\b(?:ussi|usi|rate|price|shoe|led|bag|toy|eta|delivery)\b", low_p))
+                            has_safe_p = bool(re.search(r"\b(?:ussi|usi|rate|price|shoe|led|bag|toy|eta|delivery|receipt|rs-|as-|yw-)\b", low_p))
                             return not (has_blocked_p and not has_safe_p)
 
-                        if unread_badges.count() > 0:
+                        skipped_unread_map = state.setdefault("skipped_unread_until", {})
+                        now_unread_ts = time.time()
+                        u_cnt = min(6, unread_badges.count())
+                        opened_badge = False
+                        for b_idx in range(u_cnt):
+                            badge = unread_badges.nth(b_idx)
                             try:
-                                row_el = unread_badges.first.locator("xpath=ancestor::div[@role='listitem' or @role='row'][1]")
+                                row_el = badge.locator("xpath=ancestor::div[@role='listitem' or @role='row'][1]")
                                 row_preview_txt = re.sub(r"\s+", " ", (row_el.inner_text() or "").strip()) if row_el.count() > 0 else ""
                             except Exception:
+                                row_el = None
                                 row_preview_txt = ""
-                            if _preview_safe_to_open(row_preview_txt):
-                                unread_badges.first.click()
-                                time.sleep(random.uniform(1.0, 1.6))
-                                _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts)
-                        else:
+                            row_sig_k = hashlib.sha256((row_preview_txt[:80] or f"badge_{b_idx}").encode("utf-8")).hexdigest()[:16]
+                            if float(skipped_unread_map.get(row_sig_k, 0)) > now_unread_ts:
+                                continue
+                            if not _preview_safe_to_open(row_preview_txt):
+                                skipped_unread_map[row_sig_k] = now_unread_ts + 90.0
+                                continue
+                            click_target = row_el.first if (row_el is not None and row_el.count() > 0) else badge
+                            click_target.click()
+                            time.sleep(random.uniform(1.0, 1.6))
+                            _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts, from_unread=True)
+                            opened_badge = True
+                            handled_unread_this_tick = True
+                            break
+
+                        if not opened_badge and u_cnt == 0:
                             # 0b. Switch ONLY when top sidebar preview updates with a new incoming message after baseline!
                             first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
                             row_sig = ""
@@ -1983,13 +2176,14 @@ def run_whatsapp_qr_bot() -> None:
                                 first_row.click()
                                 last_top_row_sig = row_sig
                                 time.sleep(1.2)
-                                _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts)
+                                _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts, from_unread=True)
+                                handled_unread_this_tick = True
                             elif row_sig:
                                 last_top_row_sig = row_sig
 
-                    # 1. Process manual employee outbox & only drain broadcast queue when no unread incoming chat is waiting
+                    # 1. Process manual employee outbox & drain broadcast/notification queue whenever no live unread chat was handled this tick
                     _process_manual_outbox(page, state, events)
-                    if unread_badges.count() == 0:
+                    if not handled_unread_this_tick:
                         _process_notification_queue(page, state, events)
                         _dismiss_whatsapp_modals(page)
 

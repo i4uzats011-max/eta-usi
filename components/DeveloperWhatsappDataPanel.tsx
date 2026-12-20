@@ -1,7 +1,32 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Database, FileText, Image as ImageIcon, Link2, MessageSquare, Phone, RefreshCw, ShieldAlert, Trash2, Users } from 'lucide-react';
+import {
+  Database,
+  FileText,
+  Image as ImageIcon,
+  Link2,
+  MessageSquare,
+  Phone,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  Unlock,
+  Users,
+} from 'lucide-react';
+
+interface VipAccessNumber {
+  phone10: string;
+  normalizedPhone: string;
+  displayPhone: string;
+  label: string;
+  allWhatsappLogins: boolean;
+  noPrivacyRestrictions: boolean;
+  addedBy: string;
+  addedAt: string;
+}
 
 interface WaAccountBucket {
   accountOwnerPhone: string;
@@ -44,6 +69,29 @@ export default function DeveloperWhatsappDataPanel() {
   const [expandedDocsKey, setExpandedDocsKey] = useState<string | null>(null);
   const [banner, setBanner] = useState('');
 
+  // Full-Access VIP WhatsApp Numbers Manager (All WhatsApp Logins, Zero Privacy Restrictions)
+  const [vipNumbers, setVipNumbers] = useState<VipAccessNumber[]>([]);
+  const [vipLoading, setVipLoading] = useState(true);
+  const [newVipPhone, setNewVipPhone] = useState('');
+  const [newVipLabel, setNewVipLabel] = useState('');
+  const [vipSaving, setVipSaving] = useState(false);
+  const [vipBanner, setVipBanner] = useState('');
+
+  const loadVipNumbers = useCallback(async () => {
+    setVipLoading(true);
+    try {
+      const res = await fetch('/api/developer/whatsapp-access', { cache: 'no-store' });
+      const data = await res.json();
+      if (res.ok && data?.success && Array.isArray(data.numbers)) {
+        setVipNumbers(data.numbers);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setVipLoading(false);
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
@@ -67,7 +115,61 @@ export default function DeveloperWhatsappDataPanel() {
 
   useEffect(() => {
     loadData();
-  }, [loadData]);
+    loadVipNumbers();
+  }, [loadData, loadVipNumbers]);
+
+  const handleAddVipNumber = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newVipPhone.trim()) return;
+    setVipSaving(true);
+    setVipBanner('');
+    try {
+      const res = await fetch('/api/developer/whatsapp-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: newVipPhone.trim(), label: newVipLabel.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setVipNumbers(Array.isArray(data.numbers) ? data.numbers : []);
+        setNewVipPhone('');
+        setNewVipLabel('');
+        setVipBanner(
+          data.alreadyExists
+            ? `✅ Number updated (${data.entry?.phone10}) — Full Access active across all WhatsApp logins.`
+            : `✅ Added +${data.entry?.normalizedPhone || data.entry?.phone10} — Full Access (no privacy restrictions) enabled across all WhatsApp logins.`,
+        );
+      } else {
+        setVipBanner(`⚠️ ${data?.error || 'Could not add number.'}`);
+      }
+    } finally {
+      setVipSaving(false);
+    }
+  };
+
+  const handleRemoveVipNumber = async (phone10: string) => {
+    if (!window.confirm(`Remove full-access rights for ${phone10}?\nThis number will revert to standard public-level Receipt/Container & Marka-profile access.`)) {
+      return;
+    }
+    setVipSaving(true);
+    setVipBanner('');
+    try {
+      const res = await fetch('/api/developer/whatsapp-access', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: phone10 }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setVipNumbers(Array.isArray(data.numbers) ? data.numbers : []);
+        setVipBanner(`🗑️ Removed ${phone10} from Full-Access VIP list.`);
+      } else {
+        setVipBanner(`⚠️ ${data?.error || 'Could not remove number.'}`);
+      }
+    } finally {
+      setVipSaving(false);
+    }
+  };
 
   const handleDeleteByMobile = async (accountOwnerPhone: string) => {
     const label =
@@ -103,6 +205,97 @@ export default function DeveloperWhatsappDataPanel() {
 
   return (
     <div className="space-y-5 font-mono text-xs">
+      {/* FULL-ACCESS VIP NUMBERS MANAGER (Developer Only · Applies Across ALL WhatsApp Logins) */}
+      <div className="bg-slate-950 border border-cyan-500/40 rounded-2xl p-4 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-black text-white flex items-center gap-2">
+              <Unlock className="w-4 h-4 text-cyan-400" />
+              <span>WhatsApp Full-Access VIP Numbers (All Logins · Zero Privacy Restrictions)</span>
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+              ये खास नंबर किसी भी WhatsApp लॉगिन से कुछ भी पूछ सकते हैं — मार्का, रिसीट नंबर, कंटेनर नंबर, इमेज, डॉक्यूमेंट, कॉस्ट, B/L या पार्टी डिटेल्स — कोई प्रोफाइल चेक या प्राइवेसी प्रतिबंध लागू नहीं होता। अन्य नंबर केवल पब्लिक-लेवल जानकारी पा सकते हैं (रिसीट/कंटेनर पर बिना प्रोफाइल चेक के सीधा जवाब, और मार्का पर प्रोफाइल एलिजिबिलिटी चेक के बाद)।
+            </p>
+          </div>
+          <span className="px-2.5 py-1 rounded-full bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold shrink-0 flex items-center gap-1">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>{vipNumbers.length} Active VIP Numbers</span>
+          </span>
+        </div>
+
+        <form onSubmit={handleAddVipNumber} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+          <input
+            type="text"
+            value={newVipPhone}
+            onChange={(e) => setNewVipPhone(e.target.value)}
+            placeholder="Mobile Number (e.g. 8383897299 or +91 8882396146)"
+            className="sm:col-span-5 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white outline-none focus:border-cyan-400"
+            required
+          />
+          <input
+            type="text"
+            value={newVipLabel}
+            onChange={(e) => setNewVipLabel(e.target.value)}
+            placeholder="Optional Label / Name (e.g. Owner, Director)"
+            className="sm:col-span-4 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white outline-none focus:border-cyan-400"
+          />
+          <button
+            type="submit"
+            disabled={vipSaving || !newVipPhone.trim()}
+            className="sm:col-span-3 px-3 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Plus className="w-4 h-4" />
+            <span>{vipSaving ? 'Saving...' : 'Add Full-Access Number'}</span>
+          </button>
+        </form>
+
+        {vipBanner && (
+          <div className="p-2.5 rounded-xl bg-slate-900 border border-cyan-500/40 text-cyan-200 text-[11px]">
+            {vipBanner}
+          </div>
+        )}
+
+        {vipLoading ? (
+          <div className="text-[11px] text-slate-400 py-2">Loading full-access numbers...</div>
+        ) : vipNumbers.length === 0 ? (
+          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 text-[11px]">
+            No full-access VIP numbers configured. Add a mobile number above.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {vipNumbers.map((v) => (
+              <div
+                key={v.phone10}
+                className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Phone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="font-black text-white text-xs">{v.displayPhone}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px]">
+                      ALL LOGINS · FULL ACCESS
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-1 truncate">
+                    {v.label || 'VIP Full Access'} · Added by {v.addedBy}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={vipSaving}
+                  onClick={() => handleRemoveVipNumber(v.phone10)}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 shrink-0"
+                  title={`Remove ${v.displayPhone}`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Remove</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       <div className="bg-slate-950 border border-emerald-500/30 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-black text-white flex items-center gap-2">

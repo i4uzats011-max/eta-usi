@@ -126,6 +126,7 @@ export default function PrivateWhatsappQrPage() {
 
   // Test ML Query Sandbox
   const [testInput, setTestInput] = useState('');
+  const [testSenderPhone, setTestSenderPhone] = useState('');
   const [testOutput, setTestOutput] = useState<any>(null);
   const [testingMl, setTestingMl] = useState(false);
 
@@ -268,7 +269,11 @@ export default function PrivateWhatsappQrPage() {
       const res = await fetch('/api/local/whatsapp-qr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'test_query', messageText: testInput.trim() }),
+        body: JSON.stringify({
+          action: 'test_query',
+          messageText: testInput.trim(),
+          senderPhone: testSenderPhone.trim(),
+        }),
       });
       const data = await res.json();
       setTestOutput(data?.testResult || null);
@@ -313,7 +318,9 @@ export default function PrivateWhatsappQrPage() {
       const data = await res.json();
       if (res.ok && data?.success) {
         setBroadcastFeedback(
-          `✅ Queued ${data.queuedCount} numbers for 1-by-1 Anti-Ban sending (typing keystroke-by-keystroke with 55–135s+ gaps in VPS background).`,
+          data.botRunning === false
+            ? `✅ Queued ${data.queuedCount} numbers, ⚠️ par WhatsApp bot abhi RUNNING nahi hai — upar Connect/Start Bot chalane par hi yeh queue 1-by-1 send hogi.`
+            : `✅ Queued ${data.queuedCount} numbers for 1-by-1 Anti-Ban sending (typing keystroke-by-keystroke with 55–135s+ gaps in VPS background).`,
         );
         setBroadcastMessage('');
         await fetchState();
@@ -893,7 +900,14 @@ export default function PrivateWhatsappQrPage() {
                 <Sparkles className="w-4 h-4" />
                 <span>Test ML Reply &amp; Anti-Leak Guard (Know = Reply, Unsure = NO REPLY)</span>
               </div>
-              <form onSubmit={handleTestMlQuery} className="flex gap-2">
+              <form onSubmit={handleTestMlQuery} className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={testSenderPhone}
+                  onChange={(e) => setTestSenderPhone(e.target.value)}
+                  placeholder="Phone (opt: 8383897299 = VIP)"
+                  className="sm:w-44 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white font-mono outline-none focus:border-cyan-400"
+                />
                 <input
                   type="text"
                   value={testInput}

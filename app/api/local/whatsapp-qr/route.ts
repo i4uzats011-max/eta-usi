@@ -510,9 +510,11 @@ export async function POST(req: NextRequest) {
     if (action === 'test_query') {
       await connectToDatabase().catch(() => {});
       const messageText = String(body?.messageText || '').trim();
+      const senderPhone = String(body?.senderPhone || '').trim();
       const res = await analyzeAndRespondWhatsappQuery({
-        chatKey: 'employee_sandbox_test',
+        chatKey: senderPhone || 'employee_sandbox_test',
         senderName: getAuthenticatedUser(req).username,
+        senderPhone,
         messageText,
         dryRun: true,
       });
@@ -706,6 +708,7 @@ export async function POST(req: NextRequest) {
         queuedCount,
         totalRecipients: sortedRecipients.length,
         totalQueueLength: existingQueue.length,
+        botRunning: isAnyBotRunning(),
       });
     }
 
