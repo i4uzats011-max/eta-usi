@@ -98,6 +98,8 @@ export async function POST(req: NextRequest) {
       imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,
       pdfBase64: body?.pdfBase64 ? String(body.pdfBase64) : undefined,
       pdfFileName: body?.pdfFileName ? String(body.pdfFileName) : undefined,
+      audioBase64: body?.audioBase64 ? String(body.audioBase64) : undefined,
+      audioMimeType: body?.audioMimeType ? String(body.audioMimeType) : undefined,
       chatWasOpenedOnWhatsapp: Boolean(body?.chatWasOpenedOnWhatsapp),
       noCopy,
     });

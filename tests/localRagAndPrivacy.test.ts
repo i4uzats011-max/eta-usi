@@ -17,6 +17,7 @@ import {
   ingestWhatsappChatHistory,
   isRecentChinaDateReceiptCode,
   learnWhatsappHumanReply,
+  transcribeWhatsappAudioNote,
 } from '../lib/whatsappVectorMlModel';
 
 test('sanitizePublicChatbotOutput masks internal USSI, ISO container, BL, and Khatuwas/port names while keeping receipt numbers', () => {
@@ -206,4 +207,44 @@ test('isRecentChinaDateReceiptCode identifies ±2 days YYMMDD China receipts and
   const dateReply = formatDiplomaticEtaWindow(iso, 'hindi', 'date');
   assert.doesNotMatch(dateReply, /\b30\s*(?:दिन|days|din)/i);
   assert.match(dateReply, /\d+\s+[A-Za-z]{3}/);
+});
+
+test('WhatsApp asks confirmation on ambiguous IDs (USA 385 / USSI 385 / bare 385) and handles tracking link privacy cleanly', async () => {
+  const resUsa = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'clarify_usa_385',
+    messageText: 'USA 385 kab aayega',
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(resUsa.shouldReply, true);
+  assert.match(resUsa.replyText, /USSI-385/);
+  assert.match(resUsa.replyText, /confirm|कन्फर्म/i);
+
+  const resBare = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'clarify_bare_385',
+    messageText: '385',
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(resBare.shouldReply, true);
+  assert.match(resBare.replyText, /385/);
+
+  // Rate inquiries with numeric KG must NOT falsely trigger USSI confirmation
+  const resRate = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'rate_100_kg',
+    messageText: '100 kg shoes rate kya hai',
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(resRate.shouldReply, true);
+  assert.doesNotMatch(resRate.replyText, /USSI-100/);
+
+  // Public tracking links pass privacy checks safely
+  const linkPriv = containsWhatsappCustomerPrivateData(
+    'Public Tracking Link: https://easyaccountindia.tech/track/trk_abc123 — track 24/7',
+  );
+  assert.equal(linkPriv.isPrivate, false);
+
+  const emptyAudio = await transcribeWhatsappAudioNote('', 'audio/ogg');
+  assert.equal(emptyAudio, '');
 });

@@ -535,7 +535,8 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                 const prePlain = el.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || '';
                 const dataIdAttr = el.getAttribute('data-id') || el.closest('[data-id]')?.getAttribute('data-id') || '';
                 const msgUid = String(dataIdAttr || prePlain || ('idx_' + domIdx)).trim();
-                const docEl = el.querySelector('[title$=".pdf" i], [title*=".pdf" i], [title$=".xlsx" i], [title$=".xls" i], [title$=".csv" i], [title$=".docx" i], [title$=".doc" i], [title$=".txt" i], [title$=".jpg" i], [title$=".jpeg" i], [title$=".png" i], [title$=".webp" i]');
+                const docEl = el.querySelector('[title*="." i], [data-testid="document-thumb"] [title], [data-icon*="document" i]');
+                const docTitleText = docEl ? (docEl.getAttribute('title') || docEl.innerText || '').trim() : '';
                 out.push({
                   domIdx,
                   usedDataId,
@@ -543,10 +544,10 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                   prePlain,
                   dir,
                   text: txtParts.join(' ').trim(),
-                  hasImg: !!el.querySelector('img[src^="blob:"]'),
-                  hasPdf: !!(docEl || el.querySelector('[data-testid="document-thumb"]')),
-                  pdfName: docEl ? (docEl.getAttribute('title') || 'document') : 'document.pdf',
-                  hasVoice: !!el.querySelector('button[aria-label*="Play voice" i], span[data-icon*="audio" i]'),
+                  hasImg: !!el.querySelector('img[src^="blob:"], img[src^="data:image"]'),
+                  hasPdf: !!(el.querySelector('[data-testid="document-thumb"], [data-icon*="document" i], [data-icon="audio-download"]') || /\\.(?:pdf|xlsx|xls|csv|ods|docx|doc|txt|rtf|json|xml|html|md|zip|rar|7z|jpg|jpeg|png|webp|mp3|ogg|opus|m4a|wav)$/i.test(docTitleText)),
+                  pdfName: docTitleText || 'attachment.bin',
+                  hasVoice: !!el.querySelector('button[aria-label*="Play voice" i], button[aria-label*="voice message" i], span[data-icon*="audio" i], span[data-icon="ptt-play"], span[data-icon="ptt-pause"], audio'),
                 });
               });
               return out;
@@ -569,46 +570,111 @@ def _extract_logged_in_owner_phone(page: Any) -> str:
         return ""
 
 
-def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str]]:
+def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
     img_b64: Optional[str] = None
     pdf_b64: Optional[str] = None
     pdf_name: Optional[str] = None
+    audio_b64: Optional[str] = None
+    audio_mime: Optional[str] = None
     dom_sel = "#main [data-id]" if b.get("usedDataId") else "#main div.message-in, #main div.message-out"
     loc = page.locator(dom_sel).nth(int(b.get("domIdx", 0)))
 
     if b.get("hasImg"):
         try:
-            img_el = loc.locator("img[src^='blob:']")
+            img_el = loc.locator("img[src^='blob:'], img[src^='data:image']")
             if img_el.count() > 0:
-                raw_png = img_el.first.screenshot()
-                img_b64 = base64.b64encode(raw_png).decode("ascii")
+                try:
+                    img_el.first.scroll_into_view_if_needed(timeout=2000)
+                    data_url = img_el.first.evaluate(
+                        """async (img) => {
+                          if (!img || !img.src) return '';
+                          if (img.src.startsWith('data:image')) return img.src;
+                          const r = await fetch(img.src);
+                          const blob = await r.blob();
+                          return await new Promise((res) => {
+                            const fr = new FileReader();
+                            fr.onloadend = () => res(String(fr.result || ''));
+                            fr.readAsDataURL(blob);
+                          });
+                        }"""
+                    )
+                    if isinstance(data_url, str) and "base64," in data_url:
+                        img_b64 = data_url.split("base64,", 1)[1]
+                except Exception:
+                    img_b64 = None
+                if not img_b64:
+                    raw_png = img_el.first.screenshot()
+                    img_b64 = base64.b64encode(raw_png).decode("ascii")
         except Exception:
             img_b64 = None
 
+    if b.get("hasVoice"):
+        try:
+            loc.scroll_into_view_if_needed(timeout=2000)
+            audio_count = loc.locator("audio").count()
+            if audio_count == 0:
+                play_btn = loc.locator("button[aria-label*='Play voice' i], button[aria-label*='voice message' i], span[data-icon='ptt-play'], span[data-icon*='audio' i]")
+                if play_btn.count() > 0:
+                    play_btn.first.click(timeout=2500)
+                    page.wait_for_timeout(1200)
+                    loc.evaluate("el => { const a = el.querySelector('audio'); if (a && !a.paused) a.pause(); }")
+            audio_data_url = loc.evaluate(
+                """async (el) => {
+                  const a = el.querySelector('audio');
+                  const src = a && (a.currentSrc || a.src || (a.querySelector('source') && a.querySelector('source').src));
+                  if (!src) return '';
+                  const r = await fetch(src);
+                  const blob = await r.blob();
+                  return await new Promise((res) => {
+                    const fr = new FileReader();
+                    fr.onloadend = () => res(String(fr.result || ''));
+                    fr.readAsDataURL(blob);
+                  });
+                }"""
+            )
+            if isinstance(audio_data_url, str) and "base64," in audio_data_url:
+                header_part, b64_part = audio_data_url.split("base64,", 1)
+                m_mime = re.search(r"data:([^;]+);", header_part)
+                audio_mime = m_mime.group(1) if m_mime else "audio/ogg"
+                audio_b64 = b64_part
+        except Exception:
+            audio_b64 = None
+
     if b.get("hasPdf"):
         try:
-            pdf_name = str(b.get("pdfName") or "document.pdf")
-            doc_title_el = loc.locator("[title$='.pdf' i], [title*='.pdf' i], [title$='.xlsx' i], [title$='.xls' i], [title$='.csv' i], [title$='.docx' i], [title$='.doc' i], [title$='.txt' i], [title$='.jpg' i], [title$='.jpeg' i], [title$='.png' i], [title$='.webp' i]")
-            doc_btn = loc.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], div[role='button'][title*='.' i]")
+            pdf_name = str(b.get("pdfName") or "attachment.pdf")
+            doc_title_el = loc.locator("[title*='.' i]")
+            doc_btn = loc.locator("[data-icon='audio-download'], [data-icon='media-download'], [data-testid='document-thumb'], [data-icon*='document' i], div[role='button'][title*='.' i]")
             if doc_title_el.count() > 0 or doc_btn.count() > 0:
                 dl_target = doc_btn.first if doc_btn.count() > 0 else doc_title_el.first
-                with page.expect_download(timeout=12000) as dl_info:
+                with page.expect_download(timeout=14000) as dl_info:
                     dl_target.click()
                 dl = dl_info.value
                 suggested = getattr(dl, "suggested_filename", "") or pdf_name
                 if suggested:
                     pdf_name = str(suggested)
                 dl_path = dl.path()
-                if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 12 * 1024 * 1024:
+                if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 15 * 1024 * 1024:
                     with open(dl_path, "rb") as pf:
                         raw_bytes = pf.read()
                     low_name = pdf_name.lower()
                     is_img_doc = (
-                        low_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
+                        low_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic"))
                         or raw_bytes[:3] == b"\xff\xd8\xff"
                         or raw_bytes[:4] == b"\x89PNG"
                     )
-                    if is_img_doc:
+                    is_audio_doc = (
+                        low_name.endswith((".ogg", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".amr", ".webm"))
+                        or raw_bytes[:4] == b"OggS"
+                        or raw_bytes[:4] == b"RIFF"
+                        or raw_bytes[:3] == b"ID3"
+                    )
+                    if is_audio_doc:
+                        if not audio_b64:
+                            audio_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                            audio_mime = "audio/mp3" if low_name.endswith(".mp3") else "audio/wav" if low_name.endswith(".wav") else "audio/mp4" if low_name.endswith(".m4a") else "audio/ogg"
+                        pdf_b64 = None
+                    elif is_img_doc:
                         if not img_b64:
                             img_b64 = base64.b64encode(raw_bytes).decode("ascii")
                         pdf_b64 = None
@@ -622,7 +688,7 @@ def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], 
         except Exception:
             pdf_b64 = None
 
-    return img_b64, pdf_b64, pdf_name
+    return img_b64, pdf_b64, pdf_name, audio_b64, audio_mime
 
 
 def _extract_trailing_incoming_bubbles(
@@ -664,8 +730,8 @@ def _extract_trailing_incoming_bubbles(
     out_items: List[Dict[str, Any]] = []
     for b in trailing:
         q_text = str(b.get("text") or "").strip()
-        img_b64, pdf_b64, pdf_name = _extract_bubble_media(page, b)
-        if q_text or img_b64 or pdf_b64:
+        img_b64, pdf_b64, pdf_name, audio_b64, audio_mime = _extract_bubble_media(page, b)
+        if q_text or img_b64 or pdf_b64 or audio_b64:
             out_items.append({
                 "msg_uid": str(b.get("msgUid") or ""),
                 "pre_plain": str(b.get("prePlain") or ""),
@@ -673,6 +739,8 @@ def _extract_trailing_incoming_bubbles(
                 "img_b64": img_b64,
                 "pdf_b64": pdf_b64,
                 "pdf_name": pdf_name,
+                "audio_b64": audio_b64,
+                "audio_mime": audio_mime,
             })
     return header_title, out_items
 
@@ -771,7 +839,7 @@ def _handle_open_chat_if_needed(
             for item in trailing_items:
                 q_text = item["text"]
                 msg_uid = str(item.get("msg_uid") or "")
-                raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}:{item['pdf_name'] or ''}"
+                raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}::{1 if item.get('audio_b64') else 0}:{item['pdf_name'] or ''}"
                 msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
                 state.setdefault("replied_sigs", {})[msg_sig] = time.time()
             _save_bot_state(state)
@@ -793,9 +861,11 @@ def _handle_open_chat_if_needed(
             img_b64 = item["img_b64"]
             pdf_b64 = item["pdf_b64"]
             pdf_name = item["pdf_name"]
+            audio_b64 = item.get("audio_b64")
+            audio_mime = item.get("audio_mime")
             prior_burst_ctx = [str(p.get("text") or "").strip()[:180] for p in trailing_items[:idx_b] if str(p.get("text") or "").strip()]
             item_recent_ctx = "\n".join(ctx_lines + [f"{header_title}: {t}" for t in prior_burst_ctx])
-            raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
+            raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}::{1 if audio_b64 else 0}:{pdf_name or ''}"
             msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
             if raw_sig in state.get("replied_sigs", {}) or msg_sig in state.get("replied_sigs", {}):
                 continue
@@ -807,7 +877,7 @@ def _handle_open_chat_if_needed(
                 continue
 
             norm_q = re.sub(r"\s+", " ", q_text.strip().lower())
-            if norm_q and norm_q in seen_q_in_burst and not img_b64 and not pdf_b64:
+            if norm_q and norm_q in seen_q_in_burst and not img_b64 and not pdf_b64 and not audio_b64:
                 state.setdefault("replied_sigs", {})[msg_sig] = time.time()
                 continue
             if norm_q:
@@ -824,6 +894,8 @@ def _handle_open_chat_if_needed(
                 "imageBase64": img_b64,
                 "pdfBase64": pdf_b64,
                 "pdfFileName": pdf_name,
+                "audioBase64": audio_b64,
+                "audioMimeType": audio_mime,
                 "chatWasOpenedOnWhatsapp": True,
                 "noCopy": no_copy_mode,
             })

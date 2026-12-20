@@ -5,6 +5,7 @@ import WhatsappQaVector from '@/models/WhatsappQaVector';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
+import ReceiptTracking from '@/models/ReceiptTracking';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
@@ -45,6 +46,22 @@ function extractDocxXmlText(buf: Buffer): string {
   return '';
 }
 
+function extractReadableTextRuns(buf: Buffer): string {
+  const runs: string[] = [];
+  let cur = '';
+  for (let i = 0; i < buf.length && runs.length < 400; i++) {
+    const b = buf[i];
+    if ((b >= 32 && b <= 126) || b === 9 || b === 10 || b === 13) {
+      cur += String.fromCharCode(b);
+    } else {
+      if (cur.trim().length >= 4) runs.push(cur.trim());
+      cur = '';
+    }
+  }
+  if (cur.trim().length >= 4) runs.push(cur.trim());
+  return runs.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 async function extractAnyWhatsappDocumentText(fileBase64?: string, fileName?: string): Promise<string> {
   if (!fileBase64) return '';
   const safeName = String(fileName || 'document.pdf').trim() || 'document.pdf';
@@ -55,12 +72,38 @@ async function extractAnyWhatsappDocumentText(fileBase64?: string, fileName?: st
 
   if (buf.subarray(0, 4).toString('latin1') === '%PDF' || low.endsWith('.pdf')) {
     const r = await extractPdfTextWithFallback(buf, { maxChars: 6000 });
-    return r?.text ? `PDF(${safeName}): ${r.text.slice(0, 2500)}` : '';
+    if (r?.text) return `PDF(${safeName}): ${r.text.slice(0, 2500)}`;
+    // Fallback for scanned/complex PDFs via Gemini Flash PDF reader
+    try {
+      const geminiKey =
+        process.env.GEMINI_API_KEY ||
+        (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
+      if (geminiKey) {
+        const resp = await axios.post(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`,
+          {
+            contents: [{
+              parts: [
+                { text: `Extract all receipt numbers, shipment numbers, marks, items, quantities, CBM/KG, and questions from this document (${safeName}) concisely.` },
+                { inlineData: { mimeType: 'application/pdf', data: cleanB64 } },
+              ],
+            }],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 300 },
+          },
+          { timeout: 14000 },
+        );
+        const gTxt = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+        if (gTxt) return `PDF-AI(${safeName}): ${gTxt.slice(0, 2500)}`;
+      }
+    } catch {
+      // ignore fallback error
+    }
+    return '';
   }
-  if (low.endsWith('.xlsx') || low.endsWith('.xls') || low.endsWith('.csv')) {
+  if (low.endsWith('.xlsx') || low.endsWith('.xls') || low.endsWith('.csv') || low.endsWith('.ods') || low.endsWith('.tsv')) {
     const wb = XLSX.read(buf, { type: 'buffer' });
     const parts: string[] = [];
-    for (const sheetName of wb.SheetNames.slice(0, 3)) {
+    for (const sheetName of wb.SheetNames.slice(0, 4)) {
       const csv = XLSX.utils.sheet_to_csv(wb.Sheets[sheetName]);
       if (csv.trim()) parts.push(`[Sheet ${sheetName}] ${csv.trim().slice(0, 900)}`);
     }
@@ -70,9 +113,84 @@ async function extractAnyWhatsappDocumentText(fileBase64?: string, fileName?: st
     const txt = extractDocxXmlText(buf);
     return txt ? `DOCX(${safeName}): ${txt.slice(0, 2500)}` : '';
   }
-  if (low.endsWith('.txt') || low.endsWith('.json') || low.endsWith('.log') || buf.every((b) => b === 9 || b === 10 || b === 13 || b >= 32)) {
+  if (low.endsWith('.rtf')) {
+    const rawRtf = buf.toString('utf8');
+    const stripped = rawRtf.replace(/\\[a-z]+\d*\s?|[{}]/gi, ' ').replace(/\s+/g, ' ').trim();
+    return stripped ? `RTF(${safeName}): ${stripped.slice(0, 2500)}` : '';
+  }
+  if (low.endsWith('.html') || low.endsWith('.htm') || low.endsWith('.xml')) {
+    const txt = buf.toString('utf8').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    return txt ? `DOC(${safeName}): ${txt.slice(0, 2500)}` : '';
+  }
+  if (low.endsWith('.txt') || low.endsWith('.json') || low.endsWith('.log') || low.endsWith('.md') || buf.every((b) => b === 9 || b === 10 || b === 13 || b >= 32)) {
     const txt = buf.toString('utf8').replace(/\s+/g, ' ').trim();
     return txt ? `DOC(${safeName}): ${txt.slice(0, 2500)}` : '';
+  }
+  const recovered = extractReadableTextRuns(buf);
+  return recovered ? `FILE(${safeName}): ${recovered.slice(0, 2200)}` : '';
+}
+
+/**
+ * Transcribes WhatsApp voice notes & audio attachments (OGG/Opus/MP3/WAV/M4A)
+ * using Gemini Audio multimodal first, then OpenAI Whisper fallback so voice messages
+ * are parsed cleanly into receipts, container queries, and questions.
+ */
+export async function transcribeWhatsappAudioNote(audioBase64?: string, audioMimeType?: string): Promise<string> {
+  if (!audioBase64) return '';
+  const cleanB64 = String(audioBase64).replace(/^data:[^;]+;base64,/, '').trim();
+  if (!cleanB64) return '';
+  const mime = String(audioMimeType || 'audio/ogg').split(';')[0].trim() || 'audio/ogg';
+
+  try {
+    const geminiKey =
+      process.env.GEMINI_API_KEY ||
+      (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
+    if (geminiKey) {
+      const resp = await axios.post(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`,
+        {
+          contents: [
+            {
+              parts: [
+                {
+                  text: 'Transcribe this customer WhatsApp voice note accurately in original Hindi/Hinglish/English words. Preserve every spoken receipt number, tracking code (like USSI-380), item name, carton/KG/CBM number, or question verbatim. Return ONLY the transcript text.',
+                },
+                { inlineData: { mimeType: mime, data: cleanB64 } },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.05, maxOutputTokens: 260 },
+        },
+        { timeout: 15000 },
+      );
+      const t = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      if (t) return t;
+    }
+  } catch {
+    // fallback to Whisper below
+  }
+
+  try {
+    const openaiKey = String(process.env.OPENAI_API_KEY || '').trim();
+    if (openaiKey && typeof FormData !== 'undefined') {
+      const buf = Buffer.from(cleanB64, 'base64');
+      const ext = mime.includes('mp3') ? 'mp3' : mime.includes('wav') ? 'wav' : mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : 'ogg';
+      const fd = new FormData();
+      fd.append('model', 'whisper-1');
+      fd.append('file', new Blob([buf], { type: mime }), `voice_note.${ext}`);
+      const wResp = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${openaiKey.trim()}` },
+        body: fd,
+      });
+      if (wResp.ok) {
+        const j: any = await wResp.json();
+        const txt = String(j?.text || '').trim();
+        if (txt) return txt;
+      }
+    }
+  } catch {
+    // non-fatal
   }
   return '';
 }
@@ -972,14 +1090,19 @@ async function buildPrivateEmployeeAssist(params: {
  *   4. STRICT NO-GUESSING RULE: If confidence < 0.72 (question not clearly understood), returns `shouldReply: false`
  *      so human operator answers manually — and the model then learns from that human reply!
  */
-function buildSafeReadChatFallbackReply(lang: 'hindi' | 'hinglish' | 'english'): string {
+function buildSafeReadChatFallbackReply(
+  lang: 'hindi' | 'hinglish' | 'english',
+  query?: string,
+  markas?: string[],
+): string {
+  const hint = markas && markas.length > 0 ? ` (${markas[0]})` : query && query.length <= 45 ? ` ("${query}")` : '';
   if (lang === 'hindi') {
-    return 'जी बिल्कुल दोस्त, आपका मैसेज मिल गया है — मैं टीम से कन्फर्म करके अभी आपसे सटीक अपडेट शेयर करता हूँ 🙂';
+    return `जी सर, आपका मैसेज${hint} मिल गया है — कृपया कन्फर्म करें कि आप किस रसीद नंबर, शिपमेंट कोड या आइटम रेट की जानकारी चाहते हैं, ताकि मैं तुरंत सटीक जवाब दे सकूँ 🙂`;
   }
   if (lang === 'hinglish') {
-    return 'Bilkul sir, aapka message mil gaya hai — main team se verify karke abhi aapko fast update share karta hoon 👍🙂';
+    return `Haanji sir, aapka message${hint} read kar liya hai — please confirm karein ki aap kis receipt number, shipment code ya item freight rate ki detail chahte hain, taaki main turant exact update de sakoon 👍`;
   }
-  return 'Sure thing! Got your message — I am checking with our team right away and will share an exact update shortly 🙂';
+  return `Hi! Got your message${hint} — could you please confirm the exact receipt number, shipment reference, or product details you're asking about so I can update you right away?`;
 }
 
 export async function analyzeAndRespondWhatsappQuery(params: {
@@ -991,6 +1114,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   imageBase64?: string;
   pdfBase64?: string;
   pdfFileName?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
   chatWasOpenedOnWhatsapp?: boolean;
   dryRun?: boolean;
   noCopy?: boolean;
@@ -1000,12 +1125,20 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
   const rawText = String(params.messageText || '').trim();
   const recentCtx = String(params.recentChatContext || '').trim();
-  const [imageSummary, docExtractedText] = await Promise.all([
+  const [imageSummary, docExtractedText, audioTranscript] = await Promise.all([
     understandWhatsappImage(params.imageBase64, rawText),
     extractAnyWhatsappDocumentText(params.pdfBase64, params.pdfFileName).catch(() => ''),
+    transcribeWhatsappAudioNote(params.audioBase64, params.audioMimeType).catch(() => ''),
   ]);
-  const attachmentSummary = [imageSummary, docExtractedText].filter(Boolean).join(' | ').trim();
-  const combinedQuery = [rawText, attachmentSummary].filter(Boolean).join(' ').trim();
+  const attachmentSummary = [
+    imageSummary,
+    docExtractedText,
+    audioTranscript ? `VoiceNote: ${audioTranscript}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ')
+    .trim();
+  const combinedQuery = [rawText, audioTranscript, imageSummary, docExtractedText].filter(Boolean).join(' ').trim();
 
   if (!combinedQuery || combinedQuery.length < 2) {
     return {
@@ -1031,6 +1164,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const isPureGreeting =
     !params.imageBase64 &&
     !params.pdfBase64 &&
+    !params.audioBase64 &&
     /^(?:hi+|hello+|hlo+|helo+|hey+|namaste|namaskar|salam|assalam(?:\s+alaikum)?|good\s*(?:morning|afternoon|evening)|ram\s*ram|hi+\s+sir|hello+\s+sir|hi+\s+ji|hello+\s+ji|sir|ji)$/i.test(
       cleanedGreet,
     );
@@ -1118,6 +1252,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   let candidateConf = 0;
   let candidateSource: WhatsappMlResponse['replySource'] = 'SILENT_UNCONFIDENT';
   let matchedReceipt = '';
+  let queriedContainerTokenAllowed = '';
 
   // 1. Check explicit Receipt Number (RS-21-..., AS-14-..., YW-..., or 6-10 digits) in DB
   // Enforce 100% Strict Party Matching before sharing receipt documents/ETA!
@@ -1161,24 +1296,167 @@ export async function analyzeAndRespondWhatsappQuery(params: {
 
   const isFollowUpTrackingQuestion =
     isDelayOrTimingFollowUp ||
-    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kahan|update|receipt|shipment|container|arrive|arrival|pahuchega|pahunch)\b|डिलीवरी|स्टेटस/i.test(
+    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kahan|update|receipt|shipment|container|arrive|arrival|pahuchega|pahunch|track|tracking)\b|डिलीवरी|स्टेटस/i.test(
       combinedQuery,
     );
 
-  // Process EVERY receipt number mentioned in the message (fixes multi-receipt bug where only the top 1 was answered!)
+  // Check if user is replying "Haan / Yes / Ok / Confirm" to a clarification prompt we sent in recentCtx
+  const isUserConfirming =
+    /^(?:haan+|han+|ha+|haan\s*ji|yes+|y|yeah|yup|ok+|okay|ji+|jee|bilkul|correct|sahi|right|same|wahi|confirm|yahi)[!.\s]*$/i.test(
+      cleanedGreet,
+    );
+  const hasRateOrUnitTerms = /\b(pricing|tariff|rate|price|freight|quote|charges|bhav|per\s*kg|per\s*cbm|kg|kgs|kilo|cbm|m3|ctn|carton|pcs|pieces)\b|रेट|भाव|प्राइस/i.test(
+    combinedQuery,
+  );
+  const sloppyVariantMatch = combinedQuery.match(/\b(?:USA|US|USI|USSI|MM)\s+(\d{2,5})\b/i);
+  const bareShortDigitsMatch =
+    !hasRateOrUnitTerms &&
+    entities.receipts.length === 0 &&
+    !/\b(?:USSI|USI|MM)-\d{2,5}\b/i.test(combinedQuery)
+      ? combinedQuery.match(/(?:^|\s)(\d{3,4})(?!\s*(?:kg|cbm|ctn|pcs|din|days))(?:$|\s|\?|!)/i)
+      : null;
+  const candidateDigits =
+    sloppyVariantMatch?.[1] ||
+    (bareShortDigitsMatch?.[1] && !/^202\d$/.test(bareShortDigitsMatch[1]) ? bareShortDigitsMatch[1] : '');
+  const ambiguousTokenDigits = candidateDigits;
+
+  // Detect bare "ETA" / "status" message -> scan FULL chat history + profile receipts!
+  const isBareEtaHistoryQuery =
+    entities.receipts.length === 0 &&
+    entities.containers.length === 0 &&
+    !ambiguousTokenDigits &&
+    !isUserConfirming &&
+    (/^(?:eta|all\s*eta|status|update|track|tracking|kab\s*aayega|kab\s*tak|kahan\s*pahuncha|delivery\s*(?:date|status|update))[?!.\s]*$/i.test(
+      rawText || combinedQuery,
+    ) ||
+      (isFollowUpTrackingQuestion && !contextEntities.containers.length));
+
+  let historyReceipts: string[] = [];
+  if (isBareEtaHistoryQuery) {
+    const recSet = new Set<string>(contextEntities.receipts || []);
+    if (Array.isArray(chatProfile?.linkedReceipts)) {
+      for (const r of chatProfile.linkedReceipts) {
+        if (r) recSet.add(String(r).trim().toUpperCase());
+      }
+    }
+    const pastDocs: any[] = await WhatsappQaVector.find({
+      $or: [{ chatKey: params.chatKey }, ...(senderPhone ? [{ phoneNumber: senderPhone }] : [])],
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .select('questionText matchedReceipt extractedReceipts')
+      .lean()
+      .catch(() => []);
+    for (const d of pastDocs) {
+      if (d.matchedReceipt) {
+        for (const r of String(d.matchedReceipt).split(',')) {
+          if (r.trim()) recSet.add(r.trim().toUpperCase());
+        }
+      }
+      if (Array.isArray(d.extractedReceipts)) {
+        for (const r of d.extractedReceipts) {
+          if (r) recSet.add(String(r).trim().toUpperCase());
+        }
+      }
+      if (d.questionText) {
+        for (const r of extractWhatsappStructuredEntities(d.questionText).receipts) {
+          recSet.add(r);
+        }
+      }
+    }
+    if (senderPhone && senderPhone.length >= 10) {
+      const pRx = new RegExp(`${senderPhone}$`);
+      const [pSh, pWh] = await Promise.all([
+        Shipment.find({ $or: [{ partyPhone: pRx }, { phone: pRx }] }).select('receipt').limit(10).lean().catch(() => []),
+        WarehouseReceipt.find({ $or: [{ partyPhone: pRx }, { phone: pRx }] }).select('receipt').limit(10).lean().catch(() => []),
+      ]);
+      for (const r of [...(pSh as any[]), ...(pWh as any[])]) {
+        if (r?.receipt) recSet.add(String(r.receipt).trim().toUpperCase());
+      }
+    }
+    historyReceipts = Array.from(recSet).slice(0, 12);
+  }
+
+  // Ask 1 clear confirmation question first when user types ambiguous/sloppy ID ("USSI 385", "USA 385", bare "385") unless confirming previous prompt
+  if (ambiguousTokenDigits && !isUserConfirming && entities.receipts.length === 0) {
+    const endRx = new RegExp(`(?:^|[-_ ])${ambiguousTokenDigits}$`, 'i');
+    const [candCont, candShip] = await Promise.all([
+      Container.findOne({ $or: [{ container: endRx }, { containerNumber: endRx }] })
+        .select('container containerNumber')
+        .lean()
+        .catch(() => null) as Promise<any>,
+      Shipment.findOne({ receipt: endRx }).select('receipt').lean().catch(() => null) as Promise<any>,
+    ]);
+    const suggestedCode = String(candCont?.container || candCont?.containerNumber || `USSI-${ambiguousTokenDigits}`);
+    const receiptHint = candShip?.receipt ? ` या रसीद #${candShip.receipt}` : '';
+    queriedContainerTokenAllowed = suggestedCode;
+    candidateConf = 0.90;
+    candidateSource = 'ML_DB_MATCH';
+    candidateReply =
+      userLang === 'hindi'
+        ? `जी सर, कन्फर्म करने के लिए — क्या आप शिपमेंट **${suggestedCode}**${receiptHint} के बारे में पूछ रहे हैं? कृपया 'हाँ' लिखकर कन्फर्म करें (या पूरा रसीद नंबर भेजें), मैं तुरंत डिटेल बताता हूँ।`
+        : userLang === 'hinglish'
+        ? `Ji sir, confirm karne ke liye — kya aap shipment **${suggestedCode}**${receiptHint} ke baare mein pooch rahe hain? Please 'Haan' likhkar confirm karein (ya apna full receipt no. bhejein), main turant detail share karta hoon.`
+        : `Hi, just to confirm — are you asking about shipment **${suggestedCode}**${receiptHint}? Please reply 'Yes' to confirm (or share the full receipt number) and I will share the update right away.`;
+  }
+
+  // If user confirmed ("Haan" / "Yes"), pull target ID / receipts cleanly from our prior prompt in recentCtx
+  if (isUserConfirming && recentCtx && candidateConf < 0.85) {
+    const tailCtx = recentCtx.split('\n').slice(-3).join('\n');
+    const confirmedCtxEntities = extractWhatsappStructuredEntities(tailCtx || recentCtx);
+    const fallbackCtxEntities =
+      confirmedCtxEntities.receipts.length || confirmedCtxEntities.containers.length
+        ? confirmedCtxEntities
+        : extractWhatsappStructuredEntities(recentCtx);
+    if (fallbackCtxEntities.receipts.length > 0) {
+      historyReceipts = fallbackCtxEntities.receipts;
+    } else if (fallbackCtxEntities.containers.length > 0) {
+      entities.containers = [fallbackCtxEntities.containers[fallbackCtxEntities.containers.length - 1]];
+    }
+  }
+
+  // Process EVERY receipt number mentioned in message OR from chat history when user says bare "ETA"
   const targetReceipts =
     entities.receipts.length > 0
       ? entities.receipts
+      : historyReceipts.length > 0
+      ? historyReceipts
       : isFollowUpTrackingQuestion && contextEntities.receipts.length > 0
       ? contextEntities.receipts.slice(0, 1)
       : [];
 
-  if (targetReceipts.length > 0) {
+  if (targetReceipts.length > 0 && candidateConf < 0.88) {
     const matchedReceiptIds: string[] = [];
     const replyLines: string[] = [];
+    const linkedPublicUrls = new Set<string>();
     const containerEtaCache = new Map<string, { eta: string; isDelivered: boolean }>();
     let bestConf = 0.85;
     let matchedPartyLabel = '';
+
+    // Preload Public Tracking Links lookup map (ReceiptNo -> https://easyaccountindia.tech/track/<token>)
+    const baseTrackOrigin = (
+      process.env.NEXT_PUBLIC_BASE_URL ||
+      process.env.APP_URL ||
+      'https://easyaccountindia.tech'
+    )
+      .trim()
+      .replace(/\/$/, '');
+    const receiptLinkMap = new Map<string, string>();
+    try {
+      const trackDocs: any[] = await ReceiptTracking.find({}).select('token receipts').lean().catch(() => []);
+      for (const td of trackDocs) {
+        if (!td?.token || !Array.isArray(td.receipts)) continue;
+        const fullUrl = `${baseTrackOrigin}/track/${td.token}`;
+        for (const r of td.receipts) {
+          const rNo = String(r?.receiptNo || '').trim().toUpperCase();
+          if (!rNo) continue;
+          receiptLinkMap.set(rNo, fullUrl);
+          receiptLinkMap.set(rNo.replace(/[-_ ]+/g, ''), fullUrl);
+        }
+      }
+    } catch {
+      // non-fatal link lookup
+    }
 
     for (const rawRec of targetReceipts) {
       const cleanRec = String(rawRec || '').trim();
@@ -1248,6 +1526,11 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const recDelayReason =
           !delivered && isDelayOrTimingFollowUp ? pickDiplomaticDelayReason(String(s.receipt || cleanRec), userLang) : '';
 
+        const recUrl =
+          receiptLinkMap.get(String(s.receipt).trim().toUpperCase()) ||
+          receiptLinkMap.get(String(s.receipt).trim().toUpperCase().replace(/[-_ ]+/g, ''));
+        if (recUrl) linkedPublicUrls.add(recUrl);
+
         if (userLang === 'hindi') {
           replyLines.push(
             `• रसीद #${s.receipt} (${itemLabel}, ${qtyLine}): ${
@@ -1304,6 +1587,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         if (resolvedWhDoc) {
           const w = resolvedWhDoc;
           matchedReceiptIds.push(String(w.receipt));
+          const recUrl =
+            receiptLinkMap.get(String(w.receipt).trim().toUpperCase()) ||
+            receiptLinkMap.get(String(w.receipt).trim().toUpperCase().replace(/[-_ ]+/g, ''));
+          if (recUrl) linkedPublicUrls.add(recUrl);
           const itemLabel = w.english || w.commodity || 'Cargo';
           const qtyLine = `${w.quantity || 0} CTN${w.volume ? `, ${w.volume} CBM` : ''}`;
           if (userLang === 'hindi') {
@@ -1336,7 +1623,18 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           : userLang === 'hinglish'
           ? `Haanji ${matchedPartyLabel || 'sir'}, aapki receipt details:`
           : `Hi${matchedPartyLabel ? ` ${matchedPartyLabel}` : ''}, here is the update for your receipt(s):`;
-      candidateReply = replyLines.length === 1 ? replyLines[0].replace(/^•\s*/, '') : `${partyGreeting}\n${replyLines.join('\n')}`;
+      let baseText = replyLines.length === 1 ? replyLines[0].replace(/^•\s*/, '') : `${partyGreeting}\n${replyLines.join('\n')}`;
+      if (linkedPublicUrls.size > 0) {
+        const urlsStr = Array.from(linkedPublicUrls).slice(0, 3).join('\n');
+        const linkFooter =
+          userLang === 'hindi'
+            ? `\n🔗 पब्लिक ट्रैकिंग लिंक:\n${urlsStr}\nआप इसे यहाँ पर चौबीसों घंटे (24x7) ट्रैक कर सकते हैं।`
+            : userLang === 'hinglish'
+            ? `\n🔗 Public Tracking Link:\n${urlsStr}\nAap isse yahan par 24 ghante (24x7) track kar sakte ho.`
+            : `\n🔗 Public Tracking Link:\n${urlsStr}\nYou can track this live 24/7 right here.`;
+        baseText += linkFooter;
+      }
+      candidateReply = baseText;
     }
   }
 
@@ -1352,7 +1650,6 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     (bareContNumM ? bareContNumM[1] : '') ||
     (isFollowUpTrackingQuestion ? contextEntities.containers[0] || '' : '');
 
-  let queriedContainerTokenAllowed = '';
   if (candidateConf < effectiveThreshold && containerMatchToken) {
     const cleanCont = containerMatchToken.trim().toUpperCase();
     const esc = cleanCont.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1522,7 +1819,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, concise (1-3 WhatsApp sentences). TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?'. MANDATORY LANGUAGE RULE: Reply strictly in ${
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, concise (1-3 WhatsApp sentences). TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?'. IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${
                 userLang === 'hindi'
                   ? 'HINDI (Devanagari script)'
                   : userLang === 'hinglish'
@@ -1578,8 +1875,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   let shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
   let safeReply = shouldReply ? sanitized : '';
   if (!shouldReply && params.chatWasOpenedOnWhatsapp) {
-    // Mandatory reply policy: if the bot opened & read this message (Blue Tick), always reply safely (never leave unread/ghosted)
-    safeReply = buildSafeReadChatFallbackReply(userLang);
+    // Ask smart confirmation prompt if opened chat was ambiguous/unclear rather than ignoring
+    safeReply = buildSafeReadChatFallbackReply(userLang, rawText, entities.markas);
     shouldReply = true;
     candidateConf = Math.max(candidateConf, 0.78);
     candidateSource = candidateConf >= 0.78 && candidateSource !== 'SILENT_UNCONFIDENT' ? candidateSource : 'ML_VECTOR_MEMORY';
@@ -1592,7 +1889,9 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       accountOwnerLast10: ownerLast10,
       senderName: params.senderName || '',
       phoneNumber: senderPhone,
-      messageType: params.imageBase64
+      messageType: params.audioBase64
+        ? 'audio'
+        : params.imageBase64
         ? 'image'
         : params.pdfBase64
         ? 'document'
