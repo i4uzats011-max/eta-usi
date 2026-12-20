@@ -41,6 +41,7 @@ import ChangePasswordModal from '@/components/ChangePasswordModal';
 import TallyChartOfAccounts from '@/components/TallyChartOfAccounts';
 import TallyVoucherModal, { TallyModalVoucherType } from '@/components/TallyVoucherModal';
 import TallyReportsPanel from '@/components/TallyReportsPanel';
+import TallyPrimeWorkspace from '@/components/TallyPrimeWorkspace';
 
 interface RelatedLedgerMini {
   _id: string;
@@ -136,6 +137,9 @@ export default function AccountingProfilePage() {
   const [currentUser, setCurrentUser] = useState<{ username: string; role: string; name?: string } | null>(null);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
 
+  // UI Mode ('tally' = authentic TallyPrime Gateway clone; 'dark' = EasyAccount dark tabs)
+  const [uiMode, setUiMode] = useState<'tally' | 'dark'>('tally');
+
   // Active Tab
   const [activeTab, setActiveTab] = useState<'ledgers' | 'chart' | 'mapping' | 'statement' | 'reports' | 'whatsapp'>('ledgers');
 
@@ -146,7 +150,7 @@ export default function AccountingProfilePage() {
 
   // Ledgers & Tally Groups / Voucher state
   const [ledgers, setLedgers] = useState<LedgerItem[]>([]);
-  const [tallyGroups, setTallyGroups] = useState<Array<{ _id: string; groupName: string; pathNames?: string[] }>>([]);
+  const [tallyGroups, setTallyGroups] = useState<any[]>([]);
   const [ledgerSummary, setLedgerSummary] = useState({
     totalLedgers: 0,
     activeCount: 0,
@@ -455,10 +459,10 @@ export default function AccountingProfilePage() {
       .catch(() => {});
   }, [activeTab, waTargetLedgerId, waMode]);
 
-  // Tally Keyboard Shortcuts (F4, F6, F7, F8, F9, Alt+5 Payment)
+  // Tally Keyboard Shortcuts (Dark view only; TallyPrimeWorkspace owns shortcuts when uiMode==='tally')
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (authChecking || showLedgerModal || showPasswordModal || showManualMapModal) return;
+      if (uiMode !== 'dark' || authChecking || showLedgerModal || showPasswordModal || showManualMapModal) return;
       if (e.key === 'F4') {
         e.preventDefault();
         setTallyModalType('CONTRA');
@@ -495,7 +499,7 @@ export default function AccountingProfilePage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authChecking, showLedgerModal, showPasswordModal, showManualMapModal]);
+  }, [uiMode, authChecking, showLedgerModal, showPasswordModal, showManualMapModal]);
 
   const openCreateLedgerModal = (presetGroupId = '') => {
     setEditingLedger(null);
@@ -879,6 +883,63 @@ export default function AccountingProfilePage() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+      {uiMode === 'tally' ? (
+        <div className="relative flex-1 flex flex-col">
+          {(bannerError || bannerSuccess || bannerWarning) && (
+            <div className="fixed bottom-4 right-4 z-[60] max-w-md space-y-2 text-xs">
+              {bannerError && (
+                <div className="p-3 rounded-lg bg-rose-900 border border-rose-500 text-white shadow-xl flex items-center justify-between gap-2">
+                  <span>{bannerError}</span>
+                  <button type="button" onClick={() => setBannerError(null)} className="font-bold cursor-pointer">×</button>
+                </div>
+              )}
+              {bannerWarning && (
+                <div className="p-3 rounded-lg bg-amber-900 border border-amber-500 text-white shadow-xl flex items-center justify-between gap-2">
+                  <span>{bannerWarning}</span>
+                  <button type="button" onClick={() => setBannerWarning(null)} className="font-bold cursor-pointer">×</button>
+                </div>
+              )}
+              {bannerSuccess && (
+                <div className="p-3 rounded-lg bg-emerald-900 border border-emerald-500 text-white shadow-xl flex items-center justify-between gap-2">
+                  <span>{bannerSuccess}</span>
+                  <button type="button" onClick={() => setBannerSuccess(null)} className="font-bold cursor-pointer">×</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <TallyPrimeWorkspace
+            username={currentUser?.username || 'accountant'}
+            userRole={currentUser?.role || 'accountant'}
+            ledgers={ledgers}
+            groups={tallyGroups}
+            receiptCounts={receiptCounts}
+            onRefreshAll={async () => {
+              await Promise.all([fetchLedgers(), fetchReceiptCandidates(), fetchWhatsappStatus()]);
+            }}
+            onOpenLedgerModal={(l, presetGroupId) => {
+              if (l) {
+                const full = ledgers.find((x) => x._id === l._id);
+                if (full) openEditLedgerModal(full);
+                else openCreateLedgerModal(presetGroupId || '');
+              } else {
+                openCreateLedgerModal(presetGroupId || '');
+              }
+            }}
+            onJumpToTab={(tab) => {
+              setActiveTab(tab);
+              setUiMode('dark');
+            }}
+            onLogout={handleLogout}
+            onOpenChangePassword={() => setShowPasswordModal(true)}
+            onBanner={(type, msg) => {
+              if (type === 'success') setBannerSuccess(msg);
+              else setBannerError(msg);
+            }}
+          />
+        </div>
+      ) : (
+        <>
       {/* Top Navbar */}
       <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-4 sm:px-6 py-3">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
@@ -902,6 +963,13 @@ export default function AccountingProfilePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              onClick={() => setUiMode('tally')}
+              className="px-3 py-1.5 rounded-xl bg-[#1E5AA8] hover:bg-[#17488A] border border-blue-400/50 text-white font-bold flex items-center gap-1.5 transition cursor-pointer shadow"
+            >
+              <span>TallyPrime Classic UI</span>
+            </button>
+
             <button
               onClick={() => {
                 fetchLedgers();
@@ -2060,6 +2128,8 @@ export default function AccountingProfilePage() {
           </div>
         )}
       </main>
+        </>
+      )}
 
       {/* ───────────────── MODAL: CREATE / EDIT LEDGER (MOBILE PRIMARY + DUPLICATE WARNING) ───────────────── */}
       {showLedgerModal && (
