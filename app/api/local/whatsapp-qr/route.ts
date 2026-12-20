@@ -8,9 +8,14 @@ import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import WhatsappQaVector from '@/models/WhatsappQaVector';
 import {
   analyzeAndRespondWhatsappQuery,
+  detectExplicitWhatsappLanguage,
+  ingestWhatsappChatHistory,
   learnWhatsappHumanReply,
 } from '@/lib/whatsappVectorMlModel';
-import { personalizeBroadcastTemplate } from '@/lib/whatsappBroadcastPersonalizer';
+import {
+  personalizeBroadcastWithStyle,
+  type BroadcastLanguageMode,
+} from '@/lib/whatsappBroadcastPersonalizer';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -55,6 +60,7 @@ export interface BroadcastContactItem {
   source: string;
   hasIncomingText: boolean;
   isSavedContact: boolean;
+  preferredLang?: string;
   priorityTier: 1 | 2 | 3;
   priorityLabel: string;
 }
@@ -63,7 +69,7 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
   const map = new Map<string, Omit<BroadcastContactItem, 'priorityTier' | 'priorityLabel'>>();
   const upsertEntry = (
     rawPhone: string,
-    opts: { name?: string; chatKey?: string; source?: string; hasIncomingText?: boolean; isSavedContact?: boolean }
+    opts: { name?: string; chatKey?: string; source?: string; hasIncomingText?: boolean; isSavedContact?: boolean; preferredLang?: string }
   ) => {
     const phone = normalizeBroadcastPhone(rawPhone);
     if (!phone) return;
@@ -79,9 +85,11 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
         source: opts.source || 'db',
         hasIncomingText: Boolean(opts.hasIncomingText),
         isSavedContact: isSaved,
+        preferredLang: opts.preferredLang || '',
       });
     } else {
       if (opts.hasIncomingText) existing.hasIncomingText = true;
+      if (opts.preferredLang && !existing.preferredLang) existing.preferredLang = opts.preferredLang;
       if (isSaved) {
         existing.isSavedContact = true;
         if (!isNamedSavedLabel(existing.name) && cleanName) {
@@ -97,7 +105,7 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
   if (isPostgresEnabled()) {
     const queries = [
       pgQuery<any>(
-        `SELECT phone_number, chat_key, raw_doc->>'senderName' AS sname, raw_doc->>'lastInteractionAt' AS last_at FROM whatsapp_chat_profiles WHERE phone_number IS NOT NULL AND phone_number <> '' LIMIT 1000`
+        `SELECT phone_number, chat_key, raw_doc->>'senderName' AS sname, COALESCE(raw_doc->>'preferredLanguage', raw_doc->>'lang') AS plang, raw_doc->>'lastInteractionAt' AS last_at FROM whatsapp_chat_profiles WHERE phone_number IS NOT NULL AND phone_number <> '' LIMIT 1000`
       ).catch(() => ({ rows: [] })),
       pgQuery<any>(
         `SELECT phone_number, chat_key, raw_doc->>'senderName' AS sname, message_type, raw_doc->>'questionText' AS qtext FROM whatsapp_qa_vectors WHERE phone_number IS NOT NULL AND phone_number <> '' LIMIT 1500`
@@ -113,16 +121,20 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
         chatKey: r.chat_key,
         source: 'whatsapp_profile',
         hasIncomingText: Boolean(r.last_at),
+        preferredLang: r.plang ? String(r.plang).trim().toLowerCase() : undefined,
       });
     }
     for (const r of qaVecs.rows) {
       const mType = String(r.message_type || '').toLowerCase();
-      const hasRealText = mType !== 'chat_history_sync' && Boolean(String(r.qtext || '').trim());
+      const qStr = String(r.qtext || '').trim();
+      const hasRealText = mType !== 'chat_history_sync' && Boolean(qStr);
+      const inferredLang = detectExplicitWhatsappLanguage(qStr) || undefined;
       upsertEntry(r.phone_number, {
         name: r.sname,
         chatKey: r.chat_key,
         source: 'whatsapp_history',
         hasIncomingText: hasRealText,
+        preferredLang: inferredLang,
       });
     }
     for (const r of whRecs.rows) {
@@ -619,7 +631,18 @@ export async function POST(req: NextRequest) {
         const k10 = item.phone.slice(-10);
         if (existingKeys.has(k10)) continue;
         const jobId = `bc_${nowSec}_${queuedCount}_${k10}`;
-        const customizedMessage = personalizeBroadcastTemplate(
+        const rawLangMode = String(body?.languageMode || 'auto_mix').trim().toLowerCase();
+        const languageMode: BroadcastLanguageMode =
+          rawLangMode === 'hindi' ||
+          rawLangMode === 'hinglish' ||
+          rawLangMode === 'casual_english' ||
+          rawLangMode === 'proper_english' ||
+          rawLangMode === 'chinese' ||
+          rawLangMode === 'tamil' ||
+          rawLangMode === 'punjabi'
+            ? rawLangMode
+            : 'auto_mix';
+        const personalized = personalizeBroadcastWithStyle(
           messageText,
           {
             name: item.name,
@@ -627,8 +650,10 @@ export async function POST(req: NextRequest) {
             chatKey: item.chatKey,
             hasIncomingText: item.hasIncomingText,
             isSavedContact: item.isSavedContact,
+            preferredLang: item.preferredLang,
           },
-          queuedCount
+          queuedCount,
+          languageMode
         );
         const job = {
           jobId,
@@ -642,8 +667,10 @@ export async function POST(req: NextRequest) {
           priorityLabel: item.priorityLabel,
           hasIncomingText: item.hasIncomingText,
           isSavedContact: item.isSavedContact,
+          preferredLang: item.preferredLang || '',
+          languageStyle: personalized.languageStyle,
           templateText: messageText,
-          messageText: customizedMessage,
+          messageText: personalized.messageText,
           wasPersonalized: true,
           notBeforeTs: nowSec + offsetSec,
           retries: 0,
@@ -658,9 +685,10 @@ export async function POST(req: NextRequest) {
           chatKey: item.chatKey,
           priorityTier: item.priorityTier,
           priorityLabel: item.priorityLabel,
+          languageStyle: personalized.languageStyle,
           hasIncomingText: item.hasIncomingText,
           isSavedContact: item.isSavedContact,
-          messagePreview: customizedMessage.slice(0, 140),
+          messagePreview: personalized.messageText.slice(0, 140),
           status: 'queued',
           reason: 'Queued in VPS anti-ban background (Personalized)',
           queuedAt: nowIso,

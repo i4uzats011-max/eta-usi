@@ -254,12 +254,40 @@ async function resolveLinkedClientForProfile(params: {
   return { linkedClientParty: '', linkedPartyProfileId: '' };
 }
 
+export type WhatsappLanguage =
+  | 'hindi'
+  | 'hinglish'
+  | 'english'
+  | 'chinese'
+  | 'tamil'
+  | 'punjabi';
+
+const WHATSAPP_LANG_SET = new Set<WhatsappLanguage>([
+  'hindi',
+  'hinglish',
+  'english',
+  'chinese',
+  'tamil',
+  'punjabi',
+]);
+
+export function normalizeWhatsappLanguage(raw?: unknown): WhatsappLanguage | null {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'zh' || v === 'chinese') return 'chinese';
+  if (v === 'ta' || v === 'tamil') return 'tamil';
+  if (v === 'pa' || v === 'punjabi') return 'punjabi';
+  if (v === 'hi' || v === 'hindi') return 'hindi';
+  if (v === 'hinglish') return 'hinglish';
+  if (v === 'en' || v === 'english' || v === 'casual_english' || v === 'proper_english') return 'english';
+  return WHATSAPP_LANG_SET.has(v as WhatsappLanguage) ? (v as WhatsappLanguage) : null;
+}
+
 async function upsertWhatsappChatProfile(params: {
   chatKey: string;
   accountOwnerPhone?: string;
   senderName?: string;
   phoneNumber?: string;
-  lang: 'hindi' | 'hinglish' | 'english';
+  lang: WhatsappLanguage;
   containers?: string[];
   receipts?: string[];
   markas?: string[];
@@ -323,6 +351,7 @@ async function upsertWhatsappChatProfile(params: {
       chatKey: params.chatKey,
       senderName: params.senderName || params.chatKey,
       preferredLanguage: params.lang,
+      lang: params.lang,
       lastInteractionAt: new Date(),
       profileChunks: mergedChunks,
       profileSummaryText: summaryParts.join(' · ').slice(0, 1200),
@@ -697,15 +726,75 @@ export function cosineSim(a: Record<string, number>, b: Record<string, number>):
   return Number(dot.toFixed(4));
 }
 
-function detectWhatsappLanguage(text: string): 'hindi' | 'hinglish' | 'english' {
-  if (/[\u0900-\u097F]/.test(text)) return 'hindi';
+export function detectExplicitWhatsappLanguage(text: string): WhatsappLanguage | null {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  if (/[\u4E00-\u9FFF\u3400-\u4DBF]/.test(s)) return 'chinese';
+  if (/[\u0B80-\u0BFF]/.test(s)) return 'tamil';
+  if (/[\u0A00-\u0A7F]/.test(s)) return 'punjabi';
+  if (/[\u0900-\u097F]/.test(s)) return 'hindi';
   if (
-    /\b(mera|meri|maal|kitna|kitan|kitne|kitni|din|dina|dino|lagega|laga|lagenge|hoga|hogi|kab|kahan|kya|bhai|dost|sir|batao|bata|dein|rate|kaisa|aaya|aayega|milega|samay|hai|hain|kyun|late|hafta|mahina|agle)\b/i.test(
-      text,
+    /\b(sat\s*sri\s*akal|waheguru|paaji|paji|veerji|veere|tuhada|tuhadi|tuhanu|tuhaada|kidaan|kiddan|kivein|kiven|changa|balle|mainu|daso|dasso|kehda|kadon|kithe|kinna|kinne|twada|twadi)\b/i.test(
+      s,
+    )
+  ) {
+    return 'punjabi';
+  }
+  if (
+    /\b(vanakkam|nandri|epdi|eppadi|irukinga|irukkeenga|edhu|eppo|eppothu|evvalavu|varum|vandhuducha|panna|sollunga|konjam|romba|theriyuma|theriyum|ungal|enga|inga)\b/i.test(
+      s,
+    )
+  ) {
+    return 'tamil';
+  }
+  if (/\b(nihao|ni\s*hao|xiexie|xie\s*xie|zhege|duoshao|shenme|shihou|wenti|huowu|fahuo|daoda|haoma|laoban)\b/i.test(s)) {
+    return 'chinese';
+  }
+  if (
+    /\b(mera|meri|mere|maal|kitna|kitan|kitne|kitni|din|dina|dino|lagega|laga|lagenge|hoga|hogi|honge|kab|kahan|kya|bhai|dost|batao|bata|dein|dena|kaisa|kaise|aaya|aayega|milega|samay|hai|hain|kyun|kyu|hafta|mahina|agle|namaskar|namaste|haanji|hanji|kripya|dhanyawad|theek|thik|chahiye|bhejo|bhejna|aapka|aapki|apna|humara|humari|kal|aaj|parso|ruko|pahuchega|pahunch|tareekh|tarikh)\b/i.test(
+      s,
     )
   ) {
     return 'hinglish';
   }
+  const enMatches = s.match(
+    /\b(what|when|where|how|why|please|could|would|should|your|thank|thanks|share|send|check|deliver|delivery|arrival|expected|cargo|container|shipment|receipt|customs|quoted|freight|weight|price|pricing|charges|goods)\b/gi,
+  );
+  if (enMatches && enMatches.length >= 2) return 'english';
+  return null;
+}
+
+export function detectWhatsappLanguage(text: string): WhatsappLanguage {
+  return detectExplicitWhatsappLanguage(text) || 'english';
+}
+
+/**
+ * Checks current message first; for neutral/short/code inputs (e.g. "ETA", receipt numbers, "Hi", "ok"),
+ * scans recent customer WhatsApp chat history bottom-up and finally the saved profile language
+ * so Chinese/Hindi/English/Hinglish/Tamil/Punjabi conversations stay consistently in the customer's language.
+ */
+export function resolveWhatsappLanguageWithHistory(params: {
+  currentText: string;
+  recentChatContext?: string;
+  savedProfileLang?: unknown;
+}): WhatsappLanguage {
+  const direct = detectExplicitWhatsappLanguage(params.currentText);
+  if (direct) return direct;
+
+  const ctxLines = String(params.recentChatContext || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = ctxLines.length - 1; i >= 0; i--) {
+    const line = ctxLines[i];
+    if (/^(?:bot|assistant|you|team|us\s+international)\s*:/i.test(line)) continue;
+    const cleaned = line.replace(/^(?:client|customer|user|incoming)\s*:\s*/i, '');
+    const histLang = detectExplicitWhatsappLanguage(cleaned);
+    if (histLang) return histLang;
+  }
+
+  const saved = normalizeWhatsappLanguage(params.savedProfileLang);
+  if (saved) return saved;
   return 'english';
 }
 
@@ -775,16 +864,20 @@ export function isRecentChinaDateReceiptCode(receiptCode?: string, nowMs = Date.
  */
 export function formatDiplomaticEtaWindow(
   etaRaw?: string,
-  lang: 'hindi' | 'hinglish' | 'english' = 'hinglish',
+  lang: WhatsappLanguage = 'hinglish',
   mode: 'duration' | 'date' | 'auto' = 'auto',
 ): string {
   const parsed = parseEtaUtcMidnightMs(etaRaw);
   if (!parsed) {
-    return lang === 'hindi'
-      ? 'अगले कुछ समय में आने की उम्मीद है'
-      : lang === 'hinglish'
-      ? 'agle kuch hafton mein aane ki umeed hai'
-      : 'expected soon';
+    const soonByLang: Record<WhatsappLanguage, string> = {
+      hindi: 'अगले कुछ समय में आने की उम्मीद है',
+      hinglish: 'agle kuch hafton mein aane ki umeed hai',
+      english: 'expected soon',
+      chinese: '预计近期到达',
+      tamil: 'விரைவில் வர எதிர்பார்க்கப்படுகிறது',
+      punjabi: 'ਜਲਦੀ ਪਹੁੰਚਣ ਦੀ ਉਮੀਦ ਹੈ',
+    };
+    return soonByLang[lang];
   }
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayUtcMs = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate());
@@ -795,9 +888,15 @@ export function formatDiplomaticEtaWindow(
   }`.trim();
 
   if (mode === 'date') {
-    if (lang === 'hindi') return `लगभग ${readableDate} के आसपास मिलने की उम्मीद है`;
-    if (lang === 'hinglish') return `lagbhag ${readableDate} ke aaspaas milne ki umeed hai`;
-    return `expected around ${readableDate}`;
+    const dateByLang: Record<WhatsappLanguage, string> = {
+      hindi: `लगभग ${readableDate} के आसपास मिलने की उम्मीद है`,
+      hinglish: `lagbhag ${readableDate} ke aaspaas milne ki umeed hai`,
+      english: `expected around ${readableDate}`,
+      chinese: `预计在 ${readableDate} 左右到达`,
+      tamil: `சுமார் ${readableDate} வாக்கில் வர எதிர்பார்க்கப்படுகிறது`,
+      punjabi: `ਲਗਭਗ ${readableDate} ਦੇ ਆਸਪਾਸ ਪਹੁੰਚਣ ਦੀ ਉਮੀਦ ਹੈ`,
+    };
+    return dateByLang[lang];
   }
 
   let weekPhrase = '';
@@ -806,26 +905,35 @@ export function formatDiplomaticEtaWindow(
   const weekIdx = dayOfMonth <= 7 ? 1 : dayOfMonth <= 14 ? 2 : dayOfMonth <= 22 ? 3 : 4;
 
   if (diffDays <= 3) {
-    weekPhrase =
-      lang === 'hindi'
-        ? 'इस हफ्ते के अंत या पहले मंडे के आसपास आ जाएगा'
-        : lang === 'hinglish'
-        ? 'is week ke end ya pehle Monday ke aaspaas aa jayega'
-        : 'around the end of this week or early Monday';
+    const map: Record<WhatsappLanguage, string> = {
+      hindi: 'इस हफ्ते के अंत या पहले मंडे के आसपास आ जाएगा',
+      hinglish: 'is week ke end ya pehle Monday ke aaspaas aa jayega',
+      english: 'around the end of this week or early Monday',
+      chinese: '预计本周末或下周一左右到达',
+      tamil: 'இந்த வார இறுதி அல்லது திங்கள் கிழமைக்குள் வரலாம்',
+      punjabi: 'ਇਸ ਹਫਤੇ ਦੇ ਅੰਤ ਜਾਂ ਸੋਮਵਾਰ ਤੱਕ ਪਹੁੰਚਣ ਦੀ ਉਮੀਦ ਹੈ',
+    };
+    weekPhrase = map[lang];
   } else if (diffDays <= 10) {
-    weekPhrase =
-      lang === 'hindi'
-        ? 'अगले मंडे या दूसरे हफ्ते के आसपास आ जाएगा'
-        : lang === 'hinglish'
-        ? 'agle Monday ya doosre week ke aaspaas aa jayega'
-        : 'around next Monday or the following week';
+    const map: Record<WhatsappLanguage, string> = {
+      hindi: 'अगले मंडे या दूसरे हफ्ते के आसपास आ जाएगा',
+      hinglish: 'agle Monday ya doosre week ke aaspaas aa jayega',
+      english: 'around next Monday or the following week',
+      chinese: '预计下周或下周一左右到达',
+      tamil: 'அடுத்த வாரம் அல்லது திங்கள் வாக்கில் வர எதிர்பார்க்கப்படுகிறது',
+      punjabi: 'ਅਗਲੇ ਸੋਮਵਾਰ ਜਾਂ ਦੂਜੇ ਹਫਤੇ ਦੇ ਆਸਪਾਸ ਪਹੁੰਚ ਜਾਵੇਗਾ',
+    };
+    weekPhrase = map[lang];
   } else if (diffDays <= 19) {
-    weekPhrase =
-      lang === 'hindi'
-        ? 'दूसरे या तीसरे मंडे के आसपास आ जाएगा'
-        : lang === 'hinglish'
-        ? 'doosre ya teesre Monday ke aaspaas aa jayega'
-        : 'around the 2nd or 3rd Monday / week';
+    const map: Record<WhatsappLanguage, string> = {
+      hindi: 'दूसरे या तीसरे मंडे के आसपास आ जाएगा',
+      hinglish: 'doosre ya teesre Monday ke aaspaas aa jayega',
+      english: 'around the 2nd or 3rd Monday / week',
+      chinese: '预计两到三周左右到达',
+      tamil: 'இரண்டாவது அல்லது மூன்றாவது வார வாக்கில் வரும் என எதிர்பார்க்கப்படுகிறது',
+      punjabi: 'ਦੂਜੇ ਜਾਂ ਤੀਜੇ ਹਫਤੇ ਦੇ ਆਸਪਾਸ ਆਉਣ ਦੀ ਉਮੀਦ ਹੈ',
+    };
+    weekPhrase = map[lang];
   } else if (monthDiff >= 1) {
     if (lang === 'hindi') {
       const wLabels: Record<number, string> = {
@@ -843,6 +951,12 @@ export function formatDiplomaticEtaWindow(
         4: 'agle mahine ke chauthe week ke aaspaas aa jayega',
       };
       weekPhrase = wLabels[weekIdx];
+    } else if (lang === 'chinese') {
+      weekPhrase = `预计下个月第 ${weekIdx} 周左右到达`;
+    } else if (lang === 'tamil') {
+      weekPhrase = `அடுத்த மாதம் ${weekIdx}-வது வாரம் வாக்கில் வரும் என எதிர்பார்க்கப்படுகிறது`;
+    } else if (lang === 'punjabi') {
+      weekPhrase = `ਅਗਲੇ ਮਹੀਨੇ ਦੇ ${weekIdx} ਹਫਤੇ ਦੇ ਆਸਪਾਸ ਪਹੁੰਚਣ ਦੀ ਉਮੀਦ ਹੈ`;
     } else {
       const wLabelsEn: Record<number, string> = {
         1: 'around the 1st week of next month',
@@ -853,12 +967,15 @@ export function formatDiplomaticEtaWindow(
       weekPhrase = wLabelsEn[weekIdx];
     }
   } else {
-    weekPhrase =
-      lang === 'hindi'
-        ? 'अगले महीने के आसपास आने की उम्मीद है'
-        : lang === 'hinglish'
-        ? 'agle kuch hafton / agle mahine ke aaspaas aane ki umeed hai'
-        : 'expected within the coming weeks / next month window';
+    const map: Record<WhatsappLanguage, string> = {
+      hindi: 'अगले महीने के आसपास आने की उम्मीद है',
+      hinglish: 'agle kuch hafton / agle mahine ke aaspaas aane ki umeed hai',
+      english: 'expected within the coming weeks / next month window',
+      chinese: '预计未来几周内到达',
+      tamil: 'வரும் வாரங்களில் வர எதிர்பார்க்கப்படுகிறது',
+      punjabi: 'ਆਉਣ ਵਾਲੇ ਹਫਤਿਆਂ ਵਿੱਚ ਪਹੁੰਚਣ ਦੀ ਉਮੀਦ ਹੈ',
+    };
+    weekPhrase = map[lang];
   }
 
   if (mode === 'duration') {
@@ -868,10 +985,13 @@ export function formatDiplomaticEtaWindow(
   // Default ('auto'): pair expected tentative date + diplomatic week window (never day counts)
   if (lang === 'hindi') return `${weekPhrase} (लगभग ${readableDate} तक)`;
   if (lang === 'hinglish') return `${weekPhrase} (lagbhag ${readableDate} ke aaspaas)`;
+  if (lang === 'chinese') return `${weekPhrase}（预计 ${readableDate} 左右）`;
+  if (lang === 'tamil') return `${weekPhrase} (சுமார் ${readableDate} வாக்கில்)`;
+  if (lang === 'punjabi') return `${weekPhrase} (ਲਗਭਗ ${readableDate} ਦੇ ਆਸਪਾਸ)`;
   return `${weekPhrase} (expected around ${readableDate})`;
 }
 
-function pickDiplomaticDelayReason(seedText: string, lang: 'hindi' | 'hinglish' | 'english'): string {
+function pickDiplomaticDelayReason(seedText: string, lang: WhatsappLanguage): string {
   const sum = Array.from(seedText || 'cargo').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   const idx = sum % 3;
   if (lang === 'hindi') {
@@ -887,6 +1007,15 @@ function pickDiplomaticDelayReason(seedText: string, lang: 'hindi' | 'hinglish' 
       'seasonal cargo rush aur regular inspection backlog ke chalte movement thoda slow chal raha hai',
       'cargo safety handling aur dispatch schedule update hone ki wajah se thoda time lag raha hai',
     ][idx];
+  }
+  if (lang === 'chinese') {
+    return '因船期调整及常规清关排队，当前时效略有顺延';
+  }
+  if (lang === 'tamil') {
+    return 'வழக்கமான சுங்க சரிபார்ப்பு மற்றும் கப்பல் அட்டவணை மாற்றம் காரணமாக சிறிய தாமதம் உள்ளது';
+  }
+  if (lang === 'punjabi') {
+    return 'ਮੌਜੂਦਾ ਸ਼ਿਪਿੰਗ ਸ਼ਡਿਊਲ ਅਤੇ ਰੁਟੀਨ ਕਲੀਅਰੈਂਸ ਕਰਕੇ ਥੋੜ੍ਹਾ ਵਾਧੂ ਸਮਾਂ ਲੱਗ ਰਿਹਾ ਹੈ';
   }
   return [
     'due to minor carrier schedule adjustments and routine customs queue timing',
@@ -1001,7 +1130,7 @@ export interface WhatsappMlResponse {
 
 async function buildPrivateEmployeeAssist(params: {
   combinedQuery: string;
-  userLang: 'hindi' | 'hinglish' | 'english';
+  userLang: WhatsappLanguage;
 }): Promise<{ employeeInternalContext: string; employeeSuggestedDraft: string }> {
   const { combinedQuery, userLang } = params;
   const notes: string[] = [];
@@ -1091,19 +1220,42 @@ async function buildPrivateEmployeeAssist(params: {
  *   4. STRICT NO-GUESSING RULE: If confidence < 0.72 (question not clearly understood), returns `shouldReply: false`
  *      so human operator answers manually — and the model then learns from that human reply!
  */
+function formatLocalizedText<T>(lang: WhatsappLanguage, map: Record<WhatsappLanguage, T>): T {
+  return map[lang] ?? map.english;
+}
+
+function formatWelcomeByLang(lang: WhatsappLanguage): string {
+  if (lang === 'chinese') return '您好！欢迎来到 US International Logistic，请问有什么可以帮您？';
+  if (lang === 'tamil') return 'வணக்கம்! US International Logistic-க்கு வரவேற்கிறோம். உங்களுக்கு எப்படி உதவலாம்?';
+  if (lang === 'punjabi') return 'ਸਤ ਸ੍ਰੀ ਅਕਾਲ! US International Logistic ਵਿੱਚ ਤੁਹਾਡਾ ਸੁਆਗਤ ਹੈ। ਅਸੀਂ ਤੁਹਾਡੀ ਕਿਵੇਂ ਮਦਦ ਕਰ ਸਕਦੇ ਹਾਂ?';
+  return 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?';
+}
+
 function buildSafeReadChatFallbackReply(
-  lang: 'hindi' | 'hinglish' | 'english',
+  lang: WhatsappLanguage,
   query?: string,
   markas?: string[],
 ): string {
   const hint = markas && markas.length > 0 ? ` (${markas[0]})` : query && query.length <= 45 ? ` ("${query}")` : '';
-  if (lang === 'hindi') {
-    return `जी सर, आपका मैसेज${hint} मिल गया है — कृपया कन्फर्म करें कि आप किस रसीद नंबर, शिपमेंट कोड या आइटम रेट की जानकारी चाहते हैं, ताकि मैं तुरंत सटीक जवाब दे सकूँ 🙂`;
-  }
-  if (lang === 'hinglish') {
-    return `Haanji sir, aapka message${hint} read kar liya hai — please confirm karein ki aap kis receipt number, shipment code ya item freight rate ki detail chahte hain, taaki main turant exact update de sakoon 👍`;
-  }
-  return `Hi! Got your message${hint} — could you please confirm the exact receipt number, shipment reference, or product details you're asking about so I can update you right away?`;
+  return formatLocalizedText(lang, {
+    hindi: `जी सर, आपका मैसेज${hint} मिल गया है — कृपया कन्फर्म करें कि आप किस रसीद नंबर, शिपमेंट कोड या आइटम रेट की जानकारी चाहते हैं, ताकि मैं तुरंत सटीक जवाब दे सकूँ 🙂`,
+    hinglish: `Haanji sir, aapka message${hint} read kar liya hai — please confirm karein ki aap kis receipt number, shipment code ya item freight rate ki detail chahte hain, taaki main turant exact update de sakoon 👍`,
+    english: `Hi! Got your message${hint} — could you please confirm the exact receipt number, shipment reference, or product details you're asking about so I can update you right away?`,
+    chinese: `您好，已收到您的消息${hint} — 请确认您想查询的收据号（Receipt No.）、柜号或具体产品运费报价，我将立即为您核实回复 🙂`,
+    tamil: `வணக்கம், உங்கள் செய்தி${hint} கிடைத்தது — துல்லியமான தகவலை வழங்க, தயவுசெய்து ரசீது எண் (Receipt No.), ஷிப்மென்ட் குறியீடு அல்லது பொருளின் விவரத்தை உறுதிப்படுத்தவும் 🙂`,
+    punjabi: `ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਤੁਹਾਡਾ ਸੁਨੇਹਾ${hint} ਮਿਲ ਗਿਆ ਹੈ — ਕਿਰਪਾ ਕਰਕੇ ਆਪਣਾ ਰਸੀਦ ਨੰਬਰ, ਸ਼ਿਪਮੈਂਟ ਕੋਡ ਜਾਂ ਆਈਟਮ ਰੇਟ ਦੀ ਜਾਣਕਾਰੀ ਕਨਫਰਮ ਕਰੋ ਤਾਂ ਜੋ ਮੈਂ ਤੁਰੰਤ ਸਹੀ ਅਪਡੇਟ ਦੇ ਸਕਾਂ 🙂`,
+  });
+}
+
+function formatOllamaLanguageDirective(lang: WhatsappLanguage): string {
+  return formatLocalizedText(lang, {
+    hindi: 'HINDI (Devanagari script)',
+    hinglish: 'HINGLISH (Roman Hindi+English)',
+    english: 'ENGLISH ONLY (do NOT use Hindi or Devanagari characters)',
+    chinese: 'CHINESE (Simplified Chinese 简体中文 only; keep tracking IDs, numbers, and URLs verbatim)',
+    tamil: 'TAMIL (தமிழ் script politely; keep tracking IDs, numbers, and URLs verbatim)',
+    punjabi: 'PUNJABI (Gurmukhi ਪੰਜਾਬੀ politely; keep tracking IDs, numbers, and URLs verbatim)',
+  });
 }
 
 export async function analyzeAndRespondWhatsappQuery(params: {
@@ -1154,9 +1306,28 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     };
   }
 
-  const userLang = detectWhatsappLanguage(combinedQuery);
+  const senderPhone = extractWhatsappPhoneDigits(params.chatKey || params.senderName);
+  let existingProfileDoc: any = null;
+  try {
+    const profCol = isPostgresEnabled()
+      ? getPgCollection('whatsapp_chat_profiles')
+      : (await import('mongoose')).default.connection?.db?.collection('whatsapp_chat_profiles');
+    if (profCol) {
+      const profOr: Array<Record<string, any>> = [{ chatKey: params.chatKey }];
+      if (senderPhone) profOr.push({ phoneNumber: senderPhone });
+      existingProfileDoc = await profCol.findOne({ $or: profOr }).catch(() => null);
+    }
+  } catch {
+    // non-fatal profile language lookup
+  }
 
-  // Instant custom welcome greeting for "Hi" / "Hello" / "Namaste" messages (never send to Ollama to avoid hallucinated chit-chat)
+  const userLang = resolveWhatsappLanguageWithHistory({
+    currentText: combinedQuery,
+    recentChatContext: recentCtx,
+    savedProfileLang: existingProfileDoc?.preferredLanguage || existingProfileDoc?.lang,
+  });
+
+  // Instant custom welcome greeting for "Hi" / "Hello" / "Namaste" / "你好" / "வணக்கம்" / "ਸਤ ਸ੍ਰੀ ਅਕਾਲ"
   const cleanedGreet = rawText
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
@@ -1166,11 +1337,11 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     !params.imageBase64 &&
     !params.pdfBase64 &&
     !params.audioBase64 &&
-    /^(?:hi+|hello+|hlo+|helo+|hey+|namaste|namaskar|salam|assalam(?:\s+alaikum)?|good\s*(?:morning|afternoon|evening)|ram\s*ram|hi+\s+sir|hello+\s+sir|hi+\s+ji|hello+\s+ji|sir|ji)$/i.test(
+    /^(?:hi+|hello+|hlo+|helo+|hey+|namaste|namaskar|salam|assalam(?:\s+alaikum)?|good\s*(?:morning|afternoon|evening)|ram\s*ram|hi+\s+sir|hello+\s+sir|hi+\s+ji|hello+\s+ji|sir|ji|नमस्ते|नमस्कार|हलो|हेलो|你好|您好|வணக்கம்|ਸਤ\s*ਸ੍ਰੀ\s*ਅਕਾਲ)$/i.test(
       cleanedGreet,
     );
   if (isPureGreeting) {
-    const welcomeText = 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?';
+    const welcomeText = formatWelcomeByLang(userLang);
     if (!skipPersist) {
       await WhatsappQaVector.create({
         chatKey: params.chatKey,
@@ -1261,9 +1432,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const contextEntities = recentCtx
     ? extractWhatsappStructuredEntities(`${combinedQuery} ${recentCtx}`)
     : entities;
-  const senderPhone = extractWhatsappPhoneDigits(params.chatKey || params.senderName);
   const chatProfile = params.noCopy
-    ? null
+    ? existingProfileDoc
     : await upsertWhatsappChatProfile({
         chatKey: params.chatKey,
         accountOwnerPhone: ownerFull,
@@ -1327,7 +1497,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     entities.containers.length === 0 &&
     !ambiguousTokenDigits &&
     !isUserConfirming &&
-    (/^(?:eta|all\s*eta|status|update|track|tracking|kab\s*aayega|kab\s*tak|kahan\s*pahuncha|delivery\s*(?:date|status|update))[?!.\s]*$/i.test(
+    (/^(?:eta|all\s*eta|status|update|track|tracking|kab\s*aayega|kab\s*tak|kahan\s*pahuncha|delivery\s*(?:date|status|update)|स्टेटस|कब\s*आएगा|कब\s*तक|कहां\s*पहुंचा|进度|什么时候到|到哪了|நிலை|எப்போது\s*வரும்|ਕਦੋਂ\s*ਆਵੇਗਾ|ਸਟੇਟਸ)[?!.\s]*$/i.test(
       rawText || combinedQuery,
     ) ||
       (isFollowUpTrackingQuestion && !contextEntities.containers.length));
@@ -1393,12 +1563,14 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     queriedContainerTokenAllowed = suggestedCode;
     candidateConf = 0.90;
     candidateSource = 'ML_DB_MATCH';
-    candidateReply =
-      userLang === 'hindi'
-        ? `जी सर, कन्फर्म करने के लिए — क्या आप शिपमेंट **${suggestedCode}**${receiptHint} के बारे में पूछ रहे हैं? कृपया 'हाँ' लिखकर कन्फर्म करें (या पूरा रसीद नंबर भेजें), मैं तुरंत डिटेल बताता हूँ।`
-        : userLang === 'hinglish'
-        ? `Ji sir, confirm karne ke liye — kya aap shipment **${suggestedCode}**${receiptHint} ke baare mein pooch rahe hain? Please 'Haan' likhkar confirm karein (ya apna full receipt no. bhejein), main turant detail share karta hoon.`
-        : `Hi, just to confirm — are you asking about shipment **${suggestedCode}**${receiptHint}? Please reply 'Yes' to confirm (or share the full receipt number) and I will share the update right away.`;
+    candidateReply = formatLocalizedText(userLang, {
+      hindi: `जी सर, कन्फर्म करने के लिए — क्या आप शिपमेंट **${suggestedCode}**${receiptHint} के बारे में पूछ रहे हैं? कृपया 'हाँ' लिखकर कन्फर्म करें (या पूरा रसीद नंबर भेजें), मैं तुरंत डिटेल बताता हूँ।`,
+      hinglish: `Ji sir, confirm karne ke liye — kya aap shipment **${suggestedCode}**${receiptHint} ke baare mein pooch rahe hain? Please 'Haan' likhkar confirm karein (ya apna full receipt no. bhejein), main turant detail share karta hoon.`,
+      english: `Hi, just to confirm — are you asking about shipment **${suggestedCode}**${receiptHint}? Please reply 'Yes' to confirm (or share the full receipt number) and I will share the update right away.`,
+      chinese: `您好，请确认一下 — 您想查询的是货柜/运单 **${suggestedCode}**${receiptHint} 吗？请回复“是”或发送完整收据号，我立即为您查询。`,
+      tamil: `வணக்கம், உறுதிப்படுத்தவும் — நீங்கள் **${suggestedCode}**${receiptHint} பற்றி கேட்கிறீர்களா? 'ஆம்' என பதில் அளிக்கவும் அல்லது முழு ரசீது எண்ணை அனுப்பவும், உடனே விவரம் தருகிறேன்.`,
+      punjabi: `ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਕਨਫਰਮ ਕਰਨ ਲਈ — ਕੀ ਤੁਸੀਂ ਸ਼ਿਪਮੈਂਟ **${suggestedCode}**${receiptHint} ਬਾਰੇ ਪੁੱਛ ਰਹੇ ਹੋ? ਕਿਰਪਾ ਕਰਕੇ 'ਹਾਂ' ਲਿਖੋ ਜਾਂ ਪੂਰਾ ਰਸੀਦ ਨੰਬਰ ਭੇਜੋ, ਮੈਂ ਤੁਰੰਤ ਅਪਡੇਟ ਦਿੰਦਾ ਹਾਂ।`,
+    });
   }
 
   // If user confirmed ("Haan" / "Yes"), pull target ID / receipts cleanly from our prior prompt in recentCtx
@@ -1539,31 +1711,28 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           receiptLinkMap.get(String(s.receipt).trim().toUpperCase().replace(/[-_ ]+/g, ''));
         if (recUrl) linkedPublicUrls.add(recUrl);
 
-        if (userLang === 'hindi') {
-          replyLines.push(
-            `• रसीद #${s.receipt} (${itemLabel}, ${qtyLine}): ${
-              delivered
-                ? 'डिलीवर हो चुकी है 🙂।'
-                : `अभी ट्रांजिट में है — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow} 🙂`
+        replyLines.push(
+          formatLocalizedText(userLang, {
+            hindi: `• रसीद #${s.receipt} (${itemLabel}, ${qtyLine}): ${
+              delivered ? 'डिलीवर हो चुकी है 🙂।' : `अभी ट्रांजिट में है — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow} 🙂`
             }`,
-          );
-        } else if (userLang === 'hinglish') {
-          replyLines.push(
-            `• Receipt #${s.receipt} (${itemLabel}, ${qtyLine}): ${
-              delivered
-                ? 'Deliver ho chuki hai 👍'
-                : `Abhi transit mein hai — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow} 👍`
+            hinglish: `• Receipt #${s.receipt} (${itemLabel}, ${qtyLine}): ${
+              delivered ? 'Deliver ho chuki hai 👍' : `Abhi transit mein hai — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow} 👍`
             }`,
-          );
-        } else {
-          replyLines.push(
-            `• Receipt #${s.receipt} (${itemLabel}, ${qtyLine}): ${
-              delivered
-                ? 'Already delivered 🙂'
-                : `Currently in transit — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow}`
+            english: `• Receipt #${s.receipt} (${itemLabel}, ${qtyLine}): ${
+              delivered ? 'Already delivered 🙂' : `Currently in transit — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow}`
             }`,
-          );
-        }
+            chinese: `• 收据 #${s.receipt} (${itemLabel}, ${qtyLine}): ${
+              delivered ? '已送达 🙂' : `运输途中 — ${recDelayReason ? `${recDelayReason}；` : ''}${recWindow}`
+            }`,
+            tamil: `• ரசீது #${s.receipt} (${itemLabel}, ${qtyLine}): ${
+              delivered ? 'டெலிவரி செய்யப்பட்டது 🙂' : `பயணத்தில் உள்ளது — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow}`
+            }`,
+            punjabi: `• ਰਸੀਦ #${s.receipt} (${itemLabel}, ${qtyLine}): ${
+              delivered ? 'ਡਿਲੀਵਰ ਹੋ ਚੁੱਕੀ ਹੈ 🙂' : `ਟ੍ਰਾਂਜ਼ਿਟ ਵਿੱਚ ਹੈ — ${recDelayReason ? `${recDelayReason}; ` : ''}${recWindow}`
+            }`,
+          }),
+        );
       } else {
         // Check local WarehouseReceipt OR on-demand China Cloud Fetch for recent ±2 days YYMMDD receipts
         let resolvedWhDoc: any = (whDocs as any[])[0] || null;
@@ -1601,22 +1770,28 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           if (recUrl) linkedPublicUrls.add(recUrl);
           const itemLabel = w.english || w.commodity || 'Cargo';
           const qtyLine = `${w.quantity || 0} CTN${w.volume ? `, ${w.volume} CBM` : ''}`;
-          if (userLang === 'hindi') {
-            replyLines.push(`• रसीद #${w.receipt} (${itemLabel}, ${qtyLine}): हमारे वेयरहाउस में सुरक्षित प्राप्त है और आगे लोडिंग कतार में है।`);
-          } else if (userLang === 'hinglish') {
-            replyLines.push(`• Receipt #${w.receipt} (${itemLabel}, ${qtyLine}): Warehouse mein safe aa chuki hai aur dispatch loading pipeline mein hai.`);
-          } else {
-            replyLines.push(`• Receipt #${w.receipt} (${itemLabel}, ${qtyLine}): Safely received at our warehouse and scheduled for dispatch.`);
-          }
+          replyLines.push(
+            formatLocalizedText(userLang, {
+              hindi: `• रसीद #${w.receipt} (${itemLabel}, ${qtyLine}): हमारे वेयरहाउस में सुरक्षित प्राप्त है और आगे लोडिंग कतार में है।`,
+              hinglish: `• Receipt #${w.receipt} (${itemLabel}, ${qtyLine}): Warehouse mein safe aa chuki hai aur dispatch loading pipeline mein hai.`,
+              english: `• Receipt #${w.receipt} (${itemLabel}, ${qtyLine}): Safely received at our warehouse and scheduled for dispatch.`,
+              chinese: `• 收据 #${w.receipt} (${itemLabel}, ${qtyLine}): 已安全入库，正在安排装柜发运。`,
+              tamil: `• ரசீது #${w.receipt} (${itemLabel}, ${qtyLine}): எங்கள் கிடங்கில் பாதுகாப்பாக பெறப்பட்டு அனுப்புவதற்கான வரிசையில் உள்ளது.`,
+              punjabi: `• ਰਸੀਦ #${w.receipt} (${itemLabel}, ${qtyLine}): ਸਾਡੇ ਵੇਅਰਹਾਊਸ ਵਿੱਚ ਸੁਰੱਖਿਅਤ ਪਹੁੰਚ ਗਈ ਹੈ ਅਤੇ ਡਿਸਪੈਚ ਲਈ ਤਿਆਰ ਹੈ।`,
+            }),
+          );
         } else {
           // Explicit pending note if one of the multiple queried receipts wasn't matched in DB/Cloud
-          if (userLang === 'hindi') {
-            replyLines.push(`• रसीद #${cleanRec}: इसकी लाइव स्टेटस डिटेल हमारी टीम द्वारा वेरिफ़ाई की जा रही है।`);
-          } else if (userLang === 'hinglish') {
-            replyLines.push(`• Receipt #${cleanRec}: Iski latest status detail humari team verify kar rahi hai.`);
-          } else {
-            replyLines.push(`• Receipt #${cleanRec}: Our team is verifying the live status update for this receipt.`);
-          }
+          replyLines.push(
+            formatLocalizedText(userLang, {
+              hindi: `• रसीद #${cleanRec}: इसकी लाइव स्टेटस डिटेल हमारी टीम द्वारा वेरिफ़ाई की जा रही है।`,
+              hinglish: `• Receipt #${cleanRec}: Iski latest status detail humari team verify kar rahi hai.`,
+              english: `• Receipt #${cleanRec}: Our team is verifying the live status update for this receipt.`,
+              chinese: `• 收据 #${cleanRec}: 我们团队正在为您核实最新物流进度。`,
+              tamil: `• ரசீது #${cleanRec}: இந்த ரசீதின் சமீபத்திய நிலையை எங்கள் குழு சரிபார்த்து வருகிறது.`,
+              punjabi: `• ਰਸੀਦ #${cleanRec}: ਸਾਡੀ ਟੀਮ ਇਸ ਰਸੀਦ ਦਾ ਤਾਜ਼ਾ ਸਟੇਟਸ ਚੈੱਕ ਕਰ ਰਹੀ ਹੈ।`,
+            }),
+          );
         }
       }
     }
@@ -1625,21 +1800,25 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       matchedReceipt = matchedReceiptIds.join(', ');
       candidateConf = matchedReceiptIds.length > 0 ? bestConf : 0.80;
       candidateSource = matchedReceiptIds.length > 0 ? 'ML_DB_MATCH' : 'ML_VECTOR_MEMORY';
-      const partyGreeting =
-        userLang === 'hindi'
-          ? `नमस्ते ${matchedPartyLabel || 'जी'}, आपकी रसीद डिटेल्स इस प्रकार हैं:`
-          : userLang === 'hinglish'
-          ? `Haanji ${matchedPartyLabel || 'sir'}, aapki receipt details:`
-          : `Hi${matchedPartyLabel ? ` ${matchedPartyLabel}` : ''}, here is the update for your receipt(s):`;
+      const partyGreeting = formatLocalizedText(userLang, {
+        hindi: `नमस्ते ${matchedPartyLabel || 'जी'}, आपकी रसीद डिटेल्स इस प्रकार हैं:`,
+        hinglish: `Haanji ${matchedPartyLabel || 'sir'}, aapki receipt details:`,
+        english: `Hi${matchedPartyLabel ? ` ${matchedPartyLabel}` : ''}, here is the update for your receipt(s):`,
+        chinese: `您好${matchedPartyLabel ? ` ${matchedPartyLabel}` : ''}，您的收据最新状态如下：`,
+        tamil: `வணக்கம்${matchedPartyLabel ? ` ${matchedPartyLabel}` : ''}, உங்கள் ரசீது விவரங்கள்:`,
+        punjabi: `ਸਤ ਸ੍ਰੀ ਅਕਾਲ${matchedPartyLabel ? ` ${matchedPartyLabel}` : ''} ਜੀ, ਤੁਹਾਡੀਆਂ ਰਸੀਦਾਂ ਦਾ ਵੇਰਵਾ:`,
+      });
       let baseText = replyLines.length === 1 ? replyLines[0].replace(/^•\s*/, '') : `${partyGreeting}\n${replyLines.join('\n')}`;
       if (linkedPublicUrls.size > 0) {
         const urlsStr = Array.from(linkedPublicUrls).slice(0, 3).join('\n');
-        const linkFooter =
-          userLang === 'hindi'
-            ? `\n🔗 पब्लिक ट्रैकिंग लिंक:\n${urlsStr}\nआप इसे यहाँ पर चौबीसों घंटे (24x7) ट्रैक कर सकते हैं।`
-            : userLang === 'hinglish'
-            ? `\n🔗 Public Tracking Link:\n${urlsStr}\nAap isse yahan par 24 ghante (24x7) track kar sakte ho.`
-            : `\n🔗 Public Tracking Link:\n${urlsStr}\nYou can track this live 24/7 right here.`;
+        const linkFooter = formatLocalizedText(userLang, {
+          hindi: `\n🔗 पब्लिक ट्रैकिंग लिंक:\n${urlsStr}\nआप इसे यहाँ पर चौबीसों घंटे (24x7) ट्रैक कर सकते हैं।`,
+          hinglish: `\n🔗 Public Tracking Link:\n${urlsStr}\nAap isse yahan par 24 ghante (24x7) track kar sakte ho.`,
+          english: `\n🔗 Public Tracking Link:\n${urlsStr}\nYou can track this live 24/7 right here.`,
+          chinese: `\n🔗 24小时在线追踪链接：\n${urlsStr}\n您可以随时在此查看实时进度。`,
+          tamil: `\n🔗 பொது கண்காணிப்பு இணைப்பு:\n${urlsStr}\nஇங்கே 24 மணி நேரமும் நேரலையில் கண்காணிக்கலாம்.`,
+          punjabi: `\n🔗 ਪਬਲਿਕ ਟ੍ਰੈਕਿੰਗ ਲਿੰਕ:\n${urlsStr}\nਤੁਸੀਂ ਇੱਥੇ 24 ਘੰਟੇ (24x7) ਲਾਈਵ ਟ੍ਰੈਕ ਕਰ ਸਕਦੇ ਹੋ।`,
+        });
         baseText += linkFooter;
       }
       candidateReply = baseText;
@@ -1709,24 +1888,38 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const contDelayReason = !liveTrack.isDelivered && isDelayOrTimingFollowUp ? pickDiplomaticDelayReason(contCode, userLang) : '';
         candidateConf = partyCheck.matched100Pct ? 0.92 : 0.86;
         candidateSource = 'ML_DB_MATCH';
-        candidateReply =
-          userLang === 'hindi'
-            ? `जी बिल्कुल, शिपमेंट ${contCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} ${
-                liveTrack.isDelivered
-                  ? 'डिलीवर हो चुका है 🙂।'
-                  : `अभी ट्रांजिट में है — ${contDelayReason ? `${contDelayReason}; ` : ''}अनुमान है कि ${contWindow} 🙂।`
-              }`
-            : userLang === 'hinglish'
-            ? `Bilkul sir, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} ${
-                liveTrack.isDelivered
-                  ? 'deliver ho chuka hai 👍🙂'
-                  : `abhi transit mein hai — ${contDelayReason ? `${contDelayReason}; ` : ''}umeed hai ${contWindow} 👍`
-              }`
-            : `Hi! Shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} is ${
-                liveTrack.isDelivered
-                  ? 'delivered 🙂.'
-                  : `currently in transit — ${contDelayReason ? `${contDelayReason}; ` : ''}it is expected to arrive ${contWindow}.`
-              }`;
+        candidateReply = formatLocalizedText(userLang, {
+          hindi: `जी बिल्कुल, शिपमेंट ${contCode}${recSummary ? ` (रसीद: ${recSummary})` : ''} ${
+            liveTrack.isDelivered
+              ? 'डिलीवर हो चुका है 🙂।'
+              : `अभी ट्रांजिट में है — ${contDelayReason ? `${contDelayReason}; ` : ''}अनुमान है कि ${contWindow} 🙂।`
+          }`,
+          hinglish: `Bilkul sir, shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} ${
+            liveTrack.isDelivered
+              ? 'deliver ho chuka hai 👍🙂'
+              : `abhi transit mein hai — ${contDelayReason ? `${contDelayReason}; ` : ''}umeed hai ${contWindow} 👍`
+          }`,
+          english: `Hi! Shipment ${contCode}${recSummary ? ` (${recSummary})` : ''} is ${
+            liveTrack.isDelivered
+              ? 'delivered 🙂.'
+              : `currently in transit — ${contDelayReason ? `${contDelayReason}; ` : ''}it is expected to arrive ${contWindow}.`
+          }`,
+          chinese: `您好，货柜 ${contCode}${recSummary ? `（收据: ${recSummary}）` : ''} ${
+            liveTrack.isDelivered
+              ? '已顺利送达 🙂。'
+              : `目前在运输途中 — ${contDelayReason ? `${contDelayReason}；` : ''}${contWindow} 🙂。`
+          }`,
+          tamil: `வணக்கம், ஷிப்மென்ட் ${contCode}${recSummary ? ` (ரசீது: ${recSummary})` : ''} ${
+            liveTrack.isDelivered
+              ? 'டெலிவரி செய்யப்பட்டது 🙂.'
+              : `தற்போது பயணத்தில் உள்ளது — ${contDelayReason ? `${contDelayReason}; ` : ''}${contWindow} 🙂.`
+          }`,
+          punjabi: `ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਸ਼ਿਪਮੈਂਟ ${contCode}${recSummary ? ` (ਰਸੀਦ: ${recSummary})` : ''} ${
+            liveTrack.isDelivered
+              ? 'ਡਿਲੀਵਰ ਹੋ ਚੁੱਕੀ ਹੈ 🙂।'
+              : `ਹਾਲੇ ਟ੍ਰਾਂਜ਼ਿਟ ਵਿੱਚ ਹੈ — ${contDelayReason ? `${contDelayReason}; ` : ''}${contWindow} 🙂।`
+          }`,
+        });
       }
     }
   }
@@ -1757,24 +1950,28 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           });
           candidateConf = 0.86;
           candidateSource = 'ML_RATE_ESTIMATOR';
-          candidateReply =
-            userLang === 'hindi'
-              ? `जी सर, "${est.itemName}" के लिए अनुमानित फ्रेट रेट लगभग ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (लगभग ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) है${est.isPieceWiseCustomsCategory ? ' (पीस-वाइज कस्टम्स नियम लागू)' : ''}। सटीक फाइनल कोट के लिए कृपया कुल वजन (KG), CBM व कार्टन संख्या भेजें।`
-              : userLang === 'hinglish'
-              ? `Ji sir, "${est.itemName}" ka estimated rate approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) hai${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Final quote ke liye total KG, CBM aur CTN share karein 👍`
-              : `Hi! Estimated freight rate for ${est.itemName} is approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM)${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Please share your total weight (KG), CBM, and carton count for a firm quote.`;
+          candidateReply = formatLocalizedText(userLang, {
+            hindi: `जी सर, "${est.itemName}" के लिए अनुमानित फ्रेट रेट लगभग ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (लगभग ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) है${est.isPieceWiseCustomsCategory ? ' (पीस-वाइज कस्टम्स नियम लागू)' : ''}। सटीक फाइनल कोट के लिए कृपया कुल वजन (KG), CBM व कार्टन संख्या भेजें।`,
+            hinglish: `Ji sir, "${est.itemName}" ka estimated rate approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) hai${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Final quote ke liye total KG, CBM aur CTN share karein 👍`,
+            english: `Hi! Estimated freight rate for ${est.itemName} is approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM)${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Please share your total weight (KG), CBM, and carton count for a firm quote.`,
+            chinese: `您好，"${est.itemName}" 的预估运费约为 ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg（约 ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM）${est.isPieceWiseCustomsCategory ? '（按件报关类别适用）' : ''}。请提供总重量（KG）、方数（CBM）和件数，我为您确认准确报价。`,
+            tamil: `வணக்கம், "${est.itemName}" க்கான மதிப்பிடப்பட்ட சரக்கு கட்டணம் சுமார் ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (சுமார் ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM). துல்லியமான கட்டணத்திற்கு மொத்த எடை (KG), CBM மற்றும் பெட்டிகளின் எண்ணிக்கையை அனுப்பவும்.`,
+            punjabi: `ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, "${est.itemName}" ਲਈ ਅੰਦਾਜ਼ਨ ਫਰੇਟ ਰੇਟ ਲਗਭਗ ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (ਲਗਭਗ ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) ਹੈ। ਪੱਕੇ ਕੋਟ ਲਈ ਕਿਰਪਾ ਕਰਕੇ ਕੁੱਲ ਵਜ਼ਨ (KG), CBM ਅਤੇ ਕਾਰਟਨ ਭੇਜੋ।`,
+          });
         } catch {
           // non-fatal rate lookup fallback
         }
       } else {
         candidateConf = 0.84;
         candidateSource = 'ML_RATE_ESTIMATOR';
-        candidateReply =
-          userLang === 'hindi'
-            ? 'जी सर, हम चाइना-टू-इंडिया कार्गो फ्रेट (Sea व Air) उपलब्ध कराते हैं। रेट आइटम के नाम, वजन (KG) और CBM पर निर्भर करता है — कृपया अपना प्रोडक्ट नाम और लगभग KG/CBM भेजें, मैं तुरंत अनुमान बता दूँगा।'
-            : userLang === 'hinglish'
-            ? 'Ji sir, China-to-India cargo freight rate product category, total weight (KG) aur CBM par depend karta hai. Kripya apna item name (jaise Shoes, LED, Garments, Hardware) aur approx KG/CBM bhejein, hum turant quote de denge 👍'
-            : 'Hi! Our China-to-India freight rates depend on the item category, total weight (KG), and volume (CBM). Please share your product name (e.g. Shoes, LED lights, Garments) along with approx KG/CBM for an instant quote.';
+        candidateReply = formatLocalizedText(userLang, {
+          hindi: 'जी सर, हम चाइना-टू-इंडिया कार्गो फ्रेट (Sea व Air) उपलब्ध कराते हैं। रेट आइटम के नाम, वजन (KG) और CBM पर निर्भर करता है — कृपया अपना प्रोडक्ट नाम और लगभग KG/CBM भेजें, मैं तुरंत अनुमान बता दूँगा।',
+          hinglish: 'Ji sir, China-to-India cargo freight rate product category, total weight (KG) aur CBM par depend karta hai. Kripya apna item name (jaise Shoes, LED, Garments, Hardware) aur approx KG/CBM bhejein, hum turant quote de denge 👍',
+          english: 'Hi! Our China-to-India freight rates depend on the item category, total weight (KG), and volume (CBM). Please share your product name (e.g. Shoes, LED lights, Garments) along with approx KG/CBM for an instant quote.',
+          chinese: '您好，中国到印度的海运/空运价格取决于货物名称、总重量（KG）和体积（CBM）。请发送品名及大概重量/方数，我马上为您估算运费。',
+          tamil: 'வணக்கம், சீனா-இந்தியா சரக்கு கட்டணம் பொருளின் வகை, எடை (KG) மற்றும் CBM அளவைப் பொறுத்தது. உங்கள் பொருளின் பெயர் மற்றும் சுமார் KG/CBM அனுப்பவும், உடனே மதிப்பீட்டை தருகிறேன்.',
+          punjabi: 'ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਚੀਨ ਤੋਂ ਭਾਰਤ ਕਾਰਗੋ ਰੇਟ ਆਈਟਮ, ਵਜ਼ਨ (KG) ਅਤੇ CBM ਤੇ ਨਿਰਭਰ ਕਰਦਾ ਹੈ। ਕਿਰਪਾ ਕਰਕੇ ਆਈਟਮ ਦਾ ਨਾਮ ਅਤੇ ਅੰਦਾਜ਼ਨ KG/CBM ਭੇਜੋ, ਮੈਂ ਤੁਰੰਤ ਰੇਟ ਦੱਸ ਦਿੰਦਾ ਹਾਂ।',
+        });
       }
     }
   }
@@ -1783,12 +1980,14 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   if (candidateConf < effectiveThreshold && isBareEtaHistoryQuery && targetReceipts.length === 0) {
     candidateConf = 0.88;
     candidateSource = 'ML_VECTOR_MEMORY';
-    candidateReply =
-      userLang === 'hindi'
-        ? 'जी सर, मुझे आपके चैट इतिहास में अभी कोई रसीद या शिपमेंट नंबर नहीं मिला। कृपया अपना रसीद नंबर या मार्का (जैसे 261215042) भेजें, मैं तुरंत ETA व स्टेटस बताता हूँ।'
-        : userLang === 'hinglish'
-        ? 'Ji sir, aapki chat history mein abhi koi receipt ya shipment number nahi mila. Kripya apna receipt no. ya marka (jaise 261215042) bhejein, main turant ETA update share karta hoon 👍'
-        : "Hi! I couldn't find any prior receipt or shipment reference in your chat history yet. Please share your receipt number or shipment code (e.g. 261215042) so I can share the latest ETA.";
+    candidateReply = formatLocalizedText(userLang, {
+      hindi: 'जी सर, मुझे आपके चैट इतिहास में अभी कोई रसीद या शिपमेंट नंबर नहीं मिला। कृपया अपना रसीद नंबर या मार्का (जैसे 261215042) भेजें, मैं तुरंत ETA व स्टेटस बताता हूँ।',
+      hinglish: 'Ji sir, aapki chat history mein abhi koi receipt ya shipment number nahi mila. Kripya apna receipt no. ya marka (jaise 261215042) bhejein, main turant ETA update share karta hoon 👍',
+      english: "Hi! I couldn't find any prior receipt or shipment reference in your chat history yet. Please share your receipt number or shipment code (e.g. 261215042) so I can share the latest ETA.",
+      chinese: '您好，我在您的聊天记录中暂未找到收据号或货柜号。请发送您的收据号或唛头（例如 261215042），我立即为您查询最新预计到达时间。',
+      tamil: 'வணக்கம், உங்கள் சாட் வரலாற்றில் முந்தைய ரசீது எண் அல்லது ஷிப்மென்ட் எண் எதுவும் இல்லை. தயவுசெய்து ரசீது எண் (எ.கா. 261215042) அனுப்பவும், உடனே ETA தகவல் தருகிறேன்.',
+      punjabi: 'ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਤੁਹਾਡੀ ਚੈਟ ਹਿਸਟਰੀ ਵਿੱਚ ਹਾਲੇ ਕੋਈ ਰਸੀਦ ਜਾਂ ਸ਼ਿਪਮੈਂਟ ਨੰਬਰ ਨਹੀਂ ਮਿਲਿਆ। ਕਿਰਪਾ ਕਰਕੇ ਆਪਣਾ ਰਸੀਦ ਨੰਬਰ ਜਾਂ ਮਾਰਕਾ (ਜਿਵੇਂ 261215042) ਭੇਜੋ, ਮੈਂ ਤੁਰੰਤ ETA ਦੱਸਦਾ ਹਾਂ।',
+    });
   }
 
   // 2. Check Learned Human Q&A Vector Memory + Retrieved RAG Chunks -> Local Ollama Conversational AI
@@ -1846,13 +2045,9 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context). TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?'. IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${
-                userLang === 'hindi'
-                  ? 'HINDI (Devanagari script)'
-                  : userLang === 'hinglish'
-                  ? 'HINGLISH (Roman Hindi+English)'
-                  : 'ENGLISH ONLY (do NOT use Hindi or Devanagari characters)'
-              }. If image OCR or document content (PDF/Excel/Word/TXT) is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context). TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?' (or localized greeting in Chinese/Tamil/Punjabi if customer writes in that language). IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${formatOllamaLanguageDirective(
+                userLang,
+              )}. If image OCR or document content (PDF/Excel/Word/TXT) is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
             userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}${
               retrievedSnippets ? `\nRetrieved RAG Knowledge:\n${retrievedSnippets}` : ''
             }${recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(-1400)}` : ''}\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
@@ -2099,6 +2294,15 @@ export async function ingestWhatsappChatHistory(params: {
   let stored = 0;
   let skippedDup = 0;
 
+  const chatLangCache = new Map<string, WhatsappLanguage>();
+  for (const item of items) {
+    const ck = String(item.chatKey || '').trim();
+    const qt = String(item.messageText || '').trim();
+    if (!ck || !qt) continue;
+    const explicit = detectExplicitWhatsappLanguage(qt);
+    if (explicit) chatLangCache.set(ck, explicit);
+  }
+
   for (const item of items) {
     const chatKey = String(item.chatKey || '').trim();
     const qText = String(item.messageText || '').trim();
@@ -2149,12 +2353,14 @@ export async function ingestWhatsappChatHistory(params: {
       partyVerifiedMatch: Boolean(phone && (entities.markas.length > 0 || entities.receipts.length > 0)),
     }).catch(() => {});
 
+    const resolvedHistoryLang =
+      detectExplicitWhatsappLanguage(qText) || chatLangCache.get(chatKey) || detectWhatsappLanguage(qText);
     await upsertWhatsappChatProfile({
       chatKey,
       accountOwnerPhone: ownerFull,
       senderName: String(item.senderName || chatKey),
       phoneNumber: phone,
-      lang: detectWhatsappLanguage(qText),
+      lang: resolvedHistoryLang,
       containers: entities.containers,
       receipts: entities.receipts,
       markas: entities.markas,

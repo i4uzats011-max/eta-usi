@@ -69,6 +69,8 @@ interface WaState {
       priorityLabel: string;
       hasIncomingText: boolean;
       isSavedContact: boolean;
+      languageStyle?: string;
+      preferredLang?: string;
       messagePreview: string;
       status: 'sent' | 'queued' | 'not_sent';
       reason: string;
@@ -149,6 +151,7 @@ export default function PrivateWhatsappQrPage() {
   const [showBroadcastList, setShowBroadcastList] = useState(false);
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
   const [broadcastFeedback, setBroadcastFeedback] = useState('');
+  const [broadcastLanguageMode, setBroadcastLanguageMode] = useState<'auto_mix' | 'hindi' | 'hinglish' | 'casual_english' | 'proper_english'>('auto_mix');
   const [broadcastStatusFilter, setBroadcastStatusFilter] = useState<'all' | 'sent' | 'queued' | 'not_sent'>('all');
 
   const fetchState = useCallback(async () => {
@@ -304,6 +307,7 @@ export default function PrivateWhatsappQrPage() {
           action: 'send_public_broadcast',
           messageText: broadcastMessage.trim(),
           customNumbers: customBroadcastNumbers.trim(),
+          languageMode: broadcastLanguageMode,
         }),
       });
       const data = await res.json();
@@ -981,6 +985,31 @@ export default function PrivateWhatsappQrPage() {
                   placeholder="Optional extra mobile numbers (comma-separated, e.g. 9811XXXXXX, 9820XXXXXX)"
                   className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-amber-400"
                 />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-slate-400 mr-1">Language Style:</span>
+                  {(
+                    [
+                      ['auto_mix', 'Auto Mix (4 Languages)'],
+                      ['hindi', 'Hindi (हिंदी)'],
+                      ['hinglish', 'Hinglish'],
+                      ['casual_english', 'Casual English'],
+                      ['proper_english', 'Proper English'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setBroadcastLanguageMode(val)}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                        broadcastLanguageMode === val
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="submit"
@@ -1104,6 +1133,23 @@ export default function PrivateWhatsappQrPage() {
                                 <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 shrink-0">
                                   {row.priorityTier === 1 ? '💬 Chatted' : row.priorityTier === 2 ? '📇 Saved' : '📱 DB'}
                                 </span>
+                                {row.languageStyle && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300 shrink-0">
+                                    {row.languageStyle === 'hindi'
+                                      ? '🇮🇳 हिंदी'
+                                      : row.languageStyle === 'hinglish'
+                                        ? 'Hinglish'
+                                        : row.languageStyle === 'chinese'
+                                          ? '🇨🇳 中文'
+                                          : row.languageStyle === 'tamil'
+                                            ? '🇮🇳 தமிழ்'
+                                            : row.languageStyle === 'punjabi'
+                                              ? '🇮🇳 ਪੰਜਾਬੀ'
+                                              : row.languageStyle === 'proper_english'
+                                                ? '🎩 Proper EN'
+                                                : '😊 Casual EN'}
+                                  </span>
+                                )}
                               </div>
                               <div className="text-slate-400 truncate max-w-xs" title={row.reason}>
                                 {row.reason}

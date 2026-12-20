@@ -112,6 +112,8 @@ def _upsert_broadcast_log(job: Dict[str, Any], status: str, reason: str) -> None
             "priorityLabel": str(job.get("priorityLabel") or ("Chatted + Active" if int(job.get("priorityTier") or 3) == 1 else "Saved Contact" if int(job.get("priorityTier") or 3) == 2 else "DB / Other")),
             "hasIncomingText": bool(job.get("hasIncomingText")),
             "isSavedContact": bool(job.get("isSavedContact")),
+            "languageStyle": str(job.get("languageStyle") or ""),
+            "preferredLang": str(job.get("preferredLang") or ""),
             "messagePreview": str(job.get("messageText") or "")[:120],
             "status": status,
             "reason": reason[:160],
@@ -132,22 +134,95 @@ def _upsert_broadcast_log(job: Dict[str, Any], status: str, reason: str) -> None
         pass
 
 
+CORE_BROADCAST_STYLES = ("hindi", "hinglish", "casual_english", "proper_english")
+BROADCAST_LANGUAGE_STYLES = CORE_BROADCAST_STYLES + ("chinese", "tamil", "punjabi")
+
+_STYLE_LABELS = {
+    "hindi": "Hindi (हिंदी)",
+    "hinglish": "Hinglish",
+    "casual_english": "Casual English",
+    "proper_english": "Proper English",
+    "chinese": "Chinese (简体中文)",
+    "tamil": "Tamil (தமிழ்)",
+    "punjabi": "Punjabi (ਪੰਜਾਬੀ)",
+}
+
+_STYLE_PROMPTS = {
+    "hindi": (
+        "Write in natural, polite conversational Hindi using Devanagari script (हिंदी लिपि, e.g. नमस्कार / हलो). "
+        "Keep brand names, tracking IDs, codes, all digits (0-9), and URLs strictly in English/digits unchanged."
+    ),
+    "hinglish": (
+        "Write in friendly Indian Hinglish (Hindi words written in Roman/Latin script naturally mixed with simple business English, "
+        "e.g. 'Namaskar ...' or 'Hello ji ... aapka shipment update ready hai'). Keep all numbers, codes, and URLs strictly unchanged."
+    ),
+    "casual_english": (
+        "Write in warm, approachable casual English with short natural sentences and everyday phrasing. "
+        "Keep all numbers, codes, and URLs strictly unchanged."
+    ),
+    "proper_english": (
+        "Write in polished, formal proper Business English with courteous phrasing, complete grammar, and a respectful sign-off. "
+        "Keep all numbers, codes, and URLs strictly unchanged."
+    ),
+    "chinese": (
+        "Write in polite, natural Simplified Chinese (简体中文). Keep brand names, tracking IDs, codes, digits (0-9), and URLs verbatim."
+    ),
+    "tamil": (
+        "Write in polite, natural Tamil using Tamil script (தமிழ்). Keep tracking IDs, codes, digits (0-9), and URLs verbatim."
+    ),
+    "punjabi": (
+        "Write in warm, polite Punjabi using Gurmukhi script (ਪੰਜਾਬੀ). Keep tracking IDs, codes, digits (0-9), and URLs verbatim."
+    ),
+}
+
+
+def _resolve_broadcast_language_style(job: Dict[str, Any], seed_num: int) -> str:
+    explicit = str(job.get("languageStyle") or "").strip().lower()
+    if explicit in BROADCAST_LANGUAGE_STYLES:
+        return explicit
+    pref = str(job.get("preferredLang") or "").strip().lower()
+    if pref in ("zh", "chinese"):
+        return "chinese"
+    if pref in ("ta", "tamil"):
+        return "tamil"
+    if pref in ("pa", "punjabi"):
+        return "punjabi"
+    if pref in ("hi", "hindi"):
+        return "hindi"
+    if pref == "hinglish":
+        return "hinglish"
+    if pref in ("en_formal", "proper_english", "formal", "proper"):
+        return "proper_english"
+    if pref in ("en", "english", "casual_english", "casual"):
+        return "casual_english"
+    mode = str(job.get("languageMode") or "").strip().lower()
+    if mode in BROADCAST_LANGUAGE_STYLES:
+        return mode
+    return CORE_BROADCAST_STYLES[seed_num % len(CORE_BROADCAST_STYLES)]
+
+
 def _preserves_broadcast_facts(source_text: str, candidate_text: str) -> bool:
     for u in re.findall(r"https?://[^\s]+", source_text, flags=re.I):
         if u not in candidate_text:
             return False
-    for d in re.findall(r"\d{2,}", source_text):
+    for d in re.findall(r"[0-9]{2,}", source_text):
         if d not in candidate_text:
+            return False
+    for code in re.findall(r"\b[A-Z]{2,}[0-9]{2,}[A-Z0-9-]*\b", source_text):
+        if code not in candidate_text:
             return False
     return True
 
 
 def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> str:
-    """Uses Local Ollama (gemma2:2b) + safe spacing/name/phone variation per recipient while keeping facts 100% intact."""
+    """Uses Local Ollama (gemma2:2b) + 7-language history-aware rotation + safe spacing/name/phone variation while keeping facts 100% intact."""
     base_tpl = str(job.get("templateText") or job.get("messageText") or "").strip()
     pre_msg = str(job.get("messageText") or base_tpl).strip()
     if not base_tpl:
         return pre_msg
+
+    style = _resolve_broadcast_language_style(job, seed_num)
+    job["languageStyle"] = style
 
     phone = re.sub(r"\D", "", str(job.get("phone") or ""))
     name_raw = str(job.get("name") or job.get("chatKey") or "").strip()
@@ -161,37 +236,64 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
         f"{p1}  {p2}" if p2 else last10,
     ]
     spaced_phone = spaced_phone_variants[seed_num % len(spaced_phone_variants)] if last10 else ""
-    display_name = name_raw if is_named else ("सर" if re.search(r"[\u0900-\u097F]", base_tpl) else "Sir")
+    unnamed_map = {
+        "hindi": "सर",
+        "hinglish": "Sir",
+        "casual_english": "Sir",
+        "proper_english": "Valued Client",
+        "chinese": "先生/女士",
+        "tamil": "சார்",
+        "punjabi": "ਜੀ",
+    }
+    display_name = name_raw if is_named else unnamed_map.get(style, "Sir")
 
-    # Apply fast deterministic fallback frame if not already customized during queue insertion
-    fallback_msg = pre_msg
-    if not job.get("wasPersonalized"):
-        gap = "\n\n" if seed_num % 2 == 0 else "\n"
-        greet = ("नमस्ते" if seed_num % 2 == 0 else "जी") if re.search(r"[\u0900-\u097F]", base_tpl) else ("Namaste" if seed_num % 2 == 0 else "Hello")
-        if seed_num % 3 == 0:
-            fallback_msg = f"{greet}  {display_name} ({spaced_phone.strip()}),{gap}{base_tpl}"
-        elif seed_num % 3 == 1:
-            fallback_msg = f"{base_tpl}{gap}[ {display_name} •{spaced_phone} ]"
-        else:
-            fallback_msg = f"{greet} {display_name},{gap}{base_tpl}\nRef:{spaced_phone}"
+    # Mix Devanagari Namaskar/हलो and Roman Namaskar/Hello naturally across recipients
+    gap = "\n\n" if seed_num % 2 == 0 else "\n"
+    greet_map = {
+        "hindi": ("नमस्कार", "हलो", "नमस्ते", "हलो जी")[seed_num % 4],
+        "hinglish": ("Namaskar", "Hello", "Namaste", "Hello ji")[seed_num % 4],
+        "casual_english": ("Hello", "Hi", "Hey", "Namaskar")[seed_num % 4],
+        "proper_english": ("Dear", "Hello", "Greetings", "Respected")[seed_num % 4],
+        "chinese": ("您好", "你好")[seed_num % 2],
+        "tamil": ("வணக்கம்", "ஹலோ")[seed_num % 2],
+        "punjabi": ("ਸਤ ਸ੍ਰੀ ਅਕਾਲ", "ਹੈਲੋ ਜੀ")[seed_num % 2],
+    }
+    greet = greet_map.get(style, "Hello")
+    signoff_map = {
+        "hindi": "सादर, यूएस इंटरनेशनल लॉजिस्टिक्स",
+        "hinglish": "Thanks — US International Logistic",
+        "casual_english": "Best, US International Logistic",
+        "proper_english": "Warm regards,\nUS International Logistics",
+        "chinese": "谢谢 — US International Logistics",
+        "tamil": "நன்றி — US International Logistics",
+        "punjabi": "ਧੰਨਵਾਦ — US International Logistics",
+    }
+    if job.get("wasPersonalized") and str(job.get("languageStyle") or "") == style and pre_msg:
+        fallback_msg = pre_msg
+    elif seed_num % 3 == 0:
+        fallback_msg = f"{greet}  {display_name} ({spaced_phone.strip()}),{gap}{base_tpl}{gap}{signoff_map[style]}"
+    elif seed_num % 3 == 1:
+        fallback_msg = f"{greet} {display_name},{gap}{base_tpl}{gap}[ {display_name} •{spaced_phone} ]"
+    else:
+        fallback_msg = f"{base_tpl}{gap}{greet} {display_name} | Ref:{spaced_phone}\n{signoff_map[style]}"
 
     ollama_url = str(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
     ollama_model = str(os.environ.get("OLLAMA_CHAT_MODEL") or "gemma2:2b").strip()
     try:
         sys_prompt = (
-            "Rewrite this WhatsApp business message with tiny natural variations (swap 1-2 casual words, adjust top/bottom spacing or greeting placement) "
-            f"for recipient '{display_name}' (Mobile: '{spaced_phone.strip()}'). "
-            "STRICT RULES: 1) Preserve the EXACT meaning, tone, language (Hindi/Hinglish/English), ALL numbers, receipt IDs, dates, prices, and URLs 100% unchanged. "
-            "2) Include the recipient name/mobile subtly with slight spacing variance. 3) Return ONLY the final WhatsApp message, zero explanations."
+            f"Target style: {_STYLE_LABELS[style]}. {_STYLE_PROMPTS[style]} "
+            f"Address recipient '{display_name}' and weave in mobile reference '{spaced_phone.strip()}' naturally with subtle top/bottom spacing variance. "
+            "STRICT RULES: 1) Preserve the EXACT meaning plus EVERY digit sequence (0-9), receipt/tracking code, date, price, and URL 100% verbatim in ASCII digits/characters. "
+            "2) Return ONLY the ready-to-send WhatsApp message in the target style, with ZERO preamble, notes, quotes, or markdown fences."
         )
         req_body = json.dumps({
             "model": ollama_model,
             "messages": [
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"Base message (keep meaning intact):\n{base_tpl}"},
+                {"role": "user", "content": f"Original broadcast message:\n{base_tpl}"},
             ],
             "stream": False,
-            "options": {"temperature": 0.45, "num_predict": 220},
+            "options": {"temperature": 0.4, "num_predict": 260},
         }).encode("utf-8")
         req = urllib.request.Request(
             f"{ollama_url}/api/chat",
@@ -199,19 +301,29 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=6.5) as resp:
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
             raw_json = json.loads(resp.read().decode("utf-8", errors="ignore"))
             ai_txt = str((raw_json.get("message") or {}).get("content") or "").strip().strip('"').strip("'")
             ratio = len(ai_txt) / max(1, len(base_tpl))
+            script_rx_map = {
+                "hindi": r"[\u0900-\u097F]",
+                "chinese": r"[\u4E00-\u9FFF]",
+                "tamil": r"[\u0B80-\u0BFF]",
+                "punjabi": r"[\u0A00-\u0A7F]",
+            }
+            script_ok = style not in script_rx_map or bool(re.search(script_rx_map[style], ai_txt))
             if (
                 ai_txt
-                and 0.55 <= ratio <= 2.35
-                and not ai_txt.lower().startswith(("here is", "sure,", "certainly"))
+                and 0.5 <= ratio <= 2.75
+                and script_ok
+                and not ai_txt.lower().startswith(("here is", "sure,", "certainly", "note:"))
                 and "```" not in ai_txt
                 and _preserves_broadcast_facts(base_tpl, ai_txt)
             ):
                 if spaced_phone.strip() and last10 and not any(seg in ai_txt for seg in (last10, p1) if seg):
                     ai_txt = f"{ai_txt}\n({spaced_phone})" if seed_num % 2 == 0 else f"Ref:{spaced_phone}\n{ai_txt}"
+                if is_named and display_name.lower() not in ai_txt.lower():
+                    ai_txt = f"{greet}  {display_name} ,{gap}{ai_txt}"
                 return ai_txt
     except Exception:
         pass
