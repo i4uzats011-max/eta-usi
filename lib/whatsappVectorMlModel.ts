@@ -3442,26 +3442,38 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           )
           .join('\n');
         const profileChunkText = Array.isArray(chatProfile?.profileChunks)
-          ? chatProfile.profileChunks.slice(-3).join(' | ').slice(0, 320)
+          ? chatProfile.profileChunks.slice(-6).join(' | ').slice(0, 620)
           : '';
+        const isFrustratedOrUrgent =
+          /\b(late|delay|bahut\s+late|fas\s+gaya|pareshan|urgent|emergency|complaint|refund|cancel|galat|wrong|nahi\s+mila|kab\s+tak\s+ruke|frustrat|angry)\b|परेशान|अर्जेंट|शिकायत|फंस|बहुत\s+लेट|गलत/i.test(
+            combinedQuery,
+          );
+        const sentimentDirective = isFrustratedOrUrgent
+          ? ' CUSTOMER SENTIMENT: Customer seems anxious/urgent/frustrated — open with calm empathy, reassure them politely, and give clear next steps without defensive tone.'
+          : '';
+        const liveDevRules = loadDeveloperLiveRules();
+        const liveDevRulesSuffix =
+          liveDevRules.length > 0
+            ? ` LIVE DEVELOPER RULES: ${liveDevRules.slice(-6).join(' | ')}`
+            : '';
         const profCtx = chatProfile
           ? `Customer Profile: ${chatProfile.senderName || params.chatKey}, Linked Client: ${chatProfile.linkedClientParty || 'Public'}, Markas: ${(chatProfile.linkedMarkas || []).slice(0, 4).join(', ') || 'Unknown'}, Recent Receipts: ${(chatProfile.linkedReceipts || []).slice(0, 4).join(', ') || 'None'}${profileChunkText ? `\nCustomer History Notes: ${profileChunkText}` : ''}`
           : '';
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context). TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?' (or localized greeting in Chinese/Tamil/Punjabi if customer writes in that language). IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${formatOllamaLanguageDirective(
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context).${sentimentDirective}${liveDevRulesSuffix} TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?' (or localized greeting in Chinese/Tamil/Punjabi if customer writes in that language). IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${formatOllamaLanguageDirective(
                 userLang,
               )}. If image OCR or document content (PDF/Excel/Word/TXT) is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
             userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}${
               retrievedSnippets ? `\nRetrieved RAG Knowledge:\n${retrievedSnippets}` : ''
-            }${recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(-1400)}` : ''}\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
+            }${recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(-1800)}` : ''}\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
             temperature: 0.35,
             maxTokens: 320,
             actionContext: 'whatsapp_human_qa',
-            preferLocal: false,
+            preferLocal: true,
           }).catch(() => ({ text: '', provider: 'none' })),
-          new Promise<{ text: string; provider: string }>((res) => setTimeout(() => res({ text: '', provider: 'timeout' }), 22000)),
+          new Promise<{ text: string; provider: string }>((res) => setTimeout(() => res({ text: '', provider: 'timeout' }), 46000)),
         ]);
 
         const aiClean = String(aiRes?.text || '').trim();

@@ -1,6 +1,7 @@
 import axios from 'axios';
 import crypto from 'crypto';
 import ApiUsageLog from '@/models/ApiUsageLog';
+import { isLocalRedisConfigured, localRedisCommand } from '@/lib/localRedisTcp';
 
 export type AiProviderName = 'groq' | 'xai' | 'nvidia' | 'gemini' | 'claude' | 'ollama';
 
@@ -136,7 +137,7 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: process.env.OLLAMA_MODEL || 'gemma4:e4b',
     rpmLimit: 120,
     otpmLimit: 120000,
-    timeoutMs: 22000,
+    timeoutMs: 45000,
     priorityRank: 7,
   },
 ];
@@ -156,7 +157,10 @@ const USAGE_CEILING = 0.80;
 // Global per-instance telemetry & dedupe cache
 const runtimeState = new Map<string, RouteRuntimeMetrics>();
 const semanticPromptCache = new Map<string, { text: string; provider: AiProviderName; cachedAt: number }>();
+let l1CacheHitCount = 0;
+let redisCacheHitCount = 0;
 const PROMPT_CACHE_TTL_MS = 180_000;
+const REDIS_PROMPT_CACHE_TTL_SEC = 900; // 15-minute Redis L2 FAQ cache for frequent customer queries
 let cachedOllamaHealth: { url: string; ok: boolean; model: string; checkedAt: number } | null = null;
 
 function resolveOllamaBaseUrl(): string {
@@ -296,6 +300,115 @@ function parseRetryAfterMs(errMsg: string, status: number): number {
   return 15_000;
 }
 
+export async function getDetailedAiKeyPoolSnapshot() {
+  const cfgMod =
+    typeof window === 'undefined'
+      ? (await import('@/lib/config')).CONFIG
+      : { GROQ_API_KEY: '', GEMINI_API_KEY: '' };
+  const keyPools: Record<AiProviderName, string[]> = {
+    groq: parseProviderApiKeyList(['GROQ_API_KEYS', 'GROQ_API_KEY'], cfgMod.GROQ_API_KEY || ''),
+    nvidia: parseProviderApiKeyList(['NVIDIA_API_KEYS', 'NVIDIA_API_KEY']),
+    xai: parseProviderApiKeyList(['XAI_API_KEYS', 'XAI_API_KEY', 'GROK_API_KEYS', 'GROK_API_KEY']),
+    gemini: parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], cfgMod.GEMINI_API_KEY || ''),
+    claude: parseProviderApiKeyList(['ANTHROPIC_API_KEYS', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEYS', 'CLAUDE_API_KEY']),
+    ollama: [],
+  };
+  const ollamaStatus = await isOllamaReachable();
+  const maskKey = (k: string) => (k.length > 8 ? `${k.slice(0, 4)}...${k.slice(-4)}` : '****');
+
+  const slots: Array<{
+    routeId: string;
+    provider: AiProviderName;
+    category: 'local' | 'external';
+    model: string;
+    keySlot: string;
+    maskedKey: string;
+    rpmUsed: number;
+    rpmSafeCap: number;
+    rpdUsed: number;
+    rpdSafeCap: number;
+    latencyEmaMs: number;
+    inCooldown: boolean;
+    cooldownRemainingSec: number;
+    successCount: number;
+    failCount: number;
+    lastError?: string;
+  }> = [];
+
+  const now = Date.now();
+  for (const r of DEFAULT_ROUTES) {
+    const defaultRpd =
+      r.provider === 'ollama' ? 100000 : r.provider === 'gemini' ? 900 : r.provider === 'groq' ? 1200 : 1500;
+    const effRpd = r.rpdLimit || defaultRpd;
+
+    if (r.provider === 'ollama') {
+      const m = getRouteMetrics(r.routeId);
+      slots.push({
+        routeId: r.routeId,
+        provider: 'ollama',
+        category: 'local',
+        model: ollamaStatus.model || r.model,
+        keySlot: ollamaStatus.available ? 'Local VPS (Unlimited)' : 'Local VPS (Offline)',
+        maskedKey: 'LOCAL-VPS',
+        rpmUsed: m.requestTimestamps.length,
+        rpmSafeCap: r.rpmLimit,
+        rpdUsed: m.dailyRequestTimestamps.length,
+        rpdSafeCap: effRpd,
+        latencyEmaMs: Math.round(m.latencyEmaMs),
+        inCooldown: !ollamaStatus.available || m.cooldownUntilMs > now,
+        cooldownRemainingSec: m.cooldownUntilMs > now ? Math.ceil((m.cooldownUntilMs - now) / 1000) : 0,
+        successCount: m.successCount,
+        failCount: m.failCount,
+        lastError: m.lastError,
+      });
+      continue;
+    }
+
+    const keys = keyPools[r.provider] || [];
+    keys.forEach((k, idx) => {
+      const rid = keys.length > 1 ? `${r.routeId}#${idx + 1}` : r.routeId;
+      const m = getRouteMetrics(rid);
+      slots.push({
+        routeId: rid,
+        provider: r.provider,
+        category: 'external',
+        model: r.model,
+        keySlot: `${r.provider.toUpperCase()} Key #${idx + 1}`,
+        maskedKey: maskKey(k),
+        rpmUsed: m.requestTimestamps.length,
+        rpmSafeCap: Math.max(1, Math.floor(r.rpmLimit * USAGE_CEILING)),
+        rpdUsed: m.dailyRequestTimestamps.length,
+        rpdSafeCap: Math.max(1, Math.floor(effRpd * USAGE_CEILING)),
+        latencyEmaMs: Math.round(m.latencyEmaMs),
+        inCooldown: m.cooldownUntilMs > now,
+        cooldownRemainingSec: m.cooldownUntilMs > now ? Math.ceil((m.cooldownUntilMs - now) / 1000) : 0,
+        successCount: m.successCount,
+        failCount: m.failCount,
+        lastError: m.lastError,
+      });
+    });
+  }
+
+  return {
+    usageCeilingPct: Math.round(USAGE_CEILING * 100),
+    l1CacheHitCount,
+    redisCacheHitCount,
+    redisConnected: isLocalRedisConfigured(),
+    configuredKeyCounts: {
+      groq: keyPools.groq.length,
+      nvidia: keyPools.nvidia.length,
+      gemini: keyPools.gemini.length,
+      claude: keyPools.claude.length,
+      xai: keyPools.xai.length,
+      ollama: ollamaStatus.available ? 1 : 0,
+    },
+    ollamaModel: ollamaStatus.model,
+    ollamaAvailable: ollamaStatus.available,
+    localOllamaModels: ['gemma4:e4b', 'llama3.1:8b', 'nomic-embed-text'],
+    slots,
+  };
+}
+
 export function getAiGatewayStatusSnapshot() {
   const routes = DEFAULT_ROUTES.map((r) => {
     const m = getRouteMetrics(r.routeId);
@@ -368,7 +481,33 @@ export async function executeBalancedAiCompletion(params: {
   if (!bypassCache) {
     const cached = semanticPromptCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < PROMPT_CACHE_TTL_MS) {
+      l1CacheHitCount++;
       return { text: cached.text, provider: cached.provider, cacheHit: true };
+    }
+    // L2 Local Redis FAQ Cache: serves frequent customer questions in ~2ms with ZERO API quota & ZERO CPU!
+    if (isLocalRedisConfigured()) {
+      try {
+        const rawRedis = await localRedisCommand<string | null>(['GET', `ai_gw_faq:${cacheKey}`]);
+        if (rawRedis && typeof rawRedis === 'string') {
+          const parsed = JSON.parse(rawRedis);
+          if (parsed?.text) {
+            redisCacheHitCount++;
+            semanticPromptCache.set(cacheKey, {
+              text: String(parsed.text),
+              provider: (parsed.provider as AiProviderName) || 'ollama',
+              cachedAt: Date.now(),
+            });
+            return {
+              text: String(parsed.text),
+              provider: (parsed.provider as AiProviderName) || 'ollama',
+              modelUsed: String(parsed.modelUsed || 'redis-cache'),
+              cacheHit: true,
+            };
+          }
+        }
+      } catch {
+        // non-fatal Redis miss
+      }
     }
   }
 
@@ -563,6 +702,15 @@ export async function executeBalancedAiCompletion(params: {
 
         if (semanticPromptCache.size > 400) semanticPromptCache.clear();
         semanticPromptCache.set(cacheKey, { text, provider: route.provider, cachedAt: Date.now() });
+        if (!bypassCache && isLocalRedisConfigured()) {
+          localRedisCommand([
+            'SET',
+            `ai_gw_faq:${cacheKey}`,
+            JSON.stringify({ text, provider: route.provider, modelUsed: route.model }),
+            'EX',
+            String(REDIS_PROMPT_CACHE_TTL_SEC),
+          ]).catch(() => {});
+        }
 
         ApiUsageLog.create({
           apiName:
@@ -584,6 +732,7 @@ export async function executeBalancedAiCompletion(params: {
           itemCount: 1,
           latencyMs: latency,
           responseSummary: text.slice(0, 100),
+          metadata: { routeId: route.routeId, provider: route.provider },
         }).catch(() => {});
 
         return { text, provider: route.provider, modelUsed: route.model, cacheHit: false };
@@ -627,7 +776,7 @@ export async function executeBalancedAiCompletion(params: {
         status: 'error',
         latencyMs: latency,
         errorMessage: `HTTP ${status}: ${apiErr}`.slice(0, 300),
-        metadata: { statusCode: status, cooledDownMs: metrics.cooldownUntilMs - Date.now(), failoverNext: true },
+        metadata: { routeId: route.routeId, provider: route.provider, statusCode: status, cooledDownMs: metrics.cooldownUntilMs - Date.now(), failoverNext: true },
       }).catch(() => {});
     }
   }

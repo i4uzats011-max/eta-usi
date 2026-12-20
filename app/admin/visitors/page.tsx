@@ -45,6 +45,7 @@ import ApiTelemetryManager from '@/components/ApiTelemetryManager';
 import DeveloperMlPerformancePanel from '@/components/DeveloperMlPerformancePanel';
 import DeveloperWhatsappDataPanel from '@/components/DeveloperWhatsappDataPanel';
 import DeveloperSelfHealingPanel from '@/components/DeveloperSelfHealingPanel';
+import DeveloperAiUsagePivotPanel from '@/components/DeveloperAiUsagePivotPanel';
 
 interface VisitorLogItem {
   _id: string;
@@ -127,7 +128,7 @@ export default function VisitorLogsPage() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters & Pagination
-  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data' | 'self-healing'>('stream');
+  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data' | 'self-healing' | 'ai-pivot'>('stream');
   const [streamType, setStreamType] = useState<'all' | 'public_link' | 'other'>('public_link');
   const [streamCounts, setStreamCounts] = useState<{ all: number; publicLink: number; other: number }>({
     all: 0,
@@ -509,6 +510,20 @@ export default function VisitorLogsPage() {
             >
               <Terminal className="w-3.5 h-3.5 text-purple-400" />
               <span>Self-Healing Logs</span>
+            </button>
+
+            {/* AI Usage Pie Chart & Per-Key Pivot Table */}
+            <button
+              onClick={() => setActiveTab('ai-pivot')}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border font-medium transition flex items-center space-x-1.5 text-xs ${
+                activeTab === 'ai-pivot'
+                  ? 'bg-cyan-500 text-black border-cyan-400 font-bold shadow-md'
+                  : 'bg-cyan-950/60 border-cyan-800/60 hover:bg-cyan-900/50 text-cyan-300'
+              }`}
+              title="View Local AI (Gemma 4 / Llama 3) vs External Cloud APIs Pie Chart & Per-Key Pivot Table"
+            >
+              <Activity className="w-3.5 h-3.5 text-cyan-400" />
+              <span>AI Usage Pivot</span>
             </button>
 
             {/* Change Passwords */}
@@ -1434,6 +1449,13 @@ export default function VisitorLogsPage() {
         {activeTab === 'self-healing' && (
           <div className="pt-2">
             <DeveloperSelfHealingPanel />
+          </div>
+        )}
+
+        {/* TAB 9: AI Usage Pie Charts & Per-Key / Model Pivot Table */}
+        {activeTab === 'ai-pivot' && (
+          <div className="pt-2">
+            <DeveloperAiUsagePivotPanel />
           </div>
         )}
       </main>

@@ -2362,7 +2362,13 @@ def _handle_open_chat_if_needed(
                 if not _can_send_under_antiban_quota(state):
                     print("[ANTI-BAN QUOTA] Hourly/Daily reply cap reached; deferring safely.", flush=True)
                     break
-                delay_s = min(6.5, max(2.8, float(res.get("humanDelayMs", 3200)) / 1000.0)) if (pass_idx == 0 and idx_b == 0) else random.uniform(2.0, 3.6)
+                is_vip_fast = bool(res.get("isVipFullAccess"))
+                if is_vip_fast:
+                    # VIP SLA: fast reply well within 15 seconds
+                    delay_s = random.uniform(1.4, 3.0) if (pass_idx == 0 and idx_b == 0) else random.uniform(1.0, 2.0)
+                else:
+                    # Non-VIP Customer SLA: natural human-like pacing (30s to 5m window; keeps anti-ban & local Gemma 4 super smooth)
+                    delay_s = random.uniform(28.0, 44.0) if (pass_idx == 0 and idx_b == 0) else random.uniform(8.0, 16.0)
                 time.sleep(delay_s)
                 if _human_type_and_send(page, reply_to_send, target_bubble=item):
                     time.sleep(0.8)
