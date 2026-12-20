@@ -269,6 +269,7 @@ export default function DeveloperAiUsagePivotPanel() {
   const pivotByAction: ActionPivotRow[] = Array.isArray(data?.pivotByAction) ? data.pivotByAction : [];
   const autonomousLoopStatus = data?.autonomousLoopStatus || null;
   const kvm4Policy = data?.kvm4ResourcePolicy || null;
+  const pytorchStatus = data?.pytorchStatus || null;
   const reasoningAndDistillation = data?.reasoningAndDistillation || { recentTrails: [], distillation: null, rewards: null };
   const approvalProposals: Array<{
     id: string;
@@ -487,6 +488,57 @@ export default function DeveloperAiUsagePivotPanel() {
           </div>
         </div>
       </div>
+
+      {/* PyTorch + scikit-learn Nightly Execution History & Validation Accuracy Chart */}
+      {pytorchStatus && (
+        <div className="rounded-2xl bg-slate-900 border border-orange-500/30 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-black text-orange-300 flex items-center gap-2">
+                <span>🔥 PyTorch {pytorchStatus.pytorchVersion} + scikit-learn Nightly Execution Graph (12AM–7AM IST)</span>
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Last Run: <strong className="text-white">{pytorchStatus.istLabel || new Date(pytorchStatus.completedAt).toLocaleString()}</strong> · Val Accuracy: <strong className="text-emerald-300">{pytorchStatus.valAccuracyPct}%</strong> · Epochs: {pytorchStatus.epochsRan} · Threads: {pytorchStatus.cpuThreadsUsed}/{pytorchStatus.cpuCoresDetected} vCPU · Checkpoint: <code className="text-cyan-300">{pytorchStatus.checkpointFile}</code>
+              </div>
+            </div>
+            <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black ${
+              pytorchStatus.rolledBack ? 'bg-amber-500/20 text-amber-300' : 'bg-emerald-500/20 text-emerald-300'
+            }`}>
+              {pytorchStatus.status} ({(pytorchStatus.history || []).length} runs logged)
+            </span>
+          </div>
+
+          {Array.isArray(pytorchStatus.history) && pytorchStatus.history.length > 0 && (
+            <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3">
+              <div className="flex items-end gap-2 h-28 overflow-x-auto pb-1">
+                {pytorchStatus.history.slice(-18).map((h: any, idx: number) => {
+                  const pct = Math.max(8, Math.min(100, Number(h.valAccuracyPct || 0)));
+                  return (
+                    <div
+                      key={`${h.ts}_${idx}`}
+                      className="flex flex-col items-center justify-end min-w-[56px] h-full gap-1"
+                      title={`${h.istLabel} | Val Acc: ${h.valAccuracyPct}% | Loss: ${h.finalTrainLoss} | Epochs: ${h.epochsRan} | ${h.cpuThreads}/${h.cpuCores} vCPU`}
+                    >
+                      <span className="text-[9px] font-mono text-emerald-300 font-bold">{h.valAccuracyPct}%</span>
+                      <div className="w-7 rounded-t-md bg-slate-800 h-16 flex items-end overflow-hidden">
+                        <div
+                          className={`w-full rounded-t-md transition-all ${
+                            h.status === 'AUTO_ROLLED_BACK' ? 'bg-amber-400' : 'bg-gradient-to-t from-orange-500 to-emerald-400'
+                          }`}
+                          style={{ height: `${pct}%` }}
+                        />
+                      </div>
+                      <span className="text-[8px] font-mono text-slate-400 truncate max-w-[56px]">
+                        {String(h.istLabel || '').replace(' IST', '')}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Recent Auditable Reasoning Trails (Adaptive Computation + MoE Sparse Routing) */}
       {Array.isArray(reasoningAndDistillation?.recentTrails) && reasoningAndDistillation.recentTrails.length > 0 && (

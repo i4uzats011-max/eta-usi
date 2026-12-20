@@ -80,6 +80,16 @@ function readAutonomousLoopStatus(): Record<string, any> | null {
   }
 }
 
+function readPytorchTrainingStatus(): Record<string, any> | null {
+  try {
+    const p = path.join(process.cwd(), 'ml_customs', 'data', 'pytorch_training_status.json');
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
 export async function GET(request: NextRequest) {
   const user = await getAuthenticatedUser(request);
   if (!user || !isAnyAuthenticated(request) || !isDeveloperAuthenticated(request)) {
@@ -421,6 +431,7 @@ export async function GET(request: NextRequest) {
     kvm4ResourcePolicy: evaluateKvm4ResourcePolicy(),
     reasoningAndDistillation: readReasoningTrailsAndDistillationSnapshot(),
     approvalProposals: readAutonomousApprovalProposals(),
+    pytorchStatus: readPytorchTrainingStatus(),
   });
 }
 

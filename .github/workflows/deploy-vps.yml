@@ -113,7 +113,11 @@ jobs:
                 break
               fi
             done
-            if [ -n "$WA_PY" ] && { [ -d "ml_customs/data/whatsapp_session" ] || [ "$WAS_BOT_RUNNING" = "1" ]; }; then
+            if [ -f "/etc/systemd/system/whatsapp-qr-bot.service" ]; then
+              systemctl daemon-reload || true
+              systemctl restart whatsapp-qr-bot.service || true
+              echo "RESTARTED_WHATSAPP_BOT_VIA_SYSTEMD=1"
+            elif [ -n "$WA_PY" ] && { [ -d "ml_customs/data/whatsapp_session" ] || [ "$WAS_BOT_RUNNING" = "1" ]; }; then
               WHATSAPP_HEADLESS=1 WHATSAPP_DATA_SYNC_MODE=sync_all LOCAL_APP_URL=http://127.0.0.1:3000 setsid nohup "$WA_PY" -m whatsapp_bot.whatsapp_qr_bot >> ml_customs/data/whatsapp_bot.log 2>&1 < /dev/null &
               echo $! > ml_customs/data/whatsapp_bot.pid
               echo "STARTED_WHATSAPP_BOT_PID=$(cat ml_customs/data/whatsapp_bot.pid)"

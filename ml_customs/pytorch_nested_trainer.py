@@ -176,11 +176,16 @@ def main() -> None:
         train_acc_pct = round(float((train_preds == y_train).float().mean().item() * 100.0), 1)
 
     prev_best = 0.0
+    prev_history = []
     if STATUS_PATH.exists():
         try:
-            prev_best = float(json.loads(STATUS_PATH.read_text(encoding="utf-8")).get("bestValAccuracyPct") or 0.0)
+            prev_obj = json.loads(STATUS_PATH.read_text(encoding="utf-8"))
+            prev_best = float(prev_obj.get("bestValAccuracyPct") or 0.0)
+            if isinstance(prev_obj.get("history"), list):
+                prev_history = prev_obj.get("history")[-29:]
         except Exception:
             prev_best = 0.0
+            prev_history = []
 
     rolled_back = False
     if prev_best > 0 and (val_acc_pct + 5.0 < prev_best) and BACKUP_CHECKPOINT_PATH.exists():
@@ -201,8 +206,27 @@ def main() -> None:
             CHECKPOINT_PATH,
         )
 
-    status = {
+    now_utc = datetime.now(timezone.utc)
+    ist_hour = (now_utc.hour + 5 + (now_utc.minute + 30) // 60) % 24
+    ist_min = (now_utc.minute + 30) % 60
+    ist_label = f"{now_utc.strftime('%d-%b')} {ist_hour:02d}:{ist_min:02d} IST"
+
+    run_entry = {
+        "ts": now_utc.isoformat(),
+        "istLabel": ist_label,
         "status": "AUTO_ROLLED_BACK" if rolled_back else "PYTORCH_TRAINED_OK",
+        "valAccuracyPct": val_acc_pct,
+        "trainAccuracyPct": train_acc_pct,
+        "finalTrainLoss": round(final_train_loss, 4),
+        "epochsRan": epochs_ran,
+        "samplesTotal": n,
+        "cpuCores": cpu_count,
+        "cpuThreads": safe_threads,
+    }
+    history = prev_history + [run_entry]
+
+    status = {
+        "status": run_entry["status"],
         "pytorchVersion": torch.__version__,
         "cpuCoresDetected": cpu_count,
         "cpuThreadsUsed": safe_threads,
@@ -218,7 +242,10 @@ def main() -> None:
         "rolledBack": rolled_back,
         "nestedParamGroups": ["inner_fast(lr=0.012)", "middle_consolidation(lr=0.006)", "outer_meta_head(lr=0.003)"],
         "checkpointFile": str(CHECKPOINT_PATH.name),
-        "completedAt": datetime.now(timezone.utc).isoformat(),
+        "completedAt": now_utc.isoformat(),
+        "istLabel": ist_label,
+        "totalRuns": len(history),
+        "history": history,
     }
     STATUS_PATH.write_text(json.dumps(status, indent=2), encoding="utf-8")
     print("[PYTORCH-NESTED-TRAINER]", json.dumps(status))
