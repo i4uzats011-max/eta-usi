@@ -527,7 +527,7 @@ def _call_local_whatsapp_ml(payload: Dict[str, Any]) -> Dict[str, Any]:
         url = f"{base}/api/local/whatsapp-ml"
         try:
             req = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=180) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
             last_err = exc
@@ -2365,6 +2365,8 @@ def _process_manual_outbox(page: Any, state: Dict[str, Any], events: List[Dict[s
                             "action": "learn_human_reply",
                             "chatKey": chat_key,
                             "senderName": chat_key,
+                            "senderPhone": str(state.get("resolved_chat_phones", {}).get(chat_key, "")),
+                            "isGroupChat": False,
                             "questionText": question_text,
                             "humanReplyText": reply_text,
                             "imageSummary": "",
@@ -2621,7 +2623,7 @@ def _handle_open_chat_if_needed(
         for cb in all_bubbles[:-len(trailing_items)][-6:]:
             c_txt = str(cb.get("text") or "").strip()
             if c_txt:
-                ctx_lines.append(f"{'Me' if cb.get('dir') == 'out' else header_title}: {c_txt[:180]}")
+                ctx_lines.append(f"{'Me' if cb.get('dir') == 'out' else header_title}: {c_txt[:420]}")
 
         new_items_in_pass = 0
         for idx_b, item in enumerate(trailing_items):
@@ -2939,8 +2941,9 @@ def _sync_next_chat_batch_concurrently(
                 if not header_title or header_title == "WhatsApp Client":
                     continue
                 bubbles_list = _list_chat_bubbles_with_direction(page)[-20:]
-                resolved_p = _extract_open_chat_phone(page, bubbles_list, header_title, state)
-                if resolved_p and header_title:
+                is_sync_group = _is_open_chat_group(page, bubbles_list, header_title)
+                resolved_p = "" if is_sync_group else _extract_open_chat_phone(page, bubbles_list, header_title, state)
+                if resolved_p and header_title and not is_sync_group:
                     state.setdefault("resolved_chat_phones", {})[header_title] = resolved_p
                 in_buf: List[str] = []
                 out_buf: List[str] = []
@@ -2997,13 +3000,15 @@ def _sync_next_chat_batch_concurrently(
                 if len(archived_uids) > 4000:
                     keep_keys = list(archived_uids.keys())[-2500:]
                     state["archived_media_uids"] = {k: archived_uids[k] for k in keep_keys}
-                if in_buf or chat_media_saved:
+                if in_buf or out_buf or chat_media_saved:
                     history_batch.append({
                         "chatKey": header_title,
                         "senderName": header_title,
                         "phoneNumber": resolved_p,
-                        "messageText": " | ".join(in_buf[-6:]) if in_buf else f"[Saved {len(chat_media_saved)} Media Files]",
-                        "replyText": " | ".join(out_buf[-3:]) if out_buf else "",
+                        "isGroupChat": is_sync_group,
+                        "messageText": " | ".join(in_buf[-6:]) if in_buf else (f"[Saved {len(chat_media_saved)} Media Files]" if chat_media_saved else "[Human Outgoing Arrival/Update]"),
+                        "replyText": " | ".join(out_buf[-4:]) if out_buf else "",
+                        "outgoingMessages": out_buf[-10:],
                         "messageType": "document" if chat_media_saved else "chat_history_sync",
                         "mediaFiles": chat_media_saved,
                     })
@@ -3820,7 +3825,10 @@ def run_whatsapp_qr_bot() -> None:
                                 continue
                             try:
                                 if _open_chat_by_name(page, p_chat):
-                                    out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
+                                    p_bubbles = _list_chat_bubbles_with_direction(page)
+                                    p_is_group = _is_open_chat_group(page, p_bubbles, p_chat)
+                                    p_phone = "" if p_is_group else str(state.get("resolved_chat_phones", {}).get(p_chat) or _extract_open_chat_phone(page, p_bubbles, p_chat, state) or "")
+                                    out_texts = [str(b.get("text") or "").strip() for b in p_bubbles if b.get("dir") == "out" and b.get("text")]
                                     if out_texts:
                                         last_human = out_texts[-1]
                                         if last_human and last_human != p_info.get("last_seen_out", ""):
@@ -3828,6 +3836,8 @@ def run_whatsapp_qr_bot() -> None:
                                                 "action": "learn_human_reply",
                                                 "chatKey": p_chat,
                                                 "senderName": p_chat,
+                                                "senderPhone": p_phone,
+                                                "isGroupChat": p_is_group,
                                                 "questionText": p_info.get("question", ""),
                                                 "humanReplyText": last_human,
                                                 "imageSummary": p_info.get("imageSummary", ""),

@@ -33,6 +33,7 @@ import { analyzeWhatsappImageWithMlModel } from '@/lib/whatsappImageMlModel';
 import { decodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { SUNDAYKITE_MEANINGFUL_WORDS } from '@/lib/sundayKiteWords';
 import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
+import { isLocalRedisConfigured, localRedisCommand } from '@/lib/localRedisTcp';
 import { isWhatsappFullAccessPhone, normalizeWhatsappAccessPhone } from '@/lib/whatsappAccessRegistry';
 import {
   findDownloadedWhatsappMediaForVip,
@@ -2815,6 +2816,591 @@ export async function autoTagPhoneFromSinglePublicTrackingLink(params: {
   }
 }
 
+export interface HumanArrivalNotificationScore {
+  confidence: number;
+  eligibleForProfileTag: boolean;
+  eligibleForPublicLinkAutoAdd: boolean;
+  reason: string;
+  matchedSignals: string[];
+}
+
+/**
+ * Detects whether an outgoing message sent by a human operator is an Arrival Notification /
+ * Delivery Ready / Warehouse Receipt Dispatch Notice.
+ */
+export function isHumanArrivalNotificationMessage(text: string): boolean {
+  const raw = String(text || '').trim();
+  if (raw.length < 15) return false;
+  if (/apologies\s+for\s+the\s+earlier\s+wrong/i.test(raw)) return false;
+
+  const hasExplicitArrivalPhrase =
+    /\b(arrival\s+noti(?:fication|ce)|goods\s+arrived|shipment\s+arrived|cargo\s+arrived|container\s+arrived|has\s+arrived|is\s+arrived|arrived\s+at|arrived\s+in|ready\s+for\s+(?:delivery|pickup|pick\s*up|dispatch|collection)|delivery\s+ready|maal\s+(?:aa\s*gaya|pahunch\s*gaya|pohonch\s*gaya|a\s*gaya)|pahunch\s*gaya|godown\s+(?:me|mein|par|pe)\s+(?:aa|a)\s*gaya|customs?\s+clear(?:ed)?|kindly\s+(?:collect|pick\s*up|arrange\s+(?:pickup|delivery))|please\s+(?:collect|pick\s*up))\b|अराइवल\s*नोटिफिकेशन|माल\s*आ\s*गया|पहुँच\s*गया|डिलीवरी\s*के\s*लिए\s*तैयार/i.test(
+      raw,
+    );
+  if (hasExplicitArrivalPhrase) return true;
+
+  // Structured warehouse/arrival receipt notice sent by human (receipt number + >=2 cargo/arrival terms)
+  const hasReceiptNumber =
+    /\b2[3-9]\d{6,9}\b|\b(?:receipt|rec|rcpt|r\.?\s*no\.?)\s*(?:no\.?|number|#|:)?\s*[A-Z0-9-]{5,18}\b/i.test(raw);
+  if (!hasReceiptNumber) return false;
+  let cargoTermHits = 0;
+  for (const rx of [
+    /\b(arrived|arrival|delivered|delivery|godown|warehouse|dispatch|pickup|pick\s*up|ready|cleared)\b/i,
+    /\b(marka|mark)\b/i,
+    /\b(ctn|ctns|carton|cartons|pkgs|packages)\b/i,
+    /\b(cbm|weight|kgs?|wt)\b/i,
+    /\b(container|ussi|usi)\b/i,
+  ]) {
+    if (rx.test(raw)) cargoTermHits++;
+  }
+  return cargoTermHits >= 2;
+}
+
+/**
+ * Pure confidence scorer for a receipt extracted from a human-sent Arrival Notification.
+ * - Profile/phone tagging requires confidence >= 0.85
+ * - Auto-adding the receipt to an EXISTING single public tracking link requires STRICTLY confidence > 0.90,
+ *   never creates a new link, and strictly excludes groups, VIPs, internal staff, and multi-link chats.
+ */
+export function scoreHumanArrivalNotificationReceipt(params: {
+  outgoingText: string;
+  chatKey: string;
+  senderName?: string;
+  phone10?: string;
+  isGroupChat?: boolean;
+  isVip?: boolean;
+  historicalMarkasCount?: number;
+  distinctTrackingTokensCount?: number;
+  hasExistingSingleTrackingToken?: boolean;
+  savedContactMarkas: string[];
+  extractedWarehouses: string[];
+  extractedContainers: string[];
+  candidateRow: {
+    receipt: string;
+    warehouse?: string;
+    mainMarka?: string;
+    subMarka?: string;
+    party?: string;
+    container?: string;
+  };
+  totalDbMatchesForReceipt: number;
+}): HumanArrivalNotificationScore {
+  if (params.isGroupChat) {
+    return { confidence: 0, eligibleForProfileTag: false, eligibleForPublicLinkAutoAdd: false, reason: 'skipped_group', matchedSignals: [] };
+  }
+  if (params.isVip) {
+    return { confidence: 0, eligibleForProfileTag: false, eligibleForPublicLinkAutoAdd: false, reason: 'skipped_vip', matchedSignals: [] };
+  }
+  if (isLikelyInternalStaffChatName(params.senderName, params.chatKey) || (params.historicalMarkasCount || 0) >= 4) {
+    return { confidence: 0, eligibleForProfileTag: false, eligibleForPublicLinkAutoAdd: false, reason: 'skipped_staff', matchedSignals: [] };
+  }
+  if (!isHumanArrivalNotificationMessage(params.outgoingText)) {
+    return { confidence: 0, eligibleForProfileTag: false, eligibleForPublicLinkAutoAdd: false, reason: 'not_arrival_notification', matchedSignals: [] };
+  }
+
+  let score = 0.70; // Base: verified DB receipt cited inside a 1-on-1 human-sent Arrival Notification
+  const signals: string[] = ['human_arrival_notification_db_receipt'];
+
+  const savedMarkas = Array.isArray(params.savedContactMarkas) ? params.savedContactMarkas : [];
+  let markaDisambiguated = false;
+  if (savedMarkas.length > 0) {
+    if (doesRecordMatchMarkaTokens(params.candidateRow, savedMarkas)) {
+      score += 0.15;
+      markaDisambiguated = true;
+      signals.push('saved_contact_marka_match');
+    } else {
+      // Saved contact explicitly names a different Marka -> strong contradiction!
+      score -= 0.45;
+      signals.push('contact_marka_contradiction');
+    }
+  } else {
+    // Unsaved phone-only contact: check if the DB receipt's Marka appears inside the human's arrival message
+    const rowMarkaNorm = normAlnumUpper(String(params.candidateRow.mainMarka || params.candidateRow.subMarka || ''));
+    const msgNorm = normAlnumUpper(params.outgoingText);
+    if (rowMarkaNorm.length >= 3 && msgNorm.includes(rowMarkaNorm)) {
+      score += 0.15;
+      markaDisambiguated = true;
+      signals.push('message_marka_match');
+    }
+  }
+
+  // Warehouse or Container corroboration
+  let whOrContMatched = false;
+  const whHints = Array.isArray(params.extractedWarehouses) ? params.extractedWarehouses : [];
+  if (whHints.length > 0 && params.candidateRow.warehouse && doesWarehouseMatchHints(params.candidateRow.warehouse, whHints)) {
+    whOrContMatched = true;
+    signals.push('warehouse_match');
+  }
+  const contNorm = normAlnumUpper(String(params.candidateRow.container || ''));
+  if (!whOrContMatched && contNorm.length >= 4 && Array.isArray(params.extractedContainers)) {
+    if (params.extractedContainers.some((c) => normAlnumUpper(c) === contNorm || normAlnumUpper(c).endsWith(contNorm.slice(-3)))) {
+      whOrContMatched = true;
+      signals.push('container_match');
+    }
+  }
+  if (whOrContMatched) {
+    score += 0.08;
+  }
+
+  // Multi-warehouse duplicate receipt guard vs unique 1-on-1 phone confirmation
+  const isAmbiguousMultiWh = params.totalDbMatchesForReceipt > 1 && !markaDisambiguated && !whOrContMatched;
+  if (isAmbiguousMultiWh) {
+    score -= 0.35;
+    signals.push('ambiguous_multi_warehouse_receipt');
+  } else if (params.phone10 && params.phone10.length === 10) {
+    score += 0.08;
+    signals.push('verified_1on1_phone_unique_receipt');
+  }
+
+  const confidence = Math.round(Math.max(0, Math.min(0.99, score)) * 100) / 100;
+  const eligibleForProfileTag = confidence >= 0.85;
+  const hasSingleTrackingLink =
+    Boolean(params.hasExistingSingleTrackingToken) && (params.distinctTrackingTokensCount ?? 0) === 1;
+  const eligibleForPublicLinkAutoAdd = confidence > 0.90 && hasSingleTrackingLink;
+
+  const reason = eligibleForPublicLinkAutoAdd
+    ? 'verified_high_confidence_profile_and_public_link'
+    : eligibleForProfileTag
+      ? hasSingleTrackingLink
+        ? 'verified_profile_below_90_link_threshold'
+        : (params.distinctTrackingTokensCount ?? 0) > 1
+          ? 'verified_profile_skipped_multi_link'
+          : 'verified_profile_no_existing_public_link'
+      : 'below_confidence_threshold';
+
+  return {
+    confidence,
+    eligibleForProfileTag,
+    eligibleForPublicLinkAutoAdd,
+    reason,
+    matchedSignals: signals,
+  };
+}
+
+function appendArrivalNotificationLearningLog(entry: Record<string, any>): void {
+  try {
+    const logPath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_arrival_learning_log.json');
+    let existing: any[] = [];
+    if (fs.existsSync(logPath)) {
+      const parsed = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
+      if (Array.isArray(parsed)) existing = parsed;
+    }
+    const dedupeKey = `${entry.chatKey || ''}::${entry.receiptNo || ''}::${entry.phone10 || ''}`;
+    existing = existing.filter((x) => `${x?.chatKey || ''}::${x?.receiptNo || ''}::${x?.phone10 || ''}` !== dedupeKey);
+    existing.push(entry);
+    if (existing.length > 1000) existing = existing.slice(-1000);
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.writeFileSync(logPath, JSON.stringify(existing, null, 2), 'utf-8');
+  } catch {
+    // non-fatal
+  }
+}
+
+/**
+ * Learns party <-> mobile <-> receipt ownership from human-sent Arrival Notifications in 1-on-1 personal chats.
+ * - Marks/tags blank partyPhone/phone fields & whatsapp_party_profiles + WhatsappChatProfile when confidence >= 0.85.
+ * - STRICTLY ONLY when confidence > 0.90 AND the party already has EXACTLY ONE verified existing public tracking link,
+ *   auto-appends the newly verified receipt to that ReceiptTracking link (NEVER creates a new link, NEVER touches groups/staff/multi-link chats).
+ */
+export async function learnFromHumanArrivalNotification(params: {
+  chatKey: string;
+  senderName?: string;
+  senderPhone?: string;
+  outgoingMessages: string[];
+  recentCtx?: string;
+  isGroupChat?: boolean;
+  accountOwnerPhone?: string;
+  sourceTag?: 'human_reply' | 'history_sync' | 'live_thread_ctx' | 'backfill';
+  skipPersist?: boolean;
+}): Promise<{
+  processedMessages: number;
+  linkedReceipts: Array<{ receiptNo: string; marka: string; warehouse: string; confidence: number; addedToTrackingToken?: string }>;
+  skippedReason?: string;
+}> {
+  if (params.isGroupChat) return { processedMessages: 0, linkedReceipts: [], skippedReason: 'skipped_group' };
+  if (isLikelyInternalStaffChatName(params.senderName, params.chatKey)) {
+    return { processedMessages: 0, linkedReceipts: [], skippedReason: 'skipped_staff' };
+  }
+
+  const phone10 = extractWhatsappPhoneDigits(params.senderPhone || params.chatKey || params.senderName || '');
+  if (phone10 && phone10.length === 10) {
+    const vipStatus = await isWhatsappFullAccessPhone(phone10, params.senderName || params.chatKey).catch(() => ({ isVip: false }));
+    if (vipStatus?.isVip) {
+      return { processedMessages: 0, linkedReceipts: [], skippedReason: 'skipped_vip' };
+    }
+  }
+
+  const arrivalMsgs = (Array.isArray(params.outgoingMessages) ? params.outgoingMessages : [])
+    .map((m) => String(m || '').trim())
+    .filter((m) => isHumanArrivalNotificationMessage(m));
+  if (arrivalMsgs.length === 0) {
+    return { processedMessages: 0, linkedReceipts: [], skippedReason: 'no_arrival_messages' };
+  }
+
+  // Gather historical Markas & existing public tracking link tokens for safety guards
+  const historicalMarkas = new Set<string>();
+  const allTrackingTokens = new Set<string>();
+  for (const tok of extractPublicTrackingTokensFromText(`${arrivalMsgs.join('\n')}\n${params.recentCtx || ''}`)) {
+    allTrackingTokens.add(tok);
+  }
+
+  const profileMarkas: string[] = [];
+  try {
+    const pastDocs: any[] = await WhatsappQaVector.find({
+      $or: [{ chatKey: params.chatKey }, ...(phone10.length === 10 ? [{ phoneNumber: phone10 }] : [])],
+    })
+      .sort({ createdAt: -1 })
+      .limit(40)
+      .select('questionText replyText extractedMarkas')
+      .lean()
+      .catch(() => []);
+    for (const d of pastDocs) {
+      for (const tok of extractPublicTrackingTokensFromText(`${d.questionText || ''}\n${d.replyText || ''}`)) {
+        allTrackingTokens.add(tok);
+      }
+      for (const mk of Array.isArray(d.extractedMarkas) ? d.extractedMarkas : []) {
+        const cleanMk = String(mk || '').trim().toUpperCase();
+        if (cleanMk.length >= 3) historicalMarkas.add(cleanMk);
+      }
+    }
+    if (isPostgresEnabled()) {
+      const partyCol = getPgCollection('whatsapp_party_profiles');
+      const existingProfs: any[] = await partyCol
+        .find({
+          $or: [
+            ...(phone10.length === 10 ? [{ verifiedWhatsappPhones: phone10 }, { phones: phone10 }] : []),
+            { chatKeys: params.chatKey },
+          ],
+        })
+        .limit(8)
+        .toArray()
+        .catch(() => []);
+      for (const p of existingProfs) {
+        if (p?.verifiedTrackingToken) allTrackingTokens.add(String(p.verifiedTrackingToken).trim());
+        for (const mk of Array.isArray(p?.markas) ? p.markas : []) {
+          if (mk) profileMarkas.push(String(mk));
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  if (historicalMarkas.size >= 4) {
+    return { processedMessages: arrivalMsgs.length, linkedReceipts: [], skippedReason: 'skipped_staff_multi_marka' };
+  }
+
+  const savedContactMarkas = extractSavedContactMarkaTokens({
+    senderName: params.senderName,
+    chatKey: params.chatKey,
+    profileMarkas,
+  });
+
+  // Verify existing SINGLE public tracking link ONLY (never create new link, never touch if 2+ tokens exist!)
+  let existingSingleTrackDoc: any = null;
+  let singleTrackingToken = '';
+  if (allTrackingTokens.size === 1) {
+    singleTrackingToken = Array.from(allTrackingTokens)[0];
+    existingSingleTrackDoc = await ReceiptTracking.findOne({ token: singleTrackingToken })
+      .select('token name receipts')
+      .lean()
+      .catch(() => null);
+    if (!existingSingleTrackDoc) singleTrackingToken = '';
+  }
+
+  const linkedReceipts: Array<{ receiptNo: string; marka: string; warehouse: string; confidence: number; addedToTrackingToken?: string }> = [];
+  const seenReceiptNos = new Set<string>();
+
+  for (const msg of arrivalMsgs) {
+    const ents = extractWhatsappStructuredEntities(msg);
+    const receiptSet = new Set<string>(ents.receipts || []);
+    for (const m of msg.matchAll(/\b(2[3-9]\d{6,9})\b/g)) {
+      if (m[1]) receiptSet.add(m[1].toUpperCase());
+    }
+    for (const m of msg.matchAll(/\b(?:receipt|rec|rcpt|r\.?\s*no\.?)\s*(?:no\.?|number|#|:)?\s*([A-Z0-9-]{5,18})\b/gi)) {
+      const tok = String(m[1] || '').trim().toUpperCase();
+      if (tok && /\d{4,}/.test(tok)) receiptSet.add(tok);
+    }
+
+    const whHints = Array.from(
+      new Set([
+        ...Array.from(msg.matchAll(/\b((?:RS|AS|KS|GS|DS|NS|YW|GZ|SH|SZ)[-_ ]?\d{1,3}|YIWU|GUANGZHOU|NANSHA|FOSHAN|SHENZHEN|SHANGHAI)\b/gi))
+          .map((m) => String(m[1] || '').toUpperCase().replace(/\s+/g, '-'))
+          .filter(Boolean),
+        ...Array.from(msg.matchAll(/\b(?:warehouse|wh|godown)\s*(?:name|code|:|-)?\s*([A-Z]{2,12}(?:[- ]?\d{1,3})?)\b/gi))
+          .map((m) => String(m[1] || '').toUpperCase().replace(/\s+/g, '-'))
+          .filter((w) => w.length >= 2 && !['RECEIPT', 'NO', 'NUMBER', 'MARKA', 'STATUS'].includes(w)),
+      ]),
+    );
+
+    for (const rawRec of receiptSet) {
+      const recKey = String(rawRec || '').trim().toUpperCase();
+      if (!recKey || seenReceiptNos.has(recKey)) continue;
+
+      const recRx = new RegExp(`^${recKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      const [shDocs, whDocs] = await Promise.all([
+        Shipment.find({ receipt: recRx })
+          .select('receipt warehouse mainMarka subMarka party english commodity quantity weight volume container eta deliveryDate isDelivered status partyPhone')
+          .limit(10)
+          .lean()
+          .catch(() => []),
+        WarehouseReceipt.find({ receipt: recRx })
+          .select('_id receipt warehouse mainMarka subMarka party english commodity quantity weight volume container eta status phone')
+          .limit(10)
+          .lean()
+          .catch(() => []),
+      ]);
+
+      const mergedByWh = new Map<string, any>();
+      for (const s of shDocs as any[]) {
+        const k = `${String(s.receipt || '').toUpperCase()}::${normAlnumUpper(s.warehouse || '')}`;
+        mergedByWh.set(k, { ...s, _fromShipment: true });
+      }
+      for (const w of whDocs as any[]) {
+        const k = `${String(w.receipt || '').toUpperCase()}::${normAlnumUpper(w.warehouse || '')}`;
+        if (!mergedByWh.has(k)) {
+          mergedByWh.set(k, { ...w, _warehouseReceiptId: String(w._id || '') });
+        } else {
+          mergedByWh.get(k)._warehouseReceiptId = String(w._id || '');
+        }
+      }
+      const candidates = Array.from(mergedByWh.values());
+      if (candidates.length === 0) continue;
+
+      const scored = candidates
+        .map((row) => ({
+          row,
+          evalRes: scoreHumanArrivalNotificationReceipt({
+            outgoingText: msg,
+            chatKey: params.chatKey,
+            senderName: params.senderName,
+            phone10,
+            isGroupChat: false,
+            isVip: false,
+            historicalMarkasCount: historicalMarkas.size,
+            distinctTrackingTokensCount: allTrackingTokens.size,
+            hasExistingSingleTrackingToken: Boolean(singleTrackingToken && existingSingleTrackDoc),
+            savedContactMarkas,
+            extractedWarehouses: whHints,
+            extractedContainers: ents.containers || [],
+            candidateRow: {
+              receipt: String(row.receipt || recKey),
+              warehouse: String(row.warehouse || ''),
+              mainMarka: String(row.mainMarka || ''),
+              subMarka: String(row.subMarka || ''),
+              party: String(row.party || ''),
+              container: String(row.container || ''),
+            },
+            totalDbMatchesForReceipt: candidates.length,
+          }),
+        }))
+        .sort((a, b) => b.evalRes.confidence - a.evalRes.confidence);
+
+      const best = scored[0];
+      if (!best || !best.evalRes.eligibleForProfileTag) continue;
+      // If top 2 candidates tie on confidence across different warehouses -> refuse to guess!
+      if (scored.length > 1 && Math.abs(scored[0].evalRes.confidence - scored[1].evalRes.confidence) < 0.05) {
+        continue;
+      }
+
+      seenReceiptNos.add(recKey);
+      const doc = best.row;
+      const verifiedRecNo = String(doc.receipt || recKey).trim();
+      const verifiedMarka = String(doc.mainMarka || doc.subMarka || doc.party || '').trim();
+      const verifiedWh = String(doc.warehouse || '').trim();
+      let addedToTrackingToken: string | undefined;
+
+      if (!params.skipPersist) {
+        // 1. Tag blank phone field on Shipment & WarehouseReceipt (never overwrite an existing different phone!)
+        if (phone10.length === 10) {
+          const exactFilter: Record<string, any> = { receipt: recRx };
+          if (verifiedWh) exactFilter.warehouse = new RegExp(`^${verifiedWh.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+          await Promise.all([
+            Shipment.updateMany(
+              { ...exactFilter, $or: [{ partyPhone: { $exists: false } }, { partyPhone: '' }, { partyPhone: null }] },
+              { $set: { partyPhone: phone10 } },
+            ).catch(() => null),
+            WarehouseReceipt.updateMany(
+              { ...exactFilter, $or: [{ phone: { $exists: false } }, { phone: '' }, { phone: null }] },
+              { $set: { phone: phone10 } },
+            ).catch(() => null),
+          ]);
+        }
+
+        // 2. Persist verified (warehouse + receipt) <-> phone/chat profile in whatsapp_party_profiles,
+        //    WhatsappChatProfile, AND Vector form in WhatsappQaVector (strictly sanitized — zero rates!)
+        const compositeWhRecKey = `${normAlnumUpper(verifiedWh || 'ANY')}::${verifiedRecNo}`;
+        if (isPostgresEnabled()) {
+          const partyCol = getPgCollection('whatsapp_party_profiles');
+          const profileKey = singleTrackingToken
+            ? `public_link_${singleTrackingToken}`
+            : phone10.length === 10
+              ? `arrival_phone_${phone10}`
+              : `arrival_chat_${normAlnumUpper(params.chatKey).slice(0, 32)}`;
+          const addToSetDoc: Record<string, any> = {
+            verifiedReceipts: verifiedRecNo,
+            verifiedWarehouseReceipts: compositeWhRecKey,
+            chatKeys: params.chatKey,
+          };
+          if (phone10.length === 10) {
+            addToSetDoc.verifiedWhatsappPhones = phone10;
+            addToSetDoc.phones = phone10;
+          }
+          if (verifiedMarka) addToSetDoc.markas = verifiedMarka.toUpperCase();
+          if (verifiedWh) addToSetDoc.warehouses = verifiedWh.toUpperCase();
+          await partyCol
+            .updateOne(
+              { profileKey },
+              {
+                $set: {
+                  profileKey,
+                  ...(singleTrackingToken ? { verifiedTrackingToken: singleTrackingToken } : {}),
+                  resolvedPartyLabel: String(params.senderName || verifiedMarka || params.chatKey),
+                  ...(verifiedMarka ? { markaPrefix: verifiedMarka.toUpperCase() } : {}),
+                  lastArrivalNotificationAt: new Date().toISOString(),
+                  lastArrivalConfidence: best.evalRes.confidence,
+                  lastArrivalSource: params.sourceTag || 'human_reply',
+                  updatedAt: new Date().toISOString(),
+                },
+                $addToSet: addToSetDoc,
+              },
+              { upsert: true },
+            )
+            .catch(() => null);
+        }
+
+        // Store sanitized Arrival Notification identity vector in WhatsappQaVector for fast similarity & warehouse+receipt lookup
+        const arrivalVectorQuestion = `Arrival Notification Verified | Phone:${phone10 || 'chat'} | Receipt:${verifiedRecNo} | Warehouse:${verifiedWh || 'N/A'} | Marka:${verifiedMarka || 'N/A'}`;
+        const arrivalVectorReply = sanitizePublicChatbotOutput(
+          `Verified Party Shipment: Receipt #${verifiedRecNo}${verifiedWh ? ` (WH: ${verifiedWh})` : ''}${verifiedMarka ? ` | Marka: ${verifiedMarka}` : ''}${doc.container ? ` | Container: ${String(doc.container).replace(/\b[A-Z]{4}\d{7}\b/gi, '').trim()}` : ''}`,
+        );
+        const existingArrVec = await WhatsappQaVector.findOne({
+          chatKey: params.chatKey,
+          matchedReceipt: verifiedRecNo,
+          replySource: 'HUMAN_ARRIVAL_PROFILE',
+        })
+          .select('_id')
+          .lean()
+          .catch(() => null);
+        if (!existingArrVec) {
+          const vText = `${params.chatKey} ${params.senderName || ''} ${phone10} ${verifiedRecNo} ${verifiedWh} ${verifiedMarka} ${compositeWhRecKey}`;
+          await WhatsappQaVector.create({
+            chatKey: params.chatKey,
+            accountOwnerPhone: params.accountOwnerPhone || '',
+            accountOwnerLast10: extractWhatsappPhoneDigits(params.accountOwnerPhone || ''),
+            senderName: String(params.senderName || params.chatKey),
+            phoneNumber: phone10,
+            messageType: 'arrival_notification_profile',
+            questionText: arrivalVectorQuestion,
+            imageSummary: `WH:${verifiedWh || 'ANY'}|REC:${verifiedRecNo}|MARKA:${verifiedMarka || ''}`,
+            normalizedTokens: tokenizeForVector(vText),
+            vectorWeights: buildSparseTfVector(vText),
+            replyText: arrivalVectorReply,
+            replySource: 'HUMAN_ARRIVAL_PROFILE',
+            confidenceScore: best.evalRes.confidence,
+            wasRepliedByBot: false,
+            learnedFromHuman: true,
+            matchedReceipt: verifiedRecNo,
+            extractedReceipts: [verifiedRecNo],
+            extractedContainers: doc.container ? [String(doc.container).replace(/\b[A-Z]{4}\d{7}\b/gi, '').trim()].filter(Boolean) : [],
+            extractedMarkas: verifiedMarka ? [verifiedMarka.toUpperCase()] : [],
+            partyVerifiedMatch: true,
+          }).catch(() => null);
+        }
+
+        await upsertWhatsappChatProfile({
+          chatKey: params.chatKey,
+          accountOwnerPhone: params.accountOwnerPhone || '',
+          senderName: String(params.senderName || params.chatKey),
+          phoneNumber: phone10,
+          lang: 'english',
+          containers: doc.container ? [String(doc.container)] : [],
+          receipts: [verifiedRecNo],
+          markas: verifiedMarka ? [verifiedMarka] : [],
+          topicSnippet: `Arrival Notification Verified: #${verifiedRecNo} (${verifiedMarka || 'Verified'})`,
+          profileChunk: `[Human Arrival Notification Learned | conf=${best.evalRes.confidence}] Receipt #${verifiedRecNo} Marka=${verifiedMarka} WH=${verifiedWh}`,
+        }).catch(() => null);
+
+        // 3. STRICT > 90% CONFIDENCE: Auto-append to EXISTING single verified public tracking link (NEVER create a new link!)
+        if (best.evalRes.eligibleForPublicLinkAutoAdd && singleTrackingToken && existingSingleTrackDoc) {
+          const existingReceipts: any[] = Array.isArray(existingSingleTrackDoc.receipts) ? existingSingleTrackDoc.receipts : [];
+          const alreadyInLink = existingReceipts.some(
+            (r) => normAlnumUpper(String(r?.receiptNo || '')) === normAlnumUpper(verifiedRecNo),
+          );
+          if (!alreadyInLink) {
+            const safeContainerAlias = String(doc.container || '')
+              .replace(/\b[A-Z]{4}\d{7}\b/gi, '')
+              .trim();
+            const newEntry = {
+              id: `arr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              receiptNo: verifiedRecNo,
+              warehouse: verifiedWh,
+              warehouseReceiptId: String(doc._warehouseReceiptId || ''),
+              marka: verifiedMarka,
+              itemName: String(doc.english || doc.commodity || '').trim(),
+              cbm: doc.volume != null ? String(doc.volume) : '',
+              ctn: doc.quantity != null ? String(doc.quantity) : '',
+              weight: doc.weight != null ? String(doc.weight) : '',
+              containerNo: safeContainerAlias,
+              eta: doc.eta ? String(doc.eta) : '',
+              deliveryDate: doc.deliveryDate ? String(doc.deliveryDate) : '',
+              status: doc.isDelivered ? 'Delivered' : String(doc.status || 'Arrived'),
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            };
+            const upd = await ReceiptTracking.updateOne(
+              { token: singleTrackingToken, 'receipts.receiptNo': { $ne: verifiedRecNo } },
+              { $push: { receipts: newEntry }, $set: { updatedAt: new Date() } },
+            ).catch(() => null);
+            if (upd && (upd as any).modifiedCount > 0) {
+              addedToTrackingToken = singleTrackingToken;
+              existingReceipts.push(newEntry);
+              if (isLocalRedisConfigured()) {
+                await localRedisCommand(['DEL', `pub:track:link:${singleTrackingToken}`]).catch(() => null);
+              }
+              bumpAppCacheVersion('receipts').catch(() => {});
+            }
+          }
+        }
+
+        const logRecord = {
+          ts: new Date().toISOString(),
+          sourceTag: params.sourceTag || 'human_reply',
+          chatKey: params.chatKey,
+          senderName: params.senderName || params.chatKey,
+          phone10,
+          receiptNo: verifiedRecNo,
+          warehouse: verifiedWh,
+          marka: verifiedMarka,
+          confidence: best.evalRes.confidence,
+          signals: best.evalRes.matchedSignals,
+          reason: best.evalRes.reason,
+          addedToTrackingToken: addedToTrackingToken || null,
+        };
+        appendArrivalNotificationLearningLog(logRecord);
+        if (isLocalRedisConfigured()) {
+          await localRedisCommand([
+            'HSET',
+            'wa:ml:arrival_learned:v1',
+            `${phone10 || normAlnumUpper(params.chatKey)}:${verifiedRecNo}`,
+            JSON.stringify(logRecord),
+          ]).catch(() => null);
+        }
+      }
+
+      linkedReceipts.push({
+        receiptNo: verifiedRecNo,
+        marka: verifiedMarka,
+        warehouse: verifiedWh,
+        confidence: best.evalRes.confidence,
+        ...(addedToTrackingToken ? { addedToTrackingToken } : {}),
+      });
+    }
+  }
+
+  return { processedMessages: arrivalMsgs.length, linkedReceipts };
+}
+
 const CONTACT_NAME_NON_MARKA_WORDS = new Set([
   'MARK', 'MARKA', 'MR', 'MRS', 'MS', 'DR', 'SIR', 'JI', 'BHAI', 'BHAIYA', 'BRO', 'CLIENT', 'PARTY',
   'CUSTOMER', 'GROUP', 'GRP', 'TEAM', 'OFFICE', 'CARGO', 'LOGISTICS', 'IMPORT', 'EXPORT', 'INDIA',
@@ -3215,6 +3801,29 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     isVip: vipCheck.isVip,
     skipPersist,
   }).catch(() => null);
+
+  // Learn from any recent human-sent Arrival Notification ("Me: ...") right inside this 1-on-1 personal thread
+  // so newly arrived receipts immediately tag this party's phone & profile (and >90% single existing public link)!
+  if (!params.isGroupChat && !vipCheck.isVip && recentCtx) {
+    const recentHumanOutgoing = recentCtx
+      .split('\n')
+      .filter((line) => /^Me:\s*/i.test(line.trim()))
+      .map((line) => line.replace(/^Me:\s*/i, '').trim())
+      .filter(Boolean);
+    if (recentHumanOutgoing.length > 0) {
+      await learnFromHumanArrivalNotification({
+        chatKey: params.chatKey,
+        senderName: params.senderName,
+        senderPhone,
+        outgoingMessages: recentHumanOutgoing,
+        recentCtx: `${combinedQuery}\n${recentCtx}`,
+        isGroupChat: params.isGroupChat,
+        accountOwnerPhone: ownerFull,
+        sourceTag: 'live_thread_ctx',
+        skipPersist,
+      }).catch(() => null);
+    }
+  }
 
   // Also learn per-customer formatting/language instructions (strictly bound by public privacy firewall!)
   if (!params.isGroupChat && !skipPersist && rawText.length >= 10) {
@@ -4434,6 +5043,8 @@ export async function learnWhatsappHumanReply(params: {
   chatKey: string;
   accountOwnerPhone?: string;
   senderName?: string;
+  senderPhone?: string;
+  isGroupChat?: boolean;
   questionText: string;
   humanReplyText: string;
   imageSummary?: string;
@@ -4446,7 +5057,25 @@ export async function learnWhatsappHumanReply(params: {
   const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
   const q = String(params.questionText || '').trim();
   const ansRaw = String(params.humanReplyText || '').trim();
-  if (!q || !ansRaw) return { learned: false };
+  if (!ansRaw) return { learned: false };
+
+  // Learn party <-> mobile <-> receipt ownership from human-sent Arrival Notifications BEFORE the QA anti-leak filter
+  // (human arrival notifications may contain billing/charges; profile learning never stores rates into public QA vectors!)
+  const arrivalLearn = await learnFromHumanArrivalNotification({
+    chatKey: params.chatKey,
+    senderName: params.senderName || params.chatKey,
+    senderPhone: params.senderPhone || '',
+    outgoingMessages: [ansRaw],
+    recentCtx: q,
+    isGroupChat: Boolean(params.isGroupChat),
+    accountOwnerPhone: ownerFull,
+    sourceTag: 'human_reply',
+    skipPersist: false,
+  }).catch(() => ({ processedMessages: 0, linkedReceipts: [] }));
+
+  if (!q) {
+    return { learned: arrivalLearn.linkedReceipts.length > 0, arrivalLearn };
+  }
 
   // Privacy & Anti-Leak check BEFORE storing into auto-replayable public vector memory:
   const privLeak = containsWhatsappCustomerPrivateData(ansRaw);
@@ -4454,7 +5083,7 @@ export async function learnWhatsappHumanReply(params: {
   const isConfidentialHumanMsg = privLeak.isPrivate || replyAcl.detectedIntent.startsWith('BLOCKED_');
   const ans = isConfidentialHumanMsg ? '' : sanitizePublicChatbotOutput(ansRaw);
   if (isConfidentialHumanMsg || !ans) {
-    return { learned: false, blockedByAntiLeak: true, reason: privLeak.reason || replyAcl.detectedIntent };
+    return { learned: false, blockedByAntiLeak: true, reason: privLeak.reason || replyAcl.detectedIntent, arrivalLearn };
   }
 
   const vec = buildSparseTfVector(`${q} ${params.imageSummary || ''}`);
@@ -4527,8 +5156,10 @@ export async function ingestWhatsappChatHistory(params: {
     chatKey: string;
     senderName?: string;
     phoneNumber?: string;
+    isGroupChat?: boolean;
     messageText: string;
     replyText?: string;
+    outgoingMessages?: string[];
     messageType?: 'text' | 'image' | 'document' | 'voice' | 'chat_history_sync';
     mediaFiles?: SavedWhatsappMediaMeta[];
   }>;
@@ -4536,13 +5167,14 @@ export async function ingestWhatsappChatHistory(params: {
   noCopy?: boolean;
 }) {
   if (params.noCopy) {
-    return { stored: 0, skippedDup: 0, totalProcessed: 0, noCopyMode: true };
+    return { stored: 0, skippedDup: 0, totalProcessed: 0, arrivalReceiptsLearned: 0, noCopyMode: true };
   }
   const ownerFull = String(params.accountOwnerPhone || '').replace(/\D/g, '');
   const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
   const items = Array.isArray(params.items) ? params.items.slice(0, 500) : [];
   let stored = 0;
   let skippedDup = 0;
+  let arrivalReceiptsLearned = 0;
 
   const chatLangCache = new Map<string, WhatsappLanguage>();
   for (const item of items) {
@@ -4570,6 +5202,33 @@ export async function ingestWhatsappChatHistory(params: {
     const phone = extractWhatsappPhoneDigits(item.phoneNumber || chatKey || item.senderName);
     const resolvedHistoryLang =
       detectExplicitWhatsappLanguage(qText) || chatLangCache.get(chatKey) || detectWhatsappLanguage(qText || mediaTextContext);
+
+    // Learn party <-> mobile <-> receipt ownership from ALL historical human-sent Arrival Notifications (even on duplicate chats!)
+    const histOutgoing: string[] = [];
+    if (Array.isArray(item.outgoingMessages)) {
+      for (const om of item.outgoingMessages) {
+        if (String(om || '').trim()) histOutgoing.push(String(om).trim());
+      }
+    }
+    if (item.replyText) {
+      for (const seg of String(item.replyText).split(/\s*\|\s*/)) {
+        if (seg.trim()) histOutgoing.push(seg.trim());
+      }
+    }
+    if (histOutgoing.length > 0 && !item.isGroupChat) {
+      const arrRes = await learnFromHumanArrivalNotification({
+        chatKey,
+        senderName: String(item.senderName || chatKey),
+        senderPhone: phone,
+        outgoingMessages: histOutgoing,
+        recentCtx: `${qText}\n${item.replyText || ''}`,
+        isGroupChat: Boolean(item.isGroupChat),
+        accountOwnerPhone: ownerFull,
+        sourceTag: 'history_sync',
+        skipPersist: false,
+      }).catch(() => ({ processedMessages: 0, linkedReceipts: [] }));
+      arrivalReceiptsLearned += arrRes.linkedReceipts.length;
+    }
 
     const existingFilter: Record<string, any> = { chatKey, questionText: qText || `[Media: ${mediaList[0]?.originalName || 'file'}]` };
     if (ownerFull) existingFilter.accountOwnerPhone = ownerFull;
@@ -4645,7 +5304,7 @@ export async function ingestWhatsappChatHistory(params: {
     stored++;
   }
 
-  return { stored, skippedDup, totalProcessed: items.length };
+  return { stored, skippedDup, totalProcessed: items.length, arrivalReceiptsLearned };
 }
 
 /**

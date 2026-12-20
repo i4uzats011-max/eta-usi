@@ -6,6 +6,7 @@ import { connectToDatabase } from '@/lib/mongodb';
 import {
   analyzeAndRespondWhatsappQuery,
   ingestWhatsappChatHistory,
+  learnFromHumanArrivalNotification,
   learnWhatsappHumanReply,
   parseDispatcherWhatsappToAutoBill,
 } from '@/lib/whatsappVectorMlModel';
@@ -22,7 +23,7 @@ function isServerNoCopyTestingMode(): boolean {
 }
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 240;
 
 /**
  * Local-Machine-Only Endpoint for the WhatsApp Web QR Bot:
@@ -81,10 +82,27 @@ export async function POST(req: NextRequest) {
         chatKey: String(body?.chatKey || 'unknown'),
         accountOwnerPhone,
         senderName: String(body?.senderName || ''),
+        senderPhone: body?.senderPhone ? String(body.senderPhone) : '',
+        isGroupChat: Boolean(body?.isGroupChat),
         questionText: String(body?.questionText || ''),
         humanReplyText: String(body?.humanReplyText || ''),
         imageSummary: String(body?.imageSummary || ''),
         noCopy,
+      });
+      return NextResponse.json({ success: true, ...res });
+    }
+
+    if (action === 'learn_arrival_notifications') {
+      const res = await learnFromHumanArrivalNotification({
+        chatKey: String(body?.chatKey || 'unknown'),
+        senderName: String(body?.senderName || body?.chatKey || ''),
+        senderPhone: body?.senderPhone ? String(body.senderPhone) : '',
+        outgoingMessages: Array.isArray(body?.outgoingMessages) ? body.outgoingMessages : [],
+        recentCtx: body?.recentCtx ? String(body.recentCtx) : '',
+        isGroupChat: Boolean(body?.isGroupChat),
+        accountOwnerPhone,
+        sourceTag: body?.sourceTag || 'backfill',
+        skipPersist: Boolean(body?.skipPersist),
       });
       return NextResponse.json({ success: true, ...res });
     }
@@ -95,7 +113,7 @@ export async function POST(req: NextRequest) {
       senderName: String(body?.senderName || ''),
       senderPhone: body?.senderPhone ? String(body.senderPhone) : '',
       messageText: String(body?.messageText || ''),
-      recentChatContext: body?.recentChatContext ? String(body.recentChatContext).slice(0, 1500) : '',
+      recentChatContext: body?.recentChatContext ? String(body.recentChatContext).slice(0, 2800) : '',
       imageBase64: body?.imageBase64 ? String(body.imageBase64) : undefined,
       pdfBase64: body?.pdfBase64 ? String(body.pdfBase64) : undefined,
       pdfFileName: body?.pdfFileName ? String(body.pdfFileName) : undefined,

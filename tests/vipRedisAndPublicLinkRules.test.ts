@@ -7,6 +7,8 @@ import {
   extractPublicTrackingTokensFromText,
   extractSavedContactMarkaTokens,
   extractWhatsappStructuredEntities,
+  isHumanArrivalNotificationMessage,
+  scoreHumanArrivalNotificationReceipt,
   selectVerifiedPublicReceiptCandidate,
 } from '@/lib/whatsappVectorMlModel';
 import {
@@ -262,4 +264,122 @@ test('Double-checked Warehouse + Saved Contact Marka Guard blocks WINK/NOWI mism
   });
   assert.equal(ambiguous.doc, null);
   assert.equal(ambiguous.blockedReason, 'ambiguous_multi_warehouse_silent_handoff');
+});
+
+test('Human Arrival Notification ML Learner scores >90% only for verified 1-on-1 matches and guards groups/staff/multi-link/mismatches', () => {
+  assert.equal(
+    isHumanArrivalNotificationMessage('Arrival Notification: Receipt #261202047 (Marka: WINK25, WH: RS-21, 108 CTN) has arrived and is ready for delivery.'),
+    true,
+  );
+  assert.equal(
+    isHumanArrivalNotificationMessage('Aapka maal aa gaya hai, Receipt 261202047 RS-21 godown se delivery ready hai.'),
+    true,
+  );
+  assert.equal(isHumanArrivalNotificationMessage('Ok sir noted'), false);
+  assert.equal(isHumanArrivalNotificationMessage('Apologies for the earlier wrong automated message.'), false);
+
+  const highConf = scoreHumanArrivalNotificationReceipt({
+    outgoingText: 'Arrival Notification: Receipt #261202047 | Marka: WINK25 | Warehouse: RS-21 | Container: USSI-377 has arrived.',
+    chatKey: 'Mark WINK/25/AQZ/OMN',
+    senderName: 'Mark WINK/25/AQZ/OMN',
+    phone10: '9811223344',
+    isGroupChat: false,
+    isVip: false,
+    historicalMarkasCount: 2,
+    distinctTrackingTokensCount: 1,
+    hasExistingSingleTrackingToken: true,
+    savedContactMarkas: ['WINK', 'WINK25', 'AQZ', 'OMN'],
+    extractedWarehouses: ['RS-21'],
+    extractedContainers: ['USSI-377'],
+    candidateRow: { receipt: '261202047', warehouse: 'RS-21', mainMarka: 'WINK25', container: 'USSI-377' },
+    totalDbMatchesForReceipt: 1,
+  });
+  assert.ok(highConf.confidence > 0.90, `Expected >0.90, got ${highConf.confidence}`);
+  assert.equal(highConf.eligibleForProfileTag, true);
+  assert.equal(highConf.eligibleForPublicLinkAutoAdd, true);
+
+  // No existing public link -> NEVER auto-create link, but profile tagging succeeds!
+  const noLink = scoreHumanArrivalNotificationReceipt({
+    outgoingText: 'Arrival Notification: Receipt #261202047 | Marka: WINK25 | Warehouse: RS-21 ready for delivery.',
+    chatKey: 'Mark WINK/25/AQZ/OMN',
+    senderName: 'Mark WINK/25/AQZ/OMN',
+    phone10: '9811223344',
+    distinctTrackingTokensCount: 0,
+    hasExistingSingleTrackingToken: false,
+    savedContactMarkas: ['WINK25'],
+    extractedWarehouses: ['RS-21'],
+    extractedContainers: [],
+    candidateRow: { receipt: '261202047', warehouse: 'RS-21', mainMarka: 'WINK25' },
+    totalDbMatchesForReceipt: 1,
+  });
+  assert.ok(noLink.confidence > 0.90);
+  assert.equal(noLink.eligibleForProfileTag, true);
+  assert.equal(noLink.eligibleForPublicLinkAutoAdd, false);
+
+  // 2+ different public tracking links -> NEVER auto-add!
+  const multiLink = scoreHumanArrivalNotificationReceipt({
+    outgoingText: 'Arrival Notification: Receipt #261202047 | Marka: WINK25 | Warehouse: RS-21 ready for delivery.',
+    chatKey: 'Mark WINK/25/AQZ/OMN',
+    senderName: 'Mark WINK/25/AQZ/OMN',
+    phone10: '9811223344',
+    distinctTrackingTokensCount: 2,
+    hasExistingSingleTrackingToken: false,
+    savedContactMarkas: ['WINK25'],
+    extractedWarehouses: ['RS-21'],
+    extractedContainers: [],
+    candidateRow: { receipt: '261202047', warehouse: 'RS-21', mainMarka: 'WINK25' },
+    totalDbMatchesForReceipt: 1,
+  });
+  assert.equal(multiLink.eligibleForPublicLinkAutoAdd, false);
+
+  // Marka contradiction -> drops way below threshold, BLOCKED!
+  const contradiction = scoreHumanArrivalNotificationReceipt({
+    outgoingText: 'Arrival Notification: Receipt #261215042 has arrived.',
+    chatKey: 'Mark WINK/25/AQZ/OMN',
+    senderName: 'Mark WINK/25/AQZ/OMN',
+    phone10: '9811223344',
+    distinctTrackingTokensCount: 1,
+    hasExistingSingleTrackingToken: true,
+    savedContactMarkas: ['WINK25'],
+    extractedWarehouses: [],
+    extractedContainers: [],
+    candidateRow: { receipt: '261215042', warehouse: 'KS-29', mainMarka: 'NOWI' },
+    totalDbMatchesForReceipt: 1,
+  });
+  assert.ok(contradiction.confidence < 0.50);
+  assert.equal(contradiction.eligibleForProfileTag, false);
+  assert.equal(contradiction.eligibleForPublicLinkAutoAdd, false);
+
+  // Group chat, VIP, Staff, and Ambiguous Multi-Warehouse -> ALL BLOCKED!
+  const grp = scoreHumanArrivalNotificationReceipt({
+    outgoingText: 'Arrival Notification: Receipt #261202047 arrived.',
+    chatKey: 'WINK Group',
+    phone10: '9811223344',
+    isGroupChat: true,
+    distinctTrackingTokensCount: 1,
+    hasExistingSingleTrackingToken: true,
+    savedContactMarkas: ['WINK25'],
+    extractedWarehouses: ['RS-21'],
+    extractedContainers: [],
+    candidateRow: { receipt: '261202047', warehouse: 'RS-21', mainMarka: 'WINK25' },
+    totalDbMatchesForReceipt: 1,
+  });
+  assert.equal(grp.confidence, 0);
+  assert.equal(grp.reason, 'skipped_group');
+
+  const ambig = scoreHumanArrivalNotificationReceipt({
+    outgoingText: 'Arrival Notification: Receipt #260905007 has arrived.',
+    chatKey: '+91 98112 23344',
+    phone10: '9811223344',
+    distinctTrackingTokensCount: 1,
+    hasExistingSingleTrackingToken: true,
+    savedContactMarkas: [],
+    extractedWarehouses: [],
+    extractedContainers: [],
+    candidateRow: { receipt: '260905007', warehouse: 'KS-29', mainMarka: 'AKS02' },
+    totalDbMatchesForReceipt: 2,
+  });
+  assert.ok(ambig.confidence < 0.50);
+  assert.equal(ambig.eligibleForProfileTag, false);
+  assert.equal(ambig.eligibleForPublicLinkAutoAdd, false);
 });
