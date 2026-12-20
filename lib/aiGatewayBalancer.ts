@@ -96,6 +96,7 @@ export function stripModelThinkingTags(raw: string): string {
   return raw
     .replace(/<\|?thought\|?>[\s\S]*?<\|?\/thought\|?>/gi, '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/[\u2010\u2011\u2012\u2212]/g, '-')
     .trim();
 }
 
