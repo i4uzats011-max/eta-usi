@@ -1,12 +1,16 @@
 {
   "framework": null,
   "installCommand": "echo 'Skipping npm install for zero-CPU Vercel Edge proxy'",
-  "buildCommand": "mkdir -p .vercel_proxy_out && printf '<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=https://easyaccountindia.tech/\"></head><body>Redirecting to US International Logistics...</body></html>' > .vercel_proxy_out/index.html",
+  "buildCommand": "mkdir -p .vercel_proxy_out && touch .vercel_proxy_out/.keep",
   "outputDirectory": ".vercel_proxy_out",
   "rewrites": [
     {
-      "source": "/(.*)",
-      "destination": "https://easyaccountindia.tech/$1"
+      "source": "/",
+      "destination": "https://easyaccountindia.tech/"
+    },
+    {
+      "source": "/:path*",
+      "destination": "https://easyaccountindia.tech/:path*"
     }
   ]
 }

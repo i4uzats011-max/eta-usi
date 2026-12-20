@@ -1216,15 +1216,15 @@ function resolveBaseTrackOrigin(): string {
   )
     .trim()
     .replace(/\/$/, '');
-  // Guard against dead legacy domain or paused Vercel proxy links so WhatsApp always sends a working HTTPS URL
+  // Guard against dead legacy domain so WhatsApp always sends a working HTTPS URL
   if (
     envCand &&
     /^https?:\/\//i.test(envCand) &&
-    !/cargotracker\.usinternationallogistics\.com|eta-usi\.vercel\.app/i.test(envCand)
+    !/cargotracker\.usinternationallogistics\.com/i.test(envCand)
   ) {
     return envCand;
   }
-  return 'https://easyaccountindia.tech';
+  return 'https://eta-usi.vercel.app';
 }
 
 async function loadExistingTrackingDocsCached(): Promise<Array<{ token: string; name: string; receipts: any[] }>> {
