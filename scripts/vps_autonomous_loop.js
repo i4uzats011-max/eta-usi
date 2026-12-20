@@ -141,11 +141,11 @@ async function learnRecentArrivalNotifications() {
  * Evaluates health, refreshes Redis caches, runs Arrival Notification profiling,
  * and recursively retries targeted recovery up to MAX_RECURSION_DEPTH if anything degraded.
  */
-async function runRecursiveAutonomousCycle(depth = 1, trace = []) {
+async function runRecursiveAutonomousCycle(depth = 1, trace = [], forceRun = false) {
   const startedAt = new Date().toISOString();
   const health = await ensureCoreServicesHealthy();
 
-  // Warm up both VIP & Public isolated Redis caches
+  // Warm up both VIP & Public isolated Redis caches (60s headroom for cold cache rebuild)
   const warmup = await fetchJson(
     'http://127.0.0.1:3000/api/local/vip-redis-warmup',
     {
@@ -153,12 +153,12 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = []) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: depth > 1 }),
     },
-    30000,
+    60000,
   );
 
   const arrivalLearn = depth === 1 ? await learnRecentArrivalNotifications() : { skippedOnRetry: true };
 
-  // Run bounded recursive ML self-tuning across WhatsApp Vector ML, Arrival Profiles, and Master ML Hub
+  // Run Central Master Recursive ML Controller (Nested Learning + Loop Transformation + Anti-Overfitting)
   const mlTune = await fetchJson(
     'http://127.0.0.1:3000/api/local/whatsapp-ml',
     {
@@ -167,10 +167,11 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = []) {
       body: JSON.stringify({
         action: 'recursive_ml_self_improve',
         maxDepth: MAX_RECURSION_DEPTH,
+        force: forceRun,
         triggerSource: `vps_autonomous_cron_d${depth}`,
       }),
     },
-    30000,
+    60000,
   );
 
   const stepOk = health.nextOk && health.ollamaOk && warmup.ok && mlTune.ok;
@@ -188,7 +189,7 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = []) {
   // Recursive self-healing: if a service was just restarted or warmup failed, wait 6s and recurse!
   if (!stepOk && depth < MAX_RECURSION_DEPTH) {
     await new Promise((r) => setTimeout(r, 6000));
-    return runRecursiveAutonomousCycle(depth + 1, trace);
+    return runRecursiveAutonomousCycle(depth + 1, trace, forceRun);
   }
 
   return {
@@ -199,22 +200,51 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = []) {
   };
 }
 
+function getCurrentIstHour() {
+  const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
+  return {
+    hour: istNow.getUTCHours(),
+    minute: istNow.getUTCMinutes(),
+    label: `${String(istNow.getUTCHours()).padStart(2, '0')}:${String(istNow.getUTCMinutes()).padStart(2, '0')} IST`,
+  };
+}
+
+function isInsideIstNightLearningWindow() {
+  const { hour } = getCurrentIstHour();
+  // Strictly 12:00 AM IST (00:00) through 06:59 AM IST (before 7:00 AM IST!)
+  return hour >= 0 && hour < 7;
+}
+
 async function main() {
   loadEnv();
   const mode = process.argv.includes('--health-only') ? 'health_only' : 'full_recursive';
+  const forceRun = process.argv.includes('--force');
+  const ist = getCurrentIstHour();
   let result;
   if (mode === 'health_only') {
     const health = await ensureCoreServicesHealthy();
     result = {
       status: health.nextOk && health.ollamaOk && health.botAlive ? 'HEALTHY' : 'AUTO_HEALED',
       mode,
+      istTime: ist.label,
       recursionDepth: 1,
       completedAt: new Date().toISOString(),
       health,
     };
+  } else if (!forceRun && !isInsideIstNightLearningWindow()) {
+    result = {
+      status: 'SKIPPED_OUTSIDE_12AM_7AM_IST_WINDOW',
+      mode,
+      istTime: ist.label,
+      allowedWindow: '00:00-07:00 IST',
+      recursionDepth: 0,
+      completedAt: new Date().toISOString(),
+    };
   } else {
-    result = await runRecursiveAutonomousCycle(1, []);
+    result = await runRecursiveAutonomousCycle(1, [], forceRun);
     result.mode = mode;
+    result.istTime = ist.label;
+    result.allowedWindow = '00:00-07:00 IST';
   }
 
   try {
@@ -223,7 +253,7 @@ async function main() {
   } catch {
     // non-fatal
   }
-  console.log('[VPS-AUTONOMOUS]', JSON.stringify({ status: result.status, mode, depth: result.recursionDepth }));
+  console.log('[VPS-AUTONOMOUS]', JSON.stringify({ status: result.status, mode, istTime: ist.label, depth: result.recursionDepth }));
 }
 
 main().catch((err) => {

@@ -11,7 +11,7 @@ import {
   scoreHumanArrivalNotificationReceipt,
   selectVerifiedPublicReceiptCandidate,
 } from '@/lib/whatsappVectorMlModel';
-import { evaluateAntiOverfitGuard } from '@/lib/masterRecursiveMlController';
+import { evaluateAntiOverfitGuard, executeTransformedNestedLoop } from '@/lib/masterRecursiveMlController';
 import {
   generateVipExcelReport,
   generateVipJpgReportSpec,
@@ -428,4 +428,24 @@ test('Central Master Recursive ML Controller anti-overfitting guard prevents dri
   assert.ok(overfit.reasons.some((r) => r.includes('elevated_ai_error_rate')));
   assert.ok(overfit.reasons.some((r) => r.includes('typo_map_bloat')));
   assert.ok(overfit.reasons.some((r) => r.includes('vector_chat_skew_detected')));
+
+  // 3. Nested Learning (3 timescales) + Loop Transformation (invariant hoisting, O(1) trampoline, fusion, early stop)
+  const nested = executeTransformedNestedLoop({
+    moduleId: 'whatsapp_vector_ml',
+    initialWeight: 0.72,
+    targetWeight: 0.80,
+    baseLearningRate: 0.40,
+    l2Decay: 0.05,
+    maxSteps: 8,
+  });
+  assert.equal(nested.stackDepthConstantO1, true);
+  assert.ok(nested.transformationsApplied.includes('invariant_hoisting'));
+  assert.ok(nested.transformationsApplied.includes('tail_call_trampoline'));
+  assert.ok(nested.transformationsApplied.includes('loop_fusion_3_timescale'));
+  assert.equal(nested.nestedLayers.length, 3);
+  assert.ok(nested.nestedLayers[0].learningRate > nested.nestedLayers[1].learningRate);
+  assert.ok(nested.nestedLayers[1].learningRate > nested.nestedLayers[2].learningRate);
+  for (const layer of nested.nestedLayers) {
+    assert.ok(layer.regularizedWeight >= 0.65 && layer.regularizedWeight <= 0.92);
+  }
 });

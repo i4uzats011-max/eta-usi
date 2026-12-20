@@ -125,13 +125,15 @@ jobs:
               echo "SCHEDULED_OLLAMA_MODEL_SYNC=gemma4:e4b+llama3+nomic-embed-text"
             fi
 
-            # Ensure daily 12:00 AM IST (18:30 UTC) Supabase PostgreSQL backup + 5-min watchdog + 30-min recursive ML self-improvement crons are persistent (100% autonomous on VPS!)
+            # Ensure daily 12:00 AM IST Supabase backup, 24/7 5-min watchdog, and strictly 12:00 AM - 7:00 AM IST Nested Learning + Loop Transformation + Master Recursion crons are persistent
             NODE_BIN="$(command -v node)"
             CRON_BACKUP="30 18 * * * cd $HOME/eta-usi && $NODE_BIN scripts/backup_postgres_to_supabase.js --trigger=midnight_cron >> $HOME/eta-usi/ml_customs/data/supabase_backup.log 2>&1"
             CRON_WATCHDOG="*/5 * * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js --health-only >> $HOME/eta-usi/ml_customs/data/vps_autonomous_watchdog.log 2>&1"
-            CRON_RECURSIVE="*/30 * * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
-            { crontab -l 2>/dev/null | grep -v "backup_postgres_to_supabase.js" | grep -v "vps_autonomous_loop.js" || true; echo "$CRON_BACKUP"; echo "$CRON_WATCHDOG"; echo "$CRON_RECURSIVE"; } | crontab -
-            echo "SCHEDULED_AUTONOMOUS_CRONS=BACKUP_12AM_IST+WATCHDOG_5M+RECURSIVE_ML_30M"
+            CRON_NIGHT_ML_1="0,30 19-23 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
+            CRON_NIGHT_ML_2="0,30 0 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
+            CRON_NIGHT_ML_3="0 1 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
+            { crontab -l 2>/dev/null | grep -v "backup_postgres_to_supabase.js" | grep -v "vps_autonomous_loop.js" || true; echo "$CRON_BACKUP"; echo "$CRON_WATCHDOG"; echo "$CRON_NIGHT_ML_1"; echo "$CRON_NIGHT_ML_2"; echo "$CRON_NIGHT_ML_3"; } | crontab -
+            echo "SCHEDULED_AUTONOMOUS_CRONS=BACKUP_12AM_IST+WATCHDOG_5M+NIGHT_ML_12AM_TO_7AM_IST"
 
             for i in $(seq 1 30); do
               if curl -fsS http://127.0.0.1:3000/ > /dev/null; then

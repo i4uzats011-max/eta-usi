@@ -354,7 +354,7 @@ export default function DeveloperAiUsagePivotPanel() {
           <div className="flex items-center gap-2 text-emerald-200 font-semibold">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
             <span>
-              24/7 Autonomous VPS Mode Active (Recursive Self-Tuning + Watchdog + 12AM Backup)
+              24/7 Autonomous VPS Mode Active (Nested Learning + Loop Transformation + Master Recursive Guard + 12AM Backup)
             </span>
           </div>
           <div className="text-[11px] text-emerald-300/80 font-mono">

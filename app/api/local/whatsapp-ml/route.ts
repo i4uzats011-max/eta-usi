@@ -109,6 +109,17 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'recursive_ml_self_improve') {
+      const istHour = new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
+      const forceRun = Boolean(body?.force);
+      if (!forceRun && (istHour < 0 || istHour >= 7)) {
+        return NextResponse.json({
+          success: true,
+          skipped: true,
+          reason: 'strictly_restricted_to_12am_7am_ist_night_window',
+          currentIstHour: istHour,
+          allowedWindow: '00:00-07:00 IST',
+        });
+      }
       const res = await runCentralMasterRecursiveController({
         metaDepth: 1,
         maxMetaDepth: Math.min(3, Math.max(1, Number(body?.maxDepth || 3))),
