@@ -224,21 +224,40 @@ async function callLocalOllamaModel(params: {
       }
     }
     if (!chosen) return { text: '', modelUsed: 'none' };
-    const resp = await axios.post(
-      `${baseUrl}/api/chat`,
-      {
-        model: chosen,
-        messages: [
-          { role: 'system', content: params.systemPrompt },
-          { role: 'user', content: params.userPrompt },
-        ],
-        stream: false,
-        keep_alive: '5m',
-        options: { temperature: 0.15, num_predict: params.maxTokens || 500, num_ctx: 4096 },
-      },
-      { timeout: 30000 },
-    );
-    return { text: String(resp.data?.message?.content || '').trim(), modelUsed: chosen };
+    const isThinkingModel = /gemma4|qwen3|deepseek-r1/i.test(chosen);
+    const buildPayload = (disableThink: boolean) => ({
+      model: chosen,
+      messages: [
+        { role: 'system', content: params.systemPrompt },
+        { role: 'user', content: params.userPrompt },
+      ],
+      stream: false,
+      keep_alive: '5m',
+      ...(disableThink ? { think: false } : {}),
+      options: { temperature: 0.15, num_predict: params.maxTokens || 500, num_ctx: 4096 },
+    });
+    const cleanText = (raw: string) =>
+      raw
+        .replace(/<\|?thought\|?>[\s\S]*?<\|?\/thought\|?>/gi, '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
+    let content = '';
+    try {
+      const resp = await axios.post(`${baseUrl}/api/chat`, buildPayload(isThinkingModel), { timeout: 30000 });
+      content = cleanText(String(resp.data?.message?.content || ''));
+      if (!content && isThinkingModel) {
+        const retry = await axios.post(`${baseUrl}/api/chat`, buildPayload(false), { timeout: 30000 });
+        content = cleanText(String(retry.data?.message?.content || ''));
+      }
+    } catch (err: any) {
+      if (isThinkingModel && Number(err?.response?.status) === 400) {
+        const retry = await axios.post(`${baseUrl}/api/chat`, buildPayload(false), { timeout: 30000 });
+        content = cleanText(String(retry.data?.message?.content || ''));
+      } else {
+        throw err;
+      }
+    }
+    return { text: content, modelUsed: chosen };
   } catch {
     return { text: '', modelUsed: 'none' };
   }

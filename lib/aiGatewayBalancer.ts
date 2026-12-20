@@ -27,31 +27,22 @@ interface RouteRuntimeMetrics {
 
 const DEFAULT_ROUTES: AiProviderRoute[] = [
   {
-    routeId: 'groq::openai/gpt-oss-120b',
+    routeId: 'groq::openai/gpt-oss-20b',
     provider: 'groq',
-    model: 'openai/gpt-oss-120b',
+    model: 'openai/gpt-oss-20b',
     rpmLimit: 30,
     otpmLimit: 30000,
     timeoutMs: 12000,
     priorityRank: 1,
   },
   {
-    routeId: 'groq::openai/gpt-oss-20b',
+    routeId: 'groq::openai/gpt-oss-120b',
     provider: 'groq',
-    model: 'openai/gpt-oss-20b',
+    model: 'openai/gpt-oss-120b',
     rpmLimit: 30,
     otpmLimit: 30000,
-    timeoutMs: 10000,
+    timeoutMs: 14000,
     priorityRank: 2,
-  },
-  {
-    routeId: 'groq::llama-3.3-70b-versatile',
-    provider: 'groq',
-    model: 'llama-3.3-70b-versatile',
-    rpmLimit: 30,
-    otpmLimit: 12000,
-    timeoutMs: 10000,
-    priorityRank: 3,
   },
   {
     routeId: 'nvidia::nemotron',
@@ -60,7 +51,7 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     rpmLimit: 4,
     otpmLimit: 12000,
     timeoutMs: 8000,
-    priorityRank: 4,
+    priorityRank: 3,
   },
   {
     routeId: 'xai::grok-3-mini',
@@ -69,7 +60,7 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     rpmLimit: 10,
     otpmLimit: 12000,
     timeoutMs: 9000,
-    priorityRank: 5,
+    priorityRank: 4,
   },
   {
     routeId: 'groq::qwen/qwen3.8-27b',
@@ -77,8 +68,8 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: 'qwen/qwen3.8-27b',
     rpmLimit: 15,
     otpmLimit: 900, // strict safety margin under 1000 OTPM cap
-    timeoutMs: 8000,
-    priorityRank: 6,
+    timeoutMs: 10000,
+    priorityRank: 5,
   },
   {
     routeId: 'gemini::gemini-2.5-flash',
@@ -87,7 +78,7 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     rpmLimit: 15,
     otpmLimit: 60000,
     timeoutMs: 9000,
-    priorityRank: 7,
+    priorityRank: 6,
   },
   {
     routeId: 'ollama::local',
@@ -95,10 +86,18 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: process.env.OLLAMA_MODEL || 'gemma4:e4b',
     rpmLimit: 120,
     otpmLimit: 120000,
-    timeoutMs: 10000,
-    priorityRank: 8,
+    timeoutMs: 22000,
+    priorityRank: 7,
   },
 ];
+
+export function stripModelThinkingTags(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<\|?thought\|?>[\s\S]*?<\|?\/thought\|?>/gi, '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
+}
 
 // Hard safety ceiling: never use more than 99% of any provider's RPM / output-token limit.
 const USAGE_CEILING = 0.99;
@@ -351,20 +350,24 @@ export async function executeBalancedAiCompletion(params: {
     try {
       let text = '';
       if (route.provider === 'groq') {
+        const groqPayload: Record<string, any> = {
+          model: route.model,
+          messages: chatMessages,
+          temperature,
+          max_tokens: effTokens,
+        };
+        if (route.model.includes('gpt-oss')) {
+          groqPayload.reasoning_effort = 'low';
+        }
         const resp = await axios.post(
           'https://api.groq.com/openai/v1/chat/completions',
-          {
-            model: route.model,
-            messages: chatMessages,
-            temperature,
-            max_tokens: effTokens,
-          },
+          groqPayload,
           {
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` },
             timeout: route.timeoutMs,
           }
         );
-        text = resp.data?.choices?.[0]?.message?.content?.trim() || '';
+        text = stripModelThinkingTags(resp.data?.choices?.[0]?.message?.content?.trim() || '');
       } else if (route.provider === 'nvidia') {
         const resp = await axios.post(
           'https://integrate.api.nvidia.com/v1/chat/completions',
@@ -379,7 +382,7 @@ export async function executeBalancedAiCompletion(params: {
             timeout: route.timeoutMs,
           }
         );
-        text = resp.data?.choices?.[0]?.message?.content?.trim() || '';
+        text = stripModelThinkingTags(resp.data?.choices?.[0]?.message?.content?.trim() || '');
       } else if (route.provider === 'xai') {
         const resp = await axios.post(
           'https://api.x.ai/v1/chat/completions',
@@ -394,7 +397,7 @@ export async function executeBalancedAiCompletion(params: {
             timeout: route.timeoutMs,
           }
         );
-        text = resp.data?.choices?.[0]?.message?.content?.trim() || '';
+        text = stripModelThinkingTags(resp.data?.choices?.[0]?.message?.content?.trim() || '');
       } else if (route.provider === 'gemini') {
         const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${route.model}:generateContent?key=${geminiKey}`;
         const joinedUser = chatMessages.filter((m) => m.role !== 'system').map((m) => `${m.role}: ${m.content}`).join('\n');
@@ -406,24 +409,48 @@ export async function executeBalancedAiCompletion(params: {
           },
           { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
         );
-        text = resp.data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+        text = stripModelThinkingTags(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '');
       } else if (route.provider === 'ollama' && ollamaStatus.baseUrl) {
-        const resp = await axios.post(
-          `${ollamaStatus.baseUrl}/api/chat`,
-          {
-            model: route.model,
-            messages: chatMessages,
-            stream: false,
-            keep_alive: '15m',
-            options: {
-              temperature,
-              num_predict: effTokens,
-              num_ctx: 4096,
-            },
+        const isThinkingModel = /gemma4|qwen3|deepseek-r1/i.test(route.model);
+        const buildOllamaPayload = (disableThink: boolean) => ({
+          model: route.model,
+          messages: chatMessages,
+          stream: false,
+          keep_alive: '15m',
+          ...(disableThink ? { think: false } : {}),
+          options: {
+            temperature,
+            num_predict: disableThink ? effTokens : Math.max(effTokens, 520),
+            num_ctx: 4096,
           },
-          { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
-        );
-        text = resp.data?.message?.content?.trim() || '';
+        });
+        try {
+          const resp = await axios.post(
+            `${ollamaStatus.baseUrl}/api/chat`,
+            buildOllamaPayload(isThinkingModel),
+            { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
+          );
+          text = stripModelThinkingTags(resp.data?.message?.content?.trim() || '');
+          if (!text && isThinkingModel) {
+            const retryResp = await axios.post(
+              `${ollamaStatus.baseUrl}/api/chat`,
+              buildOllamaPayload(false),
+              { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
+            );
+            text = stripModelThinkingTags(retryResp.data?.message?.content?.trim() || '');
+          }
+        } catch (ollamaErr: any) {
+          if (isThinkingModel && Number(ollamaErr?.response?.status) === 400) {
+            const retryResp = await axios.post(
+              `${ollamaStatus.baseUrl}/api/chat`,
+              buildOllamaPayload(false),
+              { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
+            );
+            text = stripModelThinkingTags(retryResp.data?.message?.content?.trim() || '');
+          } else {
+            throw ollamaErr;
+          }
+        }
       }
 
       const latency = Date.now() - t0;

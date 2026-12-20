@@ -2,7 +2,10 @@ import axios from 'axios';
 import mongoose from 'mongoose';
 import { isPostgresEnabled } from '@/lib/postgres';
 import { extractTextFromImageBuffer } from '@/lib/pdfExtractor';
+import { stripModelThinkingTags } from '@/lib/aiGatewayBalancer';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
+
+let geminiVisionDisabledUntilMs = 0;
 
 export type WhatsappImageCategory =
   | 'RECEIPT_SLIP'
@@ -293,18 +296,32 @@ export async function analyzeWhatsappImageWithMlModel(params: {
       const prompt =
         params.customInstruction ||
         `Read this WhatsApp logistics/product image completely. Identify the product/item name, receipt numbers (e.g. RS-/AS-/YW- or 6-12 digits), container codes (e.g. USSI-380), shipping marks/Marka, cartons (CTN), weight (KG), CBM, and any text or question shown. Caption: "${caption}".`;
-      const vResp = await axios.post(
-        `${ollamaUrl}/api/chat`,
-        {
-          model: visionModel,
-          messages: [{ role: 'user', content: prompt, images: [cleanB64] }],
-          stream: false,
-          keep_alive: '10m',
-          options: { temperature: 0.1, num_predict: 260, num_ctx: 4096 },
-        },
-        { timeout: 14000 },
-      );
-      ollamaVisionText = String(vResp.data?.message?.content || '').trim();
+      const isThinkingVision = /gemma4|qwen3/i.test(visionModel);
+      const buildVisionPayload = (disableThink: boolean) => ({
+        model: visionModel,
+        messages: [{ role: 'user', content: prompt, images: [cleanB64] }],
+        stream: false,
+        keep_alive: '15m',
+        ...(disableThink ? { think: false } : {}),
+        options: { temperature: 0.1, num_predict: disableThink ? 280 : 520, num_ctx: 4096 },
+      });
+      try {
+        const vResp = await axios.post(`${ollamaUrl}/api/chat`, buildVisionPayload(isThinkingVision), {
+          timeout: 24000,
+        });
+        ollamaVisionText = stripModelThinkingTags(String(vResp.data?.message?.content || ''));
+        if (!ollamaVisionText && isThinkingVision) {
+          const retry = await axios.post(`${ollamaUrl}/api/chat`, buildVisionPayload(false), { timeout: 24000 });
+          ollamaVisionText = stripModelThinkingTags(String(retry.data?.message?.content || ''));
+        }
+      } catch (vErr: any) {
+        if (isThinkingVision && Number(vErr?.response?.status) === 400) {
+          const retry = await axios.post(`${ollamaUrl}/api/chat`, buildVisionPayload(false), { timeout: 24000 });
+          ollamaVisionText = stripModelThinkingTags(String(retry.data?.message?.content || ''));
+        } else {
+          ollamaVisionText = '';
+        }
+      }
     } catch {
       ollamaVisionText = '';
     }
@@ -318,7 +335,7 @@ export async function analyzeWhatsappImageWithMlModel(params: {
     const geminiKey =
       process.env.GEMINI_API_KEY ||
       (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
-    if (geminiKey && (!ollamaVisionText || ocrText.length < 40)) {
+    if (geminiKey && Date.now() >= geminiVisionDisabledUntilMs && (!ollamaVisionText || ocrText.length < 40)) {
       const structuredPrompt =
         params.customInstruction ||
         `Analyze this WhatsApp image carefully (could be a warehouse receipt slip, handwritten note, shipping carton marka label, container/vehicle plate photo, or cargo product photo for freight rate inquiry). Return strict JSON with keys: {"category":"RECEIPT_SLIP|MARKA_SHIPPING_MARK|CONTAINER_LABEL|VEHICLE_BILLING_DOC|PRODUCT_RATE_PHOTO|GENERAL_TEXT_PHOTO","itemName":"","receiptNumbers":[],"containerCodes":[],"markas":[],"cartons":null,"weightKg":null,"volumeCbm":null,"visibleQuestion":"","summary":"concise 1-2 sentence factual summary of all visible text, codes, marks, and items"}. Caption: "${caption}".`;
@@ -353,7 +370,11 @@ export async function analyzeWhatsappImageWithMlModel(params: {
         provider = ollamaVisionText ? `${provider}+gemini_vision` : 'gemini_vision';
       }
     }
-  } catch {
+  } catch (gErr: any) {
+    const status = Number(gErr?.response?.status || 0);
+    if (status === 401 || status === 403) {
+      geminiVisionDisabledUntilMs = Date.now() + 30 * 60 * 1000;
+    }
     // Non-fatal Gemini fallback
   }
 

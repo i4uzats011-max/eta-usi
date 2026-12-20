@@ -1538,7 +1538,7 @@ async function adaptReplyToExtraLanguage(replyText: string, targetLanguage: stri
         temperature: 0.1,
         maxTokens: 500,
         actionContext: 'whatsapp_multilang_translate',
-        preferLocal: true,
+        preferLocal: false,
       }).catch(() => ({ text: '', provider: 'none' })),
       new Promise<{ text: string; provider: string }>((r) => setTimeout(() => r({ text: '', provider: 'timeout' }), 10000)),
     ]);
