@@ -2854,6 +2854,14 @@ export function extractSavedContactMarkaTokens(params: {
   for (const label of [params.senderName || '', params.chatKey || '']) {
     const raw = String(label || '').trim();
     if (!raw || /^\+?\d[\d\s-]{7,}$/.test(raw)) continue; // unsaved phone number
+    // Only extract saved-contact Marka tokens when the contact/group name explicitly denotes Marka(s):
+    // e.g. "Mark WINK/25/AQZ/OMN", "BJS/SKS/PB/BI (SK BAGS)", "MARK JONTY", "Marka STARK"
+    // (Avoid treating generic lowercase chat keys like "unknown_user_rec" or plain personal names as strict Marka filters!)
+    const hasExplicitMarkaLabel =
+      /\b(?:marka|mark)\b|मार्का|\/|\b[A-Z]{2,8}(?:[-/]\d{1,4})?\b/.test(raw) &&
+      !/^[a-z0-9_]+$/.test(raw);
+    if (!hasExplicitMarkaLabel) continue;
+
     // Combine adjacent alpha + number pairs across slash/hyphen (e.g. "WINK/25" -> "WINK25")
     for (const m of raw.matchAll(/\b([A-Za-z]{2,10})[/\- ](\d{1,4})\b/g)) {
       addClean(`${m[1]}${m[2]}`);
@@ -2924,6 +2932,7 @@ export function selectVerifiedPublicReceiptCandidate(params: {
   if (list.length === 0) return { doc: null, blockedReason: '' };
 
   let candidates = list;
+  let warehouseExplicitlyMatched = false;
 
   // Step 1: Strict Warehouse filter when image/message specifies a warehouse code (RS-21 / AS-14 / KS-29 / etc.)
   if (params.warehouseHints.length > 0) {
@@ -2932,6 +2941,9 @@ export function selectVerifiedPublicReceiptCandidate(params: {
       return { doc: null, blockedReason: 'warehouse_mismatch_silent_handoff' };
     }
     candidates = whMatched;
+    if (candidates.length === 1) {
+      warehouseExplicitlyMatched = true;
+    }
   }
 
   // Step 2: Disambiguate if same receipt number exists across multiple warehouses / markas
@@ -2961,16 +2973,18 @@ export function selectVerifiedPublicReceiptCandidate(params: {
 
   const chosen = candidates[0];
 
-  // Step 3: Saved WhatsApp Contact / Group Name <-> Receipt Marka Mismatch Guard (prevents sending NOWI to "Mark WINK/25/AQZ/OMN"!)
+  // Step 3: Double-parameter confirmation — after Receipt is verified, EITHER explicit Warehouse match OR Saved Contact/Profile Marka match confirms it!
+  // If Warehouse was NOT explicitly matched on the receipt AND saved contact has explicit Markas (e.g. "Mark WINK/25/AQZ/OMN"),
+  // strictly block any mismatched Marka (like NOWI) so we never send another party's receipt!
   const hasExplicitDbMarka = Boolean(normAlnumUpper(chosen.mainMarka || chosen.subMarka || '').length >= 2);
-  if (params.contactMarkas.length > 0 && hasExplicitDbMarka) {
+  if (!warehouseExplicitlyMatched && params.contactMarkas.length > 0 && hasExplicitDbMarka) {
     if (!doesRecordMatchMarkaTokens(chosen, params.contactMarkas)) {
       return { doc: null, blockedReason: 'contact_marka_mismatch_silent_handoff' };
     }
   }
 
-  // Step 4: If receipt came from an image with single-pass unverified OCR and NO saved contact Marka verification, hand off to human instead of guessing
-  if (params.fromImage && params.imageDoubleChecked === false && params.contactMarkas.length === 0) {
+  // Step 4: If receipt came from an image with single-pass unverified OCR and neither Warehouse nor Contact Marka confirmed it, hand off to human
+  if (params.fromImage && params.imageDoubleChecked === false && !warehouseExplicitlyMatched && params.contactMarkas.length === 0) {
     return { doc: null, blockedReason: 'low_confidence_image_ocr_silent_handoff' };
   }
 

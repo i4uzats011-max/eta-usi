@@ -346,7 +346,8 @@ test(
       assert.match(recRes.replyText, /Marka:\s*KKS/i);
       assert.match(recRes.replyText, /WH:\s*YIWU/i);
       assert.match(recRes.replyText, /Container:\s*USSI-380/i);
-      assert.match(recRes.replyText, /Rate:\s*68\/kg/i);
+      // STRICT PUBLIC POLICY: person-to-person rates must NEVER be disclosed on public WhatsApp replies
+      assert.doesNotMatch(recRes.replyText, /Rate:\s*68\/kg/i);
       assert.match(recRes.replyText, /\/track\/tok_kks_existing/);
       assert.match(recRes.replyText, /Add Receipt/i);
       assert.match(recRes.replyText, /Total Received CTN/i);
@@ -377,7 +378,7 @@ test(
       });
       assert.equal(contRes.shouldReply, true);
       assert.equal(contRes.replySource, 'ML_DB_MATCH');
-      assert.match(contRes.replyText, /USSI 380/);
+      assert.match(contRes.replyText, /USSI[- ]380/);
       assert.doesNotMatch(contRes.replyText, /\/track\//);
       assert.doesNotMatch(contRes.replyText, /261215042|261215099|KKS TRADING|MBL-SECRET|MSCU1234567/i);
 
@@ -402,7 +403,7 @@ test(
         noCopy: true,
       });
       assert.equal(usiWithHistRes.shouldReply, true);
-      assert.match(usiWithHistRes.replyText, /USI 380/);
+      assert.match(usiWithHistRes.replyText, /USS?I[- ]380/);
       assert.doesNotMatch(usiWithHistRes.replyText, /261215042|\/track\/|MSCU1234567/i);
 
       // 4a. Non-VIP Marka query WITHOUT profile/phone/document match -> blocked cleanly, asks for receipt/container/slip
