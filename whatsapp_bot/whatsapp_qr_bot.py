@@ -1067,6 +1067,112 @@ def _mark_chat_unread_in_sidebar(page: Any, chat_title: str) -> tuple[bool, str]
         return False, row_norm
 
 
+_COORDINATOR_DEFER_RE = re.compile(
+    r"(?:coordinator|कोऑर्डिनेटर|हमारी\s+टीम\s+डिटेल्स\s+चेक|हमारी\s+टीम.{0,24}(?:वेरिफ|चेक|बता)|team\s+(?:is\s+)?(?:verifying|checking)|details\s+verify\s+karke|will\s+update\s+you\s+shortly|अपडेट\s+शेयर\s+कर\s+रही)",
+    re.I,
+)
+
+
+def _extract_sidebar_row_parts(row_el: Any, raw_text: str = "") -> tuple[str, str, bool]:
+    """Extracts (chat_title, preview_message, has_media_or_truncated) from a #pane-side row WITHOUT opening the chat."""
+    lines = [ln.strip() for ln in str(raw_text or "").splitlines() if ln.strip()]
+    title = ""
+    preview = ""
+    try:
+        if row_el is not None and row_el.count() > 0:
+            t_loc = row_el.locator('span[dir="auto"][title], span[title]').first
+            if t_loc.count() > 0:
+                title = str(t_loc.get_attribute("title") or t_loc.inner_text() or "").strip()
+    except Exception:
+        pass
+    if not title and lines:
+        title = lines[0]
+
+    # Filter out title, timestamp lines (e.g. "4:12 PM", "Yesterday", "12/20/2026"), and pure numeric unread badges
+    time_re = re.compile(r"^(?:\d{1,2}:\d{2}(?:\s*[AP]M)?|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,3})$", re.I)
+    msg_candidates = [ln for ln in lines if ln != title and not time_re.match(ln)]
+    if msg_candidates:
+        preview = " ".join(msg_candidates).strip()
+        preview = re.sub(r"\b\d+\s+unread\s+messages?\b|\bअपठित\b", "", preview, flags=re.I).strip()
+
+    has_media = bool(
+        re.search(r"\b(?:photo|image|video|audio|voice\s*message|sticker|gif|document|pdf|contact\s*card|location)\b|📷|📄|🎤|🎥|\.(?:pdf|xlsx?|docx?|jpg|jpeg|png)\b", preview, re.I)
+        or preview.endswith("...")
+        or preview.endswith("…")
+    )
+    try:
+        if not has_media and row_el is not None and row_el.count() > 0:
+            has_media = (
+                row_el.locator(
+                    '[data-icon*="image" i], [data-icon*="document" i], [data-icon*="audio" i], '
+                    '[data-icon*="ptt" i], [data-icon*="video" i], [data-icon*="sticker" i]'
+                ).count()
+                > 0
+            )
+    except Exception:
+        pass
+    return title, preview, has_media
+
+
+def _mark_existing_coordinator_ack_chats_unread(
+    page: Any,
+    state: Dict[str, Any],
+    events: List[Dict[str, Any]],
+) -> int:
+    """
+    One-time sweep across visible sidebar chats: any already-read chat whose last message says
+    'coordinator will reply / हमारी टीम डिटेल्स चेक...' is marked back Unread and locked for coordinators.
+    """
+    if state.get("retro_coord_unread_done_v1"):
+        return 0
+    marked_count = 0
+    try:
+        rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
+        cnt = min(30, rows.count())
+        targets: List[tuple[str, str]] = []
+        for idx in range(cnt):
+            try:
+                r = rows.nth(idx)
+                # Skip rows that are already marked unread
+                if r.locator('[aria-label*="unread" i], [aria-label*="अपठित"], [data-icon="unread-count"], [data-testid="icon-unread-count"]').count() > 0:
+                    continue
+                raw_txt = r.inner_text() or ""
+                if not raw_txt or not _COORDINATOR_DEFER_RE.search(raw_txt):
+                    continue
+                row_title, preview, _ = _extract_sidebar_row_parts(r, raw_txt)
+                if row_title:
+                    targets.append((row_title, preview or raw_txt[:80]))
+            except Exception:
+                continue
+
+        for row_title, preview in targets[:15]:
+            ok_u, locked_norm = _mark_chat_unread_in_sidebar(page, row_title)
+            state.setdefault("coordinator_unread_locks", {})[row_title] = {
+                "ts": time.time(),
+                "row_norm": locked_norm,
+                "msg_sig": "retro_coord_ack",
+                "preview": re.sub(r"\s+", " ", preview.strip())[:80],
+            }
+            if ok_u:
+                marked_count += 1
+                events = _append_event(
+                    events,
+                    "COORDINATOR_RETRO_UNREAD",
+                    row_title,
+                    preview[:80],
+                    "Marked prior coordinator-deferred chat back Unread",
+                    1.0,
+                    "COORDINATOR_HANDOFF",
+                )
+                print(f"[RETRO MARKED UNREAD] {row_title}", flush=True)
+    except Exception as exc:
+        print(f"[RETRO UNREAD SWEEP ERROR] {exc}", flush=True)
+
+    state["retro_coord_unread_done_v1"] = True
+    _save_bot_state(state)
+    return marked_count
+
+
 def _extract_open_chat_phone(
     page: Any,
     bubbles: Optional[List[Dict[str, Any]]] = None,
@@ -1796,7 +1902,7 @@ def _handle_open_chat_if_needed(
                 "pdfFileName": pdf_name,
                 "audioBase64": audio_b64,
                 "audioMimeType": audio_mime,
-                "chatWasOpenedOnWhatsapp": True,
+                "chatWasOpenedOnWhatsapp": False,
                 "noCopy": no_copy_mode,
             })
             state.setdefault("replied_sigs", {})[msg_sig] = time.time()
@@ -1847,12 +1953,9 @@ def _handle_open_chat_if_needed(
             reply_to_send = str(res.get("replyText") or "").strip()
             effective_conf = conf_score
             effective_src = str(res.get("replySource", "ML") or "ML")
+            # STRICT RULE: Only reply when the bot has a genuine answer; NEVER send "coordinator will reply" filler.
+            # Unanswerable chats stay silent and are immediately marked Unread for human coordinators!
             should_send_now = bool(cfg["mlModeEnabled"] and res.get("shouldReply") and reply_to_send and conf_score >= min_conf)
-            if cfg["mlModeEnabled"] and not should_send_now and not res.get("suppressAutoAck"):
-                reply_to_send = _build_localized_read_ack(res.get("detectedLang"))
-                effective_conf = max(conf_score, 0.78)
-                effective_src = "READ_MANDATORY_ACK"
-                should_send_now = True
 
             if should_send_now:
                 if not _can_send_under_antiban_quota(state):
@@ -2670,6 +2773,10 @@ def run_whatsapp_qr_bot() -> None:
                         _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=True, connected_ts=connected_session_ts)
                         baseline_done = True
 
+                    # One-time retroactive sweep: mark any previously-read "coordinator will reply" chats back as Unread
+                    if not state.get("retro_coord_unread_done_v1"):
+                        _mark_existing_coordinator_ack_chats_unread(page, state, events)
+
                     # 0. STRICT SEQUENTIAL RULE: First finish answering any NEW incoming bubble in open #main chat before opening a new chat!
                     did_handle_open = _handle_open_chat_if_needed(page, state, events, cfg, baseline_only=False, connected_ts=connected_session_ts)
                     handled_unread_this_tick = did_handle_open
@@ -2728,6 +2835,75 @@ def run_whatsapp_qr_bot() -> None:
                             if not _preview_safe_to_open(row_preview_txt):
                                 skipped_unread_map[row_sig_k] = now_unread_ts + 90.0
                                 continue
+
+                            # ZERO-OPEN PRE-CHECK: For single plain-text unread chats (non-VIP, non-media, non-truncated),
+                            # test the sidebar preview BEFORE clicking so unanswerable chats NEVER get marked Read!
+                            try:
+                                raw_row_multiline = (row_el.inner_text() or "") if (row_el is not None and row_el.count() > 0) else ""
+                                row_title_pre, preview_msg_pre, has_media_pre = _extract_sidebar_row_parts(row_el, raw_row_multiline)
+                                badge_txt = re.sub(r"\D", "", (badge.inner_text() or "").strip())
+                                unread_num = int(badge_txt) if badge_txt.isdigit() else 1
+                                if (
+                                    row_title_pre
+                                    and preview_msg_pre
+                                    and len(preview_msg_pre) >= 2
+                                    and unread_num <= 1
+                                    and not has_media_pre
+                                    and not _is_vip_preview_row(row_preview_txt)
+                                ):
+                                    pre_phone = ""
+                                    m_p = re.search(r"\d[\d\s\-]{8,14}\d", row_title_pre)
+                                    if m_p:
+                                        d_p = re.sub(r"\D", "", m_p.group(0))
+                                        if len(d_p) >= 10:
+                                            pre_phone = d_p[-10:]
+                                    if not pre_phone:
+                                        pre_phone = str(state.get("resolved_chat_phones", {}).get(row_title_pre) or "")
+                                    pre_res = _call_local_whatsapp_ml({
+                                        "action": "query",
+                                        "chatKey": row_title_pre,
+                                        "accountOwnerPhone": owner_phone,
+                                        "senderName": row_title_pre,
+                                        "senderPhone": pre_phone,
+                                        "messageText": preview_msg_pre,
+                                        "chatWasOpenedOnWhatsapp": False,
+                                        "dryRun": True,
+                                        "noCopy": True,
+                                    })
+                                    pre_conf = float(pre_res.get("confidenceScore", 0))
+                                    pre_min = float(cfg.get("confidenceThreshold", 0.50))
+                                    can_answer_pre = bool(pre_res.get("shouldReply") and str(pre_res.get("replyText") or "").strip() and pre_conf >= pre_min)
+                                    if not can_answer_pre:
+                                        state.setdefault("coordinator_unread_locks", {})[row_title_pre] = {
+                                            "ts": now_unread_ts,
+                                            "row_norm": _normalize_sidebar_row_preview(row_preview_txt),
+                                            "msg_sig": row_sig_k,
+                                            "preview": preview_msg_pre[:80],
+                                        }
+                                        state.setdefault("pending_human", {})[row_title_pre] = {
+                                            "question": preview_msg_pre,
+                                            "imageSummary": "",
+                                            "last_seen_out": "",
+                                            "confidence": pre_conf,
+                                            "employeeInternalContext": pre_res.get("employeeInternalContext", ""),
+                                            "employeeSuggestedDraft": pre_res.get("employeeSuggestedDraft", ""),
+                                            "ts": now_unread_ts,
+                                        }
+                                        events = _append_event(
+                                            events,
+                                            "KEPT_UNREAD_NO_OPEN",
+                                            row_title_pre,
+                                            preview_msg_pre[:80],
+                                            "Left Unread (never opened) — waiting for coordinator",
+                                            pre_conf,
+                                            "ZERO_BLUE_TICK",
+                                        )
+                                        _save_bot_state(state)
+                                        print(f"[KEPT UNREAD / NOT OPENED] {row_title_pre}: {preview_msg_pre[:60]}", flush=True)
+                                        continue
+                            except Exception:
+                                pass
+
                             click_target = row_el.first if (row_el is not None and row_el.count() > 0) else badge
                             click_target.click()
                             time.sleep(random.uniform(1.0, 1.6))
