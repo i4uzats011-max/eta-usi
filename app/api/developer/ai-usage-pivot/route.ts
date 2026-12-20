@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthenticatedUser, isAnyAuthenticated, isDeveloperAuthenticated } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
@@ -9,10 +11,21 @@ export const maxDuration = 30;
 
 const AI_API_NAMES = new Set(['ollama_local', 'groq_ai', 'nvidia_nemotron', 'gemini_ai', 'claude_ai', 'xai_grok']);
 
-function providerLabelFromApiName(apiName: string): { key: string; label: string; category: 'local' | 'external'; color: string } {
+function providerLabelFromApiName(
+  apiName: string,
+  model = '',
+): { key: string; label: string; category: 'local' | 'external'; color: string } {
+  const mLow = String(model || '').toLowerCase();
+  if (apiName === 'ollama_local') {
+    if (mLow.includes('llama')) {
+      return { key: 'ollama_llama3', label: 'Local Llama 3.1 (Ollama)', category: 'local', color: '#14b8a6' };
+    }
+    if (mLow.includes('gemma')) {
+      return { key: 'ollama_gemma4', label: 'Local Gemma 4 (Ollama)', category: 'local', color: '#10b981' };
+    }
+    return { key: 'ollama_other', label: 'Local Ollama (Other)', category: 'local', color: '#059669' };
+  }
   switch (apiName) {
-    case 'ollama_local':
-      return { key: 'ollama', label: 'Local AI (Gemma 4 / Ollama)', category: 'local', color: '#10b981' };
     case 'nvidia_nemotron':
       return { key: 'nvidia', label: 'NVIDIA NIM API', category: 'external', color: '#84cc16' };
     case 'groq_ai':
@@ -25,6 +38,39 @@ function providerLabelFromApiName(apiName: string): { key: string; label: string
       return { key: 'xai', label: 'xAI Grok API', category: 'external', color: '#ec4899' };
     default:
       return { key: apiName || 'other', label: apiName || 'Other AI', category: 'external', color: '#64748b' };
+  }
+}
+
+function classifyErrorBucket(errMsg: string): 'rateLimit' | 'timeoutOrNetwork' | 'authOrOther' {
+  const s = String(errMsg || '').toLowerCase();
+  if (/429|rate\s*limit|quota|too\s*many|exhausted|cooldown/i.test(s)) return 'rateLimit';
+  if (/timeout|timed\s*out|econn|enotfound|fetch\s*failed|502|503|504|network/i.test(s)) return 'timeoutOrNetwork';
+  return 'authOrOther';
+}
+
+function readAutonomousLoopStatus(): Record<string, any> | null {
+  try {
+    const p = path.join(process.cwd(), 'ml_customs', 'data', 'vps_autonomous_loop_status.json');
+    const mp = path.join(process.cwd(), 'ml_customs', 'data', 'master_recursive_ml_state.json');
+    const loopObj = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf-8')) : null;
+    const masterObj = fs.existsSync(mp) ? JSON.parse(fs.readFileSync(mp, 'utf-8')) : null;
+    if (!loopObj && !masterObj) return null;
+    return {
+      ...(loopObj || {}),
+      masterRecursive: masterObj
+        ? {
+            status: masterObj.status,
+            metaDepth: masterObj.metaDepth,
+            overfitRisk: masterObj.antiOverfit?.overfitRisk || 'LOW',
+            regularizationApplied: Boolean(masterObj.antiOverfit?.regularizationApplied),
+            clampedConfidenceThreshold: masterObj.antiOverfit?.clampedConfidenceThreshold,
+            moduleCount: Array.isArray(masterObj.modules) ? masterObj.modules.length : 0,
+            completedAt: masterObj.completedAt,
+          }
+        : null,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -54,7 +100,7 @@ export async function GET(request: NextRequest) {
   const [logs, liveKeyPool] = await Promise.all([
     ApiUsageLog.find(query)
       .sort({ createdAt: -1 })
-      .limit(3500)
+      .limit(4000)
       .select('apiName model action status latencyMs metadata createdAt errorMessage')
       .lean()
       .catch(() => []) as Promise<any[]>,
@@ -66,24 +112,44 @@ export async function GET(request: NextRequest) {
   let totalSuccess = 0;
   let totalErrors = 0;
 
-  const providerCounts = new Map<string, { key: string; label: string; category: 'local' | 'external'; color: string; calls: number; success: number; errors: number; latencySum: number }>();
-  const pivotMap = new Map<
+  const providerCounts = new Map<
     string,
     {
-      pivotKey: string;
-      provider: string;
-      providerLabel: string;
+      key: string;
+      label: string;
       category: 'local' | 'external';
-      keySlot: string;
-      model: string;
-      totalCalls: number;
-      successCalls: number;
-      errorCalls: number;
+      color: string;
+      calls: number;
+      success: number;
+      errors: number;
+      rateLimitErrors: number;
+      timeoutOrNetworkErrors: number;
+      authOrOtherErrors: number;
       latencySum: number;
-      actions: Record<string, number>;
-      lastSeenAt: string;
     }
   >();
+
+  interface PivotAgg {
+    pivotKey: string;
+    provider: string;
+    providerLabel: string;
+    category: 'local' | 'external';
+    keySlot: string;
+    maskedKey: string;
+    model: string;
+    totalCalls: number;
+    successCalls: number;
+    errorCalls: number;
+    rateLimitErrors: number;
+    timeoutOrNetworkErrors: number;
+    authOrOtherErrors: number;
+    latencySum: number;
+    actions: Record<string, { total: number; success: number; errors: number }>;
+    recentSamples: Array<{ ts: string; action: string; status: string; latencyMs: number; errorMessage: string }>;
+    lastSeenAt: string;
+  }
+
+  const pivotMap = new Map<string, PivotAgg>();
   const actionMap = new Map<
     string,
     {
@@ -98,13 +164,58 @@ export async function GET(request: NextRequest) {
     }
   >();
 
+  // Seed all configured live key slots + local Gemma 4 / Llama 3.1 so every key/model is visible & clickable even at 0 calls
+  const slotMaskedByKey = new Map<string, string>();
+  for (const slot of Array.isArray(liveKeyPool?.slots) ? liveKeyPool.slots : []) {
+    const apiNameGuess =
+      slot.provider === 'ollama'
+        ? 'ollama_local'
+        : slot.provider === 'nvidia'
+        ? 'nvidia_nemotron'
+        : slot.provider === 'gemini'
+        ? 'gemini_ai'
+        : slot.provider === 'groq'
+        ? 'groq_ai'
+        : slot.provider === 'claude'
+        ? 'claude_ai'
+        : slot.provider === 'xai'
+        ? 'xai_grok'
+        : slot.provider;
+    const meta = providerLabelFromApiName(apiNameGuess, slot.model);
+    const keySlot = meta.category === 'local' ? 'Local VPS' : slot.keySlot || `${meta.key.toUpperCase()} Pool`;
+    const pk = `${meta.key}::${keySlot}::${slot.model}`;
+    slotMaskedByKey.set(`${meta.key}::${keySlot}`, slot.maskedKey || '');
+    if (!pivotMap.has(pk)) {
+      pivotMap.set(pk, {
+        pivotKey: pk,
+        provider: meta.key,
+        providerLabel: meta.label,
+        category: meta.category,
+        keySlot,
+        maskedKey: slot.maskedKey || '',
+        model: slot.model,
+        totalCalls: 0,
+        successCalls: 0,
+        errorCalls: 0,
+        rateLimitErrors: 0,
+        timeoutOrNetworkErrors: 0,
+        authOrOtherErrors: 0,
+        latencySum: 0,
+        actions: {},
+        recentSamples: [],
+        lastSeenAt: '',
+      });
+    }
+  }
+
   for (const row of logs) {
     const apiName = String(row.apiName || '');
-    const meta = providerLabelFromApiName(apiName);
+    const model = String(row.model || 'unknown').trim();
+    const meta = providerLabelFromApiName(apiName, model);
     const isOk = row.status === 'success';
     const lat = Number(row.latencyMs || 0) || 0;
-    const model = String(row.model || 'unknown').trim();
     const action = String(row.action || 'general').trim();
+    const errMsg = String(row.errorMessage || row.metadata?.error || '').trim();
     const routeId = String(row.metadata?.routeId || '').trim();
     const slotMatch = routeId.match(/#(\d+)$/);
     const keySlot =
@@ -113,6 +224,8 @@ export async function GET(request: NextRequest) {
         : slotMatch
         ? `${meta.key.toUpperCase()} Key #${slotMatch[1]}`
         : `${meta.key.toUpperCase()} Pool`;
+
+    const errBucket = isOk ? null : classifyErrorBucket(errMsg);
 
     if (meta.category === 'local') localCalls++;
     else externalCalls++;
@@ -127,11 +240,19 @@ export async function GET(request: NextRequest) {
       calls: 0,
       success: 0,
       errors: 0,
+      rateLimitErrors: 0,
+      timeoutOrNetworkErrors: 0,
+      authOrOtherErrors: 0,
       latencySum: 0,
     };
     pAgg.calls++;
     if (isOk) pAgg.success++;
-    else pAgg.errors++;
+    else {
+      pAgg.errors++;
+      if (errBucket === 'rateLimit') pAgg.rateLimitErrors++;
+      else if (errBucket === 'timeoutOrNetwork') pAgg.timeoutOrNetworkErrors++;
+      else pAgg.authOrOtherErrors++;
+    }
     pAgg.latencySum += lat;
     providerCounts.set(meta.key, pAgg);
 
@@ -142,21 +263,45 @@ export async function GET(request: NextRequest) {
       providerLabel: meta.label,
       category: meta.category,
       keySlot,
+      maskedKey: slotMaskedByKey.get(`${meta.key}::${keySlot}`) || '',
       model,
       totalCalls: 0,
       successCalls: 0,
       errorCalls: 0,
+      rateLimitErrors: 0,
+      timeoutOrNetworkErrors: 0,
+      authOrOtherErrors: 0,
       latencySum: 0,
       actions: {},
+      recentSamples: [],
       lastSeenAt: '',
     };
     pv.totalCalls++;
     if (isOk) pv.successCalls++;
-    else pv.errorCalls++;
+    else {
+      pv.errorCalls++;
+      if (errBucket === 'rateLimit') pv.rateLimitErrors++;
+      else if (errBucket === 'timeoutOrNetwork') pv.timeoutOrNetworkErrors++;
+      else pv.authOrOtherErrors++;
+    }
     pv.latencySum += lat;
-    pv.actions[action] = (pv.actions[action] || 0) + 1;
+    const actAgg = pv.actions[action] || { total: 0, success: 0, errors: 0 };
+    actAgg.total++;
+    if (isOk) actAgg.success++;
+    else actAgg.errors++;
+    pv.actions[action] = actAgg;
+
     const tsIso = row.createdAt ? new Date(row.createdAt).toISOString() : '';
     if (tsIso > pv.lastSeenAt) pv.lastSeenAt = tsIso;
+    if (pv.recentSamples.length < 8) {
+      pv.recentSamples.push({
+        ts: tsIso,
+        action,
+        status: isOk ? 'success' : 'error',
+        latencyMs: Math.round(lat),
+        errorMessage: isOk ? '' : errMsg.slice(0, 160),
+      });
+    }
     pivotMap.set(pk, pv);
 
     const act = actionMap.get(action) || {
@@ -188,28 +333,48 @@ export async function GET(request: NextRequest) {
       ...p,
       sharePct: pct(p.calls, totalCalls),
       successRatePct: pct(p.success, p.calls),
+      errorRatePct: pct(p.errors, p.calls),
       avgLatencyMs: p.calls > 0 ? Math.round(p.latencySum / p.calls) : 0,
     }));
 
   const pivotByProviderKey = Array.from(pivotMap.values())
-    .sort((a, b) => b.totalCalls - a.totalCalls)
+    .sort((a, b) => b.totalCalls - a.totalCalls || a.providerLabel.localeCompare(b.providerLabel))
     .map((r) => ({
       pivotKey: r.pivotKey,
       provider: r.provider,
       providerLabel: r.providerLabel,
       category: r.category,
       keySlot: r.keySlot,
+      maskedKey: r.maskedKey,
       model: r.model,
       totalCalls: r.totalCalls,
       successCalls: r.successCalls,
       errorCalls: r.errorCalls,
       successRatePct: pct(r.successCalls, r.totalCalls),
+      errorRatePct: pct(r.errorCalls, r.totalCalls),
       sharePct: pct(r.totalCalls, totalCalls),
       avgLatencyMs: r.totalCalls > 0 ? Math.round(r.latencySum / r.totalCalls) : 0,
+      errorBreakdown: {
+        rateLimit: r.rateLimitErrors,
+        timeoutOrNetwork: r.timeoutOrNetworkErrors,
+        authOrOther: r.authOrOtherErrors,
+      },
+      actionBreakdown: Object.entries(r.actions)
+        .sort((a, b) => b[1].total - a[1].total)
+        .slice(0, 8)
+        .map(([actionName, st]) => ({
+          action: actionName,
+          total: st.total,
+          success: st.success,
+          errors: st.errors,
+          successPct: pct(st.success, st.total),
+          errorPct: pct(st.errors, st.total),
+        })),
       topActions: Object.entries(r.actions)
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1].total - a[1].total)
         .slice(0, 3)
-        .map(([k, v]) => `${k} (${v})`),
+        .map(([k, v]) => `${k} (${v.total})`),
+      recentSamples: r.recentSamples,
       lastSeenAt: r.lastSeenAt,
     }));
 
@@ -223,6 +388,7 @@ export async function GET(request: NextRequest) {
       localPct: pct(a.localCalls, a.totalCalls),
       externalPct: pct(a.externalCalls, a.totalCalls),
       successRatePct: pct(a.successCalls, a.totalCalls),
+      errorRatePct: pct(a.errorCalls, a.totalCalls),
       avgLatencyMs: a.totalCalls > 0 ? Math.round(a.latencySum / a.totalCalls) : 0,
       providers: a.providers,
     }));
@@ -239,10 +405,12 @@ export async function GET(request: NextRequest) {
       totalSuccess,
       totalErrors,
       overallSuccessPct: pct(totalSuccess, totalCalls),
+      overallErrorPct: pct(totalErrors, totalCalls),
     },
     providerPie,
     pivotByProviderKey,
     pivotByAction,
     liveKeyPool,
+    autonomousLoopStatus: readAutonomousLoopStatus(),
   });
 }

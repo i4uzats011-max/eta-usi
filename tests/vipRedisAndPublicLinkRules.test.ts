@@ -11,6 +11,7 @@ import {
   scoreHumanArrivalNotificationReceipt,
   selectVerifiedPublicReceiptCandidate,
 } from '@/lib/whatsappVectorMlModel';
+import { evaluateAntiOverfitGuard } from '@/lib/masterRecursiveMlController';
 import {
   generateVipExcelReport,
   generateVipJpgReportSpec,
@@ -382,4 +383,49 @@ test('Human Arrival Notification ML Learner scores >90% only for verified 1-on-1
   assert.ok(ambig.confidence < 0.50);
   assert.equal(ambig.eligibleForProfileTag, false);
   assert.equal(ambig.eligibleForPublicLinkAutoAdd, false);
+});
+
+test('Central Master Recursive ML Controller anti-overfitting guard prevents drift, bloat, and over-training', () => {
+  // 1. Healthy balanced state -> LOW risk, early-stops cleanly (prevents over-training!)
+  const healthy = evaluateAntiOverfitGuard(
+    {
+      totalVectors: 120,
+      humanLearnedPairs: 40,
+      uniqueChatKeys: 25,
+      recentAiCalls: 80,
+      recentAiErrorRatePct: 4.5,
+      typoRulesCount: 18,
+      userPrefProfilesCount: 12,
+      currentConfidenceThreshold: 0.72,
+    },
+    1,
+  );
+  assert.equal(healthy.overfitRisk, 'LOW');
+  assert.equal(healthy.regularizationApplied, false);
+  assert.equal(healthy.shouldEarlyStop, true);
+  assert.equal(healthy.clampedConfidenceThreshold, 0.72);
+  assert.equal(healthy.dampenedLearningRate, 1.0);
+
+  // 2. High error spike + typo bloat + low confidence drift -> HIGH risk, L2 dampening + clamping!
+  const overfit = evaluateAntiOverfitGuard(
+    {
+      totalVectors: 300,
+      humanLearnedPairs: 290,
+      uniqueChatKeys: 2,
+      recentAiCalls: 50,
+      recentAiErrorRatePct: 32.0,
+      typoRulesCount: 550,
+      userPrefProfilesCount: 5,
+      currentConfidenceThreshold: 0.40,
+    },
+    2,
+  );
+  assert.equal(overfit.overfitRisk, 'HIGH');
+  assert.equal(overfit.regularizationApplied, true);
+  assert.equal(overfit.shouldEarlyStop, false);
+  assert.ok(overfit.clampedConfidenceThreshold >= 0.65 && overfit.clampedConfidenceThreshold <= 0.92);
+  assert.equal(overfit.dampenedLearningRate, 0.125); // 0.25 / 2^(2-1)
+  assert.ok(overfit.reasons.some((r) => r.includes('elevated_ai_error_rate')));
+  assert.ok(overfit.reasons.some((r) => r.includes('typo_map_bloat')));
+  assert.ok(overfit.reasons.some((r) => r.includes('vector_chat_skew_detected')));
 });

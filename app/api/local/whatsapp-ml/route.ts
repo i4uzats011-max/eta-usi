@@ -10,6 +10,7 @@ import {
   learnWhatsappHumanReply,
   parseDispatcherWhatsappToAutoBill,
 } from '@/lib/whatsappVectorMlModel';
+import { runCentralMasterRecursiveController } from '@/lib/masterRecursiveMlController';
 
 function isServerNoCopyTestingMode(): boolean {
   try {
@@ -103,6 +104,15 @@ export async function POST(req: NextRequest) {
         accountOwnerPhone,
         sourceTag: body?.sourceTag || 'backfill',
         skipPersist: Boolean(body?.skipPersist),
+      });
+      return NextResponse.json({ success: true, ...res });
+    }
+
+    if (action === 'recursive_ml_self_improve') {
+      const res = await runCentralMasterRecursiveController({
+        metaDepth: 1,
+        maxMetaDepth: Math.min(3, Math.max(1, Number(body?.maxDepth || 3))),
+        triggerSource: String(body?.triggerSource || 'vps_autonomous_cron'),
       });
       return NextResponse.json({ success: true, ...res });
     }

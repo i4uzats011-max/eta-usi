@@ -1,7 +1,19 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Cpu, Database, Layers, PieChart, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Database,
+  Layers,
+  PieChart,
+  RefreshCw,
+  ShieldCheck,
+  XCircle,
+  Zap,
+} from 'lucide-react';
 
 interface ProviderSlice {
   key: string;
@@ -11,9 +23,30 @@ interface ProviderSlice {
   calls: number;
   success: number;
   errors: number;
+  rateLimitErrors?: number;
+  timeoutOrNetworkErrors?: number;
+  authOrOtherErrors?: number;
   sharePct: number;
   successRatePct: number;
+  errorRatePct?: number;
   avgLatencyMs: number;
+}
+
+interface PivotActionBreakdown {
+  action: string;
+  total: number;
+  success: number;
+  errors: number;
+  successPct: number;
+  errorPct: number;
+}
+
+interface PivotSample {
+  ts: string;
+  action: string;
+  status: string;
+  latencyMs: number;
+  errorMessage: string;
 }
 
 interface PivotRow {
@@ -22,14 +55,23 @@ interface PivotRow {
   providerLabel: string;
   category: 'local' | 'external';
   keySlot: string;
+  maskedKey?: string;
   model: string;
   totalCalls: number;
   successCalls: number;
   errorCalls: number;
   successRatePct: number;
+  errorRatePct?: number;
   sharePct: number;
   avgLatencyMs: number;
+  errorBreakdown?: {
+    rateLimit: number;
+    timeoutOrNetwork: number;
+    authOrOther: number;
+  };
+  actionBreakdown?: PivotActionBreakdown[];
   topActions: string[];
+  recentSamples?: PivotSample[];
   lastSeenAt: string;
 }
 
@@ -41,6 +83,7 @@ interface ActionPivotRow {
   localPct: number;
   externalPct: number;
   successRatePct: number;
+  errorRatePct?: number;
   avgLatencyMs: number;
   providers: Record<string, number>;
 }
@@ -70,12 +113,24 @@ function SvgDonutChart({
   slices,
   centerPrimary,
   centerSub,
+  selectedKey,
+  onSelectSlice,
 }: {
   title: string;
   subtitle: string;
-  slices: Array<{ label: string; value: number; pct: number; color: string }>;
+  slices: Array<{
+    id?: string;
+    label: string;
+    value: number;
+    pct: number;
+    color: string;
+    successPct?: number;
+    errorPct?: number;
+  }>;
   centerPrimary: string;
   centerSub: string;
+  selectedKey?: string | null;
+  onSelectSlice?: (id: string) => void;
 }) {
   const radius = 64;
   const circumference = 2 * Math.PI * radius;
@@ -115,11 +170,13 @@ function SvgDonutChart({
                       strokeWidth="22"
                       strokeDasharray={`${dashLen} ${circumference - dashLen}`}
                       strokeDashoffset={dashOffset}
+                      className={onSelectSlice && s.id ? 'cursor-pointer hover:opacity-80 transition' : ''}
+                      onClick={() => onSelectSlice && s.id && onSelectSlice(s.id)}
                     />
                   );
                 })}
           </svg>
-          <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-3">
+          <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-3 pointer-events-none">
             <div className="text-lg font-black text-white leading-tight">{centerPrimary}</div>
             <div className="text-[10px] text-slate-400">{centerSub}</div>
           </div>
@@ -129,22 +186,38 @@ function SvgDonutChart({
           {slices.length === 0 ? (
             <div className="text-xs text-slate-500">No AI calls recorded in this time window yet.</div>
           ) : (
-            slices.map((s) => (
-              <div key={s.label} className="space-y-1">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="flex items-center gap-2 text-slate-200 font-semibold truncate">
-                    <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: s.color }} />
-                    {s.label}
-                  </span>
-                  <span className="font-mono text-slate-300 shrink-0">
-                    {s.value} ({s.pct}%)
-                  </span>
-                </div>
-                <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-                  <div className="h-full rounded-full" style={{ width: `${Math.min(100, s.pct)}%`, backgroundColor: s.color }} />
-                </div>
-              </div>
-            ))
+            slices.map((s) => {
+              const isSelected = Boolean(selectedKey && s.id && selectedKey === s.id);
+              return (
+                <button
+                  key={s.label}
+                  type="button"
+                  onClick={() => onSelectSlice && s.id && onSelectSlice(s.id)}
+                  className={`w-full text-left space-y-1 rounded-lg px-2 py-1 transition ${
+                    onSelectSlice && s.id ? 'cursor-pointer hover:bg-slate-800/80' : 'cursor-default'
+                  } ${isSelected ? 'bg-slate-800 ring-1 ring-emerald-500/60' : ''}`}
+                >
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="flex items-center gap-2 text-slate-200 font-semibold truncate">
+                      <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: s.color }} />
+                      {s.label}
+                    </span>
+                    <span className="font-mono text-slate-300 shrink-0">
+                      {s.value} ({s.pct}%)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div className="h-full rounded-full" style={{ width: `${Math.min(100, s.pct)}%`, backgroundColor: s.color }} />
+                  </div>
+                  {s.successPct !== undefined && s.value > 0 && (
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span className="text-emerald-400">✓ Correct: {s.successPct}%</span>
+                      <span className="text-rose-400">✗ Wrong/Err: {s.errorPct ?? Number((100 - s.successPct).toFixed(1))}%</span>
+                    </div>
+                  )}
+                </button>
+              );
+            })
           )}
         </div>
       </div>
@@ -155,6 +228,8 @@ function SvgDonutChart({
 export default function DeveloperAiUsagePivotPanel() {
   const [range, setRange] = useState<'24h' | '7d' | '30d' | 'all'>('7d');
   const [pivotView, setPivotView] = useState<'provider_key' | 'action' | 'live_keys'>('provider_key');
+  const [selectedPivotKey, setSelectedPivotKey] = useState<string | null>(null);
+  const [selectedProviderFilter, setSelectedProviderFilter] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<any>(null);
 
@@ -187,10 +262,12 @@ export default function DeveloperAiUsagePivotPanel() {
     totalSuccess: 0,
     totalErrors: 0,
     overallSuccessPct: 0,
+    overallErrorPct: 0,
   };
   const providerPie: ProviderSlice[] = Array.isArray(data?.providerPie) ? data.providerPie : [];
   const pivotByProviderKey: PivotRow[] = Array.isArray(data?.pivotByProviderKey) ? data.pivotByProviderKey : [];
   const pivotByAction: ActionPivotRow[] = Array.isArray(data?.pivotByAction) ? data.pivotByAction : [];
+  const autonomousLoopStatus = data?.autonomousLoopStatus || null;
   const liveKeyPool = data?.liveKeyPool || {
     usageCeilingPct: 80,
     l1CacheHitCount: 0,
@@ -201,22 +278,33 @@ export default function DeveloperAiUsagePivotPanel() {
   };
   const liveSlots: KeySlotRow[] = Array.isArray(liveKeyPool.slots) ? liveKeyPool.slots : [];
 
+  const visiblePivotRows = selectedProviderFilter
+    ? pivotByProviderKey.filter((r) => r.provider === selectedProviderFilter)
+    : pivotByProviderKey;
+
+  const selectedProviderSlice = selectedProviderFilter
+    ? providerPie.find((p) => p.key === selectedProviderFilter) || null
+    : null;
+
   const localVsCloudSlices = [
-    { label: 'Local AI (Gemma 4 / Llama 3 / Ollama)', value: summary.localCalls, pct: summary.localPct, color: '#10b981' },
+    { label: 'Local AI (Gemma 4 / Llama 3.1 / Ollama)', value: summary.localCalls, pct: summary.localPct, color: '#10b981' },
     { label: 'External Cloud APIs (NVIDIA / Groq / Gemini / Claude)', value: summary.externalCalls, pct: summary.externalPct, color: '#3b82f6' },
   ];
 
   const providerSlices = providerPie.map((p) => ({
+    id: p.key,
     label: p.label,
     value: p.calls,
     pct: p.sharePct,
     color: p.color,
+    successPct: p.successRatePct,
+    errorPct: p.errorRatePct ?? Number((100 - p.successRatePct).toFixed(1)),
   }));
 
   // Proactive Anomaly Alerts computed live from error rate, key cooldowns, and 80% cap usage
   const anomalyAlerts: Array<{ level: 'warn' | 'crit'; text: string }> = [];
   if (!liveKeyPool.ollamaAvailable) {
-    anomalyAlerts.push({ level: 'crit', text: 'Local Ollama (Gemma 4 / Llama 3) is currently unreachable — check ollama service on VPS.' });
+    anomalyAlerts.push({ level: 'crit', text: 'Local Ollama (Gemma 4 / Llama 3.1) is currently unreachable — check ollama service on VPS.' });
   }
   const cooledSlots = liveSlots.filter((s) => s.inCooldown && s.category === 'external');
   if (cooledSlots.length > 0) {
@@ -235,7 +323,7 @@ export default function DeveloperAiUsagePivotPanel() {
   if (summary.totalCalls >= 10 && summary.overallSuccessPct < 85) {
     anomalyAlerts.push({
       level: 'crit',
-      text: `Elevated AI error rate detected (${(100 - summary.overallSuccessPct).toFixed(1)}% errors in ${range}) — review Provider × Key Pivot below.`,
+      text: `Elevated AI error rate detected (${(100 - summary.overallSuccessPct).toFixed(1)}% errors in ${range}) — click any provider/key row below to inspect its 100% accuracy breakdown.`,
     });
   }
 
@@ -259,15 +347,36 @@ export default function DeveloperAiUsagePivotPanel() {
           ))}
         </div>
       )}
+
+      {/* Autonomous VPS Self-Improvement Status Pill */}
+      {autonomousLoopStatus && (
+        <div className="rounded-xl bg-emerald-950/40 border border-emerald-500/30 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-emerald-200 font-semibold">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span>
+              24/7 Autonomous VPS Mode Active (Recursive Self-Tuning + Watchdog + 12AM Backup)
+            </span>
+          </div>
+          <div className="text-[11px] text-emerald-300/80 font-mono">
+            Last Recursive Cycle: {autonomousLoopStatus.completedAt ? new Date(autonomousLoopStatus.completedAt).toLocaleString() : 'Active'} · Depth: {autonomousLoopStatus.recursionDepth ?? 1} · Status: {autonomousLoopStatus.status || 'OK'}
+            {autonomousLoopStatus.masterRecursive && (
+              <>
+                {' '}· Master Anti-Overfit: <strong className="text-white">{autonomousLoopStatus.masterRecursive.overfitRisk}</strong> ({autonomousLoopStatus.masterRecursive.moduleCount} ML modules)
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Header & Range Selector */}
       <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-black text-white flex items-center gap-2">
             <Cpu className="w-5 h-5 text-emerald-400" />
-            AI Usage Analytics: Local (Gemma 4 / Llama 3) vs External APIs Pivot & Pie Charts
+            AI Usage Analytics: Local (Gemma 4 / Llama 3.1) vs External APIs Pivot &amp; Click-to-Inspect Accuracy
           </h2>
           <p className="text-xs text-slate-400">
-            सभी AI मॉडल्स, NVIDIA/Gemini/Groq कीज़, लोकल Ollama और Redis कैशिंग का लाइव प्रतिशत व पिवट टेबल
+            किसी भी मॉडल, NVIDIA/Gemini/Groq Key या प्रतिशत पर क्लिक करें — उस मॉडल के 100% कॉल्स में से कितने % सही और कितने % गलत/एरर हुए तुरंत देखें
           </p>
         </div>
 
@@ -300,10 +409,13 @@ export default function DeveloperAiUsagePivotPanel() {
         <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4">
           <div className="text-[11px] text-slate-400 font-semibold">Total AI Calls</div>
           <div className="text-2xl font-black text-white mt-1">{summary.totalCalls}</div>
-          <div className="text-[11px] text-emerald-400 mt-1">{summary.overallSuccessPct}% Success</div>
+          <div className="text-[11px] mt-1 flex items-center gap-2">
+            <span className="text-emerald-400">{summary.overallSuccessPct}% OK</span>
+            <span className="text-rose-400">{summary.overallErrorPct ?? Number((100 - summary.overallSuccessPct).toFixed(1))}% Err</span>
+          </div>
         </div>
         <div className="rounded-2xl bg-slate-900 border border-emerald-500/30 p-4">
-          <div className="text-[11px] text-emerald-300 font-semibold">Local AI (Gemma 4 / Ollama)</div>
+          <div className="text-[11px] text-emerald-300 font-semibold">Local AI (Gemma 4 / Llama 3.1)</div>
           <div className="text-2xl font-black text-emerald-400 mt-1">{summary.localPct}%</div>
           <div className="text-[11px] text-slate-400 mt-1">{summary.localCalls} free unlimited calls</div>
         </div>
@@ -339,23 +451,77 @@ export default function DeveloperAiUsagePivotPanel() {
         </div>
       </div>
 
-      {/* Dual Pie Charts */}
+      {/* Dual Interactive Pie Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <SvgDonutChart
           title="Local AI vs External Cloud APIs"
-          subtitle="लोकल VPS (Gemma 4 / Llama 3) बनाम बाहरी APIs का प्रतिशत अनुपात"
+          subtitle="लोकल VPS (Gemma 4 / Llama 3.1) बनाम बाहरी APIs का प्रतिशत अनुपात"
           slices={localVsCloudSlices}
           centerPrimary={`${summary.localPct}%`}
           centerSub="Local Share"
         />
         <SvgDonutChart
-          title="All Providers Share Breakdown"
-          subtitle="NVIDIA, Groq, Gemini, Claude, xAI और Ollama का अलग-अलग प्रतिशत"
+          title="All Providers & Models Share (Click Any Slice to Drill Down)"
+          subtitle="Gemma 4, Llama 3.1, NVIDIA, Gemini, Groq पर क्लिक करके उसका 100% सही बनाम गलत ब्रेकडाउन देखें"
           slices={providerSlices}
           centerPrimary={`${summary.totalCalls}`}
           centerSub="Total Calls"
+          selectedKey={selectedProviderFilter}
+          onSelectSlice={(key) => {
+            setSelectedProviderFilter((prev) => (prev === key ? null : key));
+            setPivotView('provider_key');
+          }}
         />
       </div>
+
+      {/* Selected Provider Slice 100% Correct vs Wrong Banner */}
+      {selectedProviderSlice && (
+        <div className="rounded-2xl bg-slate-900 border border-emerald-500/40 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-black text-white flex items-center gap-2">
+                <span className="w-3 h-3 rounded-full" style={{ backgroundColor: selectedProviderSlice.color }} />
+                {selectedProviderSlice.label} — Share: {selectedProviderSlice.sharePct}% ({selectedProviderSlice.calls} calls)
+              </div>
+              <div className="text-xs text-slate-400">
+                Out of 100% of {selectedProviderSlice.label}&apos;s own responses ({selectedProviderSlice.calls} total calls):
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedProviderFilter(null)}
+              className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold"
+            >
+              Show All Models
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span className="text-emerald-400 flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Correct / Successful: {selectedProviderSlice.successRatePct}% ({selectedProviderSlice.success} calls)
+              </span>
+              <span className="text-rose-400 flex items-center gap-1">
+                <XCircle className="w-3.5 h-3.5" />
+                Wrong / Error / Failed: {selectedProviderSlice.errorRatePct ?? Number((100 - selectedProviderSlice.successRatePct).toFixed(1))}% ({selectedProviderSlice.errors} calls)
+              </span>
+            </div>
+            <div className="h-3 w-full rounded-full bg-rose-500/40 overflow-hidden flex">
+              <div
+                className="h-full bg-emerald-500 transition-all"
+                style={{ width: `${Math.min(100, selectedProviderSlice.successRatePct)}%` }}
+              />
+            </div>
+            <div className="flex flex-wrap gap-3 text-[11px] text-slate-300 pt-1">
+              <span>Rate-Limit (429): <strong className="text-amber-300">{selectedProviderSlice.rateLimitErrors || 0}</strong></span>
+              <span>Timeout / Network: <strong className="text-orange-300">{selectedProviderSlice.timeoutOrNetworkErrors || 0}</strong></span>
+              <span>Auth / Wrong / Other: <strong className="text-rose-300">{selectedProviderSlice.authOrOtherErrors || 0}</strong></span>
+              <span>Avg Latency: <strong className="text-cyan-300">{selectedProviderSlice.avgLatencyMs} ms</strong></span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Pivot Table Mode Switcher */}
       <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
@@ -369,7 +535,7 @@ export default function DeveloperAiUsagePivotPanel() {
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
-              Provider × Key × Model Pivot ({pivotByProviderKey.length})
+              Provider × Key × Model Pivot ({visiblePivotRows.length})
             </button>
             <button
               type="button"
@@ -393,61 +559,205 @@ export default function DeveloperAiUsagePivotPanel() {
             </button>
           </div>
           <span className="text-[11px] text-slate-400">
-            Local Ollama Models Installed: Gemma 4 (e4b), Llama 3.1 (8b), Nomic Embed
+            Click any row or % Share badge to inspect 100% Correct vs Wrong breakdown
           </span>
         </div>
 
-        {/* Pivot 1: Provider × Key × Model */}
+        {/* Pivot 1: Provider × Key × Model (Interactive Click Drill-Down!) */}
         {pivotView === 'provider_key' && (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-950/70 text-slate-400 uppercase text-[10px]">
                 <tr>
                   <th className="px-4 py-2.5">Category</th>
-                  <th className="px-4 py-2.5">Provider / Key Slot</th>
+                  <th className="px-4 py-2.5">Provider / API Key</th>
                   <th className="px-4 py-2.5">Model</th>
                   <th className="px-4 py-2.5 text-right">Calls</th>
-                  <th className="px-4 py-2.5 text-right">% Share</th>
-                  <th className="px-4 py-2.5 text-right">Success %</th>
-                  <th className="px-4 py-2.5 text-right">Errors</th>
+                  <th className="px-4 py-2.5 text-right">% Share (Click)</th>
+                  <th className="px-4 py-2.5 text-right">Correct %</th>
+                  <th className="px-4 py-2.5 text-right">Wrong / Err %</th>
                   <th className="px-4 py-2.5 text-right">Avg Latency</th>
                   <th className="px-4 py-2.5">Top Features / Groups</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
-                {pivotByProviderKey.length === 0 ? (
+                {visiblePivotRows.length === 0 ? (
                   <tr>
                     <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
                       इस समय अवधि में अभी कोई AI लॉग नहीं मिला।
                     </td>
                   </tr>
                 ) : (
-                  pivotByProviderKey.map((r) => (
-                    <tr key={r.pivotKey} className="hover:bg-slate-800/40">
-                      <td className="px-4 py-2.5">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            r.category === 'local'
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                              : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                  visiblePivotRows.map((r) => {
+                    const isExpanded = selectedPivotKey === r.pivotKey;
+                    const errPct = r.errorRatePct ?? (r.totalCalls > 0 ? Number((100 - r.successRatePct).toFixed(1)) : 0);
+                    return (
+                      <React.Fragment key={r.pivotKey}>
+                        <tr
+                          onClick={() => setSelectedPivotKey(isExpanded ? null : r.pivotKey)}
+                          className={`cursor-pointer transition ${
+                            isExpanded ? 'bg-slate-800/80' : 'hover:bg-slate-800/40'
                           }`}
                         >
-                          {r.category === 'local' ? 'LOCAL AI' : 'CLOUD API'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 font-semibold text-white">
-                        <div>{r.providerLabel}</div>
-                        <div className="text-[10px] text-slate-400">{r.keySlot}</div>
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-cyan-300">{r.model}</td>
-                      <td className="px-4 py-2.5 text-right font-bold text-white">{r.totalCalls}</td>
-                      <td className="px-4 py-2.5 text-right font-mono text-emerald-300">{r.sharePct}%</td>
-                      <td className="px-4 py-2.5 text-right font-mono text-slate-200">{r.successRatePct}%</td>
-                      <td className="px-4 py-2.5 text-right font-mono text-rose-400">{r.errorCalls}</td>
-                      <td className="px-4 py-2.5 text-right font-mono text-slate-300">{r.avgLatencyMs} ms</td>
-                      <td className="px-4 py-2.5 text-[11px] text-slate-400">{r.topActions.join(', ')}</td>
-                    </tr>
-                  ))
+                          <td className="px-4 py-2.5">
+                            <div className="flex items-center gap-1.5">
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              )}
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  r.category === 'local'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                                }`}
+                              >
+                                {r.category === 'local' ? 'LOCAL AI' : 'CLOUD API'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 font-semibold text-white">
+                            <div>{r.providerLabel}</div>
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              {r.keySlot}
+                              {r.maskedKey ? ` (${r.maskedKey})` : ''}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-cyan-300">{r.model}</td>
+                          <td className="px-4 py-2.5 text-right font-bold text-white">{r.totalCalls}</td>
+                          <td className="px-4 py-2.5 text-right">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 font-mono font-bold text-emerald-300">
+                              {r.sharePct}%
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono font-bold text-emerald-400">
+                            {r.totalCalls > 0 ? `${r.successRatePct}%` : '—'}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono font-bold text-rose-400">
+                            {r.totalCalls > 0 ? `${errPct}% (${r.errorCalls})` : '0'}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono text-slate-300">{r.avgLatencyMs} ms</td>
+                          <td className="px-4 py-2.5 text-[11px] text-slate-400">
+                            {r.topActions.length > 0 ? r.topActions.join(', ') : 'Ready / Standby'}
+                          </td>
+                        </tr>
+
+                        {/* Expanded 100% Accuracy Drill-Down Drawer */}
+                        {isExpanded && (
+                          <tr className="bg-slate-950/90">
+                            <td colSpan={9} className="px-5 py-4">
+                              <div className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-4 space-y-4">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div>
+                                    <div className="text-xs font-black text-white">
+                                      100% Response Accuracy Breakdown — {r.providerLabel} · {r.keySlot} · <span className="font-mono text-cyan-300">{r.model}</span>
+                                    </div>
+                                    <div className="text-[11px] text-slate-400">
+                                      Overall Share: <strong className="text-emerald-300">{r.sharePct}%</strong> of all AI traffic ({r.totalCalls} calls) — नीचे इस मॉडल के खुद के 100% कॉल्स का सही बनाम गलत विभाजन है:
+                                    </div>
+                                  </div>
+                                  {r.lastSeenAt && (
+                                    <span className="text-[10px] font-mono text-slate-400">
+                                      Last Call: {new Date(r.lastSeenAt).toLocaleString()}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {r.totalCalls === 0 ? (
+                                  <div className="text-xs text-slate-400 py-2">
+                                    यह Key/Model कॉन्फ़िगर है और स्टैंडबाय पर तैयार है, लेकिन चुनी गई अवधि ({range}) में अभी 0 कॉल्स रिकॉर्ड हुए हैं।
+                                  </div>
+                                ) : (
+                                  <>
+                                    {/* 100% Visual Split Bar */}
+                                    <div className="space-y-1.5">
+                                      <div className="flex items-center justify-between text-xs font-bold">
+                                        <span className="text-emerald-400">
+                                          ✓ सही रिस्पॉन्स (Correct / OK): {r.successRatePct}% ({r.successCalls} / {r.totalCalls})
+                                        </span>
+                                        <span className="text-rose-400">
+                                          ✗ गलत / फेल रिस्पॉन्स (Wrong / Error): {errPct}% ({r.errorCalls} / {r.totalCalls})
+                                        </span>
+                                      </div>
+                                      <div className="h-3.5 w-full rounded-full bg-rose-500/40 overflow-hidden flex">
+                                        <div
+                                          className="h-full bg-emerald-500 transition-all"
+                                          style={{ width: `${Math.min(100, r.successRatePct)}%` }}
+                                        />
+                                      </div>
+                                      <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
+                                        <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2">
+                                          <div className="text-slate-400">Rate-Limit (429 / Quota)</div>
+                                          <div className="text-sm font-black text-amber-300 mt-0.5">
+                                            {r.errorBreakdown?.rateLimit || 0} calls
+                                          </div>
+                                        </div>
+                                        <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2">
+                                          <div className="text-slate-400">Timeout / Network</div>
+                                          <div className="text-sm font-black text-orange-300 mt-0.5">
+                                            {r.errorBreakdown?.timeoutOrNetwork || 0} calls
+                                          </div>
+                                        </div>
+                                        <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2">
+                                          <div className="text-slate-400">Auth / Wrong / Other</div>
+                                          <div className="text-sm font-black text-rose-300 mt-0.5">
+                                            {r.errorBreakdown?.authOrOther || 0} calls
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    {/* Per-Feature Accuracy Mini-Table + Recent Samples */}
+                                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                                      <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-3">
+                                        <div className="text-[11px] font-bold text-slate-300 mb-2">
+                                          Feature-wise Correct vs Wrong (%)
+                                        </div>
+                                        <div className="space-y-1.5">
+                                          {(r.actionBreakdown || []).map((ab) => (
+                                            <div key={ab.action} className="flex items-center justify-between text-[11px] gap-2">
+                                              <span className="font-mono text-slate-200 truncate">{ab.action} ({ab.total})</span>
+                                              <span className="font-mono shrink-0">
+                                                <span className="text-emerald-400">{ab.successPct}% OK</span>
+                                                {' · '}
+                                                <span className="text-rose-400">{ab.errorPct}% Err</span>
+                                              </span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+
+                                      <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-3">
+                                        <div className="text-[11px] font-bold text-slate-300 mb-2">
+                                          Recent Calls Audit ({(r.recentSamples || []).length})
+                                        </div>
+                                        <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                                          {(r.recentSamples || []).map((sp, idx) => (
+                                            <div key={idx} className="text-[10px] border-b border-slate-800/70 pb-1 last:border-0">
+                                              <div className="flex items-center justify-between gap-2">
+                                                <span className="font-mono text-slate-300">{sp.action}</span>
+                                                <span className={sp.status === 'success' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                                                  {sp.status.toUpperCase()} · {sp.latencyMs}ms
+                                                </span>
+                                              </div>
+                                              {sp.errorMessage && (
+                                                <div className="text-rose-300/90 truncate">{sp.errorMessage}</div>
+                                              )}
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -528,7 +838,7 @@ export default function DeveloperAiUsagePivotPanel() {
                   <th className="px-4 py-2.5 text-right">Total Calls</th>
                   <th className="px-4 py-2.5 text-right">Local AI</th>
                   <th className="px-4 py-2.5 text-right">External API</th>
-                  <th className="px-4 py-2.5 text-right">Success %</th>
+                  <th className="px-4 py-2.5 text-right">Correct %</th>
                   <th className="px-4 py-2.5 text-right">Avg Latency</th>
                   <th className="px-4 py-2.5">Provider Mix</th>
                 </tr>
