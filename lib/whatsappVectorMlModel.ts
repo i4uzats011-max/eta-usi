@@ -1343,6 +1343,21 @@ function extractCandidateMarkaQueries(
     }
   }
 
+  // Capture mixed alphanumeric markas even when typed in lowercase (e.g. "h2a", "H2A", "kks2", "a1b")
+  const alphaNumMatches = s.matchAll(/\b([A-Za-z]{1,4}\d{1,3}[A-Za-z]{1,4}|[A-Za-z]{2,4}\d{1,3})\b/g);
+  for (const m of alphaNumMatches) {
+    const tok = String(m[1] || '').trim().toUpperCase();
+    if (
+      tok.length >= 2 &&
+      !MARKA_STOPWORDS.has(tok) &&
+      !entities.receipts.includes(tok) &&
+      !entities.containers.includes(tok) &&
+      !entities.vehicles.includes(tok)
+    ) {
+      found.add(tok);
+    }
+  }
+
   for (const mk of entities.markas || []) {
     const clean = String(mk || '').trim().toUpperCase();
     if (

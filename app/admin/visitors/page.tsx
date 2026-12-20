@@ -44,6 +44,7 @@ import UserManager from '@/components/UserManager';
 import ApiTelemetryManager from '@/components/ApiTelemetryManager';
 import DeveloperMlPerformancePanel from '@/components/DeveloperMlPerformancePanel';
 import DeveloperWhatsappDataPanel from '@/components/DeveloperWhatsappDataPanel';
+import DeveloperSelfHealingPanel from '@/components/DeveloperSelfHealingPanel';
 
 interface VisitorLogItem {
   _id: string;
@@ -126,7 +127,7 @@ export default function VisitorLogsPage() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters & Pagination
-  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data'>('stream');
+  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data' | 'self-healing'>('stream');
   const [streamType, setStreamType] = useState<'all' | 'public_link' | 'other'>('public_link');
   const [streamCounts, setStreamCounts] = useState<{ all: number; publicLink: number; other: number }>({
     all: 0,
@@ -494,6 +495,20 @@ export default function VisitorLogsPage() {
             >
               <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
               <span>WA VIP Access</span>
+            </button>
+
+            {/* Nightly Self-Healing ML & Code Optimization Logs */}
+            <button
+              onClick={() => setActiveTab('self-healing')}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border font-medium transition flex items-center space-x-1.5 text-xs ${
+                activeTab === 'self-healing'
+                  ? 'bg-purple-500 text-black border-purple-400 font-bold shadow-md'
+                  : 'bg-purple-950/60 border-purple-800/60 hover:bg-purple-900/50 text-purple-300'
+              }`}
+              title="Track Nightly Self-Healing ML, Gemma 4 + Llama 3 & Coding Optimization Changelog"
+            >
+              <Terminal className="w-3.5 h-3.5 text-purple-400" />
+              <span>Self-Healing Logs</span>
             </button>
 
             {/* Change Passwords */}
@@ -1412,6 +1427,13 @@ export default function VisitorLogsPage() {
         {activeTab === 'whatsapp-data' && (
           <div className="pt-2">
             <DeveloperWhatsappDataPanel />
+          </div>
+        )}
+
+        {/* TAB 8: Nightly Self-Healing ML & Coding Optimization Changelog */}
+        {activeTab === 'self-healing' && (
+          <div className="pt-2">
+            <DeveloperSelfHealingPanel />
           </div>
         )}
       </main>
