@@ -125,6 +125,12 @@ jobs:
               echo "SCHEDULED_OLLAMA_MODEL_SYNC=gemma4:e4b+llama3+nomic-embed-text"
             fi
 
+            # Ensure daily 12:00 AM IST (18:30 UTC) Supabase PostgreSQL backup cron is installed and persistent
+            NODE_BIN="$(command -v node)"
+            CRON_LINE="30 18 * * * cd $HOME/eta-usi && $NODE_BIN scripts/backup_postgres_to_supabase.js --trigger=midnight_cron >> $HOME/eta-usi/ml_customs/data/supabase_backup.log 2>&1"
+            (crontab -l 2>/dev/null | grep -v "backup_postgres_to_supabase.js" ; echo "$CRON_LINE") | crontab - || true
+            echo "SCHEDULED_SUPABASE_BACKUP_CRON=30_18_UTC_12AM_IST"
+
             for i in $(seq 1 30); do
               if curl -fsS http://127.0.0.1:3000/ > /dev/null; then
                 echo "LIVE_BUILD_VERIFIED_ON_PORT_3000"

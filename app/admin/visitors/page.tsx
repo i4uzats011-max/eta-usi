@@ -46,6 +46,7 @@ import DeveloperMlPerformancePanel from '@/components/DeveloperMlPerformancePane
 import DeveloperWhatsappDataPanel from '@/components/DeveloperWhatsappDataPanel';
 import DeveloperSelfHealingPanel from '@/components/DeveloperSelfHealingPanel';
 import DeveloperAiUsagePivotPanel from '@/components/DeveloperAiUsagePivotPanel';
+import DeveloperSupabaseBackupPanel from '@/components/DeveloperSupabaseBackupPanel';
 
 interface VisitorLogItem {
   _id: string;
@@ -128,7 +129,7 @@ export default function VisitorLogsPage() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters & Pagination
-  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data' | 'self-healing' | 'ai-pivot'>('stream');
+  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data' | 'self-healing' | 'ai-pivot' | 'supabase-backup'>('stream');
   const [streamType, setStreamType] = useState<'all' | 'public_link' | 'other'>('public_link');
   const [streamCounts, setStreamCounts] = useState<{ all: number; publicLink: number; other: number }>({
     all: 0,
@@ -524,6 +525,20 @@ export default function VisitorLogsPage() {
             >
               <Terminal className="w-3.5 h-3.5 text-cyan-400" />
               <span>AI Usage Pivot</span>
+            </button>
+
+            {/* Supabase Daily 12:00 AM IST Backup Statistics */}
+            <button
+              onClick={() => setActiveTab('supabase-backup')}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border font-medium transition flex items-center space-x-1.5 text-xs ${
+                activeTab === 'supabase-backup'
+                  ? 'bg-emerald-500 text-black border-emerald-400 font-bold shadow-md'
+                  : 'bg-emerald-950/60 border-emerald-800/60 hover:bg-emerald-900/50 text-emerald-300'
+              }`}
+              title="View Daily 12:00 AM IST Supabase Backup 100% Verification & History"
+            >
+              <Shield className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Supabase Backup (12AM)</span>
             </button>
 
             {/* Change Passwords */}
@@ -1456,6 +1471,13 @@ export default function VisitorLogsPage() {
         {activeTab === 'ai-pivot' && (
           <div className="pt-2">
             <DeveloperAiUsagePivotPanel />
+          </div>
+        )}
+
+        {/* TAB 10: Supabase Daily 12:00 AM IST Backup Status & 100% Verification */}
+        {activeTab === 'supabase-backup' && (
+          <div className="pt-2">
+            <DeveloperSupabaseBackupPanel />
           </div>
         )}
       </main>
