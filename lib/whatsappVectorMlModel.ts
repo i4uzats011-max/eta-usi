@@ -1206,14 +1206,25 @@ function formatWelcomeByLang(lang: WhatsappLanguage, rawText = ''): string {
 }
 
 function resolveBaseTrackOrigin(): string {
-  return (
+  const override = (process.env.WHATSAPP_PUBLIC_TRACK_ORIGIN || '').trim();
+  if (override) return override.replace(/\/$/, '');
+  const envCand = (
     process.env.NEXT_PUBLIC_BASE_URL ||
     process.env.NEXT_PUBLIC_APP_URL ||
     process.env.APP_URL ||
-    'https://easyaccountindia.tech'
+    ''
   )
     .trim()
     .replace(/\/$/, '');
+  // Guard against dead legacy domain or paused Vercel proxy links so WhatsApp always sends a working HTTPS URL
+  if (
+    envCand &&
+    /^https?:\/\//i.test(envCand) &&
+    !/cargotracker\.usinternationallogistics\.com|eta-usi\.vercel\.app/i.test(envCand)
+  ) {
+    return envCand;
+  }
+  return 'https://easyaccountindia.tech';
 }
 
 async function loadExistingTrackingDocsCached(): Promise<Array<{ token: string; name: string; receipts: any[] }>> {

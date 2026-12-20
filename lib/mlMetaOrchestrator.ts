@@ -22,6 +22,7 @@ import { tuneWarehouseEntryMlModel } from '@/lib/warehouseEntryMlModel';
 import { tuneWhatsappVectorMlModel } from '@/lib/whatsappVectorMlModel';
 import { tuneActualCostSheetMlModel } from '@/lib/actualCostSheetMlModel';
 import { tuneBillingAutofillMlModel } from '@/lib/billingAutofillMlModel';
+import { tuneNightlySelfHealingMlModel } from '@/lib/nightlySelfHealingMlModel';
 
 export interface IRegisteredMlModel {
   modelId: string;
@@ -483,6 +484,22 @@ export async function tuneMasterMetaOrchestrator(options: { iterations?: number;
         mlToAiBridgeActive: true,
       },
     },
+    {
+      modelId: 'nightly_self_healing_ml',
+      name: 'Nightly Self-Healing Failure & Latency ML (Llama 3 + Gemma 4)',
+      collectionName: 'apiusagelogs / whatsappqavectors / loadingplanmodelstates',
+      role: 'Analyzes 24h failures, slow queries & WhatsApp misses at 2 AM IST using Gemma 4 + Llama 3, syncs insights with Central ML, and proposes test-gated fixes',
+      schedule: 'Nightly 2:00 AM IST + Central ML Inter-Model Sync',
+      version: 'self-heal-ml-v1.0',
+      fusionWeight: Number((weights[4] || 0.1).toFixed(4)),
+      healthScore: Number((lpState as any)?.featureWeights?.nightlySelfHealingMlState?.healthScore || 95),
+      lastSyncedAt: new Date(),
+      exportedSignals: {
+        clustersFound: Number((lpState as any)?.featureWeights?.nightlySelfHealingMlState?.clustersFound || 0),
+        patchesApplied: ((lpState as any)?.featureWeights?.nightlySelfHealingMlState?.patchesApplied || []).length,
+        modelsUsed: (lpState as any)?.featureWeights?.nightlySelfHealingMlState?.modelsUsed || { triageModel: 'gemma4:e4b', coderModel: 'llama3.1:8b' },
+      },
+    },
     ...customModels,
   ];
 
@@ -772,6 +789,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
   const statusGuardRes = await tuneContainerStatusGuardModel({ iterations: 10, triggerSource }).catch(() => null);
   const replyVerifierRes = await tunePublicReplyAccuracyModel({ iterations: 10, triggerSource }).catch(() => null);
   const auditLearnerRes = await tuneAuditLogLearningModel({ iterations: 5, triggerSource }).catch(() => null);
+  const nightlySelfHealRes = await tuneNightlySelfHealingMlModel({ triggerSource }).catch(() => null);
   const metaRes = canTrain('master_ml_hub')
     ? await tuneMasterMetaOrchestrator({ iterations: 10, triggerSource })
     : { skipped: true, reason: policy.modelStates.master_ml_hub?.reason };
@@ -798,6 +816,7 @@ export async function runNightlyInterModelSynchronization(triggerSource = 'night
     statusGuardRes,
     replyVerifierRes,
     auditLearnerRes,
+    nightlySelfHealRes,
     metaRes,
   };
 }

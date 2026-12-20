@@ -1,0 +1,94 @@
+name: Nightly Self-Healing ML & Autonomous Code Repair (2 AM IST)
+
+on:
+  schedule:
+    # 2:00 AM IST = 20:30 UTC daily (never runs during daytime business hours)
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-self-heal-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  nightly-analyze-patch-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Run Nightly Self-Healing ML Diagnosis & Patch Synthesis (Llama 3 + Gemma 4)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          NIGHTLY_APPLY_PATCHES: 'true'
+        run: |
+          node -e "
+            const path = require('path');
+            const Module = require('module');
+            const orig = Module._resolveFilename;
+            Module._resolveFilename = function(req, parent, isMain, opts) {
+              if (req.startsWith('@/')) req = path.join(process.cwd(), req.slice(2));
+              return orig.call(this, req, parent, isMain, opts);
+            };
+            require('sucrase/register');
+            require('./scripts/nightly-self-heal.ts');
+          "
+
+      - name: Gate 100% Verification Before Any Source Commit or Redeploy
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "NO_NIGHTLY_SOURCE_CHANGES_NEEDED"
+            exit 0
+          fi
+
+          echo "Candidate nightly patches detected — running mandatory 100% verification gate..."
+          VERIFY_OK=1
+          npx tsc --noEmit || VERIFY_OK=0
+          python3 -W error -m py_compile whatsapp_bot/whatsapp_qr_bot.py || VERIFY_OK=0
+
+          node -e "
+            const path = require('path');
+            const Module = require('module');
+            const orig = Module._resolveFilename;
+            Module._resolveFilename = function(req, parent, isMain, opts) {
+              if (req === 'test') return 'node:test';
+              if (req.startsWith('@/')) req = path.join(process.cwd(), req.slice(2));
+              return orig.call(this, req, parent, isMain, opts);
+            };
+            require('sucrase/register');
+            require('./tests/whatsappAccessAndRules.test.ts');
+            require('./tests/whatsappPersonalizer.test.ts');
+            require('./tests/nightlySelfHealing.test.ts');
+          " || VERIFY_OK=0
+
+          npm run build || VERIFY_OK=0
+
+          if [ "$VERIFY_OK" -ne 1 ]; then
+            echo "::warning::Verification gate failed — reverting unverified nightly patches cleanly!"
+            git checkout -- .
+            git clean -fd
+            exit 0
+          fi
+
+          git config user.name "Nightly Self-Healing ML Bot"
+          git config user.email "nightly-ml-bot@easyaccountindia.tech"
+          git add -A
+          git commit -m "chore(nightly-ml): verified autonomous repair & latency optimization"
+          git push origin main
+          echo "NIGHTLY_VERIFIED_PATCH_PUSHED_FOR_VPS_REDEPLOY=1"

@@ -56,6 +56,7 @@ jobs:
               git clone https://github.com/i4uzats011-max/eta-usi.git "$HOME/eta-usi"
             fi
             cd "$HOME/eta-usi"
+            PREV_SHA=$(git rev-parse HEAD 2>/dev/null || true)
             git fetch origin main
             git reset --hard origin/main
 
@@ -118,10 +119,10 @@ jobs:
               echo "STARTED_WHATSAPP_BOT_PID=$(cat ml_customs/data/whatsapp_bot.pid)"
             fi
 
-            # Ensure Gemma 4 E4B (multimodal chat+vision, fallback Gemma 3 4B) + lightweight ML embedding model are pulled in background without blocking deploy
+            # Ensure Gemma 4 E4B (multimodal chat+vision), Llama 3 (nightly code maintenance), and nomic-embed-text (ML/RAG) are pulled in background without blocking deploy
             if command -v ollama >/dev/null 2>&1; then
-              setsid nohup bash -lc 'ollama list | grep -qi "gemma4:e4b" || ollama pull gemma4:e4b || ollama pull gemma3:4b; ollama list | grep -qi "nomic-embed-text" || ollama pull nomic-embed-text' >> ml_customs/data/ollama_pull.log 2>&1 < /dev/null &
-              echo "SCHEDULED_OLLAMA_MODEL_SYNC=gemma4:e4b+nomic-embed-text"
+              setsid nohup bash -lc 'ollama list | grep -qi "gemma4:e4b" || ollama pull gemma4:e4b || ollama pull gemma3:4b; ollama list | grep -qi "llama3" || ollama pull llama3.1:8b || ollama pull llama3.2:3b; ollama list | grep -qi "nomic-embed-text" || ollama pull nomic-embed-text' >> ml_customs/data/ollama_pull.log 2>&1 < /dev/null &
+              echo "SCHEDULED_OLLAMA_MODEL_SYNC=gemma4:e4b+llama3+nomic-embed-text"
             fi
 
             for i in $(seq 1 30); do
@@ -131,7 +132,14 @@ jobs:
               fi
               sleep 1
             done
-            echo "Server failed to respond on port 3000" >&2
+            echo "Server failed to respond on port 3000 — initiating automatic rollback to ${PREV_SHA:-previous}..." >&2
+            if [ -n "${PREV_SHA:-}" ] && [ "$PREV_SHA" != "$(git rev-parse HEAD 2>/dev/null || true)" ]; then
+              git reset --hard "$PREV_SHA"
+              npm run build || true
+              pm2 reload ecosystem.config.js --update-env || pm2 start ecosystem.config.js || true
+              pm2 save || true
+              echo "AUTOMATIC_ROLLBACK_COMPLETED_TO=$PREV_SHA" >&2
+            fi
             exit 1
           REMOTE_EOF
             then

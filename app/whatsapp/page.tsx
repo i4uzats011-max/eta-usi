@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import WhatsappLiveChatViewer from '@/components/WhatsappLiveChatViewer';
 import {
   ArrowLeft,
   Bot,
@@ -1543,6 +1544,11 @@ export default function PrivateWhatsappQrPage() {
               )}
             </div>
           </div>
+        </div>
+
+        {/* Full WhatsApp Web Live Chat Viewer, Machine-Reply Filter & Media (Images/PDFs) Preview/Download */}
+        <div className="mt-6">
+          <WhatsappLiveChatViewer />
         </div>
       </div>
     </div>

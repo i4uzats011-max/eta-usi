@@ -1808,6 +1808,88 @@ def _parse_pre_plain_epoch(pre_plain: str) -> Optional[float]:
     return min(candidates, key=lambda x: abs(x - now_ts))
 
 
+def _save_incoming_media_for_preview(
+    chat_title: str,
+    sender_phone: str,
+    img_b64: Optional[str],
+    pdf_b64: Optional[str],
+    pdf_name: Optional[str],
+    audio_b64: Optional[str],
+    audio_mime: Optional[str],
+    caption: str = "",
+) -> List[Dict[str, Any]]:
+    """Persists incoming WhatsApp images, PDFs, and audio notes to ml_customs/data/whatsapp_media/ for live web preview & download."""
+    saved: List[Dict[str, Any]] = []
+    if not (img_b64 or pdf_b64 or audio_b64):
+        return saved
+    try:
+        base_dir = os.path.dirname(KNOWN_CHATS_PATH)
+        media_dir = os.path.join(base_dir, "whatsapp_media")
+        os.makedirs(media_dir, exist_ok=True)
+        index_path = os.path.join(base_dir, "whatsapp_media_index.json")
+        ts_ms = int(time.time() * 1000)
+        safe_chat = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(chat_title or "chat"))[:28].strip("_") or "chat"
+
+        def _write_item(kind: str, raw_b64: str, orig_name: str, mime: str, default_ext: str) -> None:
+            clean_b64 = raw_b64.split("base64,", 1)[-1].strip()
+            raw_bytes = base64.b64decode(clean_b64)
+            if not raw_bytes or len(raw_bytes) > 15 * 1024 * 1024:
+                return
+            ext = os.path.splitext(orig_name or "")[1].lower()
+            if not ext or len(ext) > 6:
+                if raw_bytes[:4] == b"\x89PNG":
+                    ext = ".png"
+                elif raw_bytes[:3] == b"\xff\xd8\xff":
+                    ext = ".jpg"
+                elif raw_bytes[:4] == b"%PDF":
+                    ext = ".pdf"
+                else:
+                    ext = default_ext
+            fname = f"{ts_ms}_{safe_chat}_{kind}{ext}"
+            fpath = os.path.join(media_dir, fname)
+            with open(fpath, "wb") as mf:
+                mf.write(raw_bytes)
+            saved.append({
+                "id": f"{ts_ms}_{kind}_{len(saved)}",
+                "chatKey": str(chat_title or "Client"),
+                "senderPhone": str(sender_phone or ""),
+                "kind": kind,
+                "fileName": fname,
+                "originalName": str(orig_name or fname),
+                "mimeType": mime,
+                "caption": str(caption or "")[:160],
+                "createdAt": datetime.now(timezone.utc).isoformat(),
+            })
+
+        if img_b64:
+            _write_item("image", img_b64, f"image_{ts_ms}.jpg", "image/jpeg", ".jpg")
+        if pdf_b64:
+            _write_item("pdf", pdf_b64, str(pdf_name or f"document_{ts_ms}.pdf"), "application/pdf", ".pdf")
+        if audio_b64:
+            a_mime = str(audio_mime or "audio/ogg")
+            a_ext = ".mp3" if "mp3" in a_mime or "mpeg" in a_mime else ".wav" if "wav" in a_mime else ".m4a" if "mp4" in a_mime else ".ogg"
+            _write_item("audio", audio_b64, f"voice_{ts_ms}{a_ext}", a_mime, a_ext)
+
+        if saved:
+            existing: List[Dict[str, Any]] = []
+            if os.path.exists(index_path):
+                try:
+                    raw_idx = json.load(open(index_path, "r", encoding="utf-8"))
+                    if isinstance(raw_idx, list):
+                        existing = raw_idx
+                except Exception:
+                    existing = []
+            existing.extend(saved)
+            existing = existing[-300:]
+            tmp_idx = f"{index_path}.tmp"
+            with open(tmp_idx, "w", encoding="utf-8") as idxf:
+                json.dump(existing, idxf, ensure_ascii=False, indent=2)
+            os.replace(tmp_idx, index_path)
+    except Exception:
+        pass
+    return saved
+
+
 def _handle_open_chat_if_needed(
     page: Any,
     state: Dict[str, Any],
@@ -1909,6 +1991,11 @@ def _handle_open_chat_if_needed(
             if norm_q:
                 seen_q_in_burst.add(norm_q)
             new_items_in_pass += 1
+
+            if not no_copy_mode and (img_b64 or pdf_b64 or audio_b64):
+                _save_incoming_media_for_preview(
+                    header_title, item_phone, img_b64, pdf_b64, pdf_name, audio_b64, audio_mime, q_text
+                )
 
             res = _call_local_whatsapp_ml({
                 "action": "query",

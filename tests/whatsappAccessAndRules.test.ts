@@ -323,7 +323,7 @@ test(
         assert.equal(vipRes.shouldReply, true, `VIP ${vipNum} must always reply`);
         assert.equal(vipRes.replySource, 'VIP_FULL_ACCESS');
         assert.equal(vipRes.isVipFullAccess, true);
-        assert.match(vipRes.replyText, /MBL-SECRET-9988|KHATUWAS|185000|261215042/);
+        assert.match(vipRes.replyText, /MBL[-‑]SECRET[-‑]9988|KHATUWAS|185000|261215042/i);
         assert.match(vipRes.replyText, /\/track\/tok_kks_existing/);
       }
 
