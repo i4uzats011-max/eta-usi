@@ -4,11 +4,9 @@ import WarehouseReceipt from '@/models/WarehouseReceipt';
 import Container from '@/models/Container';
 import User from '@/models/User';
 import { isSalesPersonOrHeadAuthenticated, isOperationsHeadAuthenticated } from '@/lib/auth';
+import { cachedAppFetch } from '@/lib/redis';
 
 export const dynamic = 'force-dynamic';
-
-let salesOptionsCache: { key: string; data: any; cachedAt: number } | null = null;
-const OPTIONS_CACHE_TTL_MS = 60_000;
 
 export async function GET(req: NextRequest) {
   if (!isSalesPersonOrHeadAuthenticated(req) && !isOperationsHeadAuthenticated(req)) {
@@ -22,10 +20,11 @@ export async function GET(req: NextRequest) {
     const forceRefresh = searchParams.get('refresh') === '1';
     const cacheKey = selectedWarehouse || 'ALL';
 
-    if (!forceRefresh && salesOptionsCache && salesOptionsCache.key === cacheKey && Date.now() - salesOptionsCache.cachedAt < OPTIONS_CACHE_TTL_MS) {
-      return NextResponse.json(salesOptionsCache.data);
-    }
-
+    const payload = await cachedAppFetch(
+      'sales',
+      `options:${cacheKey}`,
+      60,
+      async () => {
     const dateQuery: Record<string, any> = {};
     if (selectedWarehouse && selectedWarehouse !== 'ALL') {
       dateQuery.warehouse = new RegExp(`^${selectedWarehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
@@ -93,8 +92,10 @@ export async function GET(req: NextRequest) {
         phone: u.phone || '',
       })),
     };
+      },
+      { bypassCache: forceRefresh }
+    );
 
-    salesOptionsCache = { key: cacheKey, data: payload, cachedAt: Date.now() };
     return NextResponse.json(payload);
   } catch (error: any) {
     console.error('Error fetching sales options:', error);

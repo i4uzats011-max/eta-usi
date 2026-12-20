@@ -1,6 +1,7 @@
 import { Redis } from '@upstash/redis';
 import { parseReceiptDate } from '@/lib/dateUtils';
 import { encryptJson, decryptValue, isEncryptionEnabled } from '@/lib/cryptoEngine';
+import { isLocalRedisConfigured, localRedisCommand } from '@/lib/localRedisTcp';
 
 // ==========================================
 // UPSTASH FREE PLAN OPTIMIZED CACHING ENGINE
@@ -162,6 +163,31 @@ export async function getCache<T = any>(key: string): Promise<T | null> {
     l1Cache.delete(key);
   }
 
+  // Check Local Ubuntu Redis (127.0.0.1:6379) before Upstash external REST
+  if (isLocalRedisConfigured()) {
+    try {
+      const localRaw = await localRedisCommand(['GET', key]);
+      if (typeof localRaw === 'string' && localRaw.length > 0) {
+        const parsed = JSON.parse(localRaw);
+        const decoded = (isEncryptionEnabled() ? decryptValue(parsed) : parsed) as T | null;
+        if (decoded !== null && decoded !== undefined) {
+          const d: any = decoded;
+          const targetObj = d?.trackByContainer || d?.data?.trackByContainer || d;
+          const etaVal = targetObj?.eta || targetObj?.destinationDate || targetObj?.portDate;
+          const evalResult = evaluateContainerEtaTTL(etaVal);
+          if (!evalResult.shouldCache) {
+            await deleteCache(key);
+            return null;
+          }
+          l1Cache.set(key, { value: decoded, expiresAt: now + evalResult.ttlSeconds * 1000 });
+          return decoded;
+        }
+      }
+    } catch {
+      // fall through cleanly
+    }
+  }
+
   // If daily quota was exceeded, rely on L1 memory only
   if (isQuotaExceeded) return null;
 
@@ -236,9 +262,19 @@ export async function setCache(
   const now = Date.now();
   const expiresAt = now + effectiveTTL * 1000;
 
-  // 1. Always store in fast L1 Memory Cache (expires at ETA + 7 days)
+  // Always store in fast L1 Memory Cache (expires at ETA + 7 days)
   cleanupL1();
   l1Cache.set(key, { value, expiresAt });
+
+  // Store in Local Ubuntu Redis if configured (shared across PM2 cluster workers)
+  if (isLocalRedisConfigured()) {
+    try {
+      const payloadToStore = isEncryptionEnabled() ? encryptJson(value) : value;
+      await localRedisCommand(['SET', key, JSON.stringify(payloadToStore), 'EX', effectiveTTL]);
+    } catch {
+      // non-fatal
+    }
+  }
 
   if (isQuotaExceeded) return true;
 
@@ -276,6 +312,10 @@ export async function setCache(
  */
 export async function deleteCache(key: string): Promise<boolean> {
   l1Cache.delete(key);
+
+  if (isLocalRedisConfigured()) {
+    await localRedisCommand(['DEL', key]).catch(() => null);
+  }
 
   if (!key.startsWith('public:track:container:') || isQuotaExceeded) return true;
   const redis = getRedisClient();
@@ -333,6 +373,102 @@ export async function cachedFetch<T>(
   }
 
   return inFlight;
+}
+
+const localNsVersions = new Map<string, number>();
+
+export async function getAppCacheVersion(namespace: string): Promise<number> {
+  const ns = namespace.trim().toLowerCase();
+  if (isLocalRedisConfigured()) {
+    const raw = await localRedisCommand(['GET', `app:ver:${ns}`]);
+    const parsed = raw !== null ? parseInt(String(raw), 10) : NaN;
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      localNsVersions.set(ns, parsed);
+      return parsed;
+    }
+  }
+  return localNsVersions.get(ns) ?? 0;
+}
+
+export async function bumpAppCacheVersion(...namespaces: string[]): Promise<void> {
+  const cleanList = Array.from(new Set(namespaces.map((n) => n.trim().toLowerCase()).filter(Boolean)));
+  for (const ns of cleanList) {
+    let nextVer = (localNsVersions.get(ns) ?? 0) + 1;
+    if (isLocalRedisConfigured()) {
+      const inc = await localRedisCommand(['INCR', `app:ver:${ns}`]);
+      const parsed = inc !== null ? parseInt(String(inc), 10) : NaN;
+      if (Number.isFinite(parsed) && parsed > 0) nextVer = parsed;
+    }
+    localNsVersions.set(ns, nextVer);
+    const prefix = `app:${ns}:`;
+    for (const k of l1Cache.keys()) {
+      if (k.startsWith(prefix)) l1Cache.delete(k);
+    }
+  }
+}
+
+/**
+ * Versioned Redis + L1 Shared App Cache for PM2 cluster workers.
+ * Caches heavy dashboard/GraphQL queries cleanly across workers while
+ * invalidating O(1) via Redis `INCR` namespace versions on mutations.
+ */
+export async function cachedAppFetch<T>(
+  namespace: string,
+  cacheKey: string,
+  ttlSeconds: number,
+  fetcher: () => Promise<T>,
+  options?: { bypassCache?: boolean }
+): Promise<T> {
+  const ns = namespace.trim().toLowerCase();
+  if (options?.bypassCache) {
+    return await fetcher();
+  }
+
+  const ver = await getAppCacheVersion(ns);
+  const fullRedisKey = `app:v${ver}:${ns}:${cacheKey}`;
+  const fullL1Key = `app:${ns}:v${ver}:${cacheKey}`;
+  const now = Date.now();
+
+  const l1Hit = l1Cache.get(fullL1Key);
+  if (l1Hit && l1Hit.expiresAt > now) {
+    return l1Hit.value as T;
+  }
+
+  if (isLocalRedisConfigured()) {
+    const raw = await localRedisCommand(['GET', fullRedisKey]);
+    if (typeof raw === 'string' && raw.length > 0) {
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        // corrupt entry ignored, recompute cleanly
+      }
+    }
+  }
+
+  let inFlight = inFlightPromises.get(fullRedisKey);
+  if (!inFlight) {
+    inFlight = (async () => {
+      try {
+        const fresh = await fetcher();
+        if (fresh !== null && fresh !== undefined) {
+          const ttl = Math.max(5, Math.floor(ttlSeconds));
+          if (isLocalRedisConfigured()) {
+            const jsonStr = JSON.stringify(fresh);
+            await localRedisCommand(['SET', fullRedisKey, jsonStr, 'EX', ttl]);
+          } else {
+            cleanupL1();
+            l1Cache.set(fullL1Key, { value: fresh, expiresAt: Date.now() + Math.min(ttl, 30) * 1000 });
+          }
+        }
+        return fresh;
+      } finally {
+        inFlightPromises.delete(fullRedisKey);
+      }
+    })();
+    inFlightPromises.set(fullRedisKey, inFlight);
+  }
+
+  return await inFlight;
 }
 
 export const redis = getRedisClient();

@@ -2800,6 +2800,15 @@ export interface ChinaSyncAuditReport {
  * `chinaStockState = 0/1`, `lastChinaSyncAt`) and our DB Warehouse (`WarehouseReceipt`, `Shipment`,
  * `InventoryExceptionLog`) so loading plans NEVER double-load goods already dispatched by China.
  */
+function safeToIsoString(val: unknown): string {
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : new Date().toISOString();
+  if (typeof val === 'string' || typeof val === 'number') {
+    const parsed = new Date(val);
+    if (Number.isFinite(parsed.getTime())) return parsed.toISOString();
+  }
+  return new Date().toISOString();
+}
+
 export async function buildChinaVsDbExceptions(): Promise<ChinaSyncAuditReport> {
   const [latestSyncedDoc, pendingMismatches, unresolvedInvLogs, chinaDispatchedButDbOpen, dbLoadedButChinaOpen] =
     await Promise.all([
@@ -2885,7 +2894,7 @@ export async function buildChinaVsDbExceptions(): Promise<ChinaSyncAuditReport> 
       diff_summary: String(m.diffSummary || 'Difference detected between China Warehouse Portal and DB'),
       blocked_from_loading: isCritical,
       mismatch_id: String(m._id || ''),
-      detected_at: m.detectedAt ? new Date(m.detectedAt).toISOString() : new Date().toISOString(),
+      detected_at: safeToIsoString(m.detectedAt),
     });
   }
 
@@ -2912,7 +2921,7 @@ export async function buildChinaVsDbExceptions(): Promise<ChinaSyncAuditReport> 
       db_balance: `${doc.remainingQuantity ?? doc.quantity} ctn · ${parseMetricNumber(doc.remainingVolume || doc.volume).toFixed(2)} m³`,
       diff_summary: `China warehouse already marked this receipt loaded/dispatched, while DB still shows ${doc.remainingQuantity} CTN open. Auto-blocked from loading plan!`,
       blocked_from_loading: true,
-      detected_at: (doc.lastChinaSyncAt || doc.updatedAt || new Date()).toISOString(),
+      detected_at: safeToIsoString(doc.lastChinaSyncAt || doc.updatedAt),
     });
   }
 
@@ -2942,7 +2951,7 @@ export async function buildChinaVsDbExceptions(): Promise<ChinaSyncAuditReport> 
       db_balance: `Variance: ${log.variance?.ctn ?? 0} ctn`,
       diff_summary: 'Unresolved inventory balance mismatch between received warehouse stock and container shipments. Auto-blocked from loading plan!',
       blocked_from_loading: true,
-      detected_at: (log.lastDetectedAt || new Date()).toISOString(),
+      detected_at: safeToIsoString(log.lastDetectedAt),
     });
   }
 
@@ -2969,7 +2978,7 @@ export async function buildChinaVsDbExceptions(): Promise<ChinaSyncAuditReport> 
       db_balance: `${doc.remainingQuantity ?? 0} ctn remaining (${doc.loadedQuantity || 0} loaded)`,
       diff_summary: 'DB marks this receipt loaded/dispatched, but China Warehouse portal still lists it In-Stock. Verify China delivery update!',
       blocked_from_loading: false,
-      detected_at: (doc.lastChinaSyncAt || doc.updatedAt || new Date()).toISOString(),
+      detected_at: safeToIsoString(doc.lastChinaSyncAt || doc.updatedAt),
     });
   }
 

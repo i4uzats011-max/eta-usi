@@ -52,6 +52,24 @@ import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sund
 import { parseMetricNumber } from '@/lib/metricUtils';
 import { clearMobileSession, verifyOrRestoreAuthSession } from '@/lib/mobileBridge';
 
+async function parseJsonResponseSafe(res: Response): Promise<any> {
+  const text = await res.text();
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('<')) {
+    throw new Error(
+      res.status === 504
+        ? 'China Warehouse sync timed out waiting on gateway — check loaded records in 10s.'
+        : `Server returned HTTP ${res.status} (non-JSON response).`
+    );
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    throw new Error(`Invalid JSON response (HTTP ${res.status})`);
+  }
+}
+
 export default function SalesPortalPage() {
   const router = useRouter();
 
@@ -137,7 +155,7 @@ export default function SalesPortalPage() {
           reason: currentlyHeld ? 'Released from Sales Head sheet' : 'Loading Hold from Sales Head sheet',
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonResponseSafe(res);
       if (!res.ok || !data?.success) {
         alert(data?.error || 'Could not toggle Loading Hold');
         return;
@@ -409,8 +427,8 @@ export default function SalesPortalPage() {
       }
 
       const res = await fetch(url);
-      const data = await res.json();
-      if (data.success && Array.isArray(data.receipts)) {
+      const data = await parseJsonResponseSafe(res);
+      if (res.ok && data.success && Array.isArray(data.receipts)) {
         setReceipts(data.receipts);
         setHasLoadedOnce(true);
       }
@@ -501,7 +519,7 @@ export default function SalesPortalPage() {
         body: JSON.stringify(payload),
       });
 
-      const data = await res.json();
+      const data = await parseJsonResponseSafe(res);
       if (data.success) {
         if (field === 'rate') {
           setSheetEdits((prev) => {
@@ -651,7 +669,7 @@ export default function SalesPortalPage() {
         body: JSON.stringify({ items: itemsToSave }),
       });
 
-      const data = await res.json();
+      const data = await parseJsonResponseSafe(res);
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Failed to save sheet data');
       }
@@ -752,8 +770,8 @@ export default function SalesPortalPage() {
           body: JSON.stringify({ action: 'auto-fill-all', refreshNews: false, forceAll: true, scope: 'shipments' }),
         }),
       ]);
-      const whData = await whRes.json();
-      const shData = await shRes.json();
+      const whData = await parseJsonResponseSafe(whRes);
+      const shData = await parseJsonResponseSafe(shRes);
       if (!whRes.ok && !shRes.ok) {
         throw new Error(whData.error || shData.error || 'Auto-fill remarks failed');
       }
@@ -932,7 +950,7 @@ export default function SalesPortalPage() {
           daysBack: 21,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonResponseSafe(res);
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Failed to sync China warehouses');
       }
@@ -3039,7 +3057,9 @@ export default function SalesPortalPage() {
                                         </span>
                                       </span>
                                     )}
-                                    <Lock className="w-3 h-3 text-slate-400" title="Only Sales Head has permission to set or change rate" />
+                                    <span title="Only Sales Head has permission to set or change rate" className="inline-flex">
+                                      <Lock className="w-3 h-3 text-slate-400" />
+                                    </span>
                                   </div>
                                 </div>
                               )}

@@ -43,6 +43,18 @@ export function verifyAdminToken(token: string): AdminPayload | null {
   }
 }
 
+export function getAdminCookieOptions(req: NextRequest, maxAgeSec = 30 * 24 * 60 * 60) {
+  const fwdProto = (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  const isHttps = fwdProto === 'https' || req.nextUrl?.protocol === 'https:';
+  return {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: 'lax' as const,
+    path: '/',
+    maxAge: maxAgeSec,
+  };
+}
+
 export function getAdminTokenFromRequest(req: NextRequest): string | null {
   // Check Authorization header
   const authHeader = req.headers.get('authorization');

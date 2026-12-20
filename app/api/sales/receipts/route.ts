@@ -20,6 +20,7 @@ import { getAsOnTodayCostContext, validateSalesRateAgainstTodayCost } from '@/li
 import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 import { enqueuePartyRateNotifications } from '@/lib/whatsappVectorMlModel';
 import { evaluateCopyItemMl, learnCopyItemMlPriors } from '@/lib/copyItemMlAndAlerts';
+import { bumpAppCacheVersion } from '@/lib/redis';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -834,6 +835,8 @@ export async function PATCH(req: NextRequest) {
         details: { count: updatedCount },
       });
 
+      await bumpAppCacheVersion('sales', 'warehouse', 'loading_plan', 'graphql');
+
       return NextResponse.json({
         success: true,
         message: `Successfully saved ${updatedCount} receipts to database.`,
@@ -1030,6 +1033,8 @@ export async function PATCH(req: NextRequest) {
       details: updates,
     });
 
+    await bumpAppCacheVersion('sales', 'warehouse', 'loading_plan', 'graphql');
+
     return NextResponse.json({
       success: true,
       message: discrepancyCreated
@@ -1095,6 +1100,8 @@ export async function POST(req: NextRequest) {
       description: `Synced AI compliance flags & remarks across ${result.warehouseUpdated} warehouse and ${result.shipmentUpdated} loaded items (cleared ${result.clearedAutoSalesRemarks} auto notes from Sales Head box).`,
       details: result,
     });
+
+    await bumpAppCacheVersion('sales', 'warehouse', 'loading_plan', 'graphql');
 
     return NextResponse.json({
       success: true,

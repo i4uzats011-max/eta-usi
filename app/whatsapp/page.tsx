@@ -47,6 +47,35 @@ interface WaState {
   pendingNotificationCount?: number;
   pendingBroadcastCount?: number;
   broadcastContactsCount?: number;
+  broadcastStats?: {
+    summary: {
+      total: number;
+      sent: number;
+      pending: number;
+      notSent: number;
+      chattedFirstCount: number;
+      savedCount: number;
+      sentLastHour: number;
+      sentToday: number;
+      hourlyCap: number;
+      dailyCap: number;
+    };
+    rows: Array<{
+      jobId: string;
+      name: string;
+      phone: string;
+      chatKey: string;
+      priorityTier: 1 | 2 | 3;
+      priorityLabel: string;
+      hasIncomingText: boolean;
+      isSavedContact: boolean;
+      messagePreview: string;
+      status: 'sent' | 'queued' | 'not_sent';
+      reason: string;
+      queuedAt: string;
+      processedAt: string | null;
+    }>;
+  };
   qrImageDataUrl: string | null;
   events: Array<{
     ts: string;
@@ -108,10 +137,19 @@ export default function PrivateWhatsappQrPage() {
   // 1-by-1 Anti-Ban Public Broadcast to All Mobile Numbers
   const [broadcastMessage, setBroadcastMessage] = useState('');
   const [customBroadcastNumbers, setCustomBroadcastNumbers] = useState('');
-  const [broadcastContacts, setBroadcastContacts] = useState<Array<{ phone: string; name: string; source: string }>>([]);
+  const [broadcastContacts, setBroadcastContacts] = useState<Array<{
+    phone: string;
+    name: string;
+    source: string;
+    hasIncomingText?: boolean;
+    isSavedContact?: boolean;
+    priorityTier?: number;
+    priorityLabel?: string;
+  }>>([]);
   const [showBroadcastList, setShowBroadcastList] = useState(false);
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
   const [broadcastFeedback, setBroadcastFeedback] = useState('');
+  const [broadcastStatusFilter, setBroadcastStatusFilter] = useState<'all' | 'sent' | 'queued' | 'not_sent'>('all');
 
   const fetchState = useCallback(async () => {
     try {
@@ -968,6 +1006,15 @@ export default function PrivateWhatsappQrPage() {
                       Clear Queue
                     </button>
                   )}
+                  {(waState?.broadcastStats?.summary.total ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleBotAction('clear_broadcast_log')}
+                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 cursor-pointer"
+                    >
+                      Reset Stats Log
+                    </button>
+                  )}
                 </div>
                 {broadcastFeedback && (
                   <div className="p-2.5 rounded-xl bg-slate-950 border border-amber-500/30 text-xs text-amber-200">
@@ -976,11 +1023,105 @@ export default function PrivateWhatsappQrPage() {
                 )}
               </form>
 
+              {waState?.broadcastStats && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => setBroadcastStatusFilter('all')}
+                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                          broadcastStatusFilter === 'all'
+                            ? 'bg-slate-700 border-slate-500 text-white'
+                            : 'bg-slate-900 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        All ({waState.broadcastStats.summary.total})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBroadcastStatusFilter('sent')}
+                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                          broadcastStatusFilter === 'sent'
+                            ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                            : 'bg-emerald-950/30 border-emerald-900/60 text-emerald-400'
+                        }`}
+                      >
+                        Sent ✅ ({waState.broadcastStats.summary.sent})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBroadcastStatusFilter('queued')}
+                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                          broadcastStatusFilter === 'queued'
+                            ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                            : 'bg-amber-950/30 border-amber-900/60 text-amber-400'
+                        }`}
+                      >
+                        Pending ⏳ ({waState.broadcastStats.summary.pending})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBroadcastStatusFilter('not_sent')}
+                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                          broadcastStatusFilter === 'not_sent'
+                            ? 'bg-rose-500/25 border-rose-400 text-rose-200'
+                            : 'bg-rose-950/30 border-rose-900/60 text-rose-400'
+                        }`}
+                      >
+                        Not Sent ❌ ({waState.broadcastStats.summary.notSent})
+                      </button>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-400">
+                      Anti-Ban Rate: {waState.broadcastStats.summary.sentLastHour}/{waState.broadcastStats.summary.hourlyCap} hr •{' '}
+                      {waState.broadcastStats.summary.sentToday}/{waState.broadcastStats.summary.dailyCap} day •{' '}
+                      Priority: 💬 Chatted → 📇 Saved → 📱 Other
+                    </div>
+                  </div>
+
+                  {waState.broadcastStats.rows.length > 0 && (
+                    <div className="max-h-56 overflow-y-auto divide-y divide-slate-800/80 text-[11px] font-mono">
+                      {waState.broadcastStats.rows
+                        .filter((row) => broadcastStatusFilter === 'all' || row.status === broadcastStatusFilter)
+                        .slice(0, 120)
+                        .map((row) => (
+                          <div key={row.jobId} className="py-1.5 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                  row.status === 'sent'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : row.status === 'queued'
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-rose-500/20 text-rose-300'
+                                }`}
+                              >
+                                {row.status === 'sent' ? 'SENT' : row.status === 'queued' ? 'PENDING' : 'NOT SENT'}
+                              </span>
+                              <span className="text-white font-semibold truncate max-w-[160px]">{row.name}</span>
+                              <span className="text-cyan-300 shrink-0">+{row.phone}</span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 shrink-0">
+                                {row.priorityTier === 1 ? '💬 Chatted' : row.priorityTier === 2 ? '📇 Saved' : '📱 DB'}
+                              </span>
+                            </div>
+                            <div className="text-slate-400 truncate max-w-xs" title={row.reason}>
+                              {row.reason}
+                            </div>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {showBroadcastList && broadcastContacts.length > 0 && (
-                <div className="max-h-40 overflow-y-auto p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                  {broadcastContacts.slice(0, 100).map((c) => (
-                    <div key={c.phone} className="flex items-center justify-between px-2 py-1 rounded bg-slate-900 text-slate-300">
-                      <span className="truncate mr-2">{c.name}</span>
+                <div className="max-h-48 overflow-y-auto p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {broadcastContacts.slice(0, 120).map((c) => (
+                    <div key={c.phone} className="flex items-center justify-between px-2 py-1 rounded bg-slate-900 text-slate-300 gap-2">
+                      <span className="truncate">
+                        {c.priorityTier === 1 ? '💬 ' : c.priorityTier === 2 ? '📇 ' : '📱 '}
+                        {c.name}
+                      </span>
                       <span className="text-cyan-300 shrink-0">+{c.phone}</span>
                     </div>
                   ))}

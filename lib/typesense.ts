@@ -13,7 +13,8 @@ const TYPESENSE_API_KEY = process.env.TYPESENSE_API_KEY || 'xyz';
 // Lazy Singleton Client
 let clientInstance: Client | null = null;
 let isTypesenseHealthyCache: { healthy: boolean; checkedAt: number } | null = null;
-const HEALTH_CACHE_TTL_MS = 10000; // 10s health check cache
+const HEALTHY_CACHE_TTL_MS = 60_000;
+const UNHEALTHY_CACHE_TTL_MS = 10 * 60_000; // avoid 8108 ECONNREFUSED retry spam when Typesense is disabled
 
 export function getTypesenseClient(): Client {
   if (!clientInstance) {
@@ -26,16 +27,21 @@ export function getTypesenseClient(): Client {
         },
       ],
       apiKey: TYPESENSE_API_KEY,
-      connectionTimeoutSeconds: 1.5,
-      numRetries: 1,
+      connectionTimeoutSeconds: 0.8,
+      numRetries: 0,
+      retryIntervalSeconds: 0.1,
     });
   }
   return clientInstance;
 }
 
 export async function isTypesenseAvailable(): Promise<boolean> {
+  if (!process.env.TYPESENSE_HOST && process.env.NODE_ENV === 'production') {
+    return false;
+  }
   const now = Date.now();
-  if (isTypesenseHealthyCache && now - isTypesenseHealthyCache.checkedAt < HEALTH_CACHE_TTL_MS) {
+  const ttl = isTypesenseHealthyCache?.healthy ? HEALTHY_CACHE_TTL_MS : UNHEALTHY_CACHE_TTL_MS;
+  if (isTypesenseHealthyCache && now - isTypesenseHealthyCache.checkedAt < ttl) {
     return isTypesenseHealthyCache.healthy;
   }
 

@@ -4,6 +4,7 @@ import { isClearanceUserAuthenticated, isStaffOrAdminAuthenticated } from '@/lib
 import DraftLoadingPlan, { GoodsOrderMode, IOptimizedContainerManifest } from '@/models/DraftLoadingPlan';
 import { ensureBackgroundChinaSyncAndAudit } from '@/lib/warehouseLoadingHook';
 import { learnFromFrozenOrCustomPlan } from '@/lib/loadingPlanMlEngine';
+import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
 import {
   buildChinaVsDbExceptions,
   fetchTrueAvailableWarehouseInventory,
@@ -156,17 +157,24 @@ export async function GET(req: NextRequest) {
       ? await DraftLoadingPlan.findOne({ plan_key: 'draft_loading_plan' }).lean()
       : null;
 
-    // Fetch live verified stock + active Frozen Loading Plans FIRST so we can detect ANY new stock arrival or change immediately!
-    const [stock, frozenPlans, chinaAudit] = await Promise.all([
-      fetchTrueAvailableWarehouseInventory({
-        include_receipts: Array.isArray(plan?.include_receipts) ? plan.include_receipts : [],
-        china_synced_only: plan?.china_synced_only !== false,
-        include_rnf_receipts: Boolean(plan?.include_rnf_receipts),
-        recent_days_only: Number(plan?.recent_days_only || 0),
-      }),
-      listFrozenPlans(),
-      buildChinaVsDbExceptions(),
-    ]);
+    // Fetch live verified stock + active Frozen Loading Plans + exceptions via Redis-shared helper
+    const [stock, frozenPlans, chinaAudit] = await cachedAppFetch(
+      'loading_plan',
+      `gen_ctx:${forceRefresh ? 'r' : 'c'}`,
+      30,
+      async () =>
+        await Promise.all([
+          fetchTrueAvailableWarehouseInventory({
+            include_receipts: Array.isArray(plan?.include_receipts) ? plan.include_receipts : [],
+            china_synced_only: plan?.china_synced_only !== false,
+            include_rnf_receipts: Boolean(plan?.include_rnf_receipts),
+            recent_days_only: Number(plan?.recent_days_only || 0),
+          }),
+          listFrozenPlans(),
+          buildChinaVsDbExceptions(),
+        ]),
+      { bypassCache: forceRefresh }
+    );
 
     // Detect if new stock arrived, receipts changed, or frozen plans changed since `plan` was computed.
     // Whenever stock changes, ALL unfrozen loading plans + Balance / Incomplete Plan auto-update,
@@ -396,6 +404,8 @@ export async function POST(req: NextRequest) {
       listFrozenPlans(),
       buildChinaVsDbExceptions(),
     ]);
+
+    await bumpAppCacheVersion('loading_plan', 'warehouse', 'containers', 'graphql');
 
     return NextResponse.json({
       success: true,

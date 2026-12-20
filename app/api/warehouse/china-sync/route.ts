@@ -9,8 +9,10 @@ import {
 import WarehouseReceipt from '@/models/WarehouseReceipt';
 import ChinaSyncMismatch from '@/models/ChinaSyncMismatch';
 import { runChinaWarehouseSync, fetchSingleReceiptFromChina, SyncMode } from '@/lib/chinaSyncEngine';
+import { bumpAppCacheVersion } from '@/lib/redis';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 300;
 
 export async function GET(req: NextRequest) {
   if (
@@ -161,6 +163,7 @@ export async function POST(req: NextRequest) {
       startDate,
       endDate,
     });
+    await bumpAppCacheVersion('warehouse', 'sales', 'containers', 'loading_plan', 'graphql');
 
     return NextResponse.json({
       success: true,

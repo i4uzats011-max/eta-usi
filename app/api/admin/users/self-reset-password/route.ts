@@ -6,6 +6,7 @@ import {
   verifyAdminToken,
   isDeveloperAuthenticated,
   signAdminToken,
+  getAdminCookieOptions,
 } from '@/lib/auth';
 import { recordEditLog } from '@/lib/auditLog';
 import {
@@ -119,13 +120,7 @@ export async function POST(req: NextRequest) {
       username: user.username,
     });
 
-    response.cookies.set('admin_token', newToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 30 * 24 * 60 * 60, // 30 days
-    });
+    response.cookies.set('admin_token', newToken, getAdminCookieOptions(req));
 
     return response;
   } catch (error: any) {

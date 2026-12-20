@@ -9,13 +9,10 @@ import { fetchApiKeyStats, addFilingBufferDays } from '@/lib/jsoncargo';
 import { translateToEnglish } from '@/lib/translate';
 import { formatGlobalDate } from '@/lib/dateUtils';
 import { calculateCommittedEta, getContainerForReceiptDate } from '@/lib/committedEtaHelper';
-import { getCache, setCache, deleteCache, evaluateContainerEtaTTL } from '@/lib/redis';
+import crypto from 'crypto';
+import { getCache, setCache, deleteCache, evaluateContainerEtaTTL, cachedAppFetch, bumpAppCacheVersion } from '@/lib/redis';
 
 export const dynamic = 'force-dynamic';
-
-// In-Memory Fast Query Cache (60s TTL for ultra-fast GraphQL response)
-const gqlCacheMap = new Map<string, { timestamp: number; data: any }>();
-const CACHE_TTL_MS = 60 * 1000;
 
 // Define GraphQL Schema using Schema Definition Language (SDL)
 const schema = buildSchema(`
@@ -1322,30 +1319,33 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const cacheKey = JSON.stringify({ query: query.trim(), variables });
-    const now = Date.now();
-
-    // Check fast query cache for read queries
-    if (!isMutation && gqlCacheMap.has(cacheKey)) {
-      const cached = gqlCacheMap.get(cacheKey)!;
-      if (now - cached.timestamp < CACHE_TTL_MS) {
-        return NextResponse.json({ ...cached.data, cached: true });
-      }
-      gqlCacheMap.delete(cacheKey);
-    }
+    const cacheKeyHash = crypto.createHash('sha1').update(JSON.stringify({ query: query.trim(), variables })).digest('hex');
 
     const rootValue = createRootResolver(req);
-    const result = await graphql({
-      schema,
-      source: query,
-      rootValue,
-      variableValues: variables,
-    });
+    const result = isMutation
+      ? await graphql({
+          schema,
+          source: query,
+          rootValue,
+          variableValues: variables,
+        })
+      : await cachedAppFetch(
+          'graphql',
+          cacheKeyHash,
+          60,
+          async () =>
+            await graphql({
+              schema,
+              source: query,
+              rootValue,
+              variableValues: variables,
+            }),
+          { bypassCache: Boolean(publicCacheKey) }
+        );
 
     if (isMutation) {
-      gqlCacheMap.clear(); // Invalidate cache on mutations
+      await bumpAppCacheVersion('graphql', 'warehouse', 'containers', 'loading_plan', 'sales');
     } else if (!result.errors) {
-      gqlCacheMap.set(cacheKey, { timestamp: now, data: result });
       if (publicCacheKey && (result.data as any)?.trackByContainer) {
         const containerData: any = (result.data as any).trackByContainer;
         const etaForTTL = containerData?.eta || containerData?.destinationDate || containerData?.portDate;

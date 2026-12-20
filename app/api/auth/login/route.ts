@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { signAdminToken, UserRole } from '@/lib/auth';
+import { signAdminToken, UserRole, getAdminCookieOptions } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
 import { isPostgresEnabled, pgQuery } from '@/lib/postgres';
 import User from '@/models/User';
@@ -237,13 +237,7 @@ export async function POST(req: NextRequest) {
       redirectTo,
     });
 
-    response.cookies.set('admin_token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 30 * 24 * 60 * 60, // 30 days persistent across browser/tab closes
-    });
+    response.cookies.set('admin_token', token, getAdminCookieOptions(req));
 
     return response;
   } catch (error: any) {

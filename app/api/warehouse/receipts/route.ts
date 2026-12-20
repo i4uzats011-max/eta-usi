@@ -28,6 +28,7 @@ import {
 import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 import { computeReceiptUniqueKey, formatReceiptUniqueLabel } from '@/lib/receiptUniqueKey';
+import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -50,6 +51,19 @@ export async function GET(req: NextRequest) {
     await connectToDatabase();
     await ensureWarehouseEntryDbPriorsLoaded();
 
+    const page = Math.max(1, parseInt(pageParam || '1', 10) || 1);
+    const limit = Math.min(Math.max(1, parseInt(limitParam || '250', 10) || 250), 1500);
+    const skip = (page - 1) * limit;
+    const isRecentWindowOnly = !search && daysParam !== 'all';
+    const recentDays = isRecentWindowOnly
+      ? Math.min(365, Math.max(1, parseInt(daysParam || '15', 10) || 15))
+      : null;
+
+    const payload = await cachedAppFetch(
+      'warehouse',
+      `receipts:${warehouse || 'ALL'}:${status || 'all'}:${daysParam || '15'}:p${page}:l${limit}`,
+      45,
+      async () => {
     const query: Record<string, any> = { quantity: { $gt: 0 } };
 
     if (warehouse && warehouse !== 'ALL') {
@@ -59,11 +73,6 @@ export async function GET(req: NextRequest) {
     if (status && status !== 'all') {
       query.status = status;
     }
-
-    const isRecentWindowOnly = !search && daysParam !== 'all';
-    const recentDays = isRecentWindowOnly
-      ? Math.min(365, Math.max(1, parseInt(daysParam || '15', 10) || 15))
-      : null;
 
     if (search) {
       const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -89,10 +98,6 @@ export async function GET(req: NextRequest) {
         { uploadedAt: { $gte: cutoffDate } },
       ];
     }
-
-    const page = Math.max(1, parseInt(pageParam || '1', 10) || 1);
-    const limit = Math.min(Math.max(1, parseInt(limitParam || '250', 10) || 250), 1500);
-    const skip = (page - 1) * limit;
 
     let [totalCount, receipts, distinctWarehouses] = await Promise.all([
       WarehouseReceipt.countDocuments(query),
@@ -281,7 +286,7 @@ export async function GET(req: NextRequest) {
 
     distinctWarehouses.sort();
 
-    return NextResponse.json({
+    return {
       success: true,
       count: enhancedReceipts.length,
       totalCount,
@@ -296,7 +301,12 @@ export async function GET(req: NextRequest) {
       },
       receipts: enhancedReceipts,
       warehouses: distinctWarehouses.filter(Boolean),
-    });
+    };
+      },
+      { bypassCache: Boolean(search) || searchParams.get('refresh') === '1' }
+    );
+
+    return NextResponse.json(payload);
   } catch (error: any) {
     return NextResponse.json({ error: error?.message || 'Failed to fetch warehouse receipts' }, { status: 500 });
   }
@@ -674,6 +684,8 @@ export async function POST(req: NextRequest) {
         details: { receipt: cleanReceipt, warehouse: cleanWarehouse, addedQuantity: addedQty, totalQuantity: newTotalQty },
       });
 
+      await bumpAppCacheVersion('warehouse', 'sales', 'loading_plan', 'graphql');
+
       return NextResponse.json({
         success: true,
         message: `Successfully ${summaryMsg} for Receipt #${cleanReceipt} in ${cleanWarehouse}. Total quantity is now ${newTotalQty} CTN (${existingInSameWarehouse.remainingQuantity} CTN ready in stock).`,
@@ -788,6 +800,7 @@ export async function POST(req: NextRequest) {
         );
 
         indexSingleWarehouseReceipt(existing).catch(() => {});
+        await bumpAppCacheVersion('warehouse', 'sales', 'containers', 'loading_plan', 'graphql');
 
         return NextResponse.json({
           success: true,
@@ -936,6 +949,7 @@ export async function POST(req: NextRequest) {
     });
 
     triggerLiveLoadingPlanRecalculation('warehouse_receipt_created');
+    await bumpAppCacheVersion('warehouse', 'sales', 'containers', 'loading_plan', 'graphql');
 
     return NextResponse.json({
       success: true,
@@ -1057,6 +1071,7 @@ export async function DELETE(req: NextRequest) {
 
     await WarehouseReceipt.findByIdAndDelete(existing._id);
     triggerLiveLoadingPlanRecalculation('warehouse_receipt_deleted');
+    await bumpAppCacheVersion('warehouse', 'sales', 'containers', 'loading_plan', 'graphql');
 
     // Async delete from Typesense
     deleteSingleWarehouseReceipt(String(existing._id)).catch(() => {});

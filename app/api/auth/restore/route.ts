@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyAdminToken, getAdminTokenFromRequest } from '@/lib/auth';
+import { verifyAdminToken, getAdminTokenFromRequest, getAdminCookieOptions } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -40,13 +40,7 @@ export async function POST(req: NextRequest) {
       adminAccessGranted: hasAdminGrant,
     });
 
-    response.cookies.set('admin_token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 30 * 24 * 60 * 60, // 30 days
-    });
+    response.cookies.set('admin_token', token, getAdminCookieOptions(req));
 
     return response;
   } catch {

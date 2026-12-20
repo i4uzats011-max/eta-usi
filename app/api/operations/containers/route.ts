@@ -12,13 +12,10 @@ import { formatBoeClearanceRecord, runBoeClearanceTrackingAgent } from '@/lib/bo
 import { hydrateDynamicPortRegistry } from '@/lib/dynamicPortRegistry';
 import { runContainerTrackingAgent } from '@/lib/containerTrackingAgent';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
+import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
-
-// Short-lived cache for full fleet container summary to eliminate repeated 2,800-item risk loops
-let operationsContainersCache: { payload: any; cachedAt: number } | null = null;
-const OPS_CACHE_TTL_MS = 60_000;
 
 // 30-Minute Cooldown Guard for Operations Head Manual Agent Refresh Button
 const OPS_AGENT_COOLDOWN_MS = 30 * 60 * 1000;
@@ -159,11 +156,12 @@ export async function GET(req: NextRequest) {
     }
 
     const forceRefresh = searchParams.get('refresh') === '1';
-    if (!forceRefresh && operationsContainersCache && Date.now() - operationsContainersCache.cachedAt < OPS_CACHE_TTL_MS) {
-      return NextResponse.json(operationsContainersCache.payload);
-    }
-
-    // Compute container KPIs & ML risk counts directly inside MongoDB $group to keep cold load < 2s
+    const responsePayload = await cachedAppFetch(
+      'containers',
+      'ops_fleet_all',
+      45,
+      async () => {
+    // Compute container KPIs & ML risk counts directly inside DB to keep cold load fast
     const [storedContainers, distinctShipmentContainers] = await Promise.all([
       Container.find({})
         .select('-jsonCargoData -apiCallHistory')
@@ -592,13 +590,16 @@ export async function GET(req: NextRequest) {
     // Sort alphabetically by container name
     containers.sort((a, b) => a.container.localeCompare(b.container, undefined, { numeric: true }));
 
-    const responsePayload = {
+    const computedPayload = {
       success: true,
       count: containers.length,
       containers,
       agentCooldownUntilMs: lastOpsAgentRunAtMs > 0 ? lastOpsAgentRunAtMs + OPS_AGENT_COOLDOWN_MS : 0,
     };
-    operationsContainersCache = { payload: responsePayload, cachedAt: Date.now() };
+    return computedPayload;
+      },
+      { bypassCache: forceRefresh }
+    );
     return NextResponse.json(responsePayload);
   } catch (error: any) {
     console.error('Error fetching operations containers:', error);
@@ -635,7 +636,7 @@ export async function POST(req: NextRequest) {
       runContainerTrackingAgent({ forceRun: true, source: 'operations_head_manual_refresh' }),
       runBoeClearanceTrackingAgent({ updatedBy: 'Operations Head (Live Agent)' }),
     ]);
-    operationsContainersCache = null;
+    await bumpAppCacheVersion('containers', 'loading_plan', 'graphql');
 
     return NextResponse.json({
       success: true,

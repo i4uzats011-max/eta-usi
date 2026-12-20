@@ -21,6 +21,7 @@ import zlib from 'zlib';
 import * as XLSX from 'xlsx';
 import { extractPdfTextWithFallback, extractTextFromImageBuffer } from '@/lib/pdfExtractor';
 import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
 
 function extractDocxXmlText(buf: Buffer): string {
   // Parse ZIP local file entries cleanly for word/document.xml using built-in zlib
@@ -1443,7 +1444,12 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       .replace(/\/$/, '');
     const receiptLinkMap = new Map<string, string>();
     try {
-      const trackDocs: any[] = await ReceiptTracking.find({}).select('token receipts').lean().catch(() => []);
+      const trackDocs: any[] = await cachedAppFetch(
+        'whatsapp',
+        'receipt_tracking_list',
+        45,
+        async () => await ReceiptTracking.find({}).select('token receipts').lean().catch(() => [])
+      );
       for (const td of trackDocs) {
         if (!td?.token || !Array.isArray(td.receipts)) continue;
         const fullUrl = `${baseTrackOrigin}/track/${td.token}`;
@@ -1787,14 +1793,20 @@ export async function analyzeAndRespondWhatsappQuery(params: {
 
   // 2. Check Learned Human Q&A Vector Memory + Retrieved RAG Chunks -> Local Ollama Conversational AI
   if (candidateConf < effectiveThreshold) {
-    const ragPool = await WhatsappQaVector.find({
-      replyText: { $ne: '' },
-    })
-      .sort({ learnedFromHuman: -1, createdAt: -1 })
-      .limit(240)
-      .select('questionText replyText imageSummary vectorWeights learnedFromHuman confidenceScore')
-      .lean()
-      .catch(() => []);
+    const ragPool = await cachedAppFetch(
+      'whatsapp',
+      'qa_vector_pool_240',
+      30,
+      async () =>
+        await WhatsappQaVector.find({
+          replyText: { $ne: '' },
+        })
+          .sort({ learnedFromHuman: -1, createdAt: -1 })
+          .limit(240)
+          .select('questionText replyText imageSummary vectorWeights learnedFromHuman confidenceScore')
+          .lean()
+          .catch(() => [])
+    );
 
     const rankedRag: Array<{ doc: any; sim: number }> = [];
     for (const doc of ragPool as any[]) {
@@ -1834,7 +1846,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, concise (1-3 WhatsApp sentences). TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?'. IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context). TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?'. IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${
                 userLang === 'hindi'
                   ? 'HINDI (Devanagari script)'
                   : userLang === 'hinglish'
@@ -1843,9 +1855,9 @@ export async function analyzeAndRespondWhatsappQuery(params: {
               }. If image OCR or document content (PDF/Excel/Word/TXT) is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
             userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}${
               retrievedSnippets ? `\nRetrieved RAG Knowledge:\n${retrievedSnippets}` : ''
-            }${recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(0, 1200)}` : ''}\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
+            }${recentCtx ? `\nRecent Chat Thread Context:\n${recentCtx.slice(-1400)}` : ''}\nLatest Customer Message & Media Context:\n${combinedQuery.slice(0, 3800)}`,
             temperature: 0.35,
-            maxTokens: 200,
+            maxTokens: 320,
             actionContext: 'whatsapp_human_qa',
             preferLocal: true,
           }).catch(() => ({ text: '', provider: 'none' })),
@@ -2019,6 +2031,7 @@ export async function learnWhatsappHumanReply(params: {
     wasRepliedByBot: false,
     learnedFromHuman: true,
   });
+  bumpAppCacheVersion('whatsapp').catch(() => {});
 
   return { learned: true, vectorDims: Object.keys(vec).length };
 }

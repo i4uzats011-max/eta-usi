@@ -39,6 +39,7 @@ BOT_PID_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot.pid")
 MANUAL_OUTBOX_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_manual_outbox.json")
 NOTIFICATION_QUEUE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_notification_queue.json")
 KNOWN_CHATS_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_known_chats.json")
+BROADCAST_LOG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_log.json")
 ANTI_BAN_HOURLY_CAP = 45
 ANTI_BAN_DAILY_CAP = 300
 ANTI_BAN_BROADCAST_HOURLY_CAP = 15
@@ -77,6 +78,58 @@ def _ensure_sqlite_wa_table() -> None:
     )
     conn.commit()
     conn.close()
+
+
+def _write_json_atomic(path: str, payload: Any) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+def _upsert_broadcast_log(job: Dict[str, Any], status: str, reason: str) -> None:
+    try:
+        logs: List[Dict[str, Any]] = []
+        if os.path.exists(BROADCAST_LOG_PATH):
+            try:
+                loaded = json.load(open(BROADCAST_LOG_PATH, "r", encoding="utf-8"))
+                if isinstance(loaded, list):
+                    logs = loaded
+            except Exception:
+                logs = []
+        job_id = str(job.get("jobId") or "")
+        phone = str(job.get("phone") or "").strip()
+        clean_digits = re.sub(r"\D", "", phone)[-10:]
+        name = str(job.get("name") or job.get("chatKey") or phone or "Unknown").strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        entry = {
+            "jobId": job_id or f"bc_{int(time.time())}_{clean_digits}",
+            "name": name,
+            "phone": phone,
+            "chatKey": str(job.get("chatKey") or name),
+            "priorityTier": int(job.get("priorityTier") or 3),
+            "priorityLabel": str(job.get("priorityLabel") or ("Chatted + Active" if int(job.get("priorityTier") or 3) == 1 else "Saved Contact" if int(job.get("priorityTier") or 3) == 2 else "DB / Other")),
+            "hasIncomingText": bool(job.get("hasIncomingText")),
+            "isSavedContact": bool(job.get("isSavedContact")),
+            "messagePreview": str(job.get("messageText") or "")[:120],
+            "status": status,
+            "reason": reason[:160],
+            "queuedAt": str(job.get("queuedAt") or now_iso),
+            "processedAt": now_iso,
+        }
+        updated = False
+        if job_id:
+            for idx, row in enumerate(logs):
+                if str(row.get("jobId") or "") == job_id:
+                    logs[idx] = {**row, **entry}
+                    updated = True
+                    break
+        if not updated:
+            logs.insert(0, entry)
+        _write_json_atomic(BROADCAST_LOG_PATH, logs[:500])
+    except Exception:
+        pass
 
 
 def _load_bot_config() -> Dict[str, Any]:
@@ -282,36 +335,48 @@ def _human_mouse_hover(page: Any, box: Any) -> None:
         pass
 
 
-def _human_type_and_send(page: Any, text: str) -> bool:
-    """Human-like anti-ban typing: cursor movement, variable speed, natural pauses & occasional typo correction."""
+def _human_type_and_send(page: Any, text: str, slow_human_typing: bool = False) -> bool:
+    """Human-like anti-ban typing: focuses box first (shows live typing indicator), variable speed, word pauses & realistic dwell."""
     box = _locate_message_composer(page)
     if box is None:
         return False
     _human_mouse_hover(page, box)
     box.click()
-    time.sleep(random.uniform(0.55, 1.35))
+    t_start = time.time()
+    # Focus pause inside composer so recipient visibly sees 'typing...' before text finishes
+    time.sleep(random.uniform(1.4, 2.8) if slow_human_typing else random.uniform(0.65, 1.45))
     typo_used = False
+    word_counter = 0
     for ch in text:
         if ch == "\n":
             page.keyboard.press("Shift+Enter")
-            time.sleep(random.uniform(0.15, 0.35))
+            time.sleep(random.uniform(0.30, 0.75) if slow_human_typing else random.uniform(0.15, 0.35))
             continue
         if not typo_used and ch.isalpha() and ch.isascii() and random.random() < 0.08:
-            # Realistic brief typo + backspace human behavior
             typo_used = True
             wrong = random.choice("aeiourstn")
-            page.keyboard.type(wrong, delay=random.randint(55, 115))
-            time.sleep(random.uniform(0.18, 0.42))
+            page.keyboard.type(wrong, delay=random.randint(75, 145) if slow_human_typing else random.randint(55, 115))
+            time.sleep(random.uniform(0.24, 0.52))
             page.keyboard.press("Backspace")
-            time.sleep(random.uniform(0.12, 0.28))
-        page.keyboard.type(ch, delay=random.randint(42, 125))
+            time.sleep(random.uniform(0.18, 0.38))
+        delay_ms = random.randint(78, 172) if slow_human_typing else random.randint(48, 130)
+        page.keyboard.type(ch, delay=delay_ms)
         if ch in (".", ",", "?", "।", "!"):
-            time.sleep(random.uniform(0.18, 0.48))
-        elif ch == " " and random.random() < 0.14:
-            time.sleep(random.uniform(0.12, 0.32))
-    time.sleep(random.uniform(0.55, 1.35))
+            time.sleep(random.uniform(0.35, 0.85) if slow_human_typing else random.uniform(0.18, 0.48))
+        elif ch == " ":
+            word_counter += 1
+            if slow_human_typing and word_counter % random.randint(4, 7) == 0:
+                time.sleep(random.uniform(0.30, 0.85))
+            elif random.random() < 0.16:
+                time.sleep(random.uniform(0.14, 0.36))
+    if slow_human_typing:
+        target_min_sec = min(14.0, max(5.5, len(text) * 0.11))
+        elapsed_typing = time.time() - t_start
+        if elapsed_typing < target_min_sec:
+            time.sleep(target_min_sec - elapsed_typing + random.uniform(0.35, 0.95))
+    time.sleep(random.uniform(0.85, 1.75) if slow_human_typing else random.uniform(0.55, 1.35))
     page.keyboard.press("Enter")
-    time.sleep(0.6)
+    time.sleep(0.65)
     # Fallback: if text still sits in composer, click visible Send button
     try:
         remaining = box.inner_text().strip()
@@ -320,7 +385,7 @@ def _human_type_and_send(page: Any, text: str) -> bool:
             if send_btn.count() > 0:
                 _human_mouse_hover(page, send_btn)
                 send_btn.click()
-                time.sleep(0.5)
+                time.sleep(0.55)
     except Exception:
         pass
     return True
@@ -1281,6 +1346,7 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                         "chatKey": title,
                         "phone": phone,
                         "name": title,
+                        "isSavedContact": not bool(re.match(r"^\+?\d[\d\s\-().]+$", title)),
                         "accountOwnerPhone": owner_phone,
                         "source": "whatsapp_sidebar",
                     }
@@ -1363,86 +1429,137 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         return
 
     processed_idx = -1
+    queue_mutated = False
     owner_phone = str(state.get("account_owner_phone") or "")
-    for i, job in enumerate(queue):
-        if not job.get("partyVerified100Pct"):
-            continue
-        if float(job.get("notBeforeTs", 0)) <= now:
-            job_kind = str(job.get("kind") or "PARTY_RATE_NOTIFIED")
-            is_broadcast = job_kind == "PUBLIC_BROADCAST"
-            if is_broadcast and not _can_send_broadcast_quota(state):
-                return
-            if not is_broadcast and not _can_send_under_antiban_quota(state):
-                return
-            target_chat = str(job.get("chatKey") or "").strip()
-            target_phone = re.sub(r"\D", "", str(job.get("phone") or ""))
-            msg_text = str(job.get("messageText") or "").strip()
-            job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
-            if not msg_text:
-                processed_idx = i
-                break
 
-            chat_opened, open_reason = _open_chat_by_phone_or_name(page, target_chat, target_phone)
-            if not chat_opened and open_reason in ("invalid_phone", "not_on_whatsapp", "not_found"):
+    # Prioritize ready jobs: transactional first, then Chatted-with History (Tier 1), Saved Contacts (Tier 2), others (Tier 3)
+    candidate_indices = [
+        idx for idx, jb in enumerate(queue)
+        if jb.get("partyVerified100Pct") and float(jb.get("notBeforeTs", 0)) <= now
+    ]
+    candidate_indices.sort(
+        key=lambda idx: (
+            0 if str(queue[idx].get("kind") or "") != "PUBLIC_BROADCAST" else int(queue[idx].get("priorityTier") or 3),
+            float(queue[idx].get("notBeforeTs", 0)),
+        )
+    )
+
+    for i in candidate_indices:
+        job = queue[i]
+        job_kind = str(job.get("kind") or "PARTY_RATE_NOTIFIED")
+        is_broadcast = job_kind == "PUBLIC_BROADCAST"
+        if is_broadcast and not _can_send_broadcast_quota(state):
+            continue
+        if not is_broadcast and not _can_send_under_antiban_quota(state):
+            continue
+        target_chat = str(job.get("chatKey") or "").strip()
+        target_phone = re.sub(r"\D", "", str(job.get("phone") or ""))
+        msg_text = str(job.get("messageText") or "").strip()
+        job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
+        if not msg_text:
+            if is_broadcast:
+                _upsert_broadcast_log(job, "not_sent", "Skipped (empty message text)")
+            processed_idx = i
+            break
+
+        chat_opened, open_reason = _open_chat_by_phone_or_name(page, target_chat, target_phone)
+        if not chat_opened and open_reason in ("invalid_phone", "not_on_whatsapp", "not_found"):
+            if is_broadcast:
+                _upsert_broadcast_log(job, "not_sent", f"Skipped ({open_reason})")
+            events = _append_event(
+                events,
+                "BROADCAST_SKIPPED",
+                target_chat or target_phone or "Unknown",
+                f"Skipped ({open_reason})",
+                msg_text[:80],
+                1.0,
+                job_source,
+            )
+            processed_idx = i
+            state["next_notif_allowed_ts"] = time.time() + random.uniform(6.0, 14.0)
+            _save_bot_state(state)
+            break
+
+        sent_ok = False
+        type_started = time.time()
+        if chat_opened:
+            time.sleep(random.uniform(2.0, 4.2))
+            sent_ok = _human_type_and_send(page, msg_text, slow_human_typing=is_broadcast)
+
+        if chat_opened and sent_ok:
+            typing_elapsed = max(0.0, time.time() - type_started)
+            if is_broadcast:
+                _record_broadcast_timestamp(state)
+                _upsert_broadcast_log(
+                    job,
+                    "sent",
+                    f"Sent via {open_reason} (typing {typing_elapsed:.1f}s)",
+                )
+            _record_sent_timestamp(state)
+            state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
+            event_kind = (
+                "PUBLIC_BROADCAST"
+                if is_broadcast
+                else f"ACCOUNTING_{job_kind}"
+                if job_source == "ACCOUNTING_AUTOMATION"
+                else "PARTY_RATE_NOTIFIED"
+            )
+            event_label = (
+                f"Public Broadcast -> {target_phone or target_chat}"
+                if is_broadcast
+                else f"Accounting ({job_kind}) -> {target_phone or target_chat}"
+                if job_source == "ACCOUNTING_AUTOMATION"
+                else f"Receipt #{job.get('receipt', '')} Rate Update"
+            )
+            events = _append_event(
+                events,
+                event_kind,
+                target_chat or target_phone,
+                event_label,
+                msg_text,
+                1.0,
+                job_source,
+            )
+            processed_idx = i
+            _save_bot_state(state)
+            _write_qr_status(
+                "connected",
+                "Connected · Live Reply & 1-by-1 Anti-Ban Broadcast Active",
+                events=events,
+                pending_human=state.get("pending_human"),
+                account_owner_phone=owner_phone,
+            )
+            break
+        else:
+            retries = int(job.get("retries") or 0) + 1
+            if retries >= 2:
+                if is_broadcast:
+                    _upsert_broadcast_log(job, "not_sent", f"Failed after {retries} attempts ({open_reason or 'send_failed'})")
                 events = _append_event(
                     events,
                     "BROADCAST_SKIPPED",
                     target_chat or target_phone or "Unknown",
-                    f"Skipped ({open_reason})",
+                    f"Failed ({open_reason or 'send_failed'})",
                     msg_text[:80],
                     1.0,
                     job_source,
                 )
                 processed_idx = i
-                state["next_notif_allowed_ts"] = time.time() + random.uniform(6.0, 14.0)
+                state["next_notif_allowed_ts"] = time.time() + random.uniform(8.0, 15.0)
                 _save_bot_state(state)
                 break
-
-            if chat_opened:
-                time.sleep(random.uniform(3.2, 6.8))
-                if _human_type_and_send(page, msg_text):
-                    if is_broadcast:
-                        _record_broadcast_timestamp(state)
-                    _record_sent_timestamp(state)
-                    state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
-                    event_kind = (
-                        "PUBLIC_BROADCAST"
-                        if is_broadcast
-                        else f"ACCOUNTING_{job_kind}"
-                        if job_source == "ACCOUNTING_AUTOMATION"
-                        else "PARTY_RATE_NOTIFIED"
-                    )
-                    event_label = (
-                        f"Public Broadcast -> {target_phone or target_chat}"
-                        if is_broadcast
-                        else f"Accounting ({job_kind}) -> {target_phone or target_chat}"
-                        if job_source == "ACCOUNTING_AUTOMATION"
-                        else f"Receipt #{job.get('receipt', '')} Rate Update"
-                    )
-                    events = _append_event(
-                        events,
-                        event_kind,
-                        target_chat or target_phone,
-                        event_label,
-                        msg_text,
-                        1.0,
-                        job_source,
-                    )
-                    processed_idx = i
-                    _save_bot_state(state)
-                    _write_qr_status(
-                        "connected",
-                        "Connected · Live Reply & 1-by-1 Anti-Ban Broadcast Active",
-                        events=events,
-                        pending_human=state.get("pending_human"),
-                        account_owner_phone=owner_phone,
-                    )
-                    break
+            job["retries"] = retries
+            job["notBeforeTs"] = time.time() + 45.0
+            queue_mutated = True
+            state["next_notif_allowed_ts"] = time.time() + 12.0
+            _save_bot_state(state)
+            break
 
     if processed_idx >= 0:
         queue.pop(processed_idx)
-        with open(NOTIFICATION_QUEUE_PATH, "w", encoding="utf-8") as fp:
-            json.dump(queue, fp, ensure_ascii=False, indent=2)
+        _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
+    elif queue_mutated:
+        _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
 
 
 def run_whatsapp_qr_bot() -> None:

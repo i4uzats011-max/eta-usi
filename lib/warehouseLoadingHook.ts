@@ -8,6 +8,7 @@
  */
 import DraftLoadingPlan from '@/models/DraftLoadingPlan';
 import { buildChinaVsDbExceptions, generateLiveContainerLoadingPlan } from '@/lib/loadingOptimizer';
+import { bumpAppCacheVersion } from '@/lib/redis';
 
 let inflightRecalc: Promise<void> | null = null;
 let inflightChinaBgSync: Promise<void> | null = null;
@@ -96,6 +97,7 @@ export function triggerLiveLoadingPlanRecalculation(
   triggerSource: string,
   options?: { immediate?: boolean }
 ): void {
+  bumpAppCacheVersion('warehouse', 'sales', 'containers', 'loading_plan', 'graphql').catch(() => {});
   const now = Date.now();
   if (!options?.immediate && inflightRecalc) return;
   if (!options?.immediate && now - lastTriggeredAt < DEBOUNCE_WINDOW_MS) return;
