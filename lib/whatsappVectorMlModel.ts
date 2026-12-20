@@ -59,6 +59,15 @@ import {
   learnUserWhatsappPreferencesFromMessage,
   stripActualContainerFromText,
 } from '@/lib/whatsappUserPreferenceMl';
+import {
+  appendReasoningStep,
+  computeAdaptiveInferenceBudget,
+  createReasoningTrail,
+  evaluateKvm4ResourcePolicy,
+  persistReasoningTrail,
+  recordReinforcementFeedback,
+  routeMixtureOfExperts,
+} from '@/lib/adaptiveMoeDistillationEngine';
 
 function extractDocxXmlText(buf: Buffer): string {
   // Parse ZIP local file entries cleanly for word/document.xml using built-in zlib
@@ -3789,6 +3798,49 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     };
   }
 
+  // Evaluate KVM 4 Resource Policy + Adaptive Computation + Mixture of Experts (MoE) + Reasoning Trail
+  const kvm4Policy = evaluateKvm4ResourcePolicy();
+  const adaptivePlan = computeAdaptiveInferenceBudget({
+    isVip: vipCheck.isVip,
+    hasImageOrPdf: Boolean(params.imageBase64 || params.pdfBase64),
+    hasAudio: Boolean(params.audioBase64),
+    queryLength: rawText.length,
+    hasReceiptOrContainerToken: entities.receipts.length > 0 || entities.containers.length > 0,
+    isExportReportRequest: /\b(jpg|jpeg|pdf|excel|xlsx|sheet|list|report)\b/i.test(rawText),
+    isComplexAnalyticalQuery: rawText.length >= 60,
+    resourcePolicy: kvm4Policy,
+  });
+  const moeDecision = routeMixtureOfExperts({
+    queryText: combinedQuery,
+    isVip: vipCheck.isVip,
+    hasImageOrPdf: Boolean(params.imageBase64 || params.pdfBase64),
+    hasReceiptToken: entities.receipts.length > 0,
+    hasContainerToken: entities.containers.length > 0,
+    isHindiOrHinglish: userLang === 'hindi' || userLang === 'hinglish',
+  });
+  const reasoningTrail = createReasoningTrail({
+    chatKey: params.chatKey,
+    isVip: vipCheck.isVip,
+    queryText: rawText || attachmentSummary || '[Media]',
+    adaptivePlan,
+    moeDecision,
+  });
+
+  if (
+    !skipPersist &&
+    !vipCheck.isVip &&
+    /^\s*(thanks|thank\s*you|thx|ok|okay|dhanyavaad|shukriya|great|perfect|good|theek\s*hai|thik\s*hai|sahi\s*hai|👍|🙏)+\s*[!.]*$/i.test(
+      rawText,
+    )
+  ) {
+    recordReinforcementFeedback({
+      chatKey: params.chatKey,
+      reward: 1,
+      signal: 'positive_customer_confirmation',
+      querySnippet: rawText,
+    });
+  }
+
   // Shortcut: If an unregistered 1-on-1 personal chat contains EXACTLY ONE public tracking link (/track/<token>),
   // auto-tag this mobile number onto those receipts & customer profile (strictly skipping group chats, staff, and multi-link chats!)
   await autoTagPhoneFromSinglePublicTrackingLink({
@@ -3842,6 +3894,18 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       rawText,
     );
   if (isWrongReplyComplaint) {
+    if (!skipPersist) {
+      recordReinforcementFeedback({
+        chatKey: params.chatKey,
+        reward: -1,
+        signal: 'customer_flagged_wrong_reply',
+        querySnippet: rawText,
+      });
+      appendReasoningStep(reasoningTrail, 'wrong_reply_complaint_detected', 'Deleting previous bot message and cross-checking saved Marka', 0.96);
+      reasoningTrail.outcome = 'deleted_and_corrected';
+      reasoningTrail.finalConfidence = 0.96;
+      persistReasoningTrail(reasoningTrail);
+    }
     const savedMarkasForFix = extractSavedContactMarkaTokens({
       senderName: params.senderName,
       chatKey: params.chatKey,
@@ -4989,6 +5053,19 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       extractedMarkas: entities.markas,
       partyVerifiedMatch: shouldReply && Boolean(matchedReceipt),
     }).catch(() => {});
+  }
+
+  if (!skipPersist) {
+    appendReasoningStep(
+      reasoningTrail,
+      'final_response_decision',
+      `source=${candidateSource} | shouldReply=${shouldReply} | conf=${candidateConf.toFixed(2)} | kvm4=${kvm4Policy.mode}`,
+      candidateConf,
+    );
+    reasoningTrail.finalSource = candidateSource;
+    reasoningTrail.finalConfidence = candidateConf;
+    reasoningTrail.outcome = leakAudit.isPrivate ? 'blocked_privacy' : shouldReply ? 'replied' : 'silent_handoff';
+    persistReasoningTrail(reasoningTrail);
   }
 
   if (!shouldReply) {

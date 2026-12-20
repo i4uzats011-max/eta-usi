@@ -268,6 +268,30 @@ export default function DeveloperAiUsagePivotPanel() {
   const pivotByProviderKey: PivotRow[] = Array.isArray(data?.pivotByProviderKey) ? data.pivotByProviderKey : [];
   const pivotByAction: ActionPivotRow[] = Array.isArray(data?.pivotByAction) ? data.pivotByAction : [];
   const autonomousLoopStatus = data?.autonomousLoopStatus || null;
+  const kvm4Policy = data?.kvm4ResourcePolicy || null;
+  const reasoningAndDistillation = data?.reasoningAndDistillation || { recentTrails: [], distillation: null, rewards: null };
+  const approvalProposals: Array<{
+    id: string;
+    createdAt: string;
+    category: string;
+    title: string;
+    reason: string;
+    proposedAction: string;
+    status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  }> = Array.isArray(data?.approvalProposals) ? data.approvalProposals : [];
+
+  const handleApprovalDecision = async (id: string, decision: 'APPROVED' | 'REJECTED') => {
+    try {
+      const res = await fetch('/api/developer/ai-usage-pivot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, decision }),
+      });
+      if (res.ok) loadData();
+    } catch {
+      // non-fatal
+    }
+  };
   const liveKeyPool = data?.liveKeyPool || {
     usageCeilingPct: 80,
     l1CacheHitCount: 0,
@@ -364,6 +388,132 @@ export default function DeveloperAiUsagePivotPanel() {
                 {' '}· Master Anti-Overfit: <strong className="text-white">{autonomousLoopStatus.masterRecursive.overfitRisk}</strong> ({autonomousLoopStatus.masterRecursive.moduleCount} ML modules)
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* KVM 4 Resource Manager + Distillation + Reward + Approval Queue Strip */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+        {kvm4Policy && (
+          <div className={`rounded-2xl bg-slate-900 border p-4 ${
+            kvm4Policy.mode === 'GREEN' ? 'border-emerald-500/30' : kvm4Policy.mode === 'YELLOW' ? 'border-amber-500/40' : 'border-rose-500/50'
+          }`}>
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span className="text-slate-300">KVM 4 Autonomous Resource Manager</span>
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                kvm4Policy.mode === 'GREEN' ? 'bg-emerald-500/20 text-emerald-300' : kvm4Policy.mode === 'YELLOW' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-500/20 text-rose-300'
+              }`}>
+                {kvm4Policy.mode} · {kvm4Policy.maxInferenceScaleFactor}x Compute
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-2 text-xs font-mono">
+              <div className="rounded-lg bg-slate-950/70 px-2.5 py-1.5">
+                <div className="text-[10px] text-slate-400">CPU ({kvm4Policy.cpuCores} vCPU)</div>
+                <div className="text-sm font-black text-white">{kvm4Policy.cpuLoadPct}%</div>
+              </div>
+              <div className="rounded-lg bg-slate-950/70 px-2.5 py-1.5">
+                <div className="text-[10px] text-slate-400">RAM ({kvm4Policy.usedRamGb}/{kvm4Policy.totalRamGb} GB)</div>
+                <div className="text-sm font-black text-white">{kvm4Policy.ramUsedPct}%</div>
+              </div>
+            </div>
+            <div className="text-[10px] text-slate-400 mt-2">{kvm4Policy.recommendation}</div>
+          </div>
+        )}
+
+        <div className="rounded-2xl bg-slate-900 border border-cyan-500/30 p-4">
+          <div className="text-xs font-bold text-cyan-300">Nightly Model Distillation &amp; Reward Score (12AM–7AM IST)</div>
+          <div className="mt-2 grid grid-cols-2 gap-2 text-xs font-mono">
+            <div className="rounded-lg bg-slate-950/70 px-2.5 py-1.5">
+              <div className="text-[10px] text-slate-400">Distilled Student Pairs</div>
+              <div className="text-sm font-black text-white">
+                {reasoningAndDistillation?.distillation?.distilledRecordsCount ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg bg-slate-950/70 px-2.5 py-1.5">
+              <div className="text-[10px] text-slate-400">Golden Eval / Rewards</div>
+              <div className="text-sm font-black text-emerald-300">
+                {reasoningAndDistillation?.distillation?.goldenEvalAccuracyPct ?? 100}% · +{reasoningAndDistillation?.rewards?.positiveCount ?? 0}/-{reasoningAndDistillation?.rewards?.negativeCount ?? 0}
+              </div>
+            </div>
+          </div>
+          <div className="text-[10px] text-slate-400 mt-2">
+            Teachers (Cloud/Human) → Local Students (Gemma 4 / Llama 3.1) · Auto-Rollback Protected
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-slate-900 border border-purple-500/30 p-4">
+          <div className="flex items-center justify-between text-xs font-bold text-purple-300">
+            <span>Autonomous Architecture &amp; Resource Proposals</span>
+            <span className="font-mono text-[10px] text-slate-400">
+              {approvalProposals.filter((p) => p.status === 'PENDING').length} Pending
+            </span>
+          </div>
+          <div className="mt-2 space-y-2 max-h-28 overflow-y-auto">
+            {approvalProposals.length === 0 ? (
+              <div className="text-[11px] text-slate-400">
+                कोई पेंडिंग परमिशन रिक्वेस्ट नहीं — नए मॉडल/API/आर्किटेक्चर बदलाव से पहले सिस्टम यहाँ आपकी मंज़ूरी मांगेगा।
+              </div>
+            ) : (
+              approvalProposals.slice(0, 4).map((p) => (
+                <div key={p.id} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2 space-y-1">
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-white">
+                    <span className="truncate">{p.title}</span>
+                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-black shrink-0 ${
+                      p.status === 'PENDING' ? 'bg-amber-500/20 text-amber-300' : p.status === 'APPROVED' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                    }`}>{p.status}</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400">{p.proposedAction}</div>
+                  {p.status === 'PENDING' && (
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleApprovalDecision(p.id, 'APPROVED')}
+                        className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleApprovalDecision(p.id, 'REJECTED')}
+                        className="px-2 py-0.5 rounded bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-bold"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Recent Auditable Reasoning Trails (Adaptive Computation + MoE Sparse Routing) */}
+      {Array.isArray(reasoningAndDistillation?.recentTrails) && reasoningAndDistillation.recentTrails.length > 0 && (
+        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-2">
+          <div className="text-xs font-black text-white">
+            Recent AI Reasoning Trails (Adaptive Computation + MoE Top-K Routing + Verification Audit)
+          </div>
+          <div className="space-y-1.5 max-h-40 overflow-y-auto">
+            {reasoningAndDistillation.recentTrails.slice(0, 6).map((tr: any) => (
+              <div key={tr.trailId} className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="font-bold text-white">{tr.chatKey}</span>
+                  <span className="text-slate-400"> · &ldquo;{tr.queryPreview}&rdquo;</span>
+                </div>
+                <div className="flex items-center gap-2 font-mono text-[10px] shrink-0">
+                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300">
+                    MoE: {tr.moeDecision?.primaryExpert}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300">
+                    {tr.adaptivePlan?.inferenceTimeScaleFactor}x Compute
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                    {tr.outcome} ({Math.round((tr.finalConfidence || 0) * 100)}%)
+                  </span>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

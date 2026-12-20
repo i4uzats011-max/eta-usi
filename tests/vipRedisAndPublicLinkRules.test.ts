@@ -13,6 +13,13 @@ import {
 } from '@/lib/whatsappVectorMlModel';
 import { evaluateAntiOverfitGuard, executeTransformedNestedLoop } from '@/lib/masterRecursiveMlController';
 import {
+  computeAdaptiveInferenceBudget,
+  createReasoningTrail,
+  evaluateKvm4ResourcePolicy,
+  routeMixtureOfExperts,
+  shouldRollbackDistillation,
+} from '@/lib/adaptiveMoeDistillationEngine';
+import {
   generateVipExcelReport,
   generateVipJpgReportSpec,
   generateVipPdfReport,
@@ -448,4 +455,94 @@ test('Central Master Recursive ML Controller anti-overfitting guard prevents dri
   for (const layer of nested.nestedLayers) {
     assert.ok(layer.regularizedWeight >= 0.65 && layer.regularizedWeight <= 0.92);
   }
+});
+
+test('Adaptive Computation, MoE Sparse Router, Distillation Auto-Rollback, Reasoning Trail, and KVM 4 Resource Manager work cleanly', () => {
+  // 1. KVM 4 Resource Manager Policy (GREEN vs RED self-protection)
+  const greenKvm = evaluateKvm4ResourcePolicy({
+    cpuCores: 4,
+    cpuLoad1m: 1.2,
+    totalRamBytes: 16 * 1024 ** 3,
+    freeRamBytes: 12 * 1024 ** 3,
+  });
+  assert.equal(greenKvm.mode, 'GREEN');
+  assert.equal(greenKvm.allowNightlyTraining, true);
+  assert.equal(greenKvm.maxInferenceScaleFactor, 3);
+
+  const redKvm = evaluateKvm4ResourcePolicy({
+    cpuCores: 4,
+    cpuLoad1m: 3.8,
+    totalRamBytes: 16 * 1024 ** 3,
+    freeRamBytes: 1.5 * 1024 ** 3,
+  });
+  assert.equal(redKvm.mode, 'RED');
+  assert.equal(redKvm.allowNightlyTraining, false);
+  assert.equal(redKvm.allowLocalOllamaHeavy, false);
+  assert.equal(redKvm.maxInferenceScaleFactor, 1);
+
+  // 2. Adaptive Computation + Inference-Time Compute (VIP 15-30s vs Public 30s-5min, throttled on RED KVM)
+  const vipBudget = computeAdaptiveInferenceBudget({
+    isVip: true,
+    hasImageOrPdf: false,
+    queryLength: 45,
+    hasReceiptOrContainerToken: true,
+    isExportReportRequest: true,
+    resourcePolicy: greenKvm,
+  });
+  assert.equal(vipBudget.computeTier, 'tier2_vip_express');
+  assert.ok(vipBudget.maxLatencyMs <= 30000);
+  assert.equal(vipBudget.inferenceTimeScaleFactor, 2);
+
+  const pubDeep = computeAdaptiveInferenceBudget({
+    isVip: false,
+    hasImageOrPdf: true,
+    queryLength: 50,
+    hasReceiptOrContainerToken: true,
+    resourcePolicy: greenKvm,
+  });
+  assert.equal(pubDeep.computeTier, 'tier3_deep_inference_verify');
+  assert.equal(pubDeep.inferenceTimeScaleFactor, 3);
+  assert.equal(pubDeep.enableTwoPassVision, true);
+
+  const pubThrottledOnRed = computeAdaptiveInferenceBudget({
+    isVip: false,
+    hasImageOrPdf: true,
+    queryLength: 50,
+    hasReceiptOrContainerToken: true,
+    resourcePolicy: redKvm,
+  });
+  assert.equal(pubThrottledOnRed.inferenceTimeScaleFactor, 1);
+
+  // 3. Mixture of Experts (MoE) Sparse Top-K Routing
+  const imgMoe = routeMixtureOfExperts({
+    queryText: 'Check this Chinese receipt photo',
+    isVip: false,
+    hasImageOrPdf: true,
+    hasReceiptToken: true,
+  });
+  assert.equal(imgMoe.primaryExpert, 'receipt_ocr_vision_expert');
+  assert.equal(imgMoe.selectedExperts.length, 2);
+
+  const vipMoe = routeMixtureOfExperts({
+    queryText: 'USSI-380 loading list excel and pdf bhejo',
+    isVip: true,
+    hasImageOrPdf: false,
+    hasContainerToken: true,
+  });
+  assert.equal(vipMoe.primaryExpert, 'logistics_sql_vip_expert');
+
+  // 4. Model Distillation Golden Eval Auto-Rollback Guard
+  assert.equal(shouldRollbackDistillation({ newAccuracyPct: 86.0, previousBestAccuracyPct: 92.0, sampleCount: 25 }), true);
+  assert.equal(shouldRollbackDistillation({ newAccuracyPct: 94.5, previousBestAccuracyPct: 92.0, sampleCount: 25 }), false);
+
+  // 5. Reasoning Trail Creation
+  const trail = createReasoningTrail({
+    chatKey: 'Mark WINK/25/AQZ/OMN',
+    isVip: false,
+    queryText: 'Receipt 261202047 status',
+    adaptivePlan: pubDeep,
+    moeDecision: imgMoe,
+  });
+  assert.equal(trail.steps.length, 2);
+  assert.equal(trail.moeDecision.primaryExpert, 'receipt_ocr_vision_expert');
 });

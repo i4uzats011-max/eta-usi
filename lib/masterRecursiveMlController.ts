@@ -6,6 +6,13 @@ import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import WhatsappQaVector from '@/models/WhatsappQaVector';
 import { runRecursiveMlSelfImprovement } from '@/lib/whatsappVectorMlModel';
+import {
+  evaluateKvm4ResourcePolicy,
+  queueAutonomousApprovalProposal,
+  runNightlyModelDistillation,
+  type Kvm4ResourcePolicy,
+  type NightlyDistillationSummary,
+} from '@/lib/adaptiveMoeDistillationEngine';
 
 export interface AntiOverfitMetrics {
   totalVectors: number;
@@ -59,6 +66,8 @@ export interface CentralMasterRecursiveResult {
   maxMetaDepth: number;
   converged: boolean;
   antiOverfit: AntiOverfitDecision;
+  kvm4ResourcePolicy: Kvm4ResourcePolicy;
+  nightlyDistillation: NightlyDistillationSummary | null;
   globalLoopTransformation: LoopTransformationSummary;
   modules: MasterModuleReport[];
   metaHistory: Array<{
@@ -372,6 +381,15 @@ export async function runCentralMasterRecursiveController(params: {
     });
   }
 
+  // Evaluate KVM 4 Autonomous Resource Policy (4 vCPU / 16 GB RAM self-throttling)
+  const kvm4ResourcePolicy = evaluateKvm4ResourcePolicy();
+
+  // Run Teacher -> Student Nightly Model Distillation with Golden Eval + Auto-Rollback ONLY when KVM 4 is GREEN!
+  let nightlyDistillation: NightlyDistillationSummary | null = null;
+  if (kvm4ResourcePolicy.allowNightlyTraining) {
+    nightlyDistillation = await runNightlyModelDistillation().catch(() => null);
+  }
+
   // Run Nested Learning + Loop Transformation across EVERY supervised ML module + Global Master Controller
   const nestedTargetW = antiOverfit.clampedConfidenceThreshold;
   const nestedBaseLr = Math.min(0.6, Math.max(0.15, antiOverfit.dampenedLearningRate * 0.5));
@@ -459,6 +477,43 @@ export async function runCentralMasterRecursiveController(params: {
         l2Decay,
       }),
     },
+    {
+      moduleId: 'adaptive_moe_distillation_engine',
+      label: 'Adaptive Compute + MoE + Teacher->Student Distillation',
+      status: nightlyDistillation?.rolledBack ? 'REGULARIZED' : 'HEALTHY',
+      metrics: {
+        distillationStatus: nightlyDistillation?.status || 'DEFERRED_BY_KVM4_LOAD',
+        distilledRecords: nightlyDistillation?.distilledRecordsCount || 0,
+        goldenEvalAccuracyPct: nightlyDistillation?.goldenEvalAccuracyPct || 0,
+        rolledBack: Boolean(nightlyDistillation?.rolledBack),
+      },
+      nestedLearning: executeTransformedNestedLoop({
+        moduleId: 'adaptive_moe_distillation_engine',
+        initialWeight: 0.85,
+        targetWeight: nightlyDistillation?.rolledBack ? 0.88 : 0.86,
+        baseLearningRate: nestedBaseLr,
+        l2Decay,
+      }),
+    },
+    {
+      moduleId: 'kvm4_resource_manager_ml',
+      label: 'KVM 4 Autonomous Resource Manager (4 vCPU / 16 GB RAM)',
+      status: kvm4ResourcePolicy.mode === 'RED' ? 'DEGRADED' : kvm4ResourcePolicy.mode === 'YELLOW' ? 'REGULARIZED' : 'HEALTHY',
+      metrics: {
+        mode: kvm4ResourcePolicy.mode,
+        cpuLoadPct: kvm4ResourcePolicy.cpuLoadPct,
+        ramUsedPct: kvm4ResourcePolicy.ramUsedPct,
+        freeRamGb: kvm4ResourcePolicy.freeRamGb,
+        maxInferenceScaleFactor: kvm4ResourcePolicy.maxInferenceScaleFactor,
+      },
+      nestedLearning: executeTransformedNestedLoop({
+        moduleId: 'kvm4_resource_manager_ml',
+        initialWeight: 0.80,
+        targetWeight: kvm4ResourcePolicy.mode === 'GREEN' ? 0.80 : 0.88,
+        baseLearningRate: nestedBaseLr,
+        l2Decay,
+      }),
+    },
   ];
 
   const converged = antiOverfit.shouldEarlyStop || !antiOverfit.regularizationApplied || metaDepth <= maxMetaDepth;
@@ -473,11 +528,31 @@ export async function runCentralMasterRecursiveController(params: {
     maxMetaDepth,
     converged,
     antiOverfit,
+    kvm4ResourcePolicy,
+    nightlyDistillation,
     globalLoopTransformation,
     modules,
     metaHistory,
     completedAt: new Date().toISOString(),
   };
+
+  // Proactive Human-in-the-Loop Approval Proposals (surfaced in Developer Tab — NEVER applied without explicit Approve!)
+  if (kvm4ResourcePolicy.mode === 'RED') {
+    queueAutonomousApprovalProposal({
+      category: 'resource_scale',
+      title: `KVM 4 Resource Pressure Alert (${kvm4ResourcePolicy.ramUsedPct}% RAM / ${kvm4ResourcePolicy.cpuLoadPct}% CPU)`,
+      reason: kvm4ResourcePolicy.recommendation,
+      proposedAction: 'Approve lighter Student quantization (gemma2:2b fallback) or KVM upgrade before resuming heavy local batching.',
+    });
+  }
+  if (recentAiCalls >= 20 && recentAiErrorRatePct > 25) {
+    queueAutonomousApprovalProposal({
+      category: 'api_key',
+      title: `Cloud AI Error Rate ${recentAiErrorRatePct}% — Rotate/Refresh External API Keys or Shift More Traffic to Local MoE`,
+      reason: `${recentAiErrors} of ${recentAiCalls} recent 24h AI calls returned errors (429/401). Local Gemma 4 + Llama 3.1 are healthy.`,
+      proposedAction: 'Approve shifting 10% more non-VIP chat routing to Local Student MoE (Gemma 4 / Llama 3.1) and replacing expired cloud key slots.',
+    });
+  }
 
   // Persist into Master ML Hub DB + local VPS JSON snapshot
   if (msDoc) {

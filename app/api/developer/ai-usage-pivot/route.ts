@@ -5,6 +5,12 @@ import { getAuthenticatedUser, isAnyAuthenticated, isDeveloperAuthenticated } fr
 import { connectToDatabase } from '@/lib/mongodb';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import { getDetailedAiKeyPoolSnapshot } from '@/lib/aiGatewayBalancer';
+import {
+  decideAutonomousApprovalProposal,
+  evaluateKvm4ResourcePolicy,
+  readAutonomousApprovalProposals,
+  readReasoningTrailsAndDistillationSnapshot,
+} from '@/lib/adaptiveMoeDistillationEngine';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
@@ -412,5 +418,30 @@ export async function GET(request: NextRequest) {
     pivotByAction,
     liveKeyPool,
     autonomousLoopStatus: readAutonomousLoopStatus(),
+    kvm4ResourcePolicy: evaluateKvm4ResourcePolicy(),
+    reasoningAndDistillation: readReasoningTrailsAndDistillationSnapshot(),
+    approvalProposals: readAutonomousApprovalProposals(),
   });
+}
+
+export async function POST(request: NextRequest) {
+  const user = await getAuthenticatedUser(request);
+  if (!user || !isAnyAuthenticated(request) || !isDeveloperAuthenticated(request)) {
+    return NextResponse.json({ error: 'Developer authentication required' }, { status: 401 });
+  }
+  try {
+    const body = await request.json();
+    const id = String(body?.id || '').trim();
+    const decision = String(body?.decision || '').toUpperCase();
+    if (!id || (decision !== 'APPROVED' && decision !== 'REJECTED')) {
+      return NextResponse.json({ error: 'Invalid proposal id or decision' }, { status: 400 });
+    }
+    const updated = decideAutonomousApprovalProposal(id, decision);
+    if (!updated) {
+      return NextResponse.json({ error: 'Proposal not found' }, { status: 404 });
+    }
+    return NextResponse.json({ success: true, proposal: updated });
+  } catch (err: any) {
+    return NextResponse.json({ error: err?.message || 'Approval update failed' }, { status: 500 });
+  }
 }
