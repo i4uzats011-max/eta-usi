@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, Plus, Trash2, FileDown, CheckCircle2, Calculator } from 'lucide-react';
 import { buildTallySalesInvoicePdfDoc } from '@/lib/tallyInvoicePdf';
 
@@ -133,10 +133,12 @@ export default function TallyVoucherModal({
   onSaved,
   onBanner,
 }: Props) {
+  const formRef = useRef<HTMLFormElement | null>(null);
   const [vType, setVType] = useState<TallyModalVoucherType>(initialType);
   const [primaryLedgerId, setPrimaryLedgerId] = useState(initialLedgerId || '');
   const [contraLedgerId, setContraLedgerId] = useState('');
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [manualVoucherNo, setManualVoucherNo] = useState('');
   const [amount, setAmount] = useState('');
   const [paymentMode, setPaymentMode] = useState('BANK');
   const [referenceNo, setReferenceNo] = useState('');
@@ -175,7 +177,30 @@ export default function TallyVoucherModal({
 
   useEffect(() => {
     setVType(initialType);
+    setManualVoucherNo('');
   }, [initialType, isOpen]);
+
+  // Tally Prime modal shortcuts: Ctrl+Enter / Ctrl+A to save voucher, Esc to close
+  useEffect(() => {
+    if (!isOpen) return;
+    const onModalKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      } else if (e.ctrlKey && (e.key === 'Enter' || e.key.toLowerCase() === 'a')) {
+        e.preventDefault();
+        if (!saving) formRef.current?.requestSubmit();
+      } else if (e.ctrlKey && e.key === 'F8') {
+        e.preventDefault();
+        setVType('CREDIT_NOTE');
+      } else if (e.ctrlKey && e.key === 'F9') {
+        e.preventDefault();
+        setVType('DEBIT_NOTE');
+      }
+    };
+    window.addEventListener('keydown', onModalKey);
+    return () => window.removeEventListener('keydown', onModalKey);
+  }, [isOpen, onClose, saving]);
 
   useEffect(() => {
     if (initialLedgerId) setPrimaryLedgerId(initialLedgerId);
@@ -252,7 +277,7 @@ export default function TallyVoucherModal({
 
     const doc = buildTallySalesInvoicePdfDoc({
       companyName: 'U.S INTERNATIONAL',
-      invoiceNo: customVoucherNo || referenceNo || 'DRAFT-INV',
+      invoiceNo: customVoucherNo || manualVoucherNo.trim() || referenceNo || 'DRAFT-INV',
       dated: date,
       consigneeName: party?.ledgerName || 'Cash Customer',
       buyerName: party?.ledgerName || 'Cash Customer',
@@ -275,6 +300,7 @@ export default function TallyVoucherModal({
     try {
       let payload: any = {
         entryType: vType,
+        voucherNo: manualVoucherNo.trim() || undefined,
         date,
         paymentMode,
         referenceNo: referenceNo.trim(),
@@ -313,7 +339,7 @@ export default function TallyVoucherModal({
       } else {
         if (!primaryLedgerId) throw new Error('Please select an Active Primary Ledger.');
         const effectiveAmount =
-          supportsStockBilling && stockGrandTotal > 0 ? stockGrandTotal : Math.abs(Number(amount) || 0);
+          Math.abs(Number(amount) || 0) || (supportsStockBilling ? stockGrandTotal : 0);
         if (effectiveAmount <= 0) {
           throw new Error('Amount must be greater than 0 (enter Rate × Unit Qty or direct Amount).');
         }
@@ -397,14 +423,14 @@ export default function TallyVoucherModal({
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+        <form ref={formRef} onSubmit={handleSubmit} className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
           {activeLedgers.length === 0 && (
             <div className="p-3 rounded-xl bg-amber-950/60 border border-amber-700/50 text-amber-200">
               No <b>Active Ledgers</b> found! Pending-Mobile ledgers from Master Import must first have a Primary Mobile No. added in <b>Chart of Accounts</b> before voucher posting.
             </div>
           )}
 
-          {/* Header Date / Payment Mode / Ref */}
+          {/* Header Date / Manual Voucher No / Payment Mode / Ref */}
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
             <div>
               <label className="block font-mono uppercase text-slate-400 mb-1">Voucher Date *</label>
@@ -412,6 +438,16 @@ export default function TallyVoucherModal({
                 type="date"
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-mono uppercase text-slate-400 mb-1">Voucher No. (Auto / Manual)</label>
+              <input
+                type="text"
+                value={manualVoucherNo}
+                onChange={(e) => setManualVoucherNo(e.target.value)}
+                placeholder="Auto VCH-xxxx or manual no."
                 className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white font-mono"
               />
             </div>
@@ -429,7 +465,7 @@ export default function TallyVoucherModal({
                 <option value="OTHER">Credit / On Account</option>
               </select>
             </div>
-            <div className="sm:col-span-2">
+            <div>
               <label className="block font-mono uppercase text-slate-400 mb-1">
                 Reference / Bill No. / UTR
               </label>

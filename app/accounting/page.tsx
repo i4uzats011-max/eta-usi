@@ -475,9 +475,17 @@ export default function AccountingProfilePage() {
         e.preventDefault();
         setTallyModalType('JOURNAL');
         setShowTallyVoucherModal(true);
+      } else if (e.ctrlKey && e.key === 'F8') {
+        e.preventDefault();
+        setTallyModalType('CREDIT_NOTE');
+        setShowTallyVoucherModal(true);
       } else if (e.key === 'F8') {
         e.preventDefault();
         setTallyModalType('SALE');
+        setShowTallyVoucherModal(true);
+      } else if (e.ctrlKey && e.key === 'F9') {
+        e.preventDefault();
+        setTallyModalType('DEBIT_NOTE');
         setShowTallyVoucherModal(true);
       } else if (e.key === 'F9') {
         e.preventDefault();
