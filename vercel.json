@@ -1,18 +1,5 @@
 {
   "framework": null,
-  "installCommand": "echo 'Zero-CPU Vercel Edge Redirect Proxy'",
-  "buildCommand": "mkdir -p .vercel_proxy_out && printf 'OK_REDIRECT_V2' > .vercel_proxy_out/health.txt",
-  "outputDirectory": ".vercel_proxy_out",
-  "redirects": [
-    {
-      "source": "/",
-      "destination": "https://easyaccountindia.tech/",
-      "permanent": false
-    },
-    {
-      "source": "/:path*",
-      "destination": "https://easyaccountindia.tech/:path*",
-      "permanent": false
-    }
-  ]
+  "installCommand": "echo 'Skipping npm install for zero-CPU Vercel Build Output v3 Redirect'",
+  "buildCommand": "mkdir -p .vercel/output/static && printf 'OK_BO3' > .vercel/output/static/health.txt && printf '{\"version\":3,\"routes\":[{\"src\":\"^/(.*)$\",\"status\":307,\"headers\":{\"Location\":\"https://easyaccountindia.tech/$1\"}}]}' > .vercel/output/config.json"
 }

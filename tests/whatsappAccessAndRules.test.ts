@@ -392,6 +392,19 @@ test(
       assert.match(codeContRes.replyText, /MORNING/);
       assert.doesNotMatch(codeContRes.replyText, /USSI-383|MSCU9876543|COSCO/i);
 
+      // 3b. "ETA USI 380" (1 S) inside a chat whose history had receipt 261215042 must reply with USI 380 ETA (NEVER hijack to old receipt!)
+      const usiWithHistRes = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'unknown_user_cont_hist',
+        senderPhone: '9811122233',
+        messageText: 'ETA USI 380',
+        recentChatContext: 'Client: Receipt 261215042 status?\nMe: Receipt #261215042 transit mein hai',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(usiWithHistRes.shouldReply, true);
+      assert.match(usiWithHistRes.replyText, /USI 380/);
+      assert.doesNotMatch(usiWithHistRes.replyText, /261215042|\/track\/|MSCU1234567/i);
+
       // 4a. Non-VIP Marka query WITHOUT profile/phone/document match -> blocked cleanly, asks for receipt/container/slip
       const deniedMarka = await analyzeAndRespondWhatsappQuery({
         chatKey: 'stranger_marka',

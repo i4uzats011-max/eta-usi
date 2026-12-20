@@ -1633,7 +1633,12 @@ async function answerVipWhatsappFullQuery(params: {
   const allContTokens = Array.from(new Set([...containerTokens, ...(extraContCode ? [extraContCode] : [])]));
   for (const ct of allContTokens.slice(0, 4)) {
     const esc = ct.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const cRx = /^\d{2,5}$/.test(ct) ? new RegExp(`(?:^|[-_ ])${esc}$`, 'i') : new RegExp(`^${esc}$`, 'i');
+    const usiM = /^(?:USS?I)[-_ ]?0*(\d{1,5})$/i.exec(ct);
+    const cRx = usiM
+      ? new RegExp(`^USS?I[-_ ]?0*${usiM[1]}$`, 'i')
+      : /^\d{1,5}$/.test(ct)
+      ? new RegExp(`(?:^|[-_ ])0*${esc}$`, 'i')
+      : new RegExp(`^${esc}$`, 'i');
     const cDoc: any = await Container.findOne({ $or: [{ container: cRx }, { containerNumber: cRx }] })
       .select('container containerNumber shippingLine vesselName shippedFrom shippedTo currentLocation portDate railOutDate loadingDate destinationDate eta rawEta deliveryDate isDelivered status remarks')
       .lean()
@@ -2366,10 +2371,16 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
-  // Process EVERY receipt number mentioned in message OR from chat history when user says bare "ETA"
+  // Process EVERY receipt number mentioned in message OR from chat history ONLY when user did not explicitly query a container/marka
+  const hasExplicitContainerQuery =
+    entities.containers.length > 0 ||
+    /\b(?:USSI|USI|MM)[-_ ]?\d{1,5}\b/i.test(combinedQuery) ||
+    /\b(?:container|shipment)\b[^\d]{0,12}\d{1,5}\b/i.test(combinedQuery);
   const targetReceipts =
     entities.receipts.length > 0
       ? entities.receipts
+      : hasExplicitContainerQuery || hasExplicitOrKnownMarkaIntent
+      ? []
       : historyReceipts.length > 0
       ? historyReceipts
       : isFollowUpTrackingQuestion && contextEntities.receipts.length > 0
@@ -2646,11 +2657,14 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     queriedContainerTokenAllowed = cleanCont;
     allowedContainerCodes.push(cleanCont, userDisplayCont);
     const esc = cleanCont.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const rxCont = new RegExp(`^${esc}$`, 'i');
+    const usiNumM = /^(?:USS?I)[-_ ]?0*(\d{1,5})$/i.exec(cleanCont);
+    const rxCont = usiNumM
+      ? new RegExp(`^USS?I[-_ ]?0*${usiNumM[1]}$`, 'i')
+      : new RegExp(`^${esc}$`, 'i');
     const looseRx = matchedSundayKiteRegex
       ? matchedSundayKiteRegex
       : /^\d{1,5}$/.test(cleanCont)
-      ? new RegExp(`(?:^|[-_ ])${esc}$`, 'i')
+      ? new RegExp(`(?:^|[-_ ])0*${esc}$`, 'i')
       : rxCont;
 
     const contDoc = await Container.findOne({ $or: [{ container: looseRx }, { containerNumber: looseRx }] })

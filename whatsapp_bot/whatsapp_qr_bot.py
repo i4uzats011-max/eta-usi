@@ -598,7 +598,7 @@ def _human_mouse_hover(page: Any, box: Any) -> None:
 
 
 def _human_type_and_send(page: Any, text: str, slow_human_typing: bool = False) -> bool:
-    """Human-like anti-ban typing: focuses box first (shows live typing indicator), variable speed, word pauses & realistic dwell."""
+    """Human-like anti-ban typing using Unicode-safe chunked insert_text (100% reliable for Hindi/Chinese/Tamil/Punjabi/Emojis & URLs)."""
     box = _locate_message_composer(page)
     if box is None:
         return False
@@ -606,37 +606,25 @@ def _human_type_and_send(page: Any, text: str, slow_human_typing: bool = False) 
     box.click()
     t_start = time.time()
     # Focus pause inside composer so recipient visibly sees 'typing...' before text finishes
-    time.sleep(random.uniform(1.4, 2.8) if slow_human_typing else random.uniform(0.65, 1.45))
-    typo_used = False
-    word_counter = 0
-    for ch in text:
-        if ch == "\n":
+    time.sleep(random.uniform(1.0, 2.0) if slow_human_typing else random.uniform(0.5, 1.1))
+    lines = str(text or "").split("\n")
+    for l_idx, line in enumerate(lines):
+        if l_idx > 0:
             page.keyboard.press("Shift+Enter")
-            time.sleep(random.uniform(0.30, 0.75) if slow_human_typing else random.uniform(0.15, 0.35))
-            continue
-        if not typo_used and ch.isalpha() and ch.isascii() and random.random() < 0.08:
-            typo_used = True
-            wrong = random.choice("aeiourstn")
-            page.keyboard.type(wrong, delay=random.randint(75, 145) if slow_human_typing else random.randint(55, 115))
-            time.sleep(random.uniform(0.24, 0.52))
-            page.keyboard.press("Backspace")
-            time.sleep(random.uniform(0.18, 0.38))
-        delay_ms = random.randint(78, 172) if slow_human_typing else random.randint(48, 130)
-        page.keyboard.type(ch, delay=delay_ms)
-        if ch in (".", ",", "?", "।", "!"):
-            time.sleep(random.uniform(0.35, 0.85) if slow_human_typing else random.uniform(0.18, 0.48))
-        elif ch == " ":
-            word_counter += 1
-            if slow_human_typing and word_counter % random.randint(4, 7) == 0:
-                time.sleep(random.uniform(0.30, 0.85))
-            elif random.random() < 0.16:
-                time.sleep(random.uniform(0.14, 0.36))
+            time.sleep(random.uniform(0.18, 0.42) if slow_human_typing else random.uniform(0.08, 0.22))
+        words = re.findall(r"\S+\s*", line)
+        for w in words:
+            try:
+                page.keyboard.insert_text(w)
+            except Exception:
+                page.keyboard.type(w, delay=30)
+            time.sleep(random.uniform(0.08, 0.20) if slow_human_typing else random.uniform(0.03, 0.09))
     if slow_human_typing:
-        target_min_sec = min(14.0, max(5.5, len(text) * 0.11))
+        target_min_sec = min(9.0, max(3.0, len(text) * 0.03))
         elapsed_typing = time.time() - t_start
         if elapsed_typing < target_min_sec:
-            time.sleep(target_min_sec - elapsed_typing + random.uniform(0.35, 0.95))
-    time.sleep(random.uniform(0.85, 1.75) if slow_human_typing else random.uniform(0.55, 1.35))
+            time.sleep(target_min_sec - elapsed_typing + random.uniform(0.2, 0.6))
+    time.sleep(random.uniform(0.45, 0.95))
     page.keyboard.press("Enter")
     time.sleep(0.65)
     # Fallback: if text still sits in composer, click visible Send button
