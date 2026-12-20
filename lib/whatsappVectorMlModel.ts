@@ -1188,6 +1188,8 @@ export interface WhatsappMlResponse {
   detectedLang?: string;
   isVipFullAccess?: boolean;
   suppressAutoAck?: boolean;
+  /** When customer flags a previous bot reply as wrong ("What is this", "galat", "not mine"), instructs the bot to Delete-for-Everyone its last outgoing message before correcting or handing off. */
+  deleteLastBotMessage?: boolean;
   /** Shown ONLY inside authenticated Private Employee /whatsapp portal so staff reply fast & reliably — NEVER auto-sent! */
   employeeInternalContext?: string;
   employeeSuggestedDraft?: string;
@@ -2813,6 +2815,168 @@ export async function autoTagPhoneFromSinglePublicTrackingLink(params: {
   }
 }
 
+const CONTACT_NAME_NON_MARKA_WORDS = new Set([
+  'MARK', 'MARKA', 'MR', 'MRS', 'MS', 'DR', 'SIR', 'JI', 'BHAI', 'BHAIYA', 'BRO', 'CLIENT', 'PARTY',
+  'CUSTOMER', 'GROUP', 'GRP', 'TEAM', 'OFFICE', 'CARGO', 'LOGISTICS', 'IMPORT', 'EXPORT', 'INDIA',
+  'CHINA', 'DELHI', 'MUMBAI', 'WHATSAPP', 'CHAT', 'USER', 'UNKNOWN', 'SANDBOX', 'TEST', 'EMPLOYEE',
+  'GENERAL', 'TRADERS', 'TRADING', 'ENTERPRISES', 'INTERNATIONAL', 'PVT', 'LTD', 'CO', 'INC',
+]);
+
+function normAlnumUpper(s: string): string {
+  return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Extracts explicit Marka tokens from a saved WhatsApp contact / group name and linked chat profile.
+ * Example: "Mark WINK/25/AQZ/OMN" -> ["WINK", "WINK25", "AQZ", "OMN"]
+ * Example: "+91 98765 43210" -> [] (phone-only unsaved contacts have no saved Marka constraint)
+ */
+export function extractSavedContactMarkaTokens(params: {
+  senderName?: string;
+  chatKey?: string;
+  profileMarkas?: string[];
+}): string[] {
+  const out = new Set<string>();
+  const addClean = (raw: string) => {
+    const clean = String(raw || '').trim().toUpperCase();
+    const alnum = normAlnumUpper(clean);
+    if (!alnum || alnum.length < 2) return;
+    if (/^\d+$/.test(alnum)) return; // pure numbers like "25" or phone digits alone aren't standalone markas
+    if (CONTACT_NAME_NON_MARKA_WORDS.has(alnum)) return;
+    out.add(alnum);
+  };
+
+  for (const pm of params.profileMarkas || []) {
+    addClean(pm);
+    for (const part of String(pm || '').split(/[/,|&()]+/)) addClean(part);
+  }
+
+  for (const label of [params.senderName || '', params.chatKey || '']) {
+    const raw = String(label || '').trim();
+    if (!raw || /^\+?\d[\d\s-]{7,}$/.test(raw)) continue; // unsaved phone number
+    // Combine adjacent alpha + number pairs across slash/hyphen (e.g. "WINK/25" -> "WINK25")
+    for (const m of raw.matchAll(/\b([A-Za-z]{2,10})[/\- ](\d{1,4})\b/g)) {
+      addClean(`${m[1]}${m[2]}`);
+      addClean(m[1]);
+    }
+    const stripped = raw.replace(/\b(?:marka|mark)\b/gi, ' ');
+    for (const seg of stripped.split(/[/,|&()]+/)) {
+      const segTrim = seg.trim();
+      if (!segTrim) continue;
+      addClean(segTrim);
+      for (const word of segTrim.split(/[\s_-]+/)) {
+        addClean(word);
+      }
+    }
+  }
+  return Array.from(out).slice(0, 16);
+}
+
+function doesRecordMatchMarkaTokens(doc: any, tokens: string[]): boolean {
+  if (!doc || tokens.length === 0) return false;
+  const recordFields = [doc.mainMarka, doc.subMarka, doc.party]
+    .map((x) => normAlnumUpper(String(x || '')))
+    .filter((x) => x.length >= 2 && x !== 'GENERALPARTY' && x !== 'UNMARKED');
+  if (recordFields.length === 0) return true; // record itself has no Marka set -> cannot contradict
+  for (const rf of recordFields) {
+    for (const tok of tokens) {
+      if (rf === tok) return true;
+      if (tok.length >= 3 && rf.length >= 3 && (rf.includes(tok) || tok.includes(rf))) return true;
+    }
+  }
+  return false;
+}
+
+function doesWarehouseMatchHints(warehouseVal: string, hints: string[]): boolean {
+  if (!hints.length) return true;
+  const whNorm = normAlnumUpper(warehouseVal);
+  if (!whNorm) return false;
+  return hints.some((h) => {
+    const hn = normAlnumUpper(h);
+    return Boolean(hn && (whNorm === hn || whNorm.includes(hn) || hn.includes(whNorm)));
+  });
+}
+
+/**
+ * Strict double-verified public receipt selector:
+ * 1. Filters by extracted Warehouse code (RS-21 / AS-14 / KS-29 / YW / GZ) when present (same receipt can exist in 2 warehouses!).
+ * 2. Disambiguates duplicate multi-warehouse receipts via Saved Contact/Group Marka & Image Marka; refuses to guess if still ambiguous.
+ * 3. Cross-checks the final receipt's Marka against the WhatsApp contact's saved Marka/Profile (e.g., blocks NOWI for "Mark WINK/25/AQZ/OMN"!).
+ * 4. If from an image whose OCR was NOT double-verified across 2 passes and contact has saved Markas, requires strict Marka match.
+ */
+export function selectVerifiedPublicReceiptCandidate(params: {
+  docs: any[];
+  warehouseHints: string[];
+  contactMarkas: string[];
+  imageMarkas?: string[];
+  fromImage?: boolean;
+  imageDoubleChecked?: boolean;
+}): {
+  doc: any | null;
+  blockedReason:
+    | ''
+    | 'warehouse_mismatch_silent_handoff'
+    | 'ambiguous_multi_warehouse_silent_handoff'
+    | 'contact_marka_mismatch_silent_handoff'
+    | 'low_confidence_image_ocr_silent_handoff';
+} {
+  const list = Array.isArray(params.docs) ? params.docs.filter(Boolean) : [];
+  if (list.length === 0) return { doc: null, blockedReason: '' };
+
+  let candidates = list;
+
+  // Step 1: Strict Warehouse filter when image/message specifies a warehouse code (RS-21 / AS-14 / KS-29 / etc.)
+  if (params.warehouseHints.length > 0) {
+    const whMatched = candidates.filter((d) => doesWarehouseMatchHints(String(d.warehouse || ''), params.warehouseHints));
+    if (whMatched.length === 0) {
+      return { doc: null, blockedReason: 'warehouse_mismatch_silent_handoff' };
+    }
+    candidates = whMatched;
+  }
+
+  // Step 2: Disambiguate if same receipt number exists across multiple warehouses / markas
+  if (candidates.length > 1) {
+    const distinctKeys = new Set(
+      candidates.map((d) => `${normAlnumUpper(d.warehouse || '')}:${normAlnumUpper(d.mainMarka || d.subMarka || '')}`),
+    );
+    if (distinctKeys.size > 1) {
+      const byContact =
+        params.contactMarkas.length > 0
+          ? candidates.filter((d) => doesRecordMatchMarkaTokens(d, params.contactMarkas))
+          : [];
+      if (byContact.length === 1) {
+        candidates = byContact;
+      } else if (params.imageMarkas && params.imageMarkas.length > 0) {
+        const byImg = candidates.filter((d) => doesRecordMatchMarkaTokens(d, params.imageMarkas!));
+        if (byImg.length === 1) {
+          candidates = byImg;
+        } else {
+          return { doc: null, blockedReason: 'ambiguous_multi_warehouse_silent_handoff' };
+        }
+      } else {
+        return { doc: null, blockedReason: 'ambiguous_multi_warehouse_silent_handoff' };
+      }
+    }
+  }
+
+  const chosen = candidates[0];
+
+  // Step 3: Saved WhatsApp Contact / Group Name <-> Receipt Marka Mismatch Guard (prevents sending NOWI to "Mark WINK/25/AQZ/OMN"!)
+  const hasExplicitDbMarka = Boolean(normAlnumUpper(chosen.mainMarka || chosen.subMarka || '').length >= 2);
+  if (params.contactMarkas.length > 0 && hasExplicitDbMarka) {
+    if (!doesRecordMatchMarkaTokens(chosen, params.contactMarkas)) {
+      return { doc: null, blockedReason: 'contact_marka_mismatch_silent_handoff' };
+    }
+  }
+
+  // Step 4: If receipt came from an image with single-pass unverified OCR and NO saved contact Marka verification, hand off to human instead of guessing
+  if (params.fromImage && params.imageDoubleChecked === false && params.contactMarkas.length === 0) {
+    return { doc: null, blockedReason: 'low_confidence_image_ocr_silent_handoff' };
+  }
+
+  return { doc: chosen, blockedReason: '' };
+}
+
 export async function analyzeAndRespondWhatsappQuery(params: {
   chatKey: string;
   accountOwnerPhone?: string;
@@ -3045,6 +3209,67 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       rawText,
       skipPersist: false,
     }).catch(() => null);
+  }
+
+  // Customer flagged previous bot reply as wrong ("What is this", "wrong", "galat", "not mine", "mera nahi hai"):
+  // Delete our last outgoing message for everyone, re-check their verified saved Marka, and either reply accurately or hand off silently to human!
+  const isWrongReplyComplaint =
+    !vipCheck.isVip &&
+    /\b(what\s+is\s+this|wrong(?:\s+(?:receipt|info|detail|marka|shipment|reply|message))?|galat|not\s+mine|not\s+my|mera\s+nahi|meri\s+nahi|ye\s+kya\s+bhej|yeh\s+kya|kiska\s+bhej|dusre\s+ka)\b|गलत|मेरा\s*नहीं|ये\s*क्या\s*भेज/i.test(
+      rawText,
+    );
+  if (isWrongReplyComplaint) {
+    const savedMarkasForFix = extractSavedContactMarkaTokens({
+      senderName: params.senderName,
+      chatKey: params.chatKey,
+      profileMarkas: Array.isArray(existingProfileDoc?.linkedMarkas) ? existingProfileDoc.linkedMarkas : [],
+    });
+    let correctedReply = '';
+    if (savedMarkasForFix.length > 0) {
+      const mkRxList = savedMarkasForFix.slice(0, 6).map((m) => {
+        const spaced = m.replace(/([A-Z])(\d)/g, '$1[-_/ ]?$2');
+        return new RegExp(`^${spaced}$`, 'i');
+      });
+      const verifiedSh: any[] = await Shipment.find({
+        $or: [{ mainMarka: { $in: mkRxList } }, { subMarka: { $in: mkRxList } }],
+        isDelivered: { $ne: true },
+      })
+        .sort({ createdAt: -1 })
+        .select('receipt warehouse mainMarka english commodity quantity weight volume container eta deliveryDate isDelivered status')
+        .limit(4)
+        .lean()
+        .catch(() => []);
+      if (verifiedSh.length > 0) {
+        const lines = verifiedSh.map((s) => {
+          const item = s.english || s.commodity || 'Cargo';
+          const qty = `${s.quantity || 0} CTN${s.weight ? ` / ${s.weight} KG` : ''}${s.volume ? ` / ${s.volume} CBM` : ''}`;
+          const cont = s.container ? ` | Container: ${s.container}` : '';
+          const win = formatDiplomaticEtaWindow(String(s.deliveryDate || s.eta || ''), userLang, 'auto');
+          return `• Receipt #${s.receipt} (${item}, ${qty} | Marka: ${s.mainMarka || savedMarkasForFix[0]}${cont}): ${win}`;
+        });
+        correctedReply =
+          userLang === 'hindi'
+            ? `क्षमा कीजिए, पिछला मैसेज ग़लती से चला गया था — हमने उसे हटा दिया है। आपके मार्का के अनुसार सही अपडेट यह है:\n${lines.join('\n')}`
+            : userLang === 'hinglish'
+            ? `Sorry sir, pichhla message galti se chala gaya tha — humne use delete kar diya hai. Aapke marka ke hisaab se sahi update:\n${lines.join('\n')}`
+            : `Apologies for the earlier wrong automated message — we have removed it. Here is the verified update for your Marka:\n${lines.join('\n')}`;
+      }
+    }
+    return {
+      shouldReply: Boolean(correctedReply),
+      replyText: correctedReply,
+      confidenceScore: correctedReply ? 0.92 : 0,
+      replySource: correctedReply ? 'ML_DB_MATCH' : 'SILENT_UNCONFIDENT',
+      humanDelayMs: correctedReply ? 2500 : 0,
+      typingDurationMs: correctedReply ? 2000 : 0,
+      deleteLastBotMessage: true,
+      suppressAutoAck: !correctedReply,
+      reason: correctedReply
+        ? 'Customer flagged wrong reply -> deleted previous bot message and sent verified Marka shipment update.'
+        : 'Customer flagged wrong reply -> deleted previous bot message and handed off silently to human coordinator.',
+      detectedLang: effectiveLangLabel,
+      isVipFullAccess: false,
+    };
   }
 
   const acl = await evaluateMlAccessControlAsync({
@@ -3395,6 +3620,21 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     const containerEtaCache = new Map<string, { eta: string; isDelivered: boolean }>();
     let bestConf = 0.88;
     let matchedPartyLabel = '';
+    let receiptSafetyBlockedReason = '';
+
+    // Gather Warehouse hints (from double-checked image OCR + message) and Saved Contact/Group Marka tokens
+    const textWhHints = (
+      `${combinedQuery} ${recentCtx}`.match(/\b(?:RS|AS|KS|YW|GZ|SZ|SH|WH)[-_ ]?\d{1,3}\b/gi) || []
+    ).map((x) => x.trim().toUpperCase().replace(/\s+/g, '-'));
+    const warehouseHints = Array.from(
+      new Set([...(imageAnalysis?.warehouseCodes || []), ...textWhHints].filter(Boolean)),
+    );
+    const savedContactMarkas = extractSavedContactMarkaTokens({
+      senderName: params.senderName,
+      chatKey: params.chatKey,
+      profileMarkas,
+    });
+    const imgReceiptSet = new Set((imageAnalysis?.receiptNumbers || []).map((r) => r.toUpperCase()));
 
     for (const rawRec of targetReceipts) {
       const cleanRec = String(rawRec || '').trim();
@@ -3414,12 +3654,12 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         }).catch(() => ({ matched100Pct: false, reason: 'db_offline', partyLabel: '' })),
         Shipment.find({ receipt: rx })
           .select('receipt warehouse party english commodity quantity cbm volume weight mainMarka subMarka container containerNumber status eta deliveryDate isDelivered salesRate rate')
-          .limit(2)
+          .limit(10)
           .lean()
           .catch(() => []),
         WarehouseReceipt.find({ receipt: rx })
           .select('receipt warehouse english commodity quantity volume weight status date mainMarka subMarka container salesRate rate')
-          .limit(2)
+          .limit(10)
           .lean()
           .catch(() => []),
       ]);
@@ -3429,8 +3669,24 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         if (!matchedPartyLabel && partyCheck.partyLabel) matchedPartyLabel = partyCheck.partyLabel;
       }
 
-      if ((shDocs as any[]).length > 0) {
-        const s = (shDocs as any[])[0];
+      const isFromImage = Boolean(imageAnalysis && imgReceiptSet.has(cleanRec.toUpperCase()));
+      const shPick = selectVerifiedPublicReceiptCandidate({
+        docs: shDocs as any[],
+        warehouseHints,
+        contactMarkas: savedContactMarkas,
+        imageMarkas: imageAnalysis?.markas || [],
+        fromImage: isFromImage,
+        imageDoubleChecked: imageAnalysis?.doubleChecked,
+      });
+
+      if (shPick.blockedReason) {
+        receiptSafetyBlockedReason = shPick.blockedReason;
+        markaDeniedSuppressAck = true;
+        continue;
+      }
+
+      if (shPick.doc) {
+        const s = shPick.doc;
         matchedReceiptIds.push(String(s.receipt));
         if (s.mainMarka) matchedReceiptMarkas.add(String(s.mainMarka).trim().toUpperCase());
         if (s.subMarka) matchedReceiptMarkas.add(String(s.subMarka).trim().toUpperCase());
@@ -3479,13 +3735,12 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           allowedContainerCodes.push(contPublic);
           if (!queriedContainerTokenAllowed) queriedContainerTokenAllowed = contPublic;
         }
-        const fedRate = String(s.salesRate || s.rate || '').trim();
         const qtyLine = `${s.quantity || 0} CTN${s.weight ? ` / ${s.weight} KG` : ''}${s.cbm || s.volume ? ` / ${s.cbm || s.volume} CBM` : ''}`;
+        // STRICT PUBLIC POLICY: NEVER disclose person-to-person rates on public WhatsApp replies!
         const metaParts = [
           markaLabel ? `Marka: ${markaLabel}` : '',
           whLabel ? `WH: ${whLabel}` : '',
           contPublic ? `Container: ${contPublic}` : '',
-          fedRate ? `Rate: ${fedRate}` : '',
         ]
           .filter(Boolean)
           .join(' | ');
@@ -3517,9 +3772,9 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           }),
         );
       } else {
-        // Check local WarehouseReceipt OR on-demand China Cloud Fetch for recent ±2 days YYMMDD receipts
-        let resolvedWhDoc: any = (whDocs as any[])[0] || null;
-        if (!resolvedWhDoc && isRecentChinaDateReceiptCode(cleanRec) && !params.dryRun) {
+        // Check local WarehouseReceipt (strictly verified by Warehouse + Saved Contact Marka!) OR on-demand China Cloud Fetch
+        let whCandidateList: any[] = whDocs as any[];
+        if (whCandidateList.length === 0 && isRecentChinaDateReceiptCode(cleanRec) && !params.dryRun) {
           try {
             const { fetchSingleReceiptFromChina } = await import('@/lib/chinaSyncEngine');
             const fetched = await Promise.race([
@@ -3530,19 +3785,33 @@ export async function analyzeAndRespondWhatsappQuery(params: {
             ]);
             if (fetched && fetched.success) {
               if ((fetched as any).receipt) {
-                resolvedWhDoc = (fetched as any).receipt;
+                whCandidateList = [(fetched as any).receipt];
               } else {
-                const savedDocs = await WarehouseReceipt.find({ receipt: rx })
+                whCandidateList = await WarehouseReceipt.find({ receipt: rx })
                   .select('receipt warehouse english commodity quantity volume weight status date mainMarka subMarka container salesRate rate')
-                  .limit(2)
+                  .limit(10)
                   .lean();
-                resolvedWhDoc = (savedDocs as any[])[0] || null;
               }
             }
           } catch {
             // Fall back cleanly if China cloud fetch fails transiently
           }
         }
+
+        const whPick = selectVerifiedPublicReceiptCandidate({
+          docs: whCandidateList,
+          warehouseHints,
+          contactMarkas: savedContactMarkas,
+          imageMarkas: imageAnalysis?.markas || [],
+          fromImage: isFromImage,
+          imageDoubleChecked: imageAnalysis?.doubleChecked,
+        });
+        if (whPick.blockedReason) {
+          receiptSafetyBlockedReason = whPick.blockedReason;
+          markaDeniedSuppressAck = true;
+          continue;
+        }
+        const resolvedWhDoc: any = whPick.doc;
 
         if (resolvedWhDoc) {
           const w = resolvedWhDoc;
@@ -3556,13 +3825,12 @@ export async function analyzeAndRespondWhatsappQuery(params: {
             allowedContainerCodes.push(contPublic);
             if (!queriedContainerTokenAllowed) queriedContainerTokenAllowed = contPublic;
           }
-          const fedRate = String(w.salesRate || w.rate || '').trim();
           const qtyLine = `${w.quantity || 0} CTN${w.weight ? ` / ${w.weight} KG` : ''}${w.volume ? ` / ${w.volume} CBM` : ''}`;
+          // STRICT PUBLIC POLICY: NEVER disclose person-to-person rates on public WhatsApp replies!
           const metaParts = [
             markaLabel ? `Marka: ${markaLabel}` : '',
             whLabel ? `WH: ${whLabel}` : '',
             contPublic ? `Container: ${contPublic}` : '',
-            fedRate ? `Rate: ${fedRate}` : '',
           ]
             .filter(Boolean)
             .join(' | ');
@@ -3615,6 +3883,21 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         baseText += formatTrackingLinkWithAddInstructions(existingUrls, userLang);
       }
       candidateReply = baseText;
+    } else if (receiptSafetyBlockedReason) {
+      // Strict double-verification safety handoff: NEVER send mismatched/ambiguous receipt — stay silent for human coordinator!
+      return {
+        shouldReply: false,
+        replyText: '',
+        confidenceScore: 0,
+        replySource: 'SILENT_UNCONFIDENT',
+        humanDelayMs: 0,
+        typingDurationMs: 0,
+        imageSummary: attachmentSummary,
+        suppressAutoAck: true,
+        reason: `Strict receipt verification blocked auto-reply (${receiptSafetyBlockedReason}) — handed off silently to human coordinator.`,
+        detectedLang: effectiveLangLabel,
+        isVipFullAccess: false,
+      };
     }
   }
 
@@ -3752,38 +4035,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         imageAnalysis?.category === 'PRODUCT_RATE_PHOTO' && imageAnalysis.itemName
           ? imageAnalysis.itemName
           : itemFromText;
-      if (itemClean.length >= 2) {
-        try {
-          const est = await computePublicItemRateEstimate({
-            itemName: itemClean,
-            weightKg: wtM ? wtM[1] : imageAnalysis?.weightKg ? String(imageAnalysis.weightKg) : undefined,
-            volumeCbm: cbmM ? cbmM[1] : imageAnalysis?.volumeCbm ? String(imageAnalysis.volumeCbm) : undefined,
-            pieceCount: pcsM ? pcsM[1] : imageAnalysis?.cartons ? String(imageAnalysis.cartons) : undefined,
-          });
-          candidateConf = 0.87;
-          candidateSource = 'ML_RATE_ESTIMATOR';
-          candidateReply = formatLocalizedText(userLang, {
-            hindi: `जी सर, "${est.itemName}" के लिए अनुमानित फ्रेट रेट लगभग ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (लगभग ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) है${est.isPieceWiseCustomsCategory ? ' (पीस-वाइज कस्टम्स नियम लागू)' : ''}। सटीक फाइनल कोट के लिए कृपया कुल वजन (KG), CBM व कार्टन संख्या भेजें।`,
-            hinglish: `Ji sir, "${est.itemName}" ka estimated rate approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) hai${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Final quote ke liye total KG, CBM aur CTN share karein 👍`,
-            english: `Hi! Estimated freight rate for ${est.itemName} is approx ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (around ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM)${est.isPieceWiseCustomsCategory ? ' — piece-wise customs applies' : ''}. Please share your total weight (KG), CBM, and carton count for a firm quote.`,
-            chinese: `您好，"${est.itemName}" 的预估运费约为 ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg（约 ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM）${est.isPieceWiseCustomsCategory ? '（按件报关类别适用）' : ''}。请提供总重量（KG）、方数（CBM）和件数，我为您确认准确报价。`,
-            tamil: `வணக்கம், "${est.itemName}" க்கான மதிப்பிடப்பட்ட சரக்கு கட்டணம் சுமார் ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (சுமார் ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM). துல்லியமான கட்டணத்திற்கு மொத்த எடை (KG), CBM மற்றும் பெட்டிகளின் எண்ணிக்கையை அனுப்பவும்.`,
-            punjabi: `ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, "${est.itemName}" ਲਈ ਅੰਦਾਜ਼ਨ ਫਰੇਟ ਰੇਟ ਲਗਭਗ ₹${est.ratePerKg.low}–₹${est.ratePerKg.high}/kg (ਲਗਭਗ ₹${est.ratePerCbm.low}–₹${est.ratePerCbm.high}/CBM) ਹੈ। ਪੱਕੇ ਕੋਟ ਲਈ ਕਿਰਪਾ ਕਰਕੇ ਕੁੱਲ ਵਜ਼ਨ (KG), CBM ਅਤੇ ਕਾਰਟਨ ਭੇਜੋ।`,
-          });
-        } catch {
-          // non-fatal rate lookup fallback
-        }
-      } else {
-        candidateConf = 0.84;
-        candidateSource = 'ML_RATE_ESTIMATOR';
-        candidateReply = formatLocalizedText(userLang, {
-          hindi: 'जी सर, हम चाइना-टू-इंडिया कार्गो फ्रेट (Sea व Air) उपलब्ध कराते हैं। रेट आइटम के नाम, वजन (KG) और CBM पर निर्भर करता है — कृपया अपना प्रोडक्ट नाम और लगभग KG/CBM भेजें, मैं तुरंत अनुमान बता दूँगा।',
-          hinglish: 'Ji sir, China-to-India cargo freight rate product category, total weight (KG) aur CBM par depend karta hai. Kripya apna item name (jaise Shoes, LED, Garments, Hardware) aur approx KG/CBM bhejein, hum turant quote de denge 👍',
-          english: 'Hi! Our China-to-India freight rates depend on the item category, total weight (KG), and volume (CBM). Please share your product name (e.g. Shoes, LED lights, Garments) along with approx KG/CBM for an instant quote.',
-          chinese: '您好，中国到印度的海运/空运价格取决于货物名称、总重量（KG）和体积（CBM）。请发送品名及大概重量/方数，我马上为您估算运费。',
-          tamil: 'வணக்கம், சீனா-இந்தியா சரக்கு கட்டணம் பொருளின் வகை, எடை (KG) மற்றும் CBM அளவைப் பொறுத்தது. உங்கள் பொருளின் பெயர் மற்றும் சுமார் KG/CBM அனுப்பவும், உடனே மதிப்பீட்டை தருகிறேன்.',
-          punjabi: 'ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਚੀਨ ਤੋਂ ਭਾਰਤ ਕਾਰਗੋ ਰੇਟ ਆਈਟਮ, ਵਜ਼ਨ (KG) ਅਤੇ CBM ਤੇ ਨਿਰਭਰ ਕਰਦਾ ਹੈ। ਕਿਰਪਾ ਕਰਕੇ ਆਈਟਮ ਦਾ ਨਾਮ ਅਤੇ ਅੰਦਾਜ਼ਨ KG/CBM ਭੇਜੋ, ਮੈਂ ਤੁਰੰਤ ਰੇਟ ਦੱਸ ਦਿੰਦਾ ਹਾਂ।',
-        });
+      // STRICT PUBLIC POLICY: Rates vary person-to-person; the WhatsApp bot NEVER discloses shipment/freight rates to non-VIP customers.
+      // Leave unread silently for the human sales/coordinator team (VIP numbers still have full rate access above).
+      if (itemClean.length >= 2 || hasRateOrUnitTerms) {
+        markaDeniedSuppressAck = true;
       }
     }
   }

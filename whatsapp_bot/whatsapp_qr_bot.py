@@ -683,6 +683,59 @@ def _quote_reply_incoming_bubble(page: Any, target_bubble: Optional[Dict[str, An
     return False
 
 
+def _delete_last_outgoing_message_for_everyone(page: Any) -> bool:
+    """Deletes the bot's most recent outgoing WhatsApp message ('Delete for everyone') when a customer reports a wrong reply."""
+    try:
+        out_bubbles = page.locator("#main div.message-out")
+        cnt = out_bubbles.count()
+        if cnt <= 0:
+            return False
+        target = out_bubbles.nth(cnt - 1)
+        _human_mouse_hover(page, target)
+        time.sleep(0.28)
+        chev = target.locator(
+            'span[data-icon="down-context"], '
+            'span[data-icon="chevron"], '
+            'span[data-icon="ic-chevron-down-menu"], '
+            'button[aria-label*="Context menu" i], '
+            '[data-testid="icon-down-context"]'
+        ).first
+        if chev.count() <= 0 or not chev.is_visible():
+            return False
+        chev.click(timeout=2000)
+        time.sleep(0.3)
+        del_item = page.locator(
+            'li:has-text("Delete"), '
+            'div[role="button"]:has-text("Delete"), '
+            'li:has-text("हटाएं"), '
+            '[data-testid="mi-msg-delete"]'
+        ).first
+        if del_item.count() <= 0 or not del_item.is_visible():
+            page.keyboard.press("Escape")
+            return False
+        del_item.click(timeout=2000)
+        time.sleep(0.45)
+        del_everyone = page.locator(
+            'button:has-text("Delete for everyone"), '
+            'div[role="button"]:has-text("Delete for everyone"), '
+            'button:has-text("सभी के लिए हटाएं"), '
+            'div[role="button"]:has-text("सभी के लिए हटाएं")'
+        ).first
+        if del_everyone.count() > 0 and del_everyone.is_visible():
+            del_everyone.click(timeout=2500)
+            time.sleep(0.6)
+            return True
+        page.keyboard.press("Escape")
+        return False
+    except Exception as exc:
+        print(f"[WHATSAPP DELETE LAST MSG ERROR]: {exc}", flush=True)
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return False
+
+
 def _render_html_to_jpg_file(page: Any, html_content: str, out_path: str) -> bool:
     """Renders a styled VIP report HTML table to a crisp high-res JPG image via Playwright Chromium."""
     if not html_content or not out_path:
@@ -2677,6 +2730,10 @@ def _handle_open_chat_if_needed(
             reply_to_send = str(res.get("replyText") or "").strip()
             effective_conf = conf_score
             effective_src = str(res.get("replySource", "ML") or "ML")
+            if cfg["mlModeEnabled"] and res.get("deleteLastBotMessage"):
+                if _delete_last_outgoing_message_for_everyone(page):
+                    print(f"[DELETED WRONG BOT MSG] {header_title}", flush=True)
+                    events = _append_event(events, "ML_DELETED_WRONG", header_title, q_text or "", "[Deleted previous bot message]", 1.0, "SELF_CORRECTION")
             # STRICT RULE: Only reply when the bot has a genuine answer; NEVER send "coordinator will reply" filler.
             # Unanswerable chats stay silent and are immediately marked Unread for human coordinators!
             should_send_now = bool(cfg["mlModeEnabled"] and res.get("shouldReply") and reply_to_send and conf_score >= min_conf)

@@ -5,7 +5,9 @@ import { detectVipAdminQueryDomains } from '@/lib/vipRedisKnowledgeCache';
 import {
   autoTagPhoneFromSinglePublicTrackingLink,
   extractPublicTrackingTokensFromText,
+  extractSavedContactMarkaTokens,
   extractWhatsappStructuredEntities,
+  selectVerifiedPublicReceiptCandidate,
 } from '@/lib/whatsappVectorMlModel';
 import {
   generateVipExcelReport,
@@ -199,4 +201,65 @@ test('On-Demand Actual Container (ISO) rule and per-user persistent ML preferenc
     skipPersist: true,
   });
   assert.equal(notContainerSwap.learnedPair, undefined);
+});
+
+test('Double-checked Warehouse + Saved Contact Marka Guard blocks WINK/NOWI mismatch and disambiguates duplicate receipts', () => {
+  const winkTokens = extractSavedContactMarkaTokens({
+    senderName: 'Mark WINK/25/AQZ/OMN',
+    chatKey: 'Mark WINK/25/AQZ/OMN',
+    profileMarkas: ['WINK/25', 'AQZ/OMN'],
+  });
+  assert.ok(winkTokens.includes('WINK'));
+  assert.ok(winkTokens.includes('WINK25'));
+  assert.ok(winkTokens.includes('AQZ'));
+  assert.ok(winkTokens.includes('OMN'));
+
+  // Exact real bug scenario: Mark WINK/25/AQZ/OMN must NEVER receive NOWI's receipt #261215042 (KS-29)!
+  const mismatch = selectVerifiedPublicReceiptCandidate({
+    docs: [{ receipt: '261215042', warehouse: 'KS-29', mainMarka: 'NOWI', english: 'Dresses & Gowns' }],
+    warehouseHints: [],
+    contactMarkas: winkTokens,
+    fromImage: true,
+    imageDoubleChecked: true,
+  });
+  assert.equal(mismatch.doc, null);
+  assert.equal(mismatch.blockedReason, 'contact_marka_mismatch_silent_handoff');
+
+  // Matching WINK25 receipt MUST pass 100%
+  const matchOk = selectVerifiedPublicReceiptCandidate({
+    docs: [{ receipt: '261202047', warehouse: 'RS-21', mainMarka: 'WINK25', english: 'Rubber Oil Shaft Seals' }],
+    warehouseHints: ['RS-21'],
+    contactMarkas: winkTokens,
+    fromImage: true,
+    imageDoubleChecked: true,
+  });
+  assert.equal(matchOk.blockedReason, '');
+  assert.equal(matchOk.doc?.receipt, '261202047');
+
+  // Duplicate receipt across 2 warehouses (AS-14:STARK vs KS-29:AKS02)
+  const dupDocs = [
+    { receipt: '260905007', warehouse: 'AS-14', mainMarka: 'STARK' },
+    { receipt: '260905007', warehouse: 'KS-29', mainMarka: 'AKS02' },
+  ];
+  const byWh = selectVerifiedPublicReceiptCandidate({
+    docs: dupDocs,
+    warehouseHints: ['KS-29'],
+    contactMarkas: [],
+  });
+  assert.equal(byWh.doc?.mainMarka, 'AKS02');
+
+  const byContact = selectVerifiedPublicReceiptCandidate({
+    docs: dupDocs,
+    warehouseHints: [],
+    contactMarkas: ['STARK'],
+  });
+  assert.equal(byContact.doc?.warehouse, 'AS-14');
+
+  const ambiguous = selectVerifiedPublicReceiptCandidate({
+    docs: dupDocs,
+    warehouseHints: [],
+    contactMarkas: [],
+  });
+  assert.equal(ambiguous.doc, null);
+  assert.equal(ambiguous.blockedReason, 'ambiguous_multi_warehouse_silent_handoff');
 });

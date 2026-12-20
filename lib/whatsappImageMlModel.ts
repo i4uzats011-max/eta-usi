@@ -23,8 +23,11 @@ export interface WhatsappImageAnalysisResult {
   visionText: string;
   itemName: string;
   receiptNumbers: string[];
+  verifiedReceiptNumbers: string[];
+  warehouseCodes: string[];
   containerCodes: string[];
   markas: string[];
+  doubleChecked: boolean;
   cartons?: number;
   weightKg?: number;
   volumeCbm?: number;
@@ -54,18 +57,27 @@ export function detectImageMimeFromBuffer(buf: Buffer): string {
 
 function extractImageEntities(raw: string): {
   receiptNumbers: string[];
+  warehouseCodes: string[];
   containerCodes: string[];
   markas: string[];
 } {
   const s = String(raw || '');
+  const warehouseCodes = Array.from(
+    new Set(
+      (
+        s.match(/\b((?:RS|AS|KS|YW|GZ|SZ|SH|WH)[-_ ]?\d{1,3}|YIWU|GUANGZHOU|SHENZHEN|FOSHAN|SHANGHAI)\b/gi) || []
+      ).map((x) => x.trim().toUpperCase().replace(/\s+/g, '-')),
+    ),
+  ).slice(0, 6);
+
   const receipts = Array.from(
     new Set(
-      (s.match(/(?:#|\b)((?:RS|AS|YW|GZ|SZ|SH|WH)[-_ ]?\d{1,4}(?:[-_ ]?\d+)?|\d{5,12})\b/gi) || []).map((x) =>
+      (s.match(/(?:#|\b)((?:RS|AS|KS|YW|GZ|SZ|SH|WH)[-_ ]?\d{1,4}[-_ ]\d{3,}|(?:2[4-9]|30)\d{6,8}|\d{6,12})\b/gi) || []).map((x) =>
         x.replace(/^#/, '').trim().toUpperCase(),
       ),
     ),
   )
-    .filter((tok) => !/^(?:[6-9]\d{9}|91[6-9]\d{9})$/.test(tok))
+    .filter((tok) => !/^(?:[6-9]\d{9}|91[6-9]\d{9})$/.test(tok) && !warehouseCodes.includes(tok))
     .slice(0, 10);
 
   const containers = Array.from(
@@ -77,19 +89,31 @@ function extractImageEntities(raw: string): {
   ).slice(0, 6);
 
   const markas = new Set<string>();
-  for (const m of s.matchAll(/(?:marka|mark|shipping\s*mark|मार्का)\s*[:=\-#]?\s*([A-Za-z0-9][A-Za-z0-9/_-]{1,18})/gi)) {
+  for (const m of s.matchAll(/(?:marka|mark|shipping\s*mark|मार्का|唛头|麦头|客户号|进仓唛头)\s*[:=\-#：]?\s*([A-Za-z0-9][A-Za-z0-9/_-]{1,18})/gi)) {
     const t = String(m[1] || '').trim().toUpperCase();
-    if (t.length >= 2 && !IMAGE_STOPWORDS.has(t) && !/^\d{5,}$/.test(t)) markas.add(t);
+    if (t.length >= 2 && !IMAGE_STOPWORDS.has(t) && !/^\d{5,}$/.test(t) && !warehouseCodes.includes(t)) markas.add(t);
+  }
+  // Also extract Chinese-labeled receipt numbers (入仓号 / 进仓编号 / 单号 / 收据号)
+  for (const m of s.matchAll(/(?:入仓号|进仓编号|入库单号|单号|收据号|编号)\s*[:=\-#：]?\s*([A-Za-z0-9_-]{5,16})/gi)) {
+    const t = String(m[1] || '').trim().toUpperCase();
+    if (t.length >= 5 && !warehouseCodes.includes(t) && !receipts.includes(t)) receipts.unshift(t);
   }
   for (const m of s.matchAll(/\b([A-Z]{2,5}(?:[-/][A-Z0-9]{1,5})?)\b/g)) {
     const t = String(m[1] || '').trim().toUpperCase();
-    if (t.length >= 2 && !IMAGE_STOPWORDS.has(t) && !receipts.includes(t) && !containers.includes(t)) {
+    if (
+      t.length >= 2 &&
+      !IMAGE_STOPWORDS.has(t) &&
+      !receipts.includes(t) &&
+      !containers.includes(t) &&
+      !warehouseCodes.includes(t)
+    ) {
       markas.add(t);
     }
   }
 
   return {
     receiptNumbers: receipts,
+    warehouseCodes,
     containerCodes: containers,
     markas: Array.from(markas).slice(0, 8),
   };
@@ -109,6 +133,7 @@ export function scoreWhatsappImageFeatures(params: {
   confidence: number;
   itemName: string;
   receiptNumbers: string[];
+  warehouseCodes: string[];
   containerCodes: string[];
   markas: string[];
   cartons?: number;
@@ -123,11 +148,19 @@ export function scoreWhatsappImageFeatures(params: {
     .join(' ');
   const extracted = extractImageEntities(merged);
 
+  const warehouseCodes = Array.from(
+    new Set([
+      ...(Array.isArray(pj.warehouseCodes) ? pj.warehouseCodes.map((x: any) => String(x).trim().toUpperCase().replace(/\s+/g, '-')) : []),
+      ...(pj.warehouse ? [String(pj.warehouse).trim().toUpperCase().replace(/\s+/g, '-')] : []),
+      ...extracted.warehouseCodes,
+    ].filter(Boolean)),
+  ).slice(0, 6);
+
   const receiptNumbers = Array.from(
     new Set([
       ...(Array.isArray(pj.receiptNumbers) ? pj.receiptNumbers.map((x: any) => String(x).trim().toUpperCase()) : []),
       ...extracted.receiptNumbers,
-    ].filter(Boolean)),
+    ].filter((r) => r && !warehouseCodes.includes(r))),
   ).slice(0, 10);
 
   const containerCodes = Array.from(
@@ -196,6 +229,7 @@ export function scoreWhatsappImageFeatures(params: {
     confidence,
     itemName,
     receiptNumbers,
+    warehouseCodes,
     containerCodes,
     markas,
     cartons,
@@ -295,7 +329,7 @@ export async function analyzeWhatsappImageWithMlModel(params: {
     try {
       const prompt =
         params.customInstruction ||
-        `Read this WhatsApp logistics/product image completely. Identify the product/item name, receipt numbers (e.g. RS-/AS-/YW- or 6-12 digits), container codes (e.g. USSI-380), shipping marks/Marka, cartons (CTN), weight (KG), CBM, and any text or question shown. Caption: "${caption}".`;
+        `Carefully read this WhatsApp Chinese/English warehouse receipt or logistics image, TRANSLATE all Chinese labels to English (入仓号/进仓编号/单号=Receipt No, 仓库/仓号/义乌/广州=Warehouse, 唛头/客户号=Marka, 品名/货名=Item, 件数=CTN, 重量=KG, 体积/方数=CBM), and DOUBLE-CHECK every single digit. Extract: (1) Exact Receipt Number (verify every digit twice, never guess blurred digits), (2) Exact Warehouse Code/Number (e.g. RS-21, AS-14, KS-29, YW, GZ), (3) Exact Marka / Shipping Mark (e.g. WINK/25, NOWI), (4) Translated English Item Name, CTN, KG, CBM, and Container code if printed. Caption: "${caption}".`;
       const isThinkingVision = /gemma4|qwen3/i.test(visionModel);
       const buildVisionPayload = (disableThink: boolean) => ({
         model: visionModel,
@@ -331,13 +365,23 @@ export async function analyzeWhatsappImageWithMlModel(params: {
   let geminiText = '';
   let provider = visionModel ? `ollama:${visionModel}` : ocrText ? 'tesseract_ocr' : 'heuristic';
 
+  // PASS 2 (INDEPENDENT DOUBLE-CHECK): ALWAYS run Gemini Vision as a second independent reader for receipt/document images
+  // (or whenever Pass 1 has low text), so receipt digits, warehouse code (RS-21/AS-14/KS-29), and Marka are verified TWICE!
+  const pass1Entities = extractImageEntities(`${caption} ${ocrText} ${ollamaVisionText}`);
+  const needsDoubleCheckPass = Boolean(
+    !ollamaVisionText ||
+      ocrText.length < 40 ||
+      pass1Entities.receiptNumbers.length > 0 ||
+      pass1Entities.warehouseCodes.length > 0 ||
+      /\b(receipt|rcpt|slip|warehouse|marka|ctn|carton|cbm|kg|rs|as|ks)\b|\d{6,10}/i.test(`${caption} ${ocrText} ${ollamaVisionText}`),
+  );
   try {
     const fallbackGemini = typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '';
     const geminiKeys = parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], fallbackGemini);
-    if (geminiKeys.length > 0 && (!ollamaVisionText || ocrText.length < 40)) {
+    if (geminiKeys.length > 0 && needsDoubleCheckPass) {
       const structuredPrompt =
         params.customInstruction ||
-        `Analyze this WhatsApp image carefully (could be a warehouse receipt slip, handwritten note, shipping carton marka label, container/vehicle plate photo, or cargo product photo for freight rate inquiry). Return strict JSON with keys: {"category":"RECEIPT_SLIP|MARKA_SHIPPING_MARK|CONTAINER_LABEL|VEHICLE_BILLING_DOC|PRODUCT_RATE_PHOTO|GENERAL_TEXT_PHOTO","itemName":"","receiptNumbers":[],"containerCodes":[],"markas":[],"cartons":null,"weightKg":null,"volumeCbm":null,"visibleQuestion":"","summary":"concise 1-2 sentence factual summary of all visible text, codes, marks, and items"}. Caption: "${caption}".`;
+        `DOUBLE-CHECK this Chinese/English WhatsApp warehouse receipt or logistics image with extreme precision. Properly TRANSLATE all Chinese labels (入仓号/进仓编号/单号=Receipt No, 仓库/仓号/义乌/广州=Warehouse, 唛头/客户号=Marka, 品名/货名=Item, 件数=CTN, 重量=KG, 体积/方数=CBM) into English. Read EVERY digit of the Receipt Number, the Warehouse Code (RS-21, AS-14, KS-29, YW, GZ, etc.), and the Marka (e.g. WINK/25, NOWI) TWICE before answering — NEVER guess blurred digits. Return strict JSON with keys: {"category":"RECEIPT_SLIP|MARKA_SHIPPING_MARK|CONTAINER_LABEL|VEHICLE_BILLING_DOC|PRODUCT_RATE_PHOTO|GENERAL_TEXT_PHOTO","itemName":"","receiptNumbers":[],"warehouseCodes":[],"containerCodes":[],"markas":[],"cartons":null,"weightKg":null,"volumeCbm":null,"visibleQuestion":"","summary":"concise 1-2 sentence English translated summary including exact Receipt No, Warehouse code, Marka, Item, CTN, KG, CBM"}. Caption: "${caption}".`;
       for (const gKey of geminiKeys) {
         if ((geminiVisionKeyDisabledUntil.get(gKey) || 0) > Date.now()) continue;
         try {
@@ -389,8 +433,29 @@ export async function analyzeWhatsappImageWithMlModel(params: {
 
   const visionText = [geminiText, ollamaVisionText].filter(Boolean).join(' | ').trim();
   const scored = scoreWhatsappImageFeatures({ ocrText, visionText, caption, parsedJson });
+  // Cross-verify Pass 1 (OCR + Ollama) vs Pass 2 (Gemini Vision) receipt numbers so single-pass OCR misreads are caught!
+  const pass2Receipts = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(parsedJson?.receiptNumbers) ? parsedJson.receiptNumbers.map((x: any) => String(x).trim().toUpperCase()) : []),
+        ...extractImageEntities(geminiText).receiptNumbers,
+      ].filter(Boolean),
+    ),
+  );
+  const pass1Set = new Set(pass1Entities.receiptNumbers.map((x) => x.toUpperCase()));
+  const agreedReceipts = pass2Receipts.filter((r) => pass1Set.has(r.toUpperCase()));
+  const doubleChecked = Boolean(agreedReceipts.length > 0 || (pass2Receipts.length > 0 && pass1Set.size === 0));
+  const verifiedReceiptNumbers =
+    agreedReceipts.length > 0
+      ? agreedReceipts
+      : pass2Receipts.length > 0
+      ? pass2Receipts
+      : scored.receiptNumbers;
+  const orderedReceipts = Array.from(new Set([...verifiedReceiptNumbers, ...scored.receiptNumbers])).slice(0, 10);
+
   const summaryParts = [
     visionText ? `Visual: ${visionText}` : '',
+    scored.warehouseCodes.length > 0 ? `WH: ${scored.warehouseCodes.join(', ')}` : '',
     ocrText ? `OCR: ${ocrText.slice(0, 650)}` : '',
   ].filter(Boolean);
 
@@ -405,9 +470,12 @@ export async function analyzeWhatsappImageWithMlModel(params: {
     ocrText,
     visionText,
     itemName: scored.itemName,
-    receiptNumbers: scored.receiptNumbers,
+    receiptNumbers: orderedReceipts,
+    verifiedReceiptNumbers,
+    warehouseCodes: scored.warehouseCodes,
     containerCodes: scored.containerCodes,
     markas: scored.markas,
+    doubleChecked,
     cartons: scored.cartons,
     weightKg: scored.weightKg,
     volumeCbm: scored.volumeCbm,
