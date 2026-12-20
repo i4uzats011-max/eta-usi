@@ -10,6 +10,7 @@ import {
   analyzeAndRespondWhatsappQuery,
   learnWhatsappHumanReply,
 } from '@/lib/whatsappVectorMlModel';
+import { personalizeBroadcastTemplate } from '@/lib/whatsappBroadcastPersonalizer';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -605,7 +606,7 @@ export async function POST(req: NextRequest) {
       const existingLogs = readJsonSafe<any[]>(BROADCAST_LOG_PATH, []);
       const existingKeys = new Set(
         existingQueue
-          .filter((j) => j?.kind === 'PUBLIC_BROADCAST' && j?.messageText === messageText)
+          .filter((j) => j?.kind === 'PUBLIC_BROADCAST' && (j?.templateText || j?.messageText) === messageText)
           .map((j) => String(j.phone || '').slice(-10)),
       );
       const nowSec = Math.floor(Date.now() / 1000);
@@ -618,6 +619,17 @@ export async function POST(req: NextRequest) {
         const k10 = item.phone.slice(-10);
         if (existingKeys.has(k10)) continue;
         const jobId = `bc_${nowSec}_${queuedCount}_${k10}`;
+        const customizedMessage = personalizeBroadcastTemplate(
+          messageText,
+          {
+            name: item.name,
+            phone: item.phone,
+            chatKey: item.chatKey,
+            hasIncomingText: item.hasIncomingText,
+            isSavedContact: item.isSavedContact,
+          },
+          queuedCount
+        );
         const job = {
           jobId,
           kind: 'PUBLIC_BROADCAST',
@@ -630,7 +642,9 @@ export async function POST(req: NextRequest) {
           priorityLabel: item.priorityLabel,
           hasIncomingText: item.hasIncomingText,
           isSavedContact: item.isSavedContact,
-          messageText,
+          templateText: messageText,
+          messageText: customizedMessage,
+          wasPersonalized: true,
           notBeforeTs: nowSec + offsetSec,
           retries: 0,
           queuedBy,
@@ -646,9 +660,9 @@ export async function POST(req: NextRequest) {
           priorityLabel: item.priorityLabel,
           hasIncomingText: item.hasIncomingText,
           isSavedContact: item.isSavedContact,
-          messagePreview: messageText.slice(0, 120),
+          messagePreview: customizedMessage.slice(0, 140),
           status: 'queued',
-          reason: 'Queued in VPS anti-ban background',
+          reason: 'Queued in VPS anti-ban background (Personalized)',
           queuedAt: nowIso,
           processedAt: null,
         });

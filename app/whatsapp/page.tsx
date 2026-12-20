@@ -971,7 +971,7 @@ export default function PrivateWhatsappQrPage() {
                   rows={3}
                   value={broadcastMessage}
                   onChange={(e) => setBroadcastMessage(e.target.value)}
-                  placeholder="यहाँ कोई भी पब्लिक मैसेज लिखें — Send दबाते ही यह सभी WhatsApp व क्लाइंट मोबाइल नंबरों पर एक-एक करके (typing + 55–135s+ anti-ban delay के साथ, लाइव चैट को रोके बिना) भेजा जाएगा..."
+                  placeholder="यहाँ मैसेज लिखें — हर किसी को नाम, मोबाइल नंबर (आगे-पीछे स्पेसिंग) व Ollama से थोड़ा अलग-अलग टेक्स्ट बनकर (मूल बात वही रखते हुए) 5.5–14s टाइपिंग और एंटी-बैन डिले के साथ भेजा जाएगा। आप {name}, {phone}, {greeting}, {नमस्ते|हलो} भी लिख सकते हैं..."
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-amber-400"
                 />
                 <input
@@ -1085,28 +1085,35 @@ export default function PrivateWhatsappQrPage() {
                         .filter((row) => broadcastStatusFilter === 'all' || row.status === broadcastStatusFilter)
                         .slice(0, 120)
                         .map((row) => (
-                          <div key={row.jobId} className="py-1.5 flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                                  row.status === 'sent'
-                                    ? 'bg-emerald-500/20 text-emerald-300'
-                                    : row.status === 'queued'
-                                    ? 'bg-amber-500/20 text-amber-300'
-                                    : 'bg-rose-500/20 text-rose-300'
-                                }`}
-                              >
-                                {row.status === 'sent' ? 'SENT' : row.status === 'queued' ? 'PENDING' : 'NOT SENT'}
-                              </span>
-                              <span className="text-white font-semibold truncate max-w-[160px]">{row.name}</span>
-                              <span className="text-cyan-300 shrink-0">+{row.phone}</span>
-                              <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 shrink-0">
-                                {row.priorityTier === 1 ? '💬 Chatted' : row.priorityTier === 2 ? '📇 Saved' : '📱 DB'}
-                              </span>
+                          <div key={row.jobId} className="py-1.5 space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                    row.status === 'sent'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : row.status === 'queued'
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-rose-500/20 text-rose-300'
+                                  }`}
+                                >
+                                  {row.status === 'sent' ? 'SENT' : row.status === 'queued' ? 'PENDING' : 'NOT SENT'}
+                                </span>
+                                <span className="text-white font-semibold truncate max-w-[160px]">{row.name}</span>
+                                <span className="text-cyan-300 shrink-0">+{row.phone}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 shrink-0">
+                                  {row.priorityTier === 1 ? '💬 Chatted' : row.priorityTier === 2 ? '📇 Saved' : '📱 DB'}
+                                </span>
+                              </div>
+                              <div className="text-slate-400 truncate max-w-xs" title={row.reason}>
+                                {row.reason}
+                              </div>
                             </div>
-                            <div className="text-slate-400 truncate max-w-xs" title={row.reason}>
-                              {row.reason}
-                            </div>
+                            {row.messagePreview && (
+                              <div className="text-[10px] text-slate-500 truncate pl-2 border-l border-slate-800" title={row.messagePreview}>
+                                “{row.messagePreview}”
+                              </div>
+                            )}
                           </div>
                         ))}
                     </div>

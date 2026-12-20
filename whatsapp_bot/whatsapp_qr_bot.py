@@ -132,6 +132,92 @@ def _upsert_broadcast_log(job: Dict[str, Any], status: str, reason: str) -> None
         pass
 
 
+def _preserves_broadcast_facts(source_text: str, candidate_text: str) -> bool:
+    for u in re.findall(r"https?://[^\s]+", source_text, flags=re.I):
+        if u not in candidate_text:
+            return False
+    for d in re.findall(r"\d{2,}", source_text):
+        if d not in candidate_text:
+            return False
+    return True
+
+
+def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> str:
+    """Uses Local Ollama (gemma2:2b) + safe spacing/name/phone variation per recipient while keeping facts 100% intact."""
+    base_tpl = str(job.get("templateText") or job.get("messageText") or "").strip()
+    pre_msg = str(job.get("messageText") or base_tpl).strip()
+    if not base_tpl:
+        return pre_msg
+
+    phone = re.sub(r"\D", "", str(job.get("phone") or ""))
+    name_raw = str(job.get("name") or job.get("chatKey") or "").strip()
+    is_named = bool(name_raw) and not re.match(r"^\+?\d[\d\s\-().]{6,}$", name_raw)
+    last10 = phone[-10:] if len(phone) >= 10 else phone
+    p1, p2 = (last10[:5], last10[5:]) if len(last10) == 10 else (last10, "")
+    spaced_phone_variants = [
+        f" +91 {p1} {p2} " if p2 else f" {phone} ",
+        f"+91-{p1}-{p2}" if p2 else phone,
+        f"({last10})" if last10 else "",
+        f"{p1}  {p2}" if p2 else last10,
+    ]
+    spaced_phone = spaced_phone_variants[seed_num % len(spaced_phone_variants)] if last10 else ""
+    display_name = name_raw if is_named else ("सर" if re.search(r"[\u0900-\u097F]", base_tpl) else "Sir")
+
+    # Apply fast deterministic fallback frame if not already customized during queue insertion
+    fallback_msg = pre_msg
+    if not job.get("wasPersonalized"):
+        gap = "\n\n" if seed_num % 2 == 0 else "\n"
+        greet = ("नमस्ते" if seed_num % 2 == 0 else "जी") if re.search(r"[\u0900-\u097F]", base_tpl) else ("Namaste" if seed_num % 2 == 0 else "Hello")
+        if seed_num % 3 == 0:
+            fallback_msg = f"{greet}  {display_name} ({spaced_phone.strip()}),{gap}{base_tpl}"
+        elif seed_num % 3 == 1:
+            fallback_msg = f"{base_tpl}{gap}[ {display_name} •{spaced_phone} ]"
+        else:
+            fallback_msg = f"{greet} {display_name},{gap}{base_tpl}\nRef:{spaced_phone}"
+
+    ollama_url = str(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
+    ollama_model = str(os.environ.get("OLLAMA_CHAT_MODEL") or "gemma2:2b").strip()
+    try:
+        sys_prompt = (
+            "Rewrite this WhatsApp business message with tiny natural variations (swap 1-2 casual words, adjust top/bottom spacing or greeting placement) "
+            f"for recipient '{display_name}' (Mobile: '{spaced_phone.strip()}'). "
+            "STRICT RULES: 1) Preserve the EXACT meaning, tone, language (Hindi/Hinglish/English), ALL numbers, receipt IDs, dates, prices, and URLs 100% unchanged. "
+            "2) Include the recipient name/mobile subtly with slight spacing variance. 3) Return ONLY the final WhatsApp message, zero explanations."
+        )
+        req_body = json.dumps({
+            "model": ollama_model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": f"Base message (keep meaning intact):\n{base_tpl}"},
+            ],
+            "stream": False,
+            "options": {"temperature": 0.45, "num_predict": 220},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{ollama_url}/api/chat",
+            data=req_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6.5) as resp:
+            raw_json = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            ai_txt = str((raw_json.get("message") or {}).get("content") or "").strip().strip('"').strip("'")
+            ratio = len(ai_txt) / max(1, len(base_tpl))
+            if (
+                ai_txt
+                and 0.55 <= ratio <= 2.35
+                and not ai_txt.lower().startswith(("here is", "sure,", "certainly"))
+                and "```" not in ai_txt
+                and _preserves_broadcast_facts(base_tpl, ai_txt)
+            ):
+                if spaced_phone.strip() and last10 and not any(seg in ai_txt for seg in (last10, p1) if seg):
+                    ai_txt = f"{ai_txt}\n({spaced_phone})" if seed_num % 2 == 0 else f"Ref:{spaced_phone}\n{ai_txt}"
+                return ai_txt
+    except Exception:
+        pass
+    return fallback_msg
+
+
 def _load_bot_config() -> Dict[str, Any]:
     default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "no_copy") or "no_copy").strip().lower()
     cfg = {
@@ -1483,6 +1569,9 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         sent_ok = False
         type_started = time.time()
         if chat_opened:
+            if is_broadcast:
+                msg_text = _personalize_broadcast_before_send(job, int(time.time()) + i)
+                job["messageText"] = msg_text
             time.sleep(random.uniform(2.0, 4.2))
             sent_ok = _human_type_and_send(page, msg_text, slow_human_typing=is_broadcast)
 
