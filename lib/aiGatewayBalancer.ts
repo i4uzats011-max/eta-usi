@@ -86,7 +86,7 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: process.env.OLLAMA_MODEL || 'gemma4:e4b',
     rpmLimit: 120,
     otpmLimit: 120000,
-    timeoutMs: 22000,
+    timeoutMs: 10000,
     priorityRank: 7,
   },
 ];

@@ -1805,7 +1805,7 @@ async function answerVipWhatsappFullQuery(params: {
           question: combinedQuery,
           isAuthenticated: true,
           userRole: 'admin',
-          preferLocalOllama: true,
+          preferLocalOllama: false,
         }).catch(() => null),
         new Promise<null>((r) => setTimeout(() => r(null), 5500)),
       ]);
@@ -1857,7 +1857,7 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
       temperature: 0.2,
       maxTokens: 550,
       actionContext: 'whatsapp_vip_full_access',
-      preferLocal: true,
+      preferLocal: false,
     }).catch(() => ({ text: '', provider: 'none' })),
     new Promise<{ text: string; provider: string }>((r) => setTimeout(() => r({ text: '', provider: 'timeout' }), 18000)),
   ]);
@@ -2976,7 +2976,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
             temperature: 0.35,
             maxTokens: 320,
             actionContext: 'whatsapp_human_qa',
-            preferLocal: true,
+            preferLocal: false,
           }).catch(() => ({ text: '', provider: 'none' })),
           new Promise<{ text: string; provider: string }>((res) => setTimeout(() => res({ text: '', provider: 'timeout' }), 22000)),
         ]);

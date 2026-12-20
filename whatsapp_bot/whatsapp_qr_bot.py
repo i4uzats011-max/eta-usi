@@ -2951,22 +2951,27 @@ def run_whatsapp_qr_bot() -> None:
                                 row_title_pre, preview_msg_pre, has_media_pre = _extract_sidebar_row_parts(row_el, raw_row_multiline)
                                 badge_txt = re.sub(r"\D", "", (badge.inner_text() or "").strip())
                                 unread_num = int(badge_txt) if badge_txt.isdigit() else 1
+                                pre_phone = ""
+                                m_p = re.search(r"\d[\d\s\-]{8,14}\d", row_title_pre)
+                                if m_p:
+                                    d_p = re.sub(r"\D", "", m_p.group(0))
+                                    if len(d_p) >= 10:
+                                        pre_phone = d_p[-10:]
+                                if not pre_phone:
+                                    pre_phone = str(state.get("resolved_chat_phones", {}).get(row_title_pre) or "")
+
+                                # Only pre-skip without opening when phone is KNOWN & non-VIP AND message is long enough to judge standalone
+                                # (Saved contacts with unresolved phone + short follow-ups like 'H2A'/'ECG'/'rate?' always open so VIP Contact Info resolves!)
                                 if (
                                     row_title_pre
                                     and preview_msg_pre
-                                    and len(preview_msg_pre) >= 2
+                                    and len(preview_msg_pre) >= 16
                                     and unread_num <= 1
                                     and not has_media_pre
+                                    and pre_phone
+                                    and pre_phone not in vip_phones_10
                                     and not _is_vip_preview_row(row_preview_txt)
                                 ):
-                                    pre_phone = ""
-                                    m_p = re.search(r"\d[\d\s\-]{8,14}\d", row_title_pre)
-                                    if m_p:
-                                        d_p = re.sub(r"\D", "", m_p.group(0))
-                                        if len(d_p) >= 10:
-                                            pre_phone = d_p[-10:]
-                                    if not pre_phone:
-                                        pre_phone = str(state.get("resolved_chat_phones", {}).get(row_title_pre) or "")
                                     pre_res = _call_local_whatsapp_ml({
                                         "action": "query",
                                         "chatKey": row_title_pre,

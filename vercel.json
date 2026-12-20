@@ -1,12 +1,17 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "installCommand": "echo 'Skipping npm install for zero-CPU Vercel Edge proxy'",
   "buildCommand": "mkdir -p .vercel_proxy_out && printf 'OK' > .vercel_proxy_out/health.txt",
   "outputDirectory": ".vercel_proxy_out",
   "rewrites": [
     {
-      "source": "/((?!.well-known).*)",
-      "destination": "https://easyaccountindia.tech/$1"
+      "source": "/",
+      "destination": "https://easyaccountindia.tech/"
+    },
+    {
+      "source": "/:path*",
+      "destination": "https://easyaccountindia.tech/:path*"
     }
   ]
 }
