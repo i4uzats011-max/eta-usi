@@ -110,6 +110,8 @@ def main() -> None:
     safe_threads = max(2, min(4, cpu_count // 2 if cpu_count >= 4 else cpu_count))
     torch.set_num_threads(safe_threads)
     torch.manual_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device_name = torch.cuda.get_device_name(0) if device.type == "cuda" else f"CPU ({safe_threads}/{cpu_count} threads)"
 
     texts, labels = load_training_samples()
     vectorizer = TfidfVectorizer(max_features=256, ngram_range=(1, 2), sublinear_tf=True)
@@ -123,12 +125,12 @@ def main() -> None:
     val_size = max(4, min(20, n // 5))
     val_idx, train_idx = idx[:val_size], idx[val_size:]
 
-    X_train = torch.from_numpy(X_np[train_idx])
-    y_train = torch.from_numpy(y_np[train_idx])
-    X_val = torch.from_numpy(X_np[val_idx])
-    y_val = torch.from_numpy(y_np[val_idx])
+    X_train = torch.from_numpy(X_np[train_idx]).to(device)
+    y_train = torch.from_numpy(y_np[train_idx]).to(device)
+    X_val = torch.from_numpy(X_np[val_idx]).to(device)
+    y_val = torch.from_numpy(y_np[val_idx]).to(device)
 
-    model = NestedIntentRouterNet(in_dim=X_np.shape[1], num_classes=len(INTENT_CLASSES))
+    model = NestedIntentRouterNet(in_dim=X_np.shape[1], num_classes=len(INTENT_CLASSES)).to(device)
     # 3-Timescale Nested Learning optimizer parameter groups (fast -> middle -> slow meta head)
     optimizer = torch.optim.AdamW(
         [
@@ -215,6 +217,8 @@ def main() -> None:
         "ts": now_utc.isoformat(),
         "istLabel": ist_label,
         "status": "AUTO_ROLLED_BACK" if rolled_back else "PYTORCH_TRAINED_OK",
+        "device": device.type,
+        "deviceName": device_name,
         "valAccuracyPct": val_acc_pct,
         "trainAccuracyPct": train_acc_pct,
         "finalTrainLoss": round(final_train_loss, 4),
@@ -228,6 +232,8 @@ def main() -> None:
     status = {
         "status": run_entry["status"],
         "pytorchVersion": torch.__version__,
+        "device": device.type,
+        "deviceName": device_name,
         "cpuCoresDetected": cpu_count,
         "cpuThreadsUsed": safe_threads,
         "samplesTotal": n,
