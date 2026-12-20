@@ -79,8 +79,9 @@ if not errorlevel 1 (
 
 where nvidia-smi >nul 2>&1
 if errorlevel 1 goto PULL_CPU_GEMMA
-echo Pulling Gemma 4 26B MoE free open-weight flagship for GPU PC...
-ollama pull gemma4:26b
+echo Pulling Gemma 4 31B flagship free open-weight model for GPU PC...
+ollama pull gemma4:31b
+if errorlevel 1 ollama pull gemma4:26b
 if errorlevel 1 ollama pull gemma4:e4b
 goto CHOOSE_MODE
 
