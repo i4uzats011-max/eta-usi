@@ -169,13 +169,25 @@ async function main() {
         totalSourceRows += rows.length;
 
         if (rows.length > 0) {
+          // Query exact JSON / JSONB columns so primitive values (strings/numbers/booleans) stored in JSONB are ALWAYS JSON.stringify'd
+          const colTypeRes = await dst.query(
+            `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1`,
+            [tbl.name],
+          );
+          const jsonCols = new Set(
+            (colTypeRes.rows || [])
+              .filter((r) => r.data_type === 'json' || r.data_type === 'jsonb')
+              .map((r) => r.column_name),
+          );
+
           const cols = Object.keys(rows[0]);
           const updateCols = cols.filter((c) => !tbl.pk.includes(c));
           const setClause =
             updateCols.length > 0
               ? updateCols.map((c) => `${c}=EXCLUDED.${c}`).join(', ')
               : `${tbl.pk[0]}=EXCLUDED.${tbl.pk[0]}`;
-          const chunkSize = 50;
+          // Dynamic batch size (fast yet safely under Postgres 65,535 bind-param limit)
+          const chunkSize = Math.max(25, Math.min(250, Math.floor(25000 / Math.max(1, cols.length))));
 
           const client = await dst.connect();
           try {
@@ -186,10 +198,18 @@ async function main() {
               const placeholders = batch.map((row, rIdx) => {
                 const base = rIdx * cols.length;
                 for (const c of cols) {
-                  const val = row[c];
-                  params.push(
-                    val !== null && typeof val === 'object' && !(val instanceof Date) ? JSON.stringify(val) : val,
-                  );
+                  let val = row[c];
+                  if (val === undefined) val = null;
+                  if (val !== null) {
+                    if (jsonCols.has(c)) {
+                      val = JSON.stringify(val).replace(/\\u0000/g, '');
+                    } else if (typeof val === 'object' && !(val instanceof Date) && !Buffer.isBuffer(val)) {
+                      val = JSON.stringify(val).replace(/\\u0000/g, '');
+                    } else if (typeof val === 'string' && val.includes('\u0000')) {
+                      val = val.replace(/\u0000/g, '');
+                    }
+                  }
+                  params.push(val);
                 }
                 return `(${cols.map((_, cIdx) => `$${base + cIdx + 1}`).join(',')})`;
               });
