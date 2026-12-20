@@ -691,11 +691,12 @@ def _render_html_to_jpg_file(page: Any, html_content: str, out_path: str) -> boo
     try:
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         tmp_page = page.context.new_page()
-        tmp_page.set_viewport_size({"width": 1180, "height": 800})
+        tmp_page.set_viewport_size({"width": 1280, "height": 840})
         tmp_page.set_content(html_content, wait_until="load", timeout=10000)
-        tmp_page.screenshot(path=out_path, type="jpeg", quality=90, full_page=True)
+        tmp_page.screenshot(path=out_path, type="jpeg", quality=92, full_page=True)
         return os.path.exists(out_path) and os.path.getsize(out_path) > 500
-    except Exception:
+    except Exception as exc:
+        print(f"[WHATSAPP JPG RENDER ERROR]: {exc}", flush=True)
         return False
     finally:
         try:
@@ -705,92 +706,342 @@ def _render_html_to_jpg_file(page: Any, html_content: str, out_path: str) -> boo
             pass
 
 
+def _render_html_to_pdf_file(page: Any, html_content: str, out_path: str) -> bool:
+    """Upgrades a VIP PDF report into a crisp landscape spreadsheet-table PDF via Playwright Chromium (atomic replace, preserves fallback PDF)."""
+    if not html_content or not out_path:
+        return False
+    tmp_page = None
+    tmp_pdf = out_path + ".tmp.pdf"
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        tmp_page = page.context.new_page()
+        tmp_page.set_viewport_size({"width": 1280, "height": 840})
+        tmp_page.set_content(html_content, wait_until="load", timeout=10000)
+        tmp_page.pdf(
+            path=tmp_pdf,
+            format="A4",
+            landscape=True,
+            print_background=True,
+            margin={"top": "8mm", "bottom": "8mm", "left": "8mm", "right": "8mm"},
+        )
+        if os.path.exists(tmp_pdf) and os.path.getsize(tmp_pdf) > 1000:
+            with open(tmp_pdf, "rb") as fp:
+                head = fp.read(5)
+            if head == b"%PDF-":
+                os.replace(tmp_pdf, out_path)
+                return True
+        return False
+    except Exception as exc:
+        print(f"[WHATSAPP PDF RENDER NOTE]: {exc}", flush=True)
+        return False
+    finally:
+        try:
+            if os.path.exists(tmp_pdf):
+                os.remove(tmp_pdf)
+        except Exception:
+            pass
+        try:
+            if tmp_page is not None:
+                tmp_page.close()
+        except Exception:
+            pass
+
+
+def _has_open_attachment_preview(page: Any) -> bool:
+    """Returns True ONLY when WhatsApp Web's media/document attachment preview overlay is visibly open (never confuses #side or #main footer)."""
+    try:
+        return bool(
+            page.evaluate(
+                """() => {
+                    const isVis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 12 || r.height < 12) return false;
+                        const st = window.getComputedStyle(el);
+                        return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+                    };
+                    const sendCandidates = document.querySelectorAll(
+                        'div[role="button"][aria-label="Send" i], button[aria-label="Send" i], [data-testid="send"], span[data-icon="wds-ic-send-filled"], span[data-icon="send"]'
+                    );
+                    for (const el of sendCandidates) {
+                        if (el.closest('footer') || el.closest('#side')) continue;
+                        if (isVis(el)) return true;
+                    }
+                    const closeCandidates = document.querySelectorAll(
+                        'div[role="button"][aria-label="Close" i], button[aria-label="Close" i], span[data-icon="x-viewer"]'
+                    );
+                    for (const el of closeCandidates) {
+                        if (el.closest('footer') || el.closest('#side')) continue;
+                        if (isVis(el)) return true;
+                    }
+                    return false;
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
+def _click_attachment_preview_send(page: Any) -> bool:
+    """Clicks the green Send button inside WhatsApp Web's attachment preview overlay using real mouse coordinates (explicitly excluding #main footer and #side)."""
+    try:
+        pt = page.evaluate(
+            """() => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 12 || r.height < 12) return false;
+                    const st = window.getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+                };
+                const sels = [
+                    'div[role="button"][aria-label="Send" i]',
+                    'button[aria-label="Send" i]',
+                    'div[role="button"][aria-label="भेजें"]',
+                    'button[aria-label="भेजें"]',
+                    '[data-testid="send"]',
+                    'span[data-icon="wds-ic-send-filled"]',
+                    'span[data-icon="send"]',
+                ];
+                for (const sel of sels) {
+                    const nodes = Array.from(document.querySelectorAll(sel));
+                    for (let i = nodes.length - 1; i >= 0; i--) {
+                        const el = nodes[i];
+                        if (el.closest('footer') || el.closest('#side')) continue;
+                        if (!isVis(el)) continue;
+                        const target = el.closest('button, [role="button"]') || el;
+                        const r = target.getBoundingClientRect();
+                        if (r.width >= 12 && r.height >= 12) {
+                            return { x: r.left + r.width / 2, y: r.top + r.height / 2, sel };
+                        }
+                    }
+                }
+                return null;
+            }"""
+        )
+        if pt and isinstance(pt, dict) and pt.get("x") and pt.get("y"):
+            page.mouse.move(float(pt["x"]), float(pt["y"]), steps=4)
+            time.sleep(0.12)
+            page.mouse.click(float(pt["x"]), float(pt["y"]))
+            return True
+        return False
+    except Exception:
+        return False
+
+
 def _send_whatsapp_file_attachment(page: Any, file_path: str, caption: str = "", mime_type: str = "") -> bool:
-    """Attaches and sends a generated Excel (.xlsx), PDF (.pdf), JPG (.jpg), or downloaded receipt file directly in the open WhatsApp chat."""
+    """Attaches and sends a generated Excel (.xlsx), PDF (.pdf), JPG (.jpg), or downloaded receipt file directly in the open WhatsApp chat, with real preview + delivery verification."""
     try:
         if not file_path or not os.path.exists(file_path):
+            print(f"[WHATSAPP ATTACHMENT SKIP]: missing file {file_path}", flush=True)
             return False
-        abs_media_dir = os.path.abspath(os.path.join(os.path.dirname(KNOWN_CHATS_PATH), "whatsapp_media"))
-        abs_file = os.path.abspath(file_path)
+        abs_media_dir = os.path.realpath(os.path.join(os.path.dirname(KNOWN_CHATS_PATH), "whatsapp_media"))
+        abs_file = os.path.realpath(file_path)
         if not abs_file.startswith(abs_media_dir):
+            print(f"[WHATSAPP ATTACHMENT SKIP]: outside media dir {abs_file}", flush=True)
             return False
 
         is_img = bool(
             mime_type.startswith("image/")
             or abs_file.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
         )
-        # Click Attach (+) icon in footer
-        attach_clicked = False
-        for asel in (
-            'footer button[aria-label*="Attach" i]',
-            'footer span[data-icon="plus"]',
-            'footer span[data-icon="plus-rounded"]',
-            'footer span[data-icon="clip"]',
-            'footer [data-testid="clip"]',
-        ):
-            loc = page.locator(asel).first
-            if loc.count() > 0 and loc.is_visible():
-                loc.click(timeout=2500)
-                attach_clicked = True
-                time.sleep(0.5)
-                break
-        if not attach_clicked:
+        fname = os.path.basename(abs_file)
+
+        try:
+            out_before = page.locator("#main div.message-out").count()
+        except Exception:
+            out_before = 0
+
+        def _open_attach_menu() -> bool:
+            for asel in (
+                '#main footer button[aria-label*="Attach" i]',
+                '#main footer button[title*="Attach" i]',
+                '#main footer span[data-icon="plus-rounded"]',
+                '#main footer span[data-icon="plus"]',
+                '#main footer span[data-icon="clip"]',
+                '#main footer [data-testid="clip"]',
+                'footer button[aria-label*="Attach" i]',
+                'footer span[data-icon="plus-rounded"]',
+                'footer span[data-icon="plus"]',
+            ):
+                try:
+                    loc = page.locator(asel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        loc.click(timeout=2500)
+                        time.sleep(0.65)
+                        return True
+                except Exception:
+                    continue
             return False
 
-        # Pick appropriate hidden file input (image/video input for JPG/PNG, document input for Excel/PDF/TXT)
-        file_input = None
-        if is_img:
-            cand = page.locator('input[type="file"][accept*="image" i]').first
-            if cand.count() > 0:
-                file_input = cand
-        if file_input is None:
-            cand = page.locator('input[type="file"][accept="*"]').first
-            if cand.count() > 0:
-                file_input = cand
-        if file_input is None:
-            cand = page.locator('input[type="file"]').last
-            if cand.count() > 0:
-                file_input = cand
-        if file_input is None:
+        def _wait_for_preview(max_sec: float = 5.5) -> bool:
+            deadline = time.time() + max_sec
+            while time.time() < deadline:
+                if _has_open_attachment_preview(page):
+                    return True
+                time.sleep(0.3)
+            return False
+
+        def _attach_via_mode(as_image: bool) -> str:
+            if not _open_attach_menu():
+                return ""
+            # Inspect available file inputs in DOM for diagnostics
             try:
-                page.keyboard.press("Escape")
+                dom_inputs = page.evaluate(
+                    """() => Array.from(document.querySelectorAll('input[type="file"]')).map((el, idx) => ({
+                        idx,
+                        accept: el.getAttribute('accept') || '',
+                        parentText: ((el.closest('li, button, [role="menuitem"]') || el.parentElement || {}).innerText || '').trim().slice(0, 40)
+                    }))"""
+                )
+                print(f"[ATT DOM] file={fname} is_img={as_image} inputs={dom_inputs}", flush=True)
             except Exception:
                 pass
+
+            # Strategy 1: Exact menu-scoped input[type="file"] (never grabs Sticker/Profile input!)
+            input_sels = (
+                (
+                    'input[type="file"][accept*="video/mp4" i]',
+                    'li:has-text("Photos") input[type="file"]',
+                    'li:has-text("फोटो") input[type="file"]',
+                    '[role="menuitem"]:has-text("Photos") input[type="file"]',
+                )
+                if as_image
+                else (
+                    'li:has-text("Document") input[type="file"]',
+                    'li:has-text("दस्तावेज़") input[type="file"]',
+                    '[role="menuitem"]:has-text("Document") input[type="file"]',
+                    'input[type="file"][accept="*"]',
+                )
+            )
+            for isel in input_sels:
+                try:
+                    cand = page.locator(isel).first
+                    if cand.count() > 0:
+                        cand.set_input_files(abs_file)
+                        if _wait_for_preview(4.5):
+                            return f"input:{isel}"
+                except Exception:
+                    continue
+
+            # Strategy 2: Native Playwright file_chooser by clicking the visible Attach menu item
+            menu_sels = (
+                (
+                    'li:has-text("Photos & videos")',
+                    '[role="menuitem"]:has-text("Photos & videos")',
+                    'span:has-text("Photos & videos")',
+                    'li:has-text("Photos")',
+                )
+                if as_image
+                else (
+                    'li:has-text("Document")',
+                    '[role="menuitem"]:has-text("Document")',
+                    'span:has-text("Document")',
+                    'li:has-text("दस्तावेज़")',
+                )
+            )
+            for msel in menu_sels:
+                try:
+                    mloc = page.locator(msel).first
+                    if mloc.count() > 0 and mloc.is_visible():
+                        with page.expect_file_chooser(timeout=4500) as fc_info:
+                            mloc.click(timeout=2500)
+                        fc_info.value.set_files(abs_file)
+                        if _wait_for_preview(5.0):
+                            return f"chooser:{msel}"
+                except Exception:
+                    continue
+
+            try:
+                page.keyboard.press("Escape")
+                time.sleep(0.35)
+            except Exception:
+                pass
+            return ""
+
+        attach_method = _attach_via_mode(is_img)
+        if not attach_method and is_img:
+            # Fallback: send image as Document (uncompressed, full resolution!) if Photos & videos menu failed
+            attach_method = _attach_via_mode(False)
+
+        if not attach_method:
+            print(f"[VIP ATTACHMENT FAILED] file={fname}: preview overlay never opened", flush=True)
             return False
 
-        file_input.set_input_files(abs_file)
-        time.sleep(1.6)
+        # Give preview thumbnail / PDF renderer a moment to settle
+        time.sleep(0.9)
 
-        # Optional caption in WhatsApp attachment preview modal
+        # Optional caption ONLY inside the preview overlay (explicitly excluding #side Search bar & #main footer!)
         if caption:
             try:
-                cap_box = page.locator('div[contenteditable="true"][aria-label*="caption" i], div[contenteditable="true"][data-lexical-editor="true"]').first
-                if cap_box.count() > 0 and cap_box.is_visible():
-                    cap_box.click()
-                    page.keyboard.insert_text(caption[:220])
+                typed_cap = bool(
+                    page.evaluate(
+                        """() => {
+                            const isVis = (el) => {
+                                if (!el) return false;
+                                const r = el.getBoundingClientRect();
+                                return r.width > 40 && r.height > 12;
+                            };
+                            const boxes = Array.from(document.querySelectorAll('div[contenteditable="true"], [role="textbox"]'));
+                            for (let i = boxes.length - 1; i >= 0; i--) {
+                                const el = boxes[i];
+                                if (el.closest('#side') || el.closest('footer')) continue;
+                                if (!isVis(el)) continue;
+                                el.focus();
+                                el.click();
+                                return true;
+                            }
+                            return false;
+                        }"""
+                    )
+                )
+                if typed_cap:
+                    time.sleep(0.25)
+                    page.keyboard.insert_text(caption[:200])
                     time.sleep(0.35)
             except Exception:
                 pass
 
-        # Click visible Send button in attachment preview overlay
-        sent = False
-        for ssel in (
-            'div[role="button"][aria-label="Send" i]',
-            'button[aria-label="Send" i]',
-            'span[data-icon="send"]',
-            'span[data-icon="wds-ic-send-filled"]',
-        ):
-            sloc = page.locator(ssel).last
-            if sloc.count() > 0 and sloc.is_visible():
-                sloc.click(timeout=3000)
-                sent = True
-                time.sleep(1.3)
-                break
-        if not sent:
+        # Click the preview overlay's Send button (NEVER #main footer's Send button!)
+        clicked_send = _click_attachment_preview_send(page)
+        if not clicked_send:
+            # Preview IS confirmed open — pressing Enter submits the open media preview modal
             page.keyboard.press("Enter")
-            time.sleep(1.2)
-            sent = True
-        return sent
+            clicked_send = True
+
+        # Hard verification: wait up to 6.5s for preview overlay to close AND outgoing message count to rise
+        closed_ok = False
+        out_after = out_before
+        verify_deadline = time.time() + 6.5
+        while time.time() < verify_deadline:
+            time.sleep(0.45)
+            still_open = _has_open_attachment_preview(page)
+            try:
+                out_after = page.locator("#main div.message-out").count()
+            except Exception:
+                pass
+            if not still_open:
+                closed_ok = True
+                if out_after > out_before:
+                    break
+            elif time.time() > verify_deadline - 3.5:
+                # One retry click if preview is still open
+                _click_attachment_preview_send(page)
+
+        print(
+            f"[ATT RESULT] file={fname} method={attach_method} clicked={clicked_send} closed={closed_ok} out_before={out_before} out_after={out_after}",
+            flush=True,
+        )
+        if not closed_ok and out_after <= out_before:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            print(f"[VIP ATTACHMENT FAILED] file={fname}: overlay did not close / send not confirmed", flush=True)
+            return False
+
+        time.sleep(0.9)
+        return True
     except Exception as exc:
         print(f"[WHATSAPP ATTACHMENT SEND ERROR]: {exc}", flush=True)
         try:
@@ -2464,8 +2715,11 @@ def _handle_open_chat_if_needed(
                             try:
                                 fpath = str(att.get("filePath") or "")
                                 render_html = str(att.get("renderJpgHtml") or "")
+                                render_pdf_html = str(att.get("renderPdfHtml") or "")
                                 if render_html and fpath:
                                     _render_html_to_jpg_file(page, render_html, fpath)
+                                if render_pdf_html and fpath:
+                                    _render_html_to_pdf_file(page, render_pdf_html, fpath)
                                 if fpath and os.path.exists(fpath):
                                     ok_att = _send_whatsapp_file_attachment(
                                         page,
@@ -2475,6 +2729,8 @@ def _handle_open_chat_if_needed(
                                     )
                                     if ok_att:
                                         print(f"[VIP ATTACHMENT SENT] {header_title}: {os.path.basename(fpath)}", flush=True)
+                                    else:
+                                        print(f"[VIP ATTACHMENT NOT SENT] {header_title}: {os.path.basename(fpath)}", flush=True)
                             except Exception:
                                 pass
                     defers_to_coordinator = (

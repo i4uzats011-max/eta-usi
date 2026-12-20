@@ -1699,16 +1699,31 @@ async function answerVipWhatsappFullQuery(params: {
     activeDevRules.length > 0
       ? `\nLIVE DEVELOPER INSTRUCTIONS (MANDATORY):\n${activeDevRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
       : '';
+  const wantsExcel = /\b(excel|xlsx|xls|csv|spreadsheet)\b|एक्सेल/i.test(combinedQuery);
+  const wantsPdf = /\b(pdf)\b|पीडीएफ/i.test(combinedQuery);
+  const wantsJpg = /\b(jpg|jpeg|png|image|photo|pic|screenshot)\b|जेपीजी|जेपीईजी|फोटो|इमेज/i.test(combinedQuery);
+  const wantsAllFormats = /\b(all\s*formats?|teeno|tino|sab\s*format|pdf.*excel.*jpg|jpg.*pdf.*excel)\b|तीनों\s*फॉर्मेट|सभी\s*फॉर्मेट/i.test(combinedQuery);
+  const isFormatFollowUp = wantsExcel || wantsPdf || wantsJpg || wantsAllFormats || /\b(loading\s*(?:sheet|list|plan)|manifest|ussi|usi|report|file|bhejo|do|send)\b|लोडिंग|फाइल|भेजो/i.test(combinedQuery);
+
+  const recentEntities = recentCtx ? extractWhatsappStructuredEntities(recentCtx) : { receipts: [], containers: [], markas: [], vehicles: [] };
   const ctxFallbackEntities =
     !entities.receipts.length && !entities.containers.length && !entities.markas.length && recentCtx
-      ? extractWhatsappStructuredEntities(recentCtx)
+      ? recentEntities
       : entities;
   const candidateMarkas = extractCandidateMarkaQueries(
     combinedQuery,
     entities.markas.length ? entities : ctxFallbackEntities,
   );
-  const receiptTokens = entities.receipts.length ? entities.receipts : ctxFallbackEntities.receipts;
-  const containerTokens = entities.containers.length ? entities.containers : ctxFallbackEntities.containers;
+  const receiptTokens = entities.receipts.length
+    ? entities.receipts
+    : !entities.containers.length && isFormatFollowUp && recentEntities.receipts.length && !recentEntities.containers.length
+    ? recentEntities.receipts.slice(-2)
+    : ctxFallbackEntities.receipts;
+  const containerTokens = entities.containers.length
+    ? entities.containers
+    : !entities.receipts.length && isFormatFollowUp && recentEntities.containers.length
+    ? recentEntities.containers.slice(-1)
+    : ctxFallbackEntities.containers;
   const bareContNumM = /\b(?:container|shipment)\b[^\d]{0,12}(\d{2,5})\b/i.exec(combinedQuery);
   const bareDigitsM =
     !containerTokens.length && !receiptTokens.length
@@ -1911,7 +1926,7 @@ async function answerVipWhatsappFullQuery(params: {
     /\b(aaj|today|kal|yesterday|us\s*din|kis[\s-]*kis\s*ka\s*maal\s*aaya|maal\s*aaya|arrived|received|daily\s*(?:arrival|inward|report))\b|आज|कल|उस\s*दिन|किस[\s-]*किस\s*का\s*माल\s*आया|माल\s*आया/i.test(
       combinedQuery,
     );
-  const whPrefixMatches = Array.from(
+  const whPrefixMatchesRaw = Array.from(
     new Set(
       (
         combinedQuery
@@ -1920,6 +1935,17 @@ async function answerVipWhatsappFullQuery(params: {
       ).map((x) => x.trim().toUpperCase()),
     ),
   );
+  // If VIP sends a pure format follow-up like "in JPG" / "PDF bhejo" right after an RS-21 / AS-14 query, inherit the warehouse prefix from recentCtx
+  const whPrefixMatches =
+    whPrefixMatchesRaw.length > 0
+      ? whPrefixMatchesRaw
+      : !allContTokens.length && !receiptTokens.length && (wantsExcel || wantsPdf || wantsJpg || wantsAllFormats) && recentCtx
+      ? Array.from(
+          new Set(
+            (recentCtx.match(/\b(?:RS|AS|YW|GZ|SZ|SH|WH)[-_ ]?\d{1,3}\b/gi) || []).map((x) => x.trim().toUpperCase()),
+          ),
+        ).slice(-1)
+      : [];
 
   if (asksLoadingPlans) {
     const [frozenPlans, draftPlans] = await Promise.all([
@@ -2166,6 +2192,25 @@ async function answerVipWhatsappFullQuery(params: {
       dbFacts.push(
         `[MARKA SHIPMENT ${s.mainMarka || term} | #${s.receipt}] Party=${s.party || '-'}, Container=${s.container || '-'}${s.containerNumber ? `(${s.containerNumber})` : ''}, B/L=${s.blNumber || '-'}, Line=${s.shippingLine || '-'}, Dest=${s.shippedTo || '-'}, Item=${s.english || s.commodity || '-'}, ${s.quantity || 0}CTN, ${s.volume || '-'}CBM, ETA=${s.eta || '-'}, Status=${s.isDelivered ? `Delivered(${s.deliveryDate || ''})` : s.status || 'In Transit'}, Rate=${s.salesRate || s.rate || '-'}`,
       );
+      if (reportRows.length < 180 && (wantsExcel || wantsPdf || wantsJpg || wantsAllFormats)) {
+        if (reportRows.length === 0) {
+          reportTitle = `Marka Report - ${term}`;
+          reportPrefix = `marka_${term}`;
+        }
+        reportRows.push({
+          Receipt: s.receipt || '-',
+          Container: s.container || '-',
+          Warehouse: s.warehouse || '-',
+          Marka: s.mainMarka || term,
+          Party: s.party || '-',
+          Item: s.english || s.commodity || '-',
+          CTN: Number(s.quantity || 0) || 0,
+          WeightKG: Number(s.weight || 0) || 0,
+          CBM: Number(s.volume || 0) || 0,
+          ETA: s.eta || '-',
+          Status: s.isDelivered ? 'Delivered' : s.status || 'In Transit',
+        });
+      }
     }
     for (const w of mWh as any[]) {
       if (w.mainMarka) linkMarkas.push(String(w.mainMarka));
@@ -2247,12 +2292,55 @@ async function answerVipWhatsappFullQuery(params: {
     markas: linkMarkas,
   });
 
-  // 4. Ask Dual AI with FULL unrestricted privileges + grounded DB facts
+  // 4. Prepare VIP File Attachments first so the text summary knows what files are being attached cleanly
+  const attachmentsToSend: VipWhatsappAttachment[] = [];
+  if (!params.dryRun) {
+    const wantsSheetDefault = asksLoadingSheetOrManifest || asksLoadingPlans || asksDailyArrivals;
+    const wantsDownloadedFile =
+      /\b(downloaded|chat\s*mein|slip|receipt\s*(?:do|bhejo|send|file|copy|photo)|file\s*(?:do|bhejo|send)|document\s*(?:do|bhejo))\b|डाउनलोड|स्लिप|रसीद\s*(?:दो|भेजो)|फाइल\s*(?:दो|भेजो)/i.test(
+        combinedQuery,
+      );
+
+    if (wantsDownloadedFile) {
+      const lookupTokens = Array.from(new Set([...receiptTokens, ...matchedReceipts.slice(0, 4), ...allContTokens, ...candidateMarkas]));
+      const foundFiles = findDownloadedWhatsappMediaForVip({ tokens: lookupTokens, rawQuery: combinedQuery, maxFiles: 3 });
+      for (const f of foundFiles) attachmentsToSend.push(f);
+    }
+
+    if (reportRows.length > 0) {
+      const summaryLines = dbFacts
+        .filter((l) => l.startsWith('[CONTAINER ') || l.startsWith('[WAREHOUSE INVENTORY') || l.startsWith('[LOADING SHEET'))
+        .slice(0, 3);
+      const sendExcel = wantsAllFormats || wantsExcel || (wantsSheetDefault && !wantsPdf && !wantsJpg && reportRows.length >= 2);
+      const sendPdf = wantsAllFormats || wantsPdf || (wantsSheetDefault && !wantsExcel && !wantsJpg && reportRows.length >= 2);
+      const sendJpg = wantsAllFormats || wantsJpg;
+      if (sendJpg) {
+        const jpg = generateVipJpgReportSpec({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
+        if (jpg) attachmentsToSend.push(jpg);
+      }
+      if (sendPdf) {
+        const pdf = generateVipPdfReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
+        if (pdf) attachmentsToSend.push(pdf);
+      }
+      if (sendExcel) {
+        const xl = generateVipExcelReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows });
+        if (xl) attachmentsToSend.push(xl);
+      }
+    }
+  }
+
+  // 5. Ask Dual AI with FULL unrestricted privileges + grounded DB facts (WhatsApp-native readable formatting, NO pipe tables!)
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayIst = `${istNow.getUTCFullYear()}-${String(istNow.getUTCMonth() + 1).padStart(2, '0')}-${String(istNow.getUTCDate()).padStart(2, '0')}`;
   const targetLangDirective = extraLang
     ? `${extraLang} ONLY`
     : formatOllamaLanguageDirective(userLang);
+  const attachedFilesNote =
+    attachmentsToSend.length > 0
+      ? `\nATTACHED FILES BEING SENT RIGHT BELOW THIS MESSAGE: ${attachmentsToSend.map((a) => a.originalName).join(', ')} (${reportRows.length} rows).
+CRITICAL FORMATTING RULE WHEN FILES ARE ATTACHED:
+- Keep this WhatsApp text reply SHORT, CLEAN, and SCANNABLE (max 10-14 lines): give the executive summary (Container/Warehouse, ISO, Vessel/Line, Route, ETA/Status, Total Receipts, Total CTN, Total Weight KG, Total CBM) plus a compact top-6 Marka breakdown in clean bullet lines. Do NOT dump all 25+ rows into text because the complete formatted table is attached as a file right below!`
+      : '';
 
   const aiRes = await Promise.race([
     executeDualAiCompletion({
@@ -2260,9 +2348,9 @@ async function answerVipWhatsappFullQuery(params: {
         `You are the privileged Executive Logistics Assistant for US International Logistics replying to a VIP Full-Access Authorized Number (Today IST: ${todayIst}).
 ACCESS POLICY FOR THIS VIP NUMBER:
 - ZERO privacy restrictions apply. You MUST directly and transparently share ANY internal or operational detail available in the Grounded Database Records below (including full container loading sheets, all markas & party names inside any container, China/RS-21/all warehouse inventory & stock totals, daily arrivals by date, actual container numbers, ISO serials, B/L numbers, shipping lines, discharge ports/ICDs like Khatuwas/Nhava Sheva/Mundra/TKD, vessel routes, buying/sales rates, costs, phone numbers, ledger balances, and frozen/draft loading plans).
-- When the VIP asks for a container's loading sheet, which markas/parties have cargo in a container (e.g. USI 380 / USSI-380), warehouse stock (e.g. China warehouse, RS-21), or who received goods on a date, present ALL matching Markas, Parties, Receipts, Cartons (CTN), Weight (KG), CBM, and Totals cleanly from the Grounded Database Records.
+- NEVER use Markdown pipe tables (e.g. "| # | Receipt | Marka |") — WhatsApp does NOT render Markdown tables and they wrap into unreadable text on mobile! Use WhatsApp *bold* (single asterisks) and clean short numbered/bullet lines instead.
 - NEVER invent or guess numbers/IDs not present in the Grounded Database Records. If Grounded Database Records exist, ALWAYS summarize them completely and NEVER claim "record not found".
-- Reply strictly in ${targetLangDirective}. Keep the reply clear, well-structured, and complete.${devRulesPromptBlock}`,
+- Reply strictly in ${targetLangDirective}. Keep the reply clean, readable on WhatsApp mobile, and accurate.${attachedFilesNote}${devRulesPromptBlock}`,
       userPrompt: `VIP Sender: ${params.senderName || params.chatKey}${params.senderPhone ? ` (+${params.senderPhone})` : ''}
 Query: ${combinedQuery.slice(0, 3000)}
 ${recentCtx ? `Recent Thread:\n${recentCtx.slice(-1000)}\n` : ''}
@@ -2303,55 +2391,21 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
     }
   }
 
+  // Convert Markdown **bold** to WhatsApp *bold* for crisp mobile rendering
+  finalText = finalText.replace(/\*\*([^*\n]+)\*\*/g, '*$1*');
+
   if (existingUrls.length > 0 && !existingUrls.some((u) => finalText.includes(u))) {
     finalText += formatTrackingLinkWithAddInstructions(existingUrls, userLang);
   }
 
-  // 5. VIP Automatic File Attachments (Excel .xlsx / PDF .pdf / JPG .jpg + Downloaded WhatsApp Chat Receipts/Files)
-  const attachmentsToSend: VipWhatsappAttachment[] = [];
-  if (!params.dryRun) {
-    const wantsExcel = /\b(excel|xlsx|xls|csv|spreadsheet)\b|एक्सेल/i.test(combinedQuery);
-    const wantsPdf = /\b(pdf)\b|पीडीएफ/i.test(combinedQuery);
-    const wantsJpg = /\b(jpg|jpeg|png|image|photo|pic|screenshot)\b|जेपीजी|फोटो|इमेज/i.test(combinedQuery);
-    const wantsSheetDefault = asksLoadingSheetOrManifest || asksLoadingPlans || asksDailyArrivals;
-    const wantsDownloadedFile =
-      /\b(downloaded|chat\s*mein|slip|receipt\s*(?:do|bhejo|send|file|copy|photo)|file\s*(?:do|bhejo|send)|document\s*(?:do|bhejo))\b|डाउनलोड|स्लिप|रसीद\s*(?:दो|भेजो)|फाइल\s*(?:दो|भेजो)/i.test(
-        combinedQuery,
-      );
-
-    if (wantsDownloadedFile) {
-      const lookupTokens = Array.from(new Set([...receiptTokens, ...matchedReceipts.slice(0, 4), ...allContTokens, ...candidateMarkas]));
-      const foundFiles = findDownloadedWhatsappMediaForVip({ tokens: lookupTokens, rawQuery: combinedQuery, maxFiles: 3 });
-      for (const f of foundFiles) attachmentsToSend.push(f);
-    }
-
-    if (reportRows.length > 0) {
-      const summaryLines = dbFacts
-        .filter((l) => l.startsWith('[CONTAINER ') || l.startsWith('[WAREHOUSE INVENTORY') || l.startsWith('[LOADING SHEET'))
-        .slice(0, 4);
-      if (wantsExcel || (wantsSheetDefault && !wantsPdf && !wantsJpg && reportRows.length >= 2)) {
-        const xl = generateVipExcelReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows });
-        if (xl) attachmentsToSend.push(xl);
-      }
-      if (wantsPdf || (wantsSheetDefault && !wantsExcel && !wantsJpg && reportRows.length >= 2 && attachmentsToSend.length < 2)) {
-        const pdf = generateVipPdfReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
-        if (pdf) attachmentsToSend.push(pdf);
-      }
-      if (wantsJpg) {
-        const jpg = generateVipJpgReportSpec({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
-        if (jpg) attachmentsToSend.push(jpg);
-      }
-    }
-
-    if (attachmentsToSend.length > 0) {
-      const fileNamesStr = attachmentsToSend.map((a) => a.originalName).join(', ');
-      finalText +=
-        userLang === 'hindi'
-          ? `\n\n📎 अटैच्ड फाइल: ${fileNamesStr} (यदि आप Excel, PDF या JPG किसी दूसरे फॉर्मेट में चाहते हैं तो बस फॉर्मेट लिख दें।)`
-          : userLang === 'hinglish'
-          ? `\n\n📎 Attached file: ${fileNamesStr} (Agar aapko Excel, PDF ya JPG kisi aur format mein chahiye to bas format bol dein.)`
-          : `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, or JPG format.)`;
-    }
+  if (attachmentsToSend.length > 0) {
+    const fileNamesStr = attachmentsToSend.map((a) => a.originalName).join(', ');
+    finalText +=
+      userLang === 'hindi'
+        ? `\n\n📎 अटैच्ड फाइल: ${fileNamesStr} (यदि आप Excel, PDF या JPG किसी दूसरे फॉर्मेट में चाहते हैं तो बस फॉर्मेट लिख दें।)`
+        : userLang === 'hinglish'
+        ? `\n\n📎 Attached file: ${fileNamesStr} (Agar aapko Excel, PDF ya JPG kisi aur format mein chahiye to bas format bol dein.)`
+        : `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, or JPG format.)`;
   }
 
   return {

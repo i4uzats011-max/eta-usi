@@ -9,6 +9,7 @@ export interface VipWhatsappAttachment {
   mimeType: string;
   caption: string;
   renderJpgHtml?: string;
+  renderPdfHtml?: string;
 }
 
 const DATA_DIR = path.join(process.cwd(), 'ml_customs', 'data');
@@ -151,9 +152,14 @@ export function generateVipExcelReport(params: {
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(params.rows);
     const colKeys = Object.keys(params.rows[0] || {});
-    ws['!cols'] = colKeys.map((k) => ({ wch: Math.max(12, Math.min(34, k.length + 8)) }));
+    ws['!cols'] = colKeys.map((k) => {
+      const maxValLen = params.rows.slice(0, 60).reduce((mx, r) => Math.max(mx, String(r?.[k] ?? '').length), k.length);
+      return { wch: Math.max(10, Math.min(36, maxValLen + 4)) };
+    });
     XLSX.utils.book_append_sheet(wb, ws, safeSlug(params.title).slice(0, 28) || 'Report');
-    XLSX.writeFile(wb, filePath);
+    // Use XLSX.write buffer + fs.writeFileSync so Next.js standalone/webpack bundles always write cleanly
+    const xlsxBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    fs.writeFileSync(filePath, xlsxBuf);
 
     return {
       fileName,
@@ -207,12 +213,22 @@ export function generateVipPdfReport(params: {
     );
     fs.writeFileSync(filePath, buf);
 
+    const renderPdfHtml = buildCleanSpreadsheetReportHtml({
+      title: params.title,
+      subtitle: params.subtitle || `US International Logistics | Generated ${istStamp}`,
+      rows: params.rows || [],
+      summaryLines: params.summaryLines || [],
+      maxRows: 180,
+      forPdf: true,
+    });
+
     return {
       fileName,
       filePath,
       originalName: `${slug}.pdf`,
       mimeType: 'application/pdf',
       caption: params.caption || `${params.title} - PDF`,
+      renderPdfHtml,
     };
   } catch {
     return null;
@@ -225,6 +241,107 @@ function escapeHtml(s: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function buildCleanSpreadsheetReportHtml(params: {
+  title: string;
+  subtitle: string;
+  rows: Array<Record<string, any>>;
+  summaryLines?: string[];
+  maxRows?: number;
+  forPdf?: boolean;
+}): string {
+  const hasRows = Array.isArray(params.rows) && params.rows.length > 0;
+  const hasSummary = Array.isArray(params.summaryLines) && params.summaryLines.length > 0;
+  const allHeaders = hasRows ? Object.keys(params.rows[0]) : [];
+  // Drop completely empty or redundant columns to keep mobile JPG / landscape PDF crisp and wide
+  const headers = allHeaders
+    .filter((h) => h !== 'Container' || new Set(params.rows.map((r) => String(r[h] ?? ''))).size > 1)
+    .filter((h) => h !== 'SubMarka' || params.rows.some((r) => String(r[h] ?? '').trim() && String(r[h]).trim() !== '-'))
+    .slice(0, 10);
+
+  const numericCols = new Set(['CTN', 'TotalCTN', 'RemainingCTN', 'WeightKG', 'CBM']);
+  const totals: Record<string, number> = {};
+  if (hasRows) {
+    for (const h of headers) {
+      if (numericCols.has(h)) {
+        totals[h] = params.rows.reduce((sum, r) => sum + (Number(r[h]) || 0), 0);
+      }
+    }
+  }
+
+  const displayRows = hasRows ? params.rows.slice(0, params.maxRows || 90) : [];
+  const summaryHtml = hasSummary
+    ? `<div class="summary">${params.summaryLines!
+        .map((l) => `<div class="sum-line">${escapeHtml(l.replace(/^\[[^\]]+\]\s*/, ''))}</div>`)
+        .join('')}</div>`
+    : '';
+
+  const totalCells = headers
+    .map((h, i) => {
+      if (i === 0) return `<td class="tot-lbl">TOTAL (${params.rows.length})</td>`;
+      if (h in totals) {
+        const val = h === 'CBM' ? totals[h].toFixed(2) : h === 'WeightKG' ? totals[h].toFixed(1) : String(Math.round(totals[h]));
+        return `<td class="num tot-val">${escapeHtml(val)}</td>`;
+      }
+      return `<td></td>`;
+    })
+    .join('');
+
+  const tableHtml = hasRows
+    ? `<table><thead><tr><th class="num">#</th>${headers
+        .map((h) => `<th class="${numericCols.has(h) ? 'num' : ''}">${escapeHtml(h)}</th>`)
+        .join('')}</tr></thead><tbody>${displayRows
+        .map(
+          (r, idx) =>
+            `<tr><td class="num idx">${idx + 1}</td>${headers
+              .map((h) => {
+                const raw = r[h];
+                const txt =
+                  raw === undefined || raw === null || String(raw).trim() === ''
+                    ? '-'
+                    : h === 'CBM' && !isNaN(Number(raw))
+                    ? Number(raw).toFixed(2)
+                    : h === 'WeightKG' && !isNaN(Number(raw))
+                    ? Number(raw).toFixed(1)
+                    : String(raw);
+                return `<td class="${numericCols.has(h) ? 'num' : ''}">${escapeHtml(txt)}</td>`;
+              })
+              .join('')}</tr>`,
+        )
+        .join('')}</tbody><tfoot><tr><td class="num tot-lbl">-</td>${totalCells}</tr></tfoot></table>`
+    : '';
+
+  const pageCss = params.forPdf
+    ? '@page{size:A4 landscape;margin:8mm;} body{width:auto;padding:8px;}'
+    : 'body{width:1240px;padding:20px;}';
+
+  return `<!doctype html><html><head><meta charset="utf-8"><style>
+    * { box-sizing: border-box; }
+    ${pageCss}
+    body { margin:0; font-family: "Segoe UI", Arial, Helvetica, sans-serif; background:#f1f5f9; color:#0f172a; }
+    .card { background:#ffffff; border:1px solid #cbd5e1; border-radius:10px; overflow:hidden; box-shadow:0 2px 8px rgba(15,23,42,0.06); }
+    .hdr { background:#065f46; color:#ffffff; padding:14px 18px; display:flex; justify-content:space-between; align-items:center; }
+    .hdr h1 { margin:0; font-size:20px; font-weight:700; letter-spacing:0.2px; }
+    .hdr .sub { font-size:12px; color:#d1fae5; margin-top:3px; }
+    .hdr .badge { background:#047857; border:1px solid #34d399; padding:5px 10px; border-radius:6px; font-size:12px; font-weight:700; white-space:nowrap; }
+    .body { padding:14px 16px 18px; }
+    .summary { background:#ecfdf5; border:1px solid #a7f3d0; border-radius:8px; padding:9px 12px; margin-bottom:12px; font-size:12px; line-height:1.45; color:#064e3b; }
+    .sum-line { margin:2px 0; }
+    table { width:100%; border-collapse:collapse; font-size:12px; background:#ffffff; }
+    thead { display: table-header-group; }
+    tr { page-break-inside: avoid; }
+    th { background:#0f172a; color:#f8fafc; text-align:left; padding:8px 8px; border:1px solid #334155; font-weight:700; font-size:11.5px; white-space:nowrap; }
+    td { padding:6.5px 8px; border:1px solid #cbd5e1; color:#0f172a; vertical-align:top; word-break:break-word; }
+    tbody tr:nth-child(even) td { background:#f8fafc; }
+    td.idx { color:#475569; font-weight:600; width:30px; }
+    th.num, td.num { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+    tfoot td { background:#ecfdf5 !important; border-top:2px solid #065f46; font-weight:700; color:#064e3b; padding:8px; }
+    .tot-lbl { text-align:left !important; }
+    .foot { margin-top:8px; font-size:10.5px; color:#64748b; text-align:right; }
+  </style></head><body><div class="card"><div class="hdr"><div><h1>${escapeHtml(
+    params.title,
+  )}</h1><div class="sub">${escapeHtml(params.subtitle)}</div></div><div class="badge">US INTERNATIONAL LOGISTICS</div></div><div class="body">${summaryHtml}${tableHtml}<div class="foot">Showing ${displayRows.length} of ${params.rows.length} rows | VIP Official Report</div></div></div></body></html>`;
 }
 
 export function generateVipJpgReportSpec(params: {
@@ -245,33 +362,15 @@ export function generateVipJpgReportSpec(params: {
     const fileName = `vip_${slug}_${ts}.jpg`;
     const filePath = path.join(MEDIA_DIR, fileName);
 
-    const headers = hasRows ? Object.keys(params.rows[0]).slice(0, 10) : [];
     const istStamp = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' IST';
-    const summaryHtml = hasSummary
-      ? `<div class="summary">${params.summaryLines!.map((l) => `<div>${escapeHtml(l)}</div>`).join('')}</div>`
-      : '';
-    const tableHtml = hasRows
-      ? `<table><thead><tr><th>#</th>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead><tbody>${params.rows
-          .slice(0, 75)
-          .map(
-            (r, idx) =>
-              `<tr><td>${idx + 1}</td>${headers.map((h) => `<td>${escapeHtml(String(r[h] ?? '-'))}</td>`).join('')}</tr>`,
-          )
-          .join('')}</tbody></table>`
-      : '';
-    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
-      body{margin:0;padding:24px;font-family:Arial,sans-serif;background:#0f172a;color:#f8fafc;width:1120px;}
-      .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px;}
-      h1{margin:0 0 4px;font-size:20px;color:#34d399;}
-      .sub{font-size:12px;color:#94a3b8;margin-bottom:14px;}
-      .summary{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:12px;line-height:1.5;color:#e2e8f0;}
-      table{width:100%;border-collapse:collapse;font-size:11px;background:#0f172a;}
-      th{background:#065f46;color:#ecfdf5;text-align:left;padding:7px 8px;border:1px solid #1e293b;}
-      td{padding:6px 8px;border:1px solid #1e293b;color:#e2e8f0;word-break:break-word;}
-      tr:nth-child(even) td{background:#111c2e;}
-    </style></head><body><div class="card"><h1>${escapeHtml(params.title)}</h1><div class="sub">${escapeHtml(
-      params.subtitle || `US International Logistics | ${istStamp}`,
-    )}</div>${summaryHtml}${tableHtml}</div></body></html>`;
+    const html = buildCleanSpreadsheetReportHtml({
+      title: params.title,
+      subtitle: params.subtitle || `US International Logistics | Generated ${istStamp}`,
+      rows: params.rows || [],
+      summaryLines: params.summaryLines || [],
+      maxRows: 90,
+      forPdf: false,
+    });
 
     return {
       fileName,
