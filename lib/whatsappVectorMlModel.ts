@@ -13,6 +13,8 @@ import AccountingLedger from '@/models/AccountingLedger';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import FrozenLoadingPlan from '@/models/FrozenLoadingPlan';
 import DraftLoadingPlan from '@/models/DraftLoadingPlan';
+import DispatchRequest from '@/models/DispatchRequest';
+import Bill from '@/models/Bill';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
@@ -39,6 +41,13 @@ import {
   generateVipPdfReport,
   type VipWhatsappAttachment,
 } from '@/lib/vipWhatsappReportExporter';
+import {
+  detectVipAdminQueryDomains,
+  getCachedVipQaReply,
+  getVipAdminRedisSnapshot,
+  lookupPublicSafeRedisContainer,
+  setCachedVipQaReply,
+} from '@/lib/vipRedisKnowledgeCache';
 
 function extractDocxXmlText(buf: Buffer): string {
   // Parse ZIP local file entries cleanly for word/document.xml using built-in zlib
@@ -558,16 +567,22 @@ export function extractWhatsappStructuredEntities(text: string) {
     .slice(0, 12);
   const containers = Array.from(
     new Set(
-      (s.match(/\b((?:USSI|USI|MM)[-_ ]?\d{1,5}|[A-Z]{4}\d{7})\b/gi) || []).map((x) =>
-        x.trim().toUpperCase().replace(/\s+/g, '-')
-      )
+      (s.match(/\b((?:USSI|USI|MM)[-_ ]?\d{1,5}|[A-Z]{4}[- ]?\d{7})\b/gi) || []).map((x) => {
+        const up = x.trim().toUpperCase();
+        if (/^[A-Z]{4}[- ]?\d{7}$/.test(up)) return up.replace(/[- ]+/g, '');
+        return up.replace(/\s+/g, '-');
+      })
     )
   ).slice(0, 10);
   const markas = Array.from(
     new Set(
       (s.match(/\b([A-Z]{1,4}\d{0,3}[-/]?[A-Z0-9]{1,5})\b/g) || [])
         .map((x) => x.trim().toUpperCase())
-        .filter((x) => x.length >= 2 && !/^(RS|AS|YW|USSI|USI|ETA|CBM|CTN|KG|INR|USD|OK|HI|SIR)$/.test(x))
+        .filter(
+          (x) =>
+            x.length >= 2 &&
+            !/^(RS|AS|YW|USSI|USI|ETA|CBM|CTN|KG|INR|USD|OK|HI|SIR|PDF|JPG|JPEG|PNG|EXCEL|XLSX|XLS|CSV|LIST|SHEET|ALL|FILE|SEND|DO)$/.test(x),
+        )
     )
   ).slice(0, 10);
   const vehicles = Array.from(
@@ -1699,11 +1714,45 @@ async function answerVipWhatsappFullQuery(params: {
     activeDevRules.length > 0
       ? `\nLIVE DEVELOPER INSTRUCTIONS (MANDATORY):\n${activeDevRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
       : '';
+
+  // Explicitly exclude Developer Tab internals (/admin/visitors, API keys, secrets, server credentials) from WhatsApp Q&A
+  const asksDeveloperTabSecrets =
+    /\b(developer\s*tab|\/admin\/visitors|api[\s_-]*key|api[\s_-]*keys|nvidia[\s_-]*key|gemini[\s_-]*key|groq[\s_-]*key|env[\s_-]*file|ssh\s*key|server\s*password|jwt\s*secret|db\s*password|ai\s*usage\s*pivot)\b|डेवलपर\s*टैब|एपीआई\s*की/i.test(
+      combinedQuery,
+    );
+  if (asksDeveloperTabSecrets) {
+    const devGuard =
+      userLang === 'hindi'
+        ? 'जी सर, सुरक्षा नीति के तहत डेवलपर टैब (API keys, सर्वर कॉन्फ़िग और AI यूसेज पिवट) को WhatsApp चैट से बाहर रखा गया है — कृपया इसे सीधे वेब एडमिन पैनल के डेवलपर टैब में देखें। बाकी सभी टैब्स (कंटेनर, वेयरहाउस, लोडिंग लिस्ट, डिस्पैच, बिलिंग, खाता, क्लियरेंस, एक्सेप्शन) के लिए मैं यहीं तैयार हूँ।'
+        : userLang === 'hinglish'
+        ? 'Ji sir, security policy ke hisaab se Developer Tab (API keys, server config aur AI usage pivot) WhatsApp chat se excluded hai — kripya ise web admin panel ke Developer Tab mein dekhein. Baaki sabhi tabs (Containers, Warehouses, Loading Lists, Dispatch, Billing, Accounting/Khata, Clearance, Exceptions) ke liye main yahin ready hoon.'
+        : 'For security, Developer Tab internals (API keys, server config, and AI usage pivot) are excluded from WhatsApp chat — please view them directly in the web Developer Tab. All other tabs (Containers, Warehouses, Loading Lists, Dispatch, Billing, Accounting/Khata, Clearance, Exceptions) are fully accessible here.';
+    return {
+      replyText: devGuard,
+      matchedReceipt: '',
+      reason: 'Developer Tab explicitly excluded from WhatsApp VIP queries per policy.',
+      attachmentsToSend: [],
+    };
+  }
+
   const wantsExcel = /\b(excel|xlsx|xls|csv|spreadsheet)\b|एक्सेल/i.test(combinedQuery);
   const wantsPdf = /\b(pdf)\b|पीडीएफ/i.test(combinedQuery);
   const wantsJpg = /\b(jpg|jpeg|png|image|photo|pic|screenshot)\b|जेपीजी|जेपीईजी|फोटो|इमेज/i.test(combinedQuery);
   const wantsAllFormats = /\b(all\s*formats?|teeno|tino|sab\s*format|pdf.*excel.*jpg|jpg.*pdf.*excel)\b|तीनों\s*फॉर्मेट|सभी\s*फॉर्मेट/i.test(combinedQuery);
   const isFormatFollowUp = wantsExcel || wantsPdf || wantsJpg || wantsAllFormats || /\b(loading\s*(?:sheet|list|plan)|manifest|ussi|usi|report|file|bhejo|do|send)\b|लोडिंग|फाइल|भेजो/i.test(combinedQuery);
+
+  // Fast Redis QA Cache for repeated text-only VIP questions (skip when file attachment is requested)
+  if (!params.dryRun && !wantsExcel && !wantsPdf && !wantsJpg && !wantsAllFormats && !isFormatFollowUp && combinedQuery.length >= 6) {
+    const cachedVipReply = await getCachedVipQaReply(combinedQuery, `${userLang}:${extraLang || ''}`).catch(() => null);
+    if (cachedVipReply) {
+      return {
+        replyText: cachedVipReply,
+        matchedReceipt: '',
+        reason: `VIP Full Access (Redis QA Cache Hit — ${params.senderPhone || params.chatKey})`,
+        attachmentsToSend: [],
+      };
+    }
+  }
 
   const recentEntities = recentCtx ? extractWhatsappStructuredEntities(recentCtx) : { receipts: [], containers: [], markas: [], vehicles: [] };
   const ctxFallbackEntities =
@@ -2237,6 +2286,77 @@ async function answerVipWhatsappFullQuery(params: {
     }
   }
 
+  // 3a. Direct Vehicle (Gaadi) & Bill / Invoice Lookups + Pre-Warmed Redis All-Tab Knowledge Injection (All Tabs Except Developer Tab)
+  if (entities.vehicles.length > 0) {
+    for (const veh of entities.vehicles.slice(0, 3)) {
+      const vRx = new RegExp(veh.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const dRows: any[] = await DispatchRequest.find({ vehicleNumber: vRx })
+        .sort({ createdAt: -1 })
+        .select('receipt container marka party commodity vehicleNumber cartonCount place status billNumber initiatedAt')
+        .limit(12)
+        .lean()
+        .catch(() => []);
+      for (const d of dRows) {
+        dbFacts.push(
+          `[DISPATCH GAADI ${d.vehicleNumber}] Receipt=#${d.receipt || '-'}, Container=${d.container || '-'}, Marka=${d.marka || '-'}, Party=${d.party || '-'}, CTN=${d.cartonCount || 0}, Place=${d.place || '-'}, Bill=${d.billNumber || '-'}, Status=${d.status || '-'}`,
+        );
+        if (reportRows.length < 180) {
+          if (reportRows.length === 0) {
+            reportTitle = `Vehicle Dispatch Report - ${veh}`;
+            reportPrefix = `dispatch_${veh}`;
+          }
+          reportRows.push({
+            Vehicle: d.vehicleNumber || veh,
+            Receipt: d.receipt || '-',
+            Container: d.container || '-',
+            Marka: d.marka || '-',
+            Party: d.party || '-',
+            CTN: Number(d.cartonCount || 0),
+            Place: d.place || '-',
+            BillNo: d.billNumber || '-',
+            Status: d.status || '-',
+          });
+        }
+      }
+    }
+  }
+
+  const billNoMatch = combinedQuery.match(/\b(?:INV|BILL|USI)[/-]?\d{2,6}(?:[/-]\d{1,6})?\b/i);
+  if (billNoMatch) {
+    const bRx = new RegExp(billNoMatch[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    const bDocs: any[] = await Bill.find({ billNumber: bRx })
+      .sort({ createdAt: -1 })
+      .select('billNumber receipt container party mainMarka commodity totalCartons dispatchedCartons taxableValue igstAmount cgstAmount sgstAmount totalAmount purchaserName')
+      .limit(6)
+      .lean()
+      .catch(() => []);
+    for (const b of bDocs) {
+      dbFacts.push(
+        `[BILL ${b.billNumber}] Receipt=#${b.receipt || '-'}, Container=${b.container || '-'}, Marka=${b.mainMarka || '-'}, Purchaser=${b.purchaserName || b.party || '-'}, Item=${b.commodity || '-'}, CTN=${b.dispatchedCartons || b.totalCartons || 0}, Taxable=₹${Math.round(Number(b.taxableValue || 0))}, Total=₹${Math.round(Number(b.totalAmount || 0))}`,
+      );
+    }
+  }
+
+  const matchedRedisDomains = detectVipAdminQueryDomains(combinedQuery);
+  if (matchedRedisDomains.length > 0 || dbFacts.length === 0) {
+    try {
+      const vipSnap = await getVipAdminRedisSnapshot();
+      const targetDomains = matchedRedisDomains.length > 0 ? matchedRedisDomains : ['executive' as const];
+      for (const dk of targetDomains.slice(0, 3)) {
+        const slice = vipSnap.domains[dk];
+        if (!slice) continue;
+        dbFacts.push(slice.summaryText);
+        if (reportRows.length === 0 && Array.isArray(slice.rows) && slice.rows.length > 0) {
+          reportTitle = slice.title;
+          reportPrefix = slice.filePrefix;
+          for (const r of slice.rows.slice(0, 150)) reportRows.push(r);
+        }
+      }
+    } catch {
+      // non-fatal Redis snapshot fallback
+    }
+  }
+
   // 3b. Cross-table Internal RAG + HSN fallback for live VIP queries (e.g. "ECG", rate/HSN, or free-text RAG docs)
   if (!params.dryRun) {
     try {
@@ -2308,18 +2428,29 @@ async function answerVipWhatsappFullQuery(params: {
     }
 
     if (reportRows.length > 0) {
-      const summaryLines = dbFacts
-        .filter((l) => l.startsWith('[CONTAINER ') || l.startsWith('[WAREHOUSE INVENTORY') || l.startsWith('[LOADING SHEET'))
-        .slice(0, 3);
+      // Pass ONLY clean, human-readable summary notes (never raw internal [CONTAINER ... ISO=...] or duplicate row dumps!)
+      const cleanSummaryLines: string[] = [];
+      const contHeaderFact = dbFacts.find((l) => /^\[CONTAINER [^\]]+\]\s*ISO=/i.test(l));
+      if (contHeaderFact) {
+        const etaM = /ETA=([^,\n]+)/i.exec(contHeaderFact);
+        const stM = /Status=([^,\n]+)/i.exec(contHeaderFact);
+        const routeM = /Route=([^,\n]+)/i.exec(contHeaderFact);
+        const parts = [
+          routeM?.[1] && routeM[1].trim() !== '-->-' && routeM[1].trim() !== '->' ? `Route: ${routeM[1].trim()}` : '',
+          etaM?.[1] && etaM[1].trim() !== '-' ? `ETA: ${etaM[1].trim()}` : '',
+          stM?.[1] && stM[1].trim() !== '-' ? `Status: ${stM[1].trim()}` : '',
+        ].filter(Boolean);
+        if (parts.length > 0) cleanSummaryLines.push(parts.join('  •  '));
+      }
       const sendExcel = wantsAllFormats || wantsExcel || (wantsSheetDefault && !wantsPdf && !wantsJpg && reportRows.length >= 2);
       const sendPdf = wantsAllFormats || wantsPdf || (wantsSheetDefault && !wantsExcel && !wantsJpg && reportRows.length >= 2);
       const sendJpg = wantsAllFormats || wantsJpg;
       if (sendJpg) {
-        const jpg = generateVipJpgReportSpec({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
+        const jpg = generateVipJpgReportSpec({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines: cleanSummaryLines });
         if (jpg) attachmentsToSend.push(jpg);
       }
       if (sendPdf) {
-        const pdf = generateVipPdfReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
+        const pdf = generateVipPdfReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines: cleanSummaryLines });
         if (pdf) attachmentsToSend.push(pdf);
       }
       if (sendExcel) {
@@ -2406,6 +2537,8 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
         : userLang === 'hinglish'
         ? `\n\n📎 Attached file: ${fileNamesStr} (Agar aapko Excel, PDF ya JPG kisi aur format mein chahiye to bas format bol dein.)`
         : `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, or JPG format.)`;
+  } else if (!params.dryRun && dbFacts.length > 0 && finalText.length >= 20) {
+    setCachedVipQaReply(combinedQuery, `${userLang}:${extraLang || ''}`, finalText).catch(() => {});
   }
 
   return {
@@ -2441,6 +2574,165 @@ function formatOllamaLanguageDirective(lang: WhatsappLanguage): string {
     tamil: 'TAMIL (தமிழ் script politely; keep tracking IDs, numbers, and URLs verbatim)',
     punjabi: 'PUNJABI (Gurmukhi ਪੰਜਾਬੀ politely; keep tracking IDs, numbers, and URLs verbatim)',
   });
+}
+
+export function isLikelyInternalStaffChatName(senderName?: string, chatKey?: string): boolean {
+  const s = `${senderName || ''} ${chatKey || ''}`.trim();
+  if (!s) return false;
+  return /\b(staff|office|biller|billing|dispatch|dispatcher|accounts?|clearance|warehouse|china\s*wh|coordinator|operator|manager|team|intern|u\.?s\.?\s*international|john\s*sir|admin|developer|sales\s*head|ops)\b/i.test(
+    s,
+  );
+}
+
+export function extractPublicTrackingTokensFromText(text: string): string[] {
+  const s = String(text || '');
+  const tokens: string[] = [];
+  const rx = /(?:https?:\/\/[^\s/]+)?\/track\/([a-zA-Z0-9_-]{4,64})\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(s)) !== null) {
+    const tok = String(m[1] || '').trim();
+    if (tok && !/^(test|demo|sample|login|admin)$/i.test(tok)) {
+      tokens.push(tok);
+    }
+  }
+  return Array.from(new Set(tokens));
+}
+
+/**
+ * Shortcut for unregistered 1-on-1 personal WhatsApp chats ONLY:
+ * - STRICTLY skips Group Chats (`isGroupChat === true`) and Registered VIP Numbers.
+ * - Scans current message + recent thread + chat vector history for `/track/<token>` links.
+ * - If 2 or more DIFFERENT tracking link tokens appear in the same chat -> AVOID (untrusted/agent/multi-party chat).
+ * - If EXACTLY 1 unique tracking link token appears -> verifies it in ReceiptTracking and tags this 10-digit
+ *   mobile number onto the customer profile & blank receipt phone fields so all future personal queries succeed smoothly.
+ */
+export async function autoTagPhoneFromSinglePublicTrackingLink(params: {
+  chatKey: string;
+  senderPhone10: string;
+  senderName?: string;
+  combinedText: string;
+  recentCtx: string;
+  isGroupChat?: boolean;
+  isVip?: boolean;
+  skipPersist?: boolean;
+}): Promise<{ status: 'linked' | 'skipped_group' | 'skipped_vip' | 'skipped_staff' | 'skipped_no_phone' | 'skipped_multi_link' | 'no_link'; token?: string; linkedReceiptsCount?: number }> {
+  if (params.isGroupChat) return { status: 'skipped_group' };
+  if (params.isVip) return { status: 'skipped_vip' };
+  if (isLikelyInternalStaffChatName(params.senderName, params.chatKey)) return { status: 'skipped_staff' };
+  const phone10 = extractWhatsappPhoneDigits(params.senderPhone10);
+  if (!phone10 || phone10.length !== 10) return { status: 'skipped_no_phone' };
+
+  const currentTokens = extractPublicTrackingTokensFromText(`${params.combinedText}\n${params.recentCtx}`);
+  if (currentTokens.length === 0) return { status: 'no_link' };
+  if (currentTokens.length > 1) return { status: 'skipped_multi_link' };
+
+  const allTokens = new Set<string>(currentTokens);
+  const historicalMarkas = new Set<string>();
+  try {
+    const pastDocs: any[] = await WhatsappQaVector.find({
+      $or: [{ chatKey: params.chatKey }, { phoneNumber: phone10 }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .select('questionText replyText extractedMarkas')
+      .lean()
+      .catch(() => []);
+    for (const d of pastDocs) {
+      for (const tok of extractPublicTrackingTokensFromText(`${d.questionText || ''}\n${d.replyText || ''}`)) {
+        allTokens.add(tok);
+      }
+      for (const mk of Array.isArray(d.extractedMarkas) ? d.extractedMarkas : []) {
+        const cleanMk = String(mk || '').trim().toUpperCase();
+        if (cleanMk.length >= 3) historicalMarkas.add(cleanMk);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // Rule 1: 2+ different public tracking links in same chat -> AVOID (agent/multi-party/untrusted)
+  if (allTokens.size !== 1) {
+    return { status: 'skipped_multi_link' };
+  }
+  // Rule 3/4: If same phone/chat discusses 4+ unrelated Markas across history -> likely internal staff or broker, AVOID!
+  if (historicalMarkas.size >= 4) {
+    return { status: 'skipped_staff' };
+  }
+
+  const singleToken = Array.from(allTokens)[0];
+  if (params.skipPersist) {
+    return { status: 'linked', token: singleToken, linkedReceiptsCount: 0 };
+  }
+
+  try {
+    const trackDoc: any = await ReceiptTracking.findOne({ token: singleToken })
+      .select('token name receipts')
+      .lean()
+      .catch(() => null);
+    if (!trackDoc || !Array.isArray(trackDoc.receipts) || trackDoc.receipts.length === 0) {
+      return { status: 'no_link' };
+    }
+
+    const receiptNos: string[] = Array.from(
+      new Set<string>(
+        trackDoc.receipts
+          .map((r: any) => String(r?.receiptNo || '').trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 60);
+    const markas = Array.from(
+      new Set(
+        [
+          String(trackDoc.name || '').trim().toUpperCase(),
+          ...trackDoc.receipts.map((r: any) => String(r?.marka || '').trim().toUpperCase()),
+        ].filter((m) => m.length >= 2),
+      ),
+    ).slice(0, 20);
+
+    if (receiptNos.length > 0) {
+      const recRxList = receiptNos.map((r) => new RegExp(`^${r.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'));
+      await Promise.all([
+        Shipment.updateMany(
+          { receipt: { $in: recRxList }, $or: [{ partyPhone: { $exists: false } }, { partyPhone: '' }, { partyPhone: null }] },
+          { $set: { partyPhone: phone10 } },
+        ).catch(() => null),
+        WarehouseReceipt.updateMany(
+          { receipt: { $in: recRxList }, $or: [{ phone: { $exists: false } }, { phone: '' }, { phone: null }] },
+          { $set: { phone: phone10 } },
+        ).catch(() => null),
+      ]);
+    }
+
+    if (isPostgresEnabled()) {
+      const partyCol = getPgCollection('whatsapp_party_profiles');
+      await partyCol
+        .updateOne(
+          { profileKey: `public_link_${singleToken}` },
+          {
+            $set: {
+              profileKey: `public_link_${singleToken}`,
+              verifiedTrackingToken: singleToken,
+              resolvedPartyLabel: String(trackDoc.name || params.senderName || markas[0] || singleToken),
+              markaPrefix: markas[0] || '',
+              source: 'single_public_link_1on1',
+              updatedAt: new Date().toISOString(),
+            },
+            $addToSet: {
+              verifiedWhatsappPhones: phone10,
+              phones: phone10,
+              markas: { $each: markas },
+              verifiedReceipts: { $each: receiptNos },
+            },
+          },
+          { upsert: true },
+        )
+        .catch(() => null);
+    }
+
+    return { status: 'linked', token: singleToken, linkedReceiptsCount: receiptNos.length };
+  } catch {
+    return { status: 'no_link' };
+  }
 }
 
 export async function analyzeAndRespondWhatsappQuery(params: {
@@ -2645,6 +2937,19 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       attachmentsToSend: vipAns.attachmentsToSend || [],
     };
   }
+
+  // Shortcut: If an unregistered 1-on-1 personal chat contains EXACTLY ONE public tracking link (/track/<token>),
+  // auto-tag this mobile number onto those receipts & customer profile (strictly skipping group chats and multi-link chats!)
+  await autoTagPhoneFromSinglePublicTrackingLink({
+    chatKey: params.chatKey,
+    senderPhone10: senderPhone,
+    senderName: params.senderName,
+    combinedText: combinedQuery,
+    recentCtx,
+    isGroupChat: params.isGroupChat,
+    isVip: vipCheck.isVip,
+    skipPersist,
+  }).catch(() => null);
 
   const acl = await evaluateMlAccessControlAsync({
     queryText: combinedQuery,
@@ -2910,6 +3215,23 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       for (const r of [...(pSh as any[]), ...(pWh as any[])]) {
         if (r?.receipt) recSet.add(String(r.receipt).trim().toUpperCase());
       }
+      if (isPostgresEnabled()) {
+        try {
+          const partyCol = getPgCollection('whatsapp_party_profiles');
+          const linkedProfs: any[] = await partyCol
+            .find({ $or: [{ verifiedWhatsappPhones: senderPhone }, { phones: senderPhone }] })
+            .limit(5)
+            .toArray()
+            .catch(() => []);
+          for (const lp of linkedProfs) {
+            for (const vr of Array.isArray(lp.verifiedReceipts) ? lp.verifiedReceipts : []) {
+              if (vr) recSet.add(String(vr).trim().toUpperCase());
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
     }
     historyReceipts = Array.from(recSet).slice(0, 12);
   }
@@ -3024,19 +3346,28 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           const contCacheKey = linkedContNo.toUpperCase();
           let liveTrack = containerEtaCache.get(contCacheKey);
           if (!liveTrack) {
-            const contRx = new RegExp(`^${linkedContNo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-            const contDoc = await Container.findOne({ $or: [{ container: contRx }, { containerNumber: contRx }] })
-              .select('container containerNumber eta deliveryDate status isDelivered shippingLine vesselName')
-              .lean()
-              .catch(() => null);
-            if (contDoc) {
-              const scraped = await resolveContainerEtaWithWebScraping(contDoc);
+            // Fast isolated Public-Safe Redis track lookup (<2ms, strictly public-link safe)
+            const pubRedisCont = await lookupPublicSafeRedisContainer(linkedContNo).catch(() => null);
+            if (pubRedisCont) {
               liveTrack = {
-                eta: String((contDoc as any).deliveryDate || scraped.eta || '').trim(),
-                isDelivered: Boolean(scraped.isDelivered),
+                eta: String(pubRedisCont.deliveryDate || pubRedisCont.eta || '').trim(),
+                isDelivered: Boolean(pubRedisCont.isDelivered),
               };
             } else {
-              liveTrack = { eta: '', isDelivered: false };
+              const contRx = new RegExp(`^${linkedContNo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+              const contDoc = await Container.findOne({ $or: [{ container: contRx }, { containerNumber: contRx }] })
+                .select('container containerNumber eta deliveryDate status isDelivered shippingLine vesselName')
+                .lean()
+                .catch(() => null);
+              if (contDoc) {
+                const scraped = await resolveContainerEtaWithWebScraping(contDoc);
+                liveTrack = {
+                  eta: String((contDoc as any).deliveryDate || scraped.eta || '').trim(),
+                  isDelivered: Boolean(scraped.isDelivered),
+                };
+              } else {
+                liveTrack = { eta: '', isDelivered: false };
+              }
             }
             containerEtaCache.set(contCacheKey, liveTrack);
           }

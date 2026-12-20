@@ -128,6 +128,8 @@ jobs:
             for i in $(seq 1 30); do
               if curl -fsS http://127.0.0.1:3000/ > /dev/null; then
                 echo "LIVE_BUILD_VERIFIED_ON_PORT_3000"
+                # Pre-warm Local VPS Redis memory for all 9 VIP Admin tabs + isolated Public-Safe tracking cache
+                curl -sS -m 25 -X POST http://127.0.0.1:3000/api/local/vip-redis-warmup >/dev/null 2>&1 || true
                 exit 0
               fi
               sleep 1

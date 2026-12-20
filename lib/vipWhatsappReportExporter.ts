@@ -271,11 +271,35 @@ function buildCleanSpreadsheetReportHtml(params: {
   }
 
   const displayRows = hasRows ? params.rows.slice(0, params.maxRows || 90) : [];
-  const summaryHtml = hasSummary
-    ? `<div class="summary">${params.summaryLines!
-        .map((l) => `<div class="sum-line">${escapeHtml(l.replace(/^\[[^\]]+\]\s*/, ''))}</div>`)
-        .join('')}</div>`
-    : '';
+  // Build clean human-readable KPI pills at the top (NEVER dump raw internal key=value or duplicate item lines!)
+  const kpiPills: Array<{ label: string; value: string }> = [];
+  if (hasRows) {
+    kpiPills.push({ label: 'Total Rows', value: String(params.rows.length) });
+    const ctnSum = totals['CTN'] ?? totals['TotalCTN'];
+    if (ctnSum !== undefined && ctnSum > 0) kpiPills.push({ label: 'Total CTN', value: String(Math.round(ctnSum)) });
+    if (totals['RemainingCTN'] !== undefined && totals['RemainingCTN'] > 0) {
+      kpiPills.push({ label: 'Available CTN', value: String(Math.round(totals['RemainingCTN'])) });
+    }
+    if (totals['WeightKG'] !== undefined && totals['WeightKG'] > 0) {
+      kpiPills.push({ label: 'Total Weight', value: `${totals['WeightKG'].toFixed(1)} KG` });
+    }
+    if (totals['CBM'] !== undefined && totals['CBM'] > 0) {
+      kpiPills.push({ label: 'Total CBM', value: `${totals['CBM'].toFixed(2)} CBM` });
+    }
+  }
+  const cleanSummaryNotes = (params.summaryLines || [])
+    .map((l) => String(l || '').trim())
+    .filter((l) => l && !l.includes('\n') && !/^\s*\[|ISO=|TotalReceipts=|MatchedReceipts=/i.test(l) && l.length <= 160)
+    .slice(0, 2);
+
+  const summaryHtml =
+    kpiPills.length > 0 || cleanSummaryNotes.length > 0
+      ? `<div class="kpi-bar">${kpiPills
+          .map((p) => `<div class="kpi"><span class="kpi-l">${escapeHtml(p.label)}</span><span class="kpi-v">${escapeHtml(p.value)}</span></div>`)
+          .join('')}${cleanSummaryNotes
+          .map((n) => `<div class="kpi note"><span class="kpi-v">${escapeHtml(n)}</span></div>`)
+          .join('')}</div>`
+      : '';
 
   const totalCells = headers
     .map((h, i) => {
@@ -326,8 +350,11 @@ function buildCleanSpreadsheetReportHtml(params: {
     .hdr .sub { font-size:12px; color:#d1fae5; margin-top:3px; }
     .hdr .badge { background:#047857; border:1px solid #34d399; padding:5px 10px; border-radius:6px; font-size:12px; font-weight:700; white-space:nowrap; }
     .body { padding:14px 16px 18px; }
-    .summary { background:#ecfdf5; border:1px solid #a7f3d0; border-radius:8px; padding:9px 12px; margin-bottom:12px; font-size:12px; line-height:1.45; color:#064e3b; }
-    .sum-line { margin:2px 0; }
+    .kpi-bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+    .kpi { background:#ecfdf5; border:1px solid #a7f3d0; border-radius:8px; padding:6px 12px; display:flex; align-items:baseline; gap:6px; }
+    .kpi.note { background:#f8fafc; border-color:#cbd5e1; }
+    .kpi-l { font-size:11px; color:#047857; font-weight:600; text-transform:uppercase; letter-spacing:0.3px; }
+    .kpi-v { font-size:13px; color:#064e3b; font-weight:700; }
     table { width:100%; border-collapse:collapse; font-size:12px; background:#ffffff; }
     thead { display: table-header-group; }
     tr { page-break-inside: avoid; }
