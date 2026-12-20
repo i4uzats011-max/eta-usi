@@ -2,12 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
-import { getAuthenticatedUser, isDeveloperAuthenticated } from '@/lib/auth';
+import { isAdminAuthenticated, isDeveloperAuthenticated } from '@/lib/auth';
 
-async function isAuthorizedDeveloperOrAdmin(req: NextRequest): Promise<boolean> {
-  if (await isDeveloperAuthenticated(req)) return true;
-  const user = getAuthenticatedUser(req);
-  return Boolean(user && (user.role === 'admin' || user.role === 'developer' || user.adminAccessGranted));
+function isAuthorizedDeveloperOrAdmin(req: NextRequest): boolean {
+  return isDeveloperAuthenticated(req) || isAdminAuthenticated(req);
 }
 
 export const dynamic = 'force-dynamic';
@@ -72,7 +70,7 @@ function readBackupStatus() {
 }
 
 export async function GET(req: NextRequest) {
-  if (!(await isAuthorizedDeveloperOrAdmin(req))) {
+  if (!isAuthorizedDeveloperOrAdmin(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
   const data = readBackupStatus();
@@ -89,7 +87,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!(await isAuthorizedDeveloperOrAdmin(req))) {
+  if (!isAuthorizedDeveloperOrAdmin(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
   if (process.env.VERCEL === '1') {

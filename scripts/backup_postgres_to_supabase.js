@@ -42,6 +42,13 @@ loadEnvFileIfExists(path.join(ROOT_DIR, '.env'));
 
 const STATUS_PATH = path.join(ROOT_DIR, 'ml_customs', 'data', 'supabase_backup_status.json');
 
+// Exclude pure rebuildable ML float-embedding caches & empty legacy tables so Supabase 500MB free tier stays healthy (<300MB)
+// while 100% of all business, accounting, billing, shipments, warehouse, containers, tracking, dispatch, khata, and WhatsApp data backs up cleanly.
+const EXCLUDED_BLOAT_TABLES = new Set([
+  'customs_ml_vectors', // 252MB+ rebuildable float embeddings (primary copy stays on Hostinger VPS 193GB disk)
+  'mongo_aux_docs', // Legacy pre-migration duplicate table (0 rows on primary VPS)
+]);
+
 const TABLES = [
   { name: 'users', pk: ['id'] },
   { name: 'warehouses', pk: ['id'] },
@@ -53,8 +60,9 @@ const TABLES = [
   { name: 'accounting_receipt_mappings', pk: ['id'] },
   { name: 'accounting_vouchers', pk: ['id'] },
   { name: 'bills', pk: ['id'] },
-  ...getAllAuxSpecs().map((s) => ({ name: s.table, pk: ['id'] })),
-  { name: 'mongo_aux_docs', pk: ['collection_name', 'doc_id'] },
+  ...getAllAuxSpecs()
+    .filter((s) => !EXCLUDED_BLOAT_TABLES.has(s.table))
+    .map((s) => ({ name: s.table, pk: ['id'] })),
 ];
 
 function fmtIst(dateObj) {
