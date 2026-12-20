@@ -10,6 +10,7 @@ export interface AiProviderRoute {
   model: string;
   rpmLimit: number;
   otpmLimit: number;
+  rpdLimit?: number;
   timeoutMs: number;
   priorityRank: number;
   apiKey?: string;
@@ -37,6 +38,7 @@ export function parseProviderApiKeyList(envNames: string[], fallbackSingle = '')
 
 interface RouteRuntimeMetrics {
   requestTimestamps: number[];
+  dailyRequestTimestamps: number[];
   outputTokensWindow: Array<{ ts: number; tokens: number }>;
   cooldownUntilMs: number;
   consecutiveErrors: number;
@@ -148,8 +150,8 @@ export function stripModelThinkingTags(raw: string): string {
     .trim();
 }
 
-// Hard safety ceiling: never use more than 99% of any provider's RPM / output-token limit.
-const USAGE_CEILING = 0.99;
+// Hard safety ceiling: never use more than 80% of any cloud provider's RPM / OTPM / Daily quota so subscriptions NEVER fail or lock!
+const USAGE_CEILING = 0.80;
 
 // Global per-instance telemetry & dedupe cache
 const runtimeState = new Map<string, RouteRuntimeMetrics>();
@@ -213,6 +215,7 @@ function getRouteMetrics(routeId: string): RouteRuntimeMetrics {
   if (!m) {
     m = {
       requestTimestamps: [],
+      dailyRequestTimestamps: [],
       outputTokensWindow: [],
       cooldownUntilMs: 0,
       consecutiveErrors: 0,
@@ -222,8 +225,11 @@ function getRouteMetrics(routeId: string): RouteRuntimeMetrics {
     };
     runtimeState.set(routeId, m);
   }
-  const cutoff = Date.now() - 60_000;
+  const now = Date.now();
+  const cutoff = now - 60_000;
+  const dayCutoff = now - 86_400_000;
   m.requestTimestamps = m.requestTimestamps.filter((ts) => ts >= cutoff);
+  m.dailyRequestTimestamps = m.dailyRequestTimestamps.filter((ts) => ts >= dayCutoff);
   m.outputTokensWindow = m.outputTokensWindow.filter((e) => e.ts >= cutoff);
   return m;
 }
@@ -236,11 +242,24 @@ function getHeadroomScore(route: AiProviderRoute, estimatedOutTokens: number): {
   }
 
   const rpmUsed = m.requestTimestamps.length;
+  const rpdUsed = m.dailyRequestTimestamps.length;
   const otpmUsed = m.outputTokensWindow.reduce((s, e) => s + e.tokens, 0);
+  const defaultRpd =
+    route.provider === 'ollama'
+      ? 100000
+      : route.provider === 'gemini'
+      ? 900
+      : route.provider === 'groq'
+      ? 1200
+      : 1500;
+  const effRpdLimit = route.rpdLimit || defaultRpd;
 
-  // Enforce a strict 99% ceiling (never 100%) so we route BEFORE crossing external provider limits
+  // Enforce a strict 80% ceiling across RPM, OTPM, AND 24h Daily requests so cloud subscriptions never exhaust
   if (rpmUsed + 1 > Math.max(1, Math.floor(route.rpmLimit * USAGE_CEILING))) {
     return { allowed: false, score: 0, reason: 'rpm_headroom_low' };
+  }
+  if (route.provider !== 'ollama' && rpdUsed + 1 > Math.max(1, Math.floor(effRpdLimit * USAGE_CEILING))) {
+    return { allowed: false, score: 0, reason: 'rpd_daily_cap_protected' };
   }
   if (otpmUsed + estimatedOutTokens > Math.floor(route.otpmLimit * USAGE_CEILING)) {
     return { allowed: false, score: 0, reason: 'otpm_headroom_low' };
@@ -399,8 +418,10 @@ export async function executeBalancedAiCompletion(params: {
     const metrics = getRouteMetrics(route.routeId);
     const minNeededForReasoning = route.model.includes('gpt-oss') ? Math.max(450, boundedMaxTokens) : boundedMaxTokens;
     const effTokens = Math.min(minNeededForReasoning, Math.max(64, Math.floor(route.otpmLimit * USAGE_CEILING)));
-    metrics.requestTimestamps.push(Date.now());
-    metrics.outputTokensWindow.push({ ts: Date.now(), tokens: effTokens });
+    const nowTs = Date.now();
+    metrics.requestTimestamps.push(nowTs);
+    metrics.dailyRequestTimestamps.push(nowTs);
+    metrics.outputTokensWindow.push({ ts: nowTs, tokens: effTokens });
 
     const t0 = Date.now();
     try {

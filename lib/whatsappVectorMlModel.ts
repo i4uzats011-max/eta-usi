@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import axios from 'axios';
 import { isPostgresEnabled } from '@/lib/postgres';
 import { getPgCollection } from '@/lib/pgModelAdapter';
@@ -1621,6 +1623,42 @@ async function adaptReplyToExtraLanguage(replyText: string, targetLanguage: stri
   return replyText;
 }
 
+const DEVELOPER_RULES_PATH = path.join(process.cwd(), 'ml_customs', 'data', 'developer_whatsapp_rules.json');
+
+function loadDeveloperLiveRules(): string[] {
+  try {
+    if (!fs.existsSync(DEVELOPER_RULES_PATH)) return [];
+    const raw = JSON.parse(fs.readFileSync(DEVELOPER_RULES_PATH, 'utf-8'));
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((x: any) => String(x?.rule || x || '').trim())
+      .filter(Boolean)
+      .slice(-20);
+  } catch {
+    return [];
+  }
+}
+
+function saveDeveloperLiveRule(ruleText: string, addedBy: string): number {
+  try {
+    fs.mkdirSync(path.dirname(DEVELOPER_RULES_PATH), { recursive: true });
+    let list: Array<{ rule: string; addedBy: string; createdAt: string }> = [];
+    if (fs.existsSync(DEVELOPER_RULES_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(DEVELOPER_RULES_PATH, 'utf-8'));
+      if (Array.isArray(parsed)) list = parsed;
+    }
+    const clean = ruleText.trim().slice(0, 400);
+    if (clean && !list.some((x) => String(x?.rule || '').toLowerCase() === clean.toLowerCase())) {
+      list.push({ rule: clean, addedBy, createdAt: new Date().toISOString() });
+    }
+    list = list.slice(-40);
+    fs.writeFileSync(DEVELOPER_RULES_PATH, JSON.stringify(list, null, 2), 'utf-8');
+    return list.length;
+  } catch {
+    return 0;
+  }
+}
+
 async function answerVipWhatsappFullQuery(params: {
   chatKey: string;
   senderName?: string;
@@ -1635,6 +1673,32 @@ async function answerVipWhatsappFullQuery(params: {
   dryRun?: boolean;
 }): Promise<{ replyText: string; matchedReceipt: string; reason: string; attachmentsToSend?: VipWhatsappAttachment[] }> {
   const { combinedQuery, recentCtx, entities, userLang, extraLang } = params;
+  // Live Developer / Owner System Rule Update via WhatsApp (persists immediately for Ollama + Cloud AI replies)
+  const isDevInstruction =
+    !params.dryRun &&
+    /^(?:instruction|rule|system\s*rule|bot\s*rule|update\s*rule|teach|sikhao|नियम|निर्देश)\s*[:\-]|(?:ollama|model|system|bot)\s*(?:ko|को)\s*(?:update|sikha|सिखा|बदल|सेट)|hamesha\s+aisa\s+jawab\s+dena/i.test(
+      params.rawText.trim(),
+    );
+  if (isDevInstruction && params.rawText.trim().length >= 12) {
+    const totalRules = saveDeveloperLiveRule(params.rawText.trim(), params.senderPhone || params.chatKey);
+    const ack =
+      userLang === 'hindi'
+        ? `✅ जी सर (डेवलपर निर्देश सेव हो गया) — आपका नियम सिस्टम और Ollama/AI मेमोरी में तुरंत अपडेट कर दिया गया है (कुल सक्रिय नियम: ${totalRules})। अब से सभी जवाब इसी निर्देश का पालन करेंगे।`
+        : userLang === 'hinglish'
+        ? `✅ Ji sir (Developer instruction saved) — aapka rule system aur Ollama/AI memory mein turant update kar diya gaya hai (total active rules: ${totalRules}). Ab se sabhi replies is rule ko follow karenge.`
+        : `✅ Developer instruction saved and synced into live AI/Ollama system memory (total active rules: ${totalRules}). All subsequent replies will follow this rule.`;
+    return {
+      replyText: ack,
+      matchedReceipt: '',
+      reason: `Developer live instruction saved (${totalRules} rules active).`,
+      attachmentsToSend: [],
+    };
+  }
+  const activeDevRules = loadDeveloperLiveRules();
+  const devRulesPromptBlock =
+    activeDevRules.length > 0
+      ? `\nLIVE DEVELOPER INSTRUCTIONS (MANDATORY):\n${activeDevRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+      : '';
   const ctxFallbackEntities =
     !entities.receipts.length && !entities.containers.length && !entities.markas.length && recentCtx
       ? extractWhatsappStructuredEntities(recentCtx)
@@ -2198,7 +2262,7 @@ ACCESS POLICY FOR THIS VIP NUMBER:
 - ZERO privacy restrictions apply. You MUST directly and transparently share ANY internal or operational detail available in the Grounded Database Records below (including full container loading sheets, all markas & party names inside any container, China/RS-21/all warehouse inventory & stock totals, daily arrivals by date, actual container numbers, ISO serials, B/L numbers, shipping lines, discharge ports/ICDs like Khatuwas/Nhava Sheva/Mundra/TKD, vessel routes, buying/sales rates, costs, phone numbers, ledger balances, and frozen/draft loading plans).
 - When the VIP asks for a container's loading sheet, which markas/parties have cargo in a container (e.g. USI 380 / USSI-380), warehouse stock (e.g. China warehouse, RS-21), or who received goods on a date, present ALL matching Markas, Parties, Receipts, Cartons (CTN), Weight (KG), CBM, and Totals cleanly from the Grounded Database Records.
 - NEVER invent or guess numbers/IDs not present in the Grounded Database Records. If Grounded Database Records exist, ALWAYS summarize them completely and NEVER claim "record not found".
-- Reply strictly in ${targetLangDirective}. Keep the reply clear, well-structured, and complete.`,
+- Reply strictly in ${targetLangDirective}. Keep the reply clear, well-structured, and complete.${devRulesPromptBlock}`,
       userPrompt: `VIP Sender: ${params.senderName || params.chatKey}${params.senderPhone ? ` (+${params.senderPhone})` : ''}
 Query: ${combinedQuery.slice(0, 3000)}
 ${recentCtx ? `Recent Thread:\n${recentCtx.slice(-1000)}\n` : ''}

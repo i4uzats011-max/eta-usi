@@ -26,6 +26,7 @@ export const DEFAULT_VIP_FULL_ACCESS_NUMBERS: ReadonlyArray<{ phone: string; lab
   { phone: '8882396146', label: 'VIP Full Access #2' },
   { phone: '9266120876', label: 'VIP Full Access #3' },
   { phone: '8168351462', label: 'VIP Full Access #4' },
+  { phone: '9750419526', label: 'Developer / Owner VIP Full Access' },
 ];
 
 const LOCAL_REGISTRY_PATH = path.join(
