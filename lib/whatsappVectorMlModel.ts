@@ -48,6 +48,16 @@ import {
   lookupPublicSafeRedisContainer,
   setCachedVipQaReply,
 } from '@/lib/vipRedisKnowledgeCache';
+import {
+  applyLearnedWhatsappTypoCorrections,
+  applyUserPreferencesToReportRows,
+  didUserExplicitlyRequestActualContainer,
+  formatUserPreferencesPromptBlock,
+  getUserWhatsappPreferences,
+  learnTypoCorrectionFromSelfCorrection,
+  learnUserWhatsappPreferencesFromMessage,
+  stripActualContainerFromText,
+} from '@/lib/whatsappUserPreferenceMl';
 
 function extractDocxXmlText(buf: Buffer): string {
   // Parse ZIP local file entries cleanly for word/document.xml using built-in zlib
@@ -1715,6 +1725,22 @@ async function answerVipWhatsappFullQuery(params: {
       ? `\nLIVE DEVELOPER INSTRUCTIONS (MANDATORY):\n${activeDevRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
       : '';
 
+  // Per-user persistent ML preference learning (remembers column exclusions, preferred file formats,
+  // and custom user formatting instructions across all future sessions!)
+  // RULE 1: Actual Container Number (ISO) is ON-DEMAND ONLY by default so VIP replies/files are safely forwardable!
+  const userPrefKey = params.senderPhone || params.chatKey;
+  const prefLearn = await learnUserWhatsappPreferencesFromMessage({
+    phoneOrChatKey: userPrefKey,
+    rawText: params.rawText,
+    skipPersist: Boolean(params.dryRun),
+  });
+  const userPrefs = prefLearn.profile;
+  const allowActualContainerOnDemand = didUserExplicitlyRequestActualContainer(combinedQuery);
+  const userPrefsPromptBlock = formatUserPreferencesPromptBlock(userPrefs, {
+    allowActualContainerOnDemand,
+    isPublicCustomer: false,
+  });
+
   // Explicitly exclude Developer Tab internals (/admin/visitors, API keys, secrets, server credentials) from WhatsApp Q&A
   const asksDeveloperTabSecrets =
     /\b(developer\s*tab|\/admin\/visitors|api[\s_-]*key|api[\s_-]*keys|nvidia[\s_-]*key|gemini[\s_-]*key|groq[\s_-]*key|env[\s_-]*file|ssh\s*key|server\s*password|jwt\s*secret|db\s*password|ai\s*usage\s*pivot)\b|डेवलपर\s*टैब|एपीआई\s*की/i.test(
@@ -1739,11 +1765,27 @@ async function answerVipWhatsappFullQuery(params: {
   const wantsPdf = /\b(pdf)\b|पीडीएफ/i.test(combinedQuery);
   const wantsJpg = /\b(jpg|jpeg|png|image|photo|pic|screenshot)\b|जेपीजी|जेपीईजी|फोटो|इमेज/i.test(combinedQuery);
   const wantsAllFormats = /\b(all\s*formats?|teeno|tino|sab\s*format|pdf.*excel.*jpg|jpg.*pdf.*excel)\b|तीनों\s*फॉर्मेट|सभी\s*फॉर्मेट/i.test(combinedQuery);
-  const isFormatFollowUp = wantsExcel || wantsPdf || wantsJpg || wantsAllFormats || /\b(loading\s*(?:sheet|list|plan)|manifest|ussi|usi|report|file|bhejo|do|send)\b|लोडिंग|फाइल|भेजो/i.test(combinedQuery);
+  const isFormatFollowUp =
+    wantsExcel ||
+    wantsPdf ||
+    wantsJpg ||
+    wantsAllFormats ||
+    prefLearn.isEditPreviousListRequest ||
+    /\b(loading\s*(?:sheet|list|plan)|manifest|ussi|usi|report|file|bhejo|do|send)\b|लोडिंग|फाइल|भेजो/i.test(combinedQuery);
 
-  // Fast Redis QA Cache for repeated text-only VIP questions (skip when file attachment is requested)
-  if (!params.dryRun && !wantsExcel && !wantsPdf && !wantsJpg && !wantsAllFormats && !isFormatFollowUp && combinedQuery.length >= 6) {
-    const cachedVipReply = await getCachedVipQaReply(combinedQuery, `${userLang}:${extraLang || ''}`).catch(() => null);
+  // Fast Redis QA Cache for repeated text-only VIP questions (skip when file attachment or preference update is requested)
+  if (
+    !params.dryRun &&
+    !prefLearn.learnedSomething &&
+    !wantsExcel &&
+    !wantsPdf &&
+    !wantsJpg &&
+    !wantsAllFormats &&
+    !isFormatFollowUp &&
+    combinedQuery.length >= 6
+  ) {
+    const prefSig = `${userLang}:${extraLang || ''}:${userPrefs.updatedAt || ''}`;
+    const cachedVipReply = await getCachedVipQaReply(combinedQuery, prefSig).catch(() => null);
     if (cachedVipReply) {
       return {
         replyText: cachedVipReply,
@@ -2235,20 +2277,28 @@ async function answerVipWhatsappFullQuery(params: {
             .lean()
             .catch(() => []);
 
-    for (const s of mSh as any[]) {
+    const wantsOnlyInTransit =
+      /\b(in\s*transit|transit\s*mein|pending|running|on\s*the\s*way)\b|ट्रांजिट/i.test(combinedQuery) &&
+      !/\b(delivered|all|history|saara|sara)\b/i.test(combinedQuery);
+    const filteredMSh = wantsOnlyInTransit
+      ? (mSh as any[]).filter((s) => !s.isDelivered && !/delivered/i.test(String(s.status || '')))
+      : (mSh as any[]);
+    const effectiveMSh = filteredMSh.length > 0 ? filteredMSh : (mSh as any[]);
+    for (const s of effectiveMSh) {
       matchedReceipts.push(String(s.receipt));
       if (s.mainMarka) linkMarkas.push(String(s.mainMarka));
       dbFacts.push(
-        `[MARKA SHIPMENT ${s.mainMarka || term} | #${s.receipt}] Party=${s.party || '-'}, Container=${s.container || '-'}${s.containerNumber ? `(${s.containerNumber})` : ''}, B/L=${s.blNumber || '-'}, Line=${s.shippingLine || '-'}, Dest=${s.shippedTo || '-'}, Item=${s.english || s.commodity || '-'}, ${s.quantity || 0}CTN, ${s.volume || '-'}CBM, ETA=${s.eta || '-'}, Status=${s.isDelivered ? `Delivered(${s.deliveryDate || ''})` : s.status || 'In Transit'}, Rate=${s.salesRate || s.rate || '-'}`,
+        `[MARKA SHIPMENT ${s.mainMarka || term} | #${s.receipt}] Party=${s.party || '-'}, Container=${s.container || '-'}${!userPrefs.hideActualContainer && s.containerNumber ? `(${s.containerNumber})` : ''}, B/L=${s.blNumber || '-'}, Line=${s.shippingLine || '-'}, Dest=${s.shippedTo || '-'}, Item=${s.english || s.commodity || '-'}, ${s.quantity || 0}CTN, ${s.volume || '-'}CBM, ETA=${s.eta || '-'}, Status=${s.isDelivered ? `Delivered(${s.deliveryDate || ''})` : s.status || 'In Transit'}, Rate=${s.salesRate || s.rate || '-'}`,
       );
-      if (reportRows.length < 180 && (wantsExcel || wantsPdf || wantsJpg || wantsAllFormats)) {
+      if (reportRows.length < 180) {
         if (reportRows.length === 0) {
-          reportTitle = `Marka Report - ${term}`;
+          reportTitle = wantsOnlyInTransit ? `Marka ${term} - In Transit Report` : `Marka Report - ${term}`;
           reportPrefix = `marka_${term}`;
         }
         reportRows.push({
           Receipt: s.receipt || '-',
           Container: s.container || '-',
+          ISO: s.containerNumber || '-',
           Warehouse: s.warehouse || '-',
           Marka: s.mainMarka || term,
           Party: s.party || '-',
@@ -2412,10 +2462,19 @@ async function answerVipWhatsappFullQuery(params: {
     markas: linkMarkas,
   });
 
+  // Apply user-specific column preferences AND default On-Demand-Only Actual Container (ISO) policy to BOTH reportRows & facts!
+  const effectiveReportRows = applyUserPreferencesToReportRows(reportRows, userPrefs, {
+    explicitActualContainer: allowActualContainerOnDemand,
+  });
+  const shouldHideActualNow = !allowActualContainerOnDemand;
+  const effectiveDbFacts = shouldHideActualNow
+    ? dbFacts.map((f) => stripActualContainerFromText(f, true))
+    : dbFacts;
+
   // 4. Prepare VIP File Attachments first so the text summary knows what files are being attached cleanly
   const attachmentsToSend: VipWhatsappAttachment[] = [];
   if (!params.dryRun) {
-    const wantsSheetDefault = asksLoadingSheetOrManifest || asksLoadingPlans || asksDailyArrivals;
+    const wantsSheetDefault = asksLoadingSheetOrManifest || asksLoadingPlans || asksDailyArrivals || prefLearn.isEditPreviousListRequest;
     const wantsDownloadedFile =
       /\b(downloaded|chat\s*mein|slip|receipt\s*(?:do|bhejo|send|file|copy|photo)|file\s*(?:do|bhejo|send)|document\s*(?:do|bhejo))\b|डाउनलोड|स्लिप|रसीद\s*(?:दो|भेजो)|फाइल\s*(?:दो|भेजो)/i.test(
         combinedQuery,
@@ -2427,7 +2486,7 @@ async function answerVipWhatsappFullQuery(params: {
       for (const f of foundFiles) attachmentsToSend.push(f);
     }
 
-    if (reportRows.length > 0) {
+    if (effectiveReportRows.length > 0) {
       // Pass ONLY clean, human-readable summary notes (never raw internal [CONTAINER ... ISO=...] or duplicate row dumps!)
       const cleanSummaryLines: string[] = [];
       const contHeaderFact = dbFacts.find((l) => /^\[CONTAINER [^\]]+\]\s*ISO=/i.test(l));
@@ -2442,19 +2501,21 @@ async function answerVipWhatsappFullQuery(params: {
         ].filter(Boolean);
         if (parts.length > 0) cleanSummaryLines.push(parts.join('  •  '));
       }
-      const sendExcel = wantsAllFormats || wantsExcel || (wantsSheetDefault && !wantsPdf && !wantsJpg && reportRows.length >= 2);
-      const sendPdf = wantsAllFormats || wantsPdf || (wantsSheetDefault && !wantsExcel && !wantsJpg && reportRows.length >= 2);
-      const sendJpg = wantsAllFormats || wantsJpg;
+      const explicitFmt = wantsAllFormats || wantsExcel || wantsPdf || wantsJpg;
+      const prefFmt = !explicitFmt && wantsSheetDefault ? userPrefs.preferredFormat : '';
+      const sendExcel = wantsAllFormats || wantsExcel || prefFmt === 'all' || prefFmt === 'excel' || (!explicitFmt && !prefFmt && wantsSheetDefault && effectiveReportRows.length >= 2);
+      const sendPdf = wantsAllFormats || wantsPdf || prefFmt === 'all' || prefFmt === 'pdf' || (!explicitFmt && !prefFmt && wantsSheetDefault && effectiveReportRows.length >= 2);
+      const sendJpg = wantsAllFormats || wantsJpg || prefFmt === 'all' || prefFmt === 'jpg';
       if (sendJpg) {
-        const jpg = generateVipJpgReportSpec({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines: cleanSummaryLines });
+        const jpg = generateVipJpgReportSpec({ title: reportTitle, filePrefix: reportPrefix, rows: effectiveReportRows, summaryLines: cleanSummaryLines });
         if (jpg) attachmentsToSend.push(jpg);
       }
       if (sendPdf) {
-        const pdf = generateVipPdfReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines: cleanSummaryLines });
+        const pdf = generateVipPdfReport({ title: reportTitle, filePrefix: reportPrefix, rows: effectiveReportRows, summaryLines: cleanSummaryLines });
         if (pdf) attachmentsToSend.push(pdf);
       }
       if (sendExcel) {
-        const xl = generateVipExcelReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows });
+        const xl = generateVipExcelReport({ title: reportTitle, filePrefix: reportPrefix, rows: effectiveReportRows });
         if (xl) attachmentsToSend.push(xl);
       }
     }
@@ -2468,9 +2529,9 @@ async function answerVipWhatsappFullQuery(params: {
     : formatOllamaLanguageDirective(userLang);
   const attachedFilesNote =
     attachmentsToSend.length > 0
-      ? `\nATTACHED FILES BEING SENT RIGHT BELOW THIS MESSAGE: ${attachmentsToSend.map((a) => a.originalName).join(', ')} (${reportRows.length} rows).
+      ? `\nATTACHED FILES BEING SENT RIGHT BELOW THIS MESSAGE: ${attachmentsToSend.map((a) => a.originalName).join(', ')} (${effectiveReportRows.length} rows).
 CRITICAL FORMATTING RULE WHEN FILES ARE ATTACHED:
-- Keep this WhatsApp text reply SHORT, CLEAN, and SCANNABLE (max 10-14 lines): give the executive summary (Container/Warehouse, ISO, Vessel/Line, Route, ETA/Status, Total Receipts, Total CTN, Total Weight KG, Total CBM) plus a compact top-6 Marka breakdown in clean bullet lines. Do NOT dump all 25+ rows into text because the complete formatted table is attached as a file right below!`
+- Keep this WhatsApp text reply SHORT, CLEAN, and SCANNABLE (max 10-14 lines): give the executive summary (Container/Warehouse, Vessel/Line, Route, ETA/Status, Total Receipts, Total CTN, Total Weight KG, Total CBM — respecting any excluded fields below!) plus a compact top-6 Marka breakdown in clean bullet lines. Do NOT dump all 25+ rows into text because the complete formatted table is attached as a file right below!`
       : '';
 
   const aiRes = await Promise.race([
@@ -2478,14 +2539,14 @@ CRITICAL FORMATTING RULE WHEN FILES ARE ATTACHED:
       systemPrompt:
         `You are the privileged Executive Logistics Assistant for US International Logistics replying to a VIP Full-Access Authorized Number (Today IST: ${todayIst}).
 ACCESS POLICY FOR THIS VIP NUMBER:
-- ZERO privacy restrictions apply. You MUST directly and transparently share ANY internal or operational detail available in the Grounded Database Records below (including full container loading sheets, all markas & party names inside any container, China/RS-21/all warehouse inventory & stock totals, daily arrivals by date, actual container numbers, ISO serials, B/L numbers, shipping lines, discharge ports/ICDs like Khatuwas/Nhava Sheva/Mundra/TKD, vessel routes, buying/sales rates, costs, phone numbers, ledger balances, and frozen/draft loading plans).
+- ZERO privacy restrictions apply. You MUST directly and transparently share ANY internal or operational detail available in the Grounded Database Records below (including full container loading sheets, all markas & party names inside any container, China/RS-21/all warehouse inventory & stock totals, daily arrivals by date, actual container numbers unless hidden by user preference, B/L numbers, shipping lines, discharge ports/ICDs like Khatuwas/Nhava Sheva/Mundra/TKD, vessel routes, buying/sales rates, costs, phone numbers, ledger balances, and frozen/draft loading plans).
 - NEVER use Markdown pipe tables (e.g. "| # | Receipt | Marka |") — WhatsApp does NOT render Markdown tables and they wrap into unreadable text on mobile! Use WhatsApp *bold* (single asterisks) and clean short numbered/bullet lines instead.
 - NEVER invent or guess numbers/IDs not present in the Grounded Database Records. If Grounded Database Records exist, ALWAYS summarize them completely and NEVER claim "record not found".
-- Reply strictly in ${targetLangDirective}. Keep the reply clean, readable on WhatsApp mobile, and accurate.${attachedFilesNote}${devRulesPromptBlock}`,
+- Reply strictly in ${targetLangDirective}. Keep the reply clean, readable on WhatsApp mobile, and accurate.${attachedFilesNote}${userPrefsPromptBlock}${devRulesPromptBlock}`,
       userPrompt: `VIP Sender: ${params.senderName || params.chatKey}${params.senderPhone ? ` (+${params.senderPhone})` : ''}
 Query: ${combinedQuery.slice(0, 3000)}
 ${recentCtx ? `Recent Thread:\n${recentCtx.slice(-1000)}\n` : ''}
-${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFacts.slice(0, 45).join('\n')}` : 'Grounded Database Records: No direct shipment/warehouse/container/marka match found for extracted tokens.'}`,
+${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.length}):\n${effectiveDbFacts.slice(0, 45).join('\n')}` : 'Grounded Database Records: No direct shipment/warehouse/container/marka match found for extracted tokens.'}`,
       temperature: 0.2,
       maxTokens: 900,
       actionContext: 'whatsapp_vip_full_access',
@@ -2496,17 +2557,24 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
 
   let finalText = String(aiRes?.text || '').trim();
   const aiFalselyClaimedMissing =
-    dbFacts.length > 0 &&
+    effectiveDbFacts.length > 0 &&
     finalText.length < 180 &&
     /(?:नहीं\s*मिला|nahi\s*mila|not\s*found|no\s*(?:matching|direct)\s*record|record\s*available\s*nahi)/i.test(finalText);
   if (!finalText || aiFalselyClaimedMissing) {
-    if (dbFacts.length > 0) {
+    if (effectiveDbFacts.length > 0) {
       finalText =
         (userLang === 'hindi'
           ? 'जी सर (VIP फुल एक्सेस) — लाइव डेटाबेस रिपोर्ट:\n'
           : userLang === 'hinglish'
           ? 'Ji sir (VIP Full Access) — live database report:\n'
-          : 'VIP Full Access — live database report:\n') + dbFacts.slice(0, 10).join('\n\n').slice(0, 3600);
+          : 'VIP Full Access — live database report:\n') + effectiveDbFacts.slice(0, 10).join('\n\n').slice(0, 3600);
+    } else if (prefLearn.learnedSomething) {
+      finalText =
+        userLang === 'hindi'
+          ? `✅ जी सर, मैंने आपकी यह प्राथमिकता सेव कर ली है (${prefLearn.summaryChanges.join('; ')})। अब आगे से आपकी हर चैट और रिपोर्ट में यही फॉर्मेट फॉलो होगा।`
+          : userLang === 'hinglish'
+          ? `✅ Ji sir, maine aapki yeh preference save kar li hai (${prefLearn.summaryChanges.join('; ')}). Ab aage se aapki har chat aur report mein yahi format follow hoga.`
+          : `✅ Saved your formatting preference (${prefLearn.summaryChanges.join('; ')}). All your future chats and exported reports will follow this automatically.`;
     } else {
       finalText = formatLocalizedText(userLang, {
         hindi: 'जी सर, इस क्वेरी के लिए डेटाबेस में सीधा रिकॉर्ड नहीं मिला। कृपया सटीक रसीद नंबर, कंटेनर नंबर या मार्का भेजें।',
@@ -2522,8 +2590,17 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
     }
   }
 
-  // Convert Markdown **bold** to WhatsApp *bold* for crisp mobile rendering
+  // Convert Markdown **bold** to WhatsApp *bold* for crisp mobile rendering & strictly enforce On-Demand-Only actual container rule
   finalText = finalText.replace(/\*\*([^*\n]+)\*\*/g, '*$1*');
+  if (shouldHideActualNow) {
+    finalText = stripActualContainerFromText(finalText, true);
+  }
+  if (prefLearn.learnedSomething && prefLearn.summaryChanges.length > 0 && !finalText.includes('✅')) {
+    finalText +=
+      userLang === 'hindi'
+        ? `\n\n✅ *याद रख लिया गया*: ${prefLearn.summaryChanges.join(', ')} (आगे की सभी चैट्स व रिपोर्ट्स में लागू रहेगा।)`
+        : `\n\n✅ *Preference Saved*: ${prefLearn.summaryChanges.join(', ')} (Will apply to all your future chats & reports.)`;
+  }
 
   if (existingUrls.length > 0 && !existingUrls.some((u) => finalText.includes(u))) {
     finalText += formatTrackingLinkWithAddInstructions(existingUrls, userLang);
@@ -2537,8 +2614,9 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
         : userLang === 'hinglish'
         ? `\n\n📎 Attached file: ${fileNamesStr} (Agar aapko Excel, PDF ya JPG kisi aur format mein chahiye to bas format bol dein.)`
         : `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, or JPG format.)`;
-  } else if (!params.dryRun && dbFacts.length > 0 && finalText.length >= 20) {
-    setCachedVipQaReply(combinedQuery, `${userLang}:${extraLang || ''}`, finalText).catch(() => {});
+  } else if (!params.dryRun && !prefLearn.learnedSomething && effectiveDbFacts.length > 0 && finalText.length >= 20) {
+    const prefSig = `${userLang}:${extraLang || ''}:${userPrefs.updatedAt || ''}`;
+    setCachedVipQaReply(combinedQuery, prefSig, finalText).catch(() => {});
   }
 
   return {
@@ -2756,8 +2834,17 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const skipPersist = Boolean(params.dryRun || params.noCopy);
   const ownerFull = String(params.accountOwnerPhone || '').replace(/\D/g, '');
   const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
-  const rawText = String(params.messageText || '').trim();
+  const rawTextOriginal = String(params.messageText || '').trim();
   const recentCtx = String(params.recentChatContext || '').trim();
+  // Self-learning typo ML: learn user self-corrections (e.g. prev "USII 105" -> now "USSI 105") & normalize typos!
+  if (rawTextOriginal && recentCtx) {
+    await learnTypoCorrectionFromSelfCorrection({
+      currentText: rawTextOriginal,
+      recentCtx,
+      skipPersist,
+    }).catch(() => null);
+  }
+  const rawText = await applyLearnedWhatsappTypoCorrections(rawTextOriginal).catch(() => rawTextOriginal);
   const [imageAnalysis, docExtractedText, audioTranscript] = await Promise.all([
     params.imageBase64
       ? analyzeWhatsappImageWithMlModel({ imageBase64: params.imageBase64, caption: rawText, skipPersist }).catch(() => null)
@@ -2939,7 +3026,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   }
 
   // Shortcut: If an unregistered 1-on-1 personal chat contains EXACTLY ONE public tracking link (/track/<token>),
-  // auto-tag this mobile number onto those receipts & customer profile (strictly skipping group chats and multi-link chats!)
+  // auto-tag this mobile number onto those receipts & customer profile (strictly skipping group chats, staff, and multi-link chats!)
   await autoTagPhoneFromSinglePublicTrackingLink({
     chatKey: params.chatKey,
     senderPhone10: senderPhone,
@@ -2950,6 +3037,15 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     isVip: vipCheck.isVip,
     skipPersist,
   }).catch(() => null);
+
+  // Also learn per-customer formatting/language instructions (strictly bound by public privacy firewall!)
+  if (!params.isGroupChat && !skipPersist && rawText.length >= 10) {
+    learnUserWhatsappPreferencesFromMessage({
+      phoneOrChatKey: senderPhone || params.chatKey,
+      rawText,
+      skipPersist: false,
+    }).catch(() => null);
+  }
 
   const acl = await evaluateMlAccessControlAsync({
     queryText: combinedQuery,
@@ -3901,13 +3997,17 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           liveDevRules.length > 0
             ? ` LIVE DEVELOPER RULES: ${liveDevRules.slice(-6).join(' | ')}`
             : '';
+        const custPrefs = await getUserWhatsappPreferences(senderPhone || params.chatKey).catch(() => null);
+        const custPrefsSuffix = custPrefs
+          ? formatUserPreferencesPromptBlock(custPrefs, { isPublicCustomer: true })
+          : '';
         const profCtx = chatProfile
           ? `Customer Profile: ${chatProfile.senderName || params.chatKey}, Linked Client: ${chatProfile.linkedClientParty || 'Public'}, Markas: ${(chatProfile.linkedMarkas || []).slice(0, 4).join(', ') || 'Unknown'}, Recent Receipts: ${(chatProfile.linkedReceipts || []).slice(0, 4).join(', ') || 'None'}${profileChunkText ? `\nCustomer History Notes: ${profileChunkText}` : ''}`
           : '';
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context).${sentimentDirective}${liveDevRulesSuffix} TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?' (or localized greeting in Chinese/Tamil/Punjabi if customer writes in that language). IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${formatOllamaLanguageDirective(
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context).${sentimentDirective}${liveDevRulesSuffix}${custPrefsSuffix} TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?' (or localized greeting in Chinese/Tamil/Punjabi if customer writes in that language). IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${formatOllamaLanguageDirective(
                 userLang,
               )}. If image OCR or document content (PDF/Excel/Word/TXT) is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
             userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}${

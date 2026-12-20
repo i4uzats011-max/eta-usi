@@ -12,6 +12,14 @@ import {
   generateVipJpgReportSpec,
   generateVipPdfReport,
 } from '@/lib/vipWhatsappReportExporter';
+import {
+  applyLearnedWhatsappTypoCorrections,
+  applyUserPreferencesToReportRows,
+  didUserExplicitlyRequestActualContainer,
+  learnTypoCorrectionFromSelfCorrection,
+  learnUserWhatsappPreferencesFromMessage,
+  stripActualContainerFromText,
+} from '@/lib/whatsappUserPreferenceMl';
 
 test('VIP Redis domain router covers all 9 app tabs in Hindi, Hinglish, and English', () => {
   assert.ok(detectVipAdminQueryDomains('aaj ka pending dispatch aur gaadi detail do').includes('dispatch'));
@@ -124,4 +132,71 @@ test('VIP Report Exporters generate valid Excel (.xlsx), PDF (.pdf + HTML), and 
   const jpg = generateVipJpgReportSpec({ title: 'USSI-380 Loading Sheet', filePrefix: 'test_ussi380', rows: sampleRows, summaryLines: ['[CONTAINER USSI-380] ISO=MSKU123, TotalReceipts=2', 'Route: China -> India  •  ETA: 2026-12-28'] });
   assert.ok(jpg && jpg.renderJpgHtml && jpg.renderJpgHtml.includes('TOTAL (2)') && jpg.renderJpgHtml.includes('#ffffff'));
   assert.ok(!jpg.renderJpgHtml.includes('ISO=MSKU123') && !jpg.renderJpgHtml.includes('[CONTAINER'));
+});
+
+test('On-Demand Actual Container (ISO) rule and per-user persistent ML preferences work accurately', async () => {
+  assert.equal(didUserExplicitlyRequestActualContainer('ECG auto part in transit list do'), false);
+  assert.equal(didUserExplicitlyRequestActualContainer('actual container number is list se hata do'), false);
+  assert.equal(didUserExplicitlyRequestActualContainer('USSI-380 actual container number ke saath do'), true);
+  assert.equal(didUserExplicitlyRequestActualContainer('Check CMAU4885493 status'), true);
+
+  const learn = await learnUserWhatsappPreferencesFromMessage({
+    phoneOrChatKey: '9900011223',
+    rawText: 'actual container number aur rate is list se hata do aur hamesha JPG bhejna',
+    skipPersist: true,
+  });
+  assert.equal(learn.learnedSomething, true);
+  assert.equal(learn.profile.hideActualContainer, true);
+  assert.equal(learn.profile.preferredFormat, 'jpg');
+  assert.ok(learn.profile.excludedColumns.includes('Rate'));
+
+  const rows = [{ Receipt: '261205060', Container: 'USSI-380', ISO: 'CMAU4885493', Marka: 'ECG', Rate: '120', CTN: 10 }];
+  // Default (not on-demand): ISO MUST be stripped even with empty prefs!
+  const defaultClean = applyUserPreferencesToReportRows(rows, {
+    userKey: 'default',
+    excludedColumns: [],
+    includedColumns: [],
+    hideActualContainer: false,
+    preferredFormat: '',
+    customInstructions: [],
+    updatedAt: '',
+  });
+  assert.equal('ISO' in defaultClean[0], false);
+  assert.equal(defaultClean[0].Container, 'USSI-380');
+
+  // With user pref excluding Rate: both ISO and Rate removed!
+  const userClean = applyUserPreferencesToReportRows(rows, learn.profile);
+  assert.equal('ISO' in userClean[0], false);
+  assert.equal('Rate' in userClean[0], false);
+
+  // On-demand explicit request with default prefs: ISO IS included!
+  const onDemand = applyUserPreferencesToReportRows(
+    rows,
+    { userKey: 'default', excludedColumns: [], includedColumns: [], hideActualContainer: false, preferredFormat: '', customInstructions: [], updatedAt: '' },
+    { explicitActualContainer: true },
+  );
+  assert.equal(onDemand[0].ISO, 'CMAU4885493');
+
+  const strippedTxt = stripActualContainerFromText('Container: USSI-380 (CMAU4885493) | ISO=CMAU4885493', true);
+  assert.ok(!strippedTxt.includes('CMAU4885493'));
+  assert.ok(strippedTxt.includes('USSI-380'));
+
+  // Self-learning typo normalization & self-correction detection
+  const normTypo = await applyLearnedWhatsappTypoCorrections('USII 105 aur USS 380 aur USSI 38O ka status');
+  assert.ok(normTypo.includes('USSI-105'));
+  assert.ok(normTypo.includes('USSI-380'));
+
+  const learned = await learnTypoCorrectionFromSelfCorrection({
+    currentText: 'ECG',
+    recentCtx: 'User: EGC',
+    skipPersist: true,
+  });
+  assert.deepEqual(learned.learnedPair, ['EGC', 'ECG']);
+
+  const notContainerSwap = await learnTypoCorrectionFromSelfCorrection({
+    currentText: 'USSI-385',
+    recentCtx: 'User: USSI-380',
+    skipPersist: true,
+  });
+  assert.equal(notContainerSwap.learnedPair, undefined);
 });
