@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedUser, isAdminOrDeveloper } from '@/lib/auth';
+import { getAuthenticatedUser, isAnyAuthenticated, isDeveloperAuthenticated } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import { getDetailedAiKeyPoolSnapshot } from '@/lib/aiGatewayBalancer';
@@ -30,8 +30,8 @@ function providerLabelFromApiName(apiName: string): { key: string; label: string
 
 export async function GET(request: NextRequest) {
   const user = await getAuthenticatedUser(request);
-  if (!user || !isAdminOrDeveloper(user)) {
-    return NextResponse.json({ error: 'Developer or Admin authentication required' }, { status: 401 });
+  if (!user || !isAnyAuthenticated(request) || !isDeveloperAuthenticated(request)) {
+    return NextResponse.json({ error: 'Developer authentication required' }, { status: 401 });
   }
 
   const { searchParams } = new URL(request.url);

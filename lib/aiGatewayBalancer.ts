@@ -487,7 +487,7 @@ export async function executeBalancedAiCompletion(params: {
     // L2 Local Redis FAQ Cache: serves frequent customer questions in ~2ms with ZERO API quota & ZERO CPU!
     if (isLocalRedisConfigured()) {
       try {
-        const rawRedis = await localRedisCommand<string | null>(['GET', `ai_gw_faq:${cacheKey}`]);
+        const rawRedis = await localRedisCommand(['GET', `ai_gw_faq:${cacheKey}`]);
         if (rawRedis && typeof rawRedis === 'string') {
           const parsed = JSON.parse(rawRedis);
           if (parsed?.text) {

@@ -522,7 +522,7 @@ export default function VisitorLogsPage() {
               }`}
               title="View Local AI (Gemma 4 / Llama 3) vs External Cloud APIs Pie Chart & Per-Key Pivot Table"
             >
-              <Activity className="w-3.5 h-3.5 text-cyan-400" />
+              <Terminal className="w-3.5 h-3.5 text-cyan-400" />
               <span>AI Usage Pivot</span>
             </button>
 
