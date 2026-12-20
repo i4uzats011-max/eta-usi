@@ -17,7 +17,7 @@ export async function executeDualAiCompletion(params: {
   maxTokens?: number;
   actionContext?: string;
   preferLocal?: boolean;
-}): Promise<{ text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini' | 'ollama' | 'none' }> {
+}): Promise<{ text: string; provider: 'groq' | 'xai' | 'nvidia' | 'gemini' | 'claude' | 'ollama' | 'none' }> {
   const res = await executeBalancedAiCompletion({
     systemPrompt: params.systemPrompt,
     userPrompt: params.userPrompt,

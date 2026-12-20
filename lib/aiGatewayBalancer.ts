@@ -2,7 +2,7 @@ import axios from 'axios';
 import crypto from 'crypto';
 import ApiUsageLog from '@/models/ApiUsageLog';
 
-export type AiProviderName = 'groq' | 'xai' | 'nvidia' | 'gemini' | 'ollama';
+export type AiProviderName = 'groq' | 'xai' | 'nvidia' | 'gemini' | 'claude' | 'ollama';
 
 export interface AiProviderRoute {
   routeId: string;
@@ -12,6 +12,27 @@ export interface AiProviderRoute {
   otpmLimit: number;
   timeoutMs: number;
   priorityRank: number;
+  apiKey?: string;
+}
+
+export function parseProviderApiKeyList(envNames: string[], fallbackSingle = ''): string[] {
+  const out: string[] = [];
+  const pushClean = (raw?: string) => {
+    if (!raw) return;
+    for (const part of String(raw).split(/[\s,;|\n]+/)) {
+      const k = part.trim().replace(/^["']|["']$/g, '');
+      if (!k || k.length < 10 || k.startsWith('$') || /your_|placeholder/i.test(k)) continue;
+      if (!out.includes(k)) out.push(k);
+    }
+  };
+  for (const name of envNames) {
+    pushClean(process.env[name]);
+    for (let i = 1; i <= 8; i++) {
+      pushClean(process.env[`${name}_${i}`]);
+    }
+  }
+  pushClean(fallbackSingle);
+  return out;
 }
 
 interface RouteRuntimeMetrics {
@@ -79,6 +100,15 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     otpmLimit: 60000,
     timeoutMs: 9000,
     priorityRank: 6,
+  },
+  {
+    routeId: 'claude::claude-3-5-haiku-latest',
+    provider: 'claude',
+    model: process.env.ANTHROPIC_MODEL || process.env.CLAUDE_MODEL || 'claude-3-5-haiku-latest',
+    rpmLimit: 30,
+    otpmLimit: 40000,
+    timeoutMs: 12000,
+    priorityRank: 3,
   },
   {
     routeId: 'ollama::local',
@@ -305,31 +335,38 @@ export async function executeBalancedAiCompletion(params: {
     }
   }
 
-  const groqKey =
-    process.env.GROQ_API_KEY ||
-    (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GROQ_API_KEY : '');
-  const nvidiaKey = process.env.NVIDIA_API_KEY || '';
-  const xaiKey = process.env.XAI_API_KEY || process.env.GROK_API_KEY || '';
-  const geminiKey =
-    process.env.GEMINI_API_KEY ||
-    (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
+  const cfgMod = typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG : { GROQ_API_KEY: '', GEMINI_API_KEY: '' };
+  const keyPools: Record<AiProviderName, string[]> = {
+    groq: parseProviderApiKeyList(['GROQ_API_KEYS', 'GROQ_API_KEY'], cfgMod.GROQ_API_KEY || ''),
+    nvidia: parseProviderApiKeyList(['NVIDIA_API_KEYS', 'NVIDIA_API_KEY']),
+    xai: parseProviderApiKeyList(['XAI_API_KEYS', 'XAI_API_KEY', 'GROK_API_KEYS', 'GROK_API_KEY']),
+    gemini: parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], cfgMod.GEMINI_API_KEY || ''),
+    claude: parseProviderApiKeyList(['ANTHROPIC_API_KEYS', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEYS', 'CLAUDE_API_KEY']),
+    ollama: [],
+  };
   const ollamaStatus = await isOllamaReachable();
 
+  // Expand each provider route across ALL configured API keys (each key gets independent RPM/OTPM headroom & circuit-breaker!)
+  const expandedRoutes: AiProviderRoute[] = [];
+  for (const r of DEFAULT_ROUTES) {
+    if (r.provider === 'ollama') {
+      if (ollamaStatus.available) {
+        expandedRoutes.push({ ...r, model: modelOverride?.trim() || ollamaStatus.model });
+      }
+      continue;
+    }
+    const keys = keyPools[r.provider] || [];
+    keys.forEach((k, idx) => {
+      expandedRoutes.push({
+        ...r,
+        routeId: keys.length > 1 ? `${r.routeId}#${idx + 1}` : r.routeId,
+        apiKey: k,
+      });
+    });
+  }
+
   // Rank eligible routes proactively by headroom + reliability + speed (with optional local-first preference)
-  const rankedRoutes = DEFAULT_ROUTES
-    .map((r) =>
-      r.provider === 'ollama'
-        ? { ...r, model: modelOverride?.trim() || ollamaStatus.model }
-        : r
-    )
-    .filter((r) => {
-      if (r.provider === 'groq' && (!groqKey || groqKey.includes('$GROQ'))) return false;
-      if (r.provider === 'xai' && (!xaiKey || xaiKey.includes('$XAI') || xaiKey.includes('$GROK'))) return false;
-      if (r.provider === 'nvidia' && !nvidiaKey) return false;
-      if (r.provider === 'gemini' && !geminiKey) return false;
-      if (r.provider === 'ollama' && !ollamaStatus.available) return false;
-      return true;
-    })
+  const rankedRoutes = expandedRoutes
     .map((r) => {
       const check = getHeadroomScore(r, boundedMaxTokens);
       if (preferLocal && r.provider === 'ollama' && check.allowed) {
@@ -364,7 +401,7 @@ export async function executeBalancedAiCompletion(params: {
           'https://api.groq.com/openai/v1/chat/completions',
           groqPayload,
           {
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` },
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${route.apiKey}` },
             timeout: route.timeoutMs,
           }
         );
@@ -379,7 +416,7 @@ export async function executeBalancedAiCompletion(params: {
             max_tokens: effTokens,
           },
           {
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nvidiaKey}` },
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${route.apiKey}` },
             timeout: route.timeoutMs,
           }
         );
@@ -394,13 +431,37 @@ export async function executeBalancedAiCompletion(params: {
             max_tokens: effTokens,
           },
           {
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${xaiKey}` },
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${route.apiKey}` },
             timeout: route.timeoutMs,
           }
         );
         text = stripModelThinkingTags(resp.data?.choices?.[0]?.message?.content?.trim() || '');
+      } else if (route.provider === 'claude') {
+        const claudeMessages = chatMessages
+          .filter((m) => m.role !== 'system')
+          .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
+        const resp = await axios.post(
+          'https://api.anthropic.com/v1/messages',
+          {
+            model: route.model,
+            system: systemPrompt,
+            messages: claudeMessages.length > 0 ? claudeMessages : [{ role: 'user', content: userPrompt }],
+            temperature,
+            max_tokens: effTokens,
+          },
+          {
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': route.apiKey || '',
+              'anthropic-version': '2023-06-01',
+            },
+            timeout: route.timeoutMs,
+          }
+        );
+        const blocks = Array.isArray(resp.data?.content) ? resp.data.content : [];
+        text = stripModelThinkingTags(blocks.map((b: any) => String(b?.text || '')).join('\n').trim());
       } else if (route.provider === 'gemini') {
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${route.model}:generateContent?key=${geminiKey}`;
+        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${route.model}:generateContent?key=${route.apiKey}`;
         const joinedUser = chatMessages.filter((m) => m.role !== 'system').map((m) => `${m.role}: ${m.content}`).join('\n');
         const resp = await axios.post(
           geminiUrl,
@@ -471,6 +532,8 @@ export async function executeBalancedAiCompletion(params: {
               ? 'xai_grok'
               : route.provider === 'nvidia'
               ? 'nvidia_nemotron'
+              : route.provider === 'claude'
+              ? 'claude_ai'
               : route.provider === 'ollama'
               ? 'ollama_local'
               : 'gemini_ai',
@@ -513,6 +576,8 @@ export async function executeBalancedAiCompletion(params: {
             ? 'xai_grok'
             : route.provider === 'nvidia'
             ? 'nvidia_nemotron'
+            : route.provider === 'claude'
+            ? 'claude_ai'
             : route.provider === 'ollama'
             ? 'ollama_local'
             : 'gemini_ai',

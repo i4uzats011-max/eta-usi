@@ -2,10 +2,10 @@ import axios from 'axios';
 import mongoose from 'mongoose';
 import { isPostgresEnabled } from '@/lib/postgres';
 import { extractTextFromImageBuffer } from '@/lib/pdfExtractor';
-import { stripModelThinkingTags } from '@/lib/aiGatewayBalancer';
+import { parseProviderApiKeyList, stripModelThinkingTags } from '@/lib/aiGatewayBalancer';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 
-let geminiVisionDisabledUntilMs = 0;
+const geminiVisionKeyDisabledUntil = new Map<string, number>();
 
 export type WhatsappImageCategory =
   | 'RECEIPT_SLIP'
@@ -332,49 +332,57 @@ export async function analyzeWhatsappImageWithMlModel(params: {
   let provider = visionModel ? `ollama:${visionModel}` : ocrText ? 'tesseract_ocr' : 'heuristic';
 
   try {
-    const geminiKey =
-      process.env.GEMINI_API_KEY ||
-      (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
-    if (geminiKey && Date.now() >= geminiVisionDisabledUntilMs && (!ollamaVisionText || ocrText.length < 40)) {
+    const fallbackGemini = typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '';
+    const geminiKeys = parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], fallbackGemini);
+    if (geminiKeys.length > 0 && (!ollamaVisionText || ocrText.length < 40)) {
       const structuredPrompt =
         params.customInstruction ||
         `Analyze this WhatsApp image carefully (could be a warehouse receipt slip, handwritten note, shipping carton marka label, container/vehicle plate photo, or cargo product photo for freight rate inquiry). Return strict JSON with keys: {"category":"RECEIPT_SLIP|MARKA_SHIPPING_MARK|CONTAINER_LABEL|VEHICLE_BILLING_DOC|PRODUCT_RATE_PHOTO|GENERAL_TEXT_PHOTO","itemName":"","receiptNumbers":[],"containerCodes":[],"markas":[],"cartons":null,"weightKg":null,"volumeCbm":null,"visibleQuestion":"","summary":"concise 1-2 sentence factual summary of all visible text, codes, marks, and items"}. Caption: "${caption}".`;
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`;
-      const resp = await axios.post(
-        url,
-        {
-          contents: [
-            {
-              parts: [
-                { text: structuredPrompt },
-                { inlineData: { mimeType, data: cleanB64 } },
-              ],
-            },
-          ],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 320,
-            responseMimeType: 'application/json',
-          },
-        },
-        { headers: { 'Content-Type': 'application/json' }, timeout: 11000 },
-      );
-      const rawOut = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-      if (rawOut) {
+      for (const gKey of geminiKeys) {
+        if ((geminiVisionKeyDisabledUntil.get(gKey) || 0) > Date.now()) continue;
         try {
-          parsedJson = JSON.parse(rawOut);
-          geminiText = String(parsedJson?.summary || '').trim() || rawOut.slice(0, 350);
-        } catch {
-          geminiText = rawOut.slice(0, 350);
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${gKey}`;
+          const resp = await axios.post(
+            url,
+            {
+              contents: [
+                {
+                  parts: [
+                    { text: structuredPrompt },
+                    { inlineData: { mimeType, data: cleanB64 } },
+                  ],
+                },
+              ],
+              generationConfig: {
+                temperature: 0.1,
+                maxOutputTokens: 320,
+                responseMimeType: 'application/json',
+              },
+            },
+            { headers: { 'Content-Type': 'application/json' }, timeout: 11000 },
+          );
+          const rawOut = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+          if (rawOut) {
+            try {
+              parsedJson = JSON.parse(rawOut);
+              geminiText = String(parsedJson?.summary || '').trim() || rawOut.slice(0, 350);
+            } catch {
+              geminiText = rawOut.slice(0, 350);
+            }
+            provider = ollamaVisionText ? `${provider}+gemini_vision` : 'gemini_vision';
+            break;
+          }
+        } catch (gErr: any) {
+          const status = Number(gErr?.response?.status || 0);
+          if (status === 401 || status === 403) {
+            geminiVisionKeyDisabledUntil.set(gKey, Date.now() + 30 * 60 * 1000);
+          } else if (status === 429) {
+            geminiVisionKeyDisabledUntil.set(gKey, Date.now() + 60 * 1000);
+          }
         }
-        provider = ollamaVisionText ? `${provider}+gemini_vision` : 'gemini_vision';
       }
     }
-  } catch (gErr: any) {
-    const status = Number(gErr?.response?.status || 0);
-    if (status === 401 || status === 403) {
-      geminiVisionDisabledUntilMs = Date.now() + 30 * 60 * 1000;
-    }
+  } catch {
     // Non-fatal Gemini fallback
   }
 
