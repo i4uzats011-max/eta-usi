@@ -9,6 +9,8 @@ import ReceiptTracking from '@/models/ReceiptTracking';
 import MarkaAddress from '@/models/MarkaAddress';
 import AccountingLedger from '@/models/AccountingLedger';
 import LoadingPlanModelState from '@/models/LoadingPlanModelState';
+import FrozenLoadingPlan from '@/models/FrozenLoadingPlan';
+import DraftLoadingPlan from '@/models/DraftLoadingPlan';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
@@ -27,6 +29,13 @@ import { decodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { SUNDAYKITE_MEANINGFUL_WORDS } from '@/lib/sundayKiteWords';
 import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
 import { isWhatsappFullAccessPhone, normalizeWhatsappAccessPhone } from '@/lib/whatsappAccessRegistry';
+import {
+  findDownloadedWhatsappMediaForVip,
+  generateVipExcelReport,
+  generateVipJpgReportSpec,
+  generateVipPdfReport,
+  type VipWhatsappAttachment,
+} from '@/lib/vipWhatsappReportExporter';
 
 function extractDocxXmlText(buf: Buffer): string {
   // Parse ZIP local file entries cleanly for word/document.xml using built-in zlib
@@ -515,7 +524,11 @@ export function extractWhatsappPhoneDigits(raw?: string): string {
 }
 
 export function extractWhatsappStructuredEntities(text: string) {
-  const s = String(text || '');
+  const s = String(text || '')
+    .replace(/यू\s*एस\s*एस\s*आई/g, 'USSI')
+    .replace(/यू\s*एस\s*आई/g, 'USI')
+    .replace(/ई\s*आर\s*एस/g, 'RS')
+    .replace(/आर\s*एस/g, 'RS');
   const receipts = Array.from(
     new Set(
       (s.match(/(?:#|\b)((?:RS|AS|YW|GZ|SZ|SH|WH)[-_ ]?\d{1,4}(?:[-_ ]?\d+)?|\d{5,12})\b/gi) || []).map((x) =>
@@ -1142,6 +1155,7 @@ export interface WhatsappMlResponse {
   /** Shown ONLY inside authenticated Private Employee /whatsapp portal so staff reply fast & reliably — NEVER auto-sent! */
   employeeInternalContext?: string;
   employeeSuggestedDraft?: string;
+  attachmentsToSend?: VipWhatsappAttachment[];
 }
 
 async function buildPrivateEmployeeAssist(params: {
@@ -1610,7 +1624,7 @@ async function answerVipWhatsappFullQuery(params: {
   extraLang: string | null;
   entities: { receipts: string[]; containers: string[]; markas: string[]; vehicles: string[] };
   dryRun?: boolean;
-}): Promise<{ replyText: string; matchedReceipt: string; reason: string }> {
+}): Promise<{ replyText: string; matchedReceipt: string; reason: string; attachmentsToSend?: VipWhatsappAttachment[] }> {
   const { combinedQuery, recentCtx, entities, userLang, extraLang } = params;
   const ctxFallbackEntities =
     !entities.receipts.length && !entities.containers.length && !entities.markas.length && recentCtx
@@ -1632,6 +1646,9 @@ async function answerVipWhatsappFullQuery(params: {
   const dbFacts: string[] = [];
   const matchedReceipts: string[] = [];
   const linkMarkas: string[] = [...candidateMarkas];
+  const reportRows: Array<Record<string, any>> = [];
+  let reportTitle = 'US International VIP Report';
+  let reportPrefix = 'vip_report';
 
   // 1. Receipts (full details, zero privacy redaction)
   if (receiptTokens.length > 0) {
@@ -1677,8 +1694,12 @@ async function answerVipWhatsappFullQuery(params: {
     }
   }
 
-  // 2. Containers (full details, zero privacy redaction)
+  // 2. Containers & Full Container Loading Sheet / Marka-Party Manifest (zero privacy redaction)
   const allContTokens = Array.from(new Set([...containerTokens, ...(extraContCode ? [extraContCode] : [])]));
+  const asksLoadingSheetOrManifest =
+    /\b(loading\s*(?:sheet|list|plan)|manifest|packing\s*list|kis[\s-]*kis|kiska|marka|party|parties|items?|list|details?|pura|poora|full|saara|sara)\b|लोडिंग\s*(?:शीट|लिस्ट|प्लान)|किस[\s-]*किस|किसका|मार्के|मार्का|माल\s*है|पूरा/i.test(
+      combinedQuery,
+    );
   for (const ct of allContTokens.slice(0, 4)) {
     const esc = ct.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const usiM = /^(?:USS?I)[-_ ]?0*(\d{1,5})$/i.exec(ct);
@@ -1687,24 +1708,289 @@ async function answerVipWhatsappFullQuery(params: {
       : /^\d{1,5}$/.test(ct)
       ? new RegExp(`(?:^|[-_ ])0*${esc}$`, 'i')
       : new RegExp(`^${esc}$`, 'i');
-    const cDoc: any = await Container.findOne({ $or: [{ container: cRx }, { containerNumber: cRx }] })
-      .select('container containerNumber shippingLine vesselName shippedFrom shippedTo currentLocation portDate railOutDate loadingDate destinationDate eta rawEta deliveryDate isDelivered status remarks')
-      .lean()
-      .catch(() => null);
-    if (cDoc) {
-      const shInCont: any[] = await Shipment.find({
-        $or: [{ container: cDoc.container }, ...(cDoc.containerNumber ? [{ containerNumber: cDoc.containerNumber }] : [])],
+    const [cDoc, shDirect, frozenMatch] = await Promise.all([
+      Container.findOne({ $or: [{ container: cRx }, { containerNumber: cRx }] })
+        .select('container containerNumber shippingLine vesselName shippedFrom shippedTo currentLocation portDate railOutDate loadingDate destinationDate eta rawEta deliveryDate isDelivered status remarks')
+        .lean()
+        .catch(() => null) as Promise<any>,
+      Shipment.find({ $or: [{ container: cRx }, { containerNumber: cRx }] })
+        .select('receipt warehouse mainMarka subMarka party partyPhone phone english commodity chinese quantity weight volume rate salesRate totalCost status isDelivered deliveryDate container containerNumber')
+        .limit(150)
+        .lean()
+        .catch(() => []) as Promise<any[]>,
+      FrozenLoadingPlan.find({
+        $or: [{ plan_name: cRx }, { plan_name: new RegExp(esc, 'i') }, { source_filename: new RegExp(esc, 'i') }, { notes: new RegExp(esc, 'i') }],
       })
-        .select('receipt mainMarka party english commodity quantity volume rate salesRate status isDelivered deliveryDate')
-        .limit(15)
+        .sort({ frozen_at: -1 })
+        .limit(3)
+        .lean()
+        .catch(() => []) as Promise<any[]>,
+    ]);
+
+    let shInCont: any[] = shDirect;
+    if (cDoc && shInCont.length === 0) {
+      shInCont = await Shipment.find({
+        $or: [
+          { container: cDoc.container },
+          { container: new RegExp(`^${String(cDoc.container || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-_ ]+/g, '[-_ ]?')}$`, 'i') },
+          ...(cDoc.containerNumber ? [{ containerNumber: cDoc.containerNumber }] : []),
+        ],
+      })
+        .select('receipt warehouse mainMarka subMarka party partyPhone phone english commodity chinese quantity weight volume rate salesRate totalCost status isDelivered deliveryDate container containerNumber')
+        .limit(150)
         .lean()
         .catch(() => []);
-      const shSummary = shInCont
-        .map((x) => `#${x.receipt}(${x.mainMarka || x.party || '-'}, ${x.quantity || 0}CTN, ${x.english || x.commodity || '-'}, Rate:${x.salesRate || x.rate || '-'})`)
+    }
+
+    if (cDoc || shInCont.length > 0) {
+      const contLabel = String(cDoc?.container || shInCont[0]?.container || ct);
+      let totCtn = 0;
+      let totCbm = 0;
+      let totWt = 0;
+      const markaGroups = new Map<string, { party: string; count: number; ctn: number; cbm: number; wt: number; receipts: string[]; items: Set<string> }>();
+      for (const x of shInCont) {
+        const ctn = Number(x.quantity || 0) || 0;
+        const cbm = Number(x.volume || 0) || 0;
+        const wt = Number(x.weight || 0) || 0;
+        totCtn += ctn;
+        totCbm += cbm;
+        totWt += wt;
+        const mk = String(x.mainMarka || x.subMarka || x.party || 'UNMARKED').trim();
+        const g = markaGroups.get(mk) || { party: String(x.party || '-'), count: 0, ctn: 0, cbm: 0, wt: 0, receipts: [], items: new Set<string>() };
+        g.count += 1;
+        g.ctn += ctn;
+        g.cbm += cbm;
+        g.wt += wt;
+        if (x.party && g.party === '-') g.party = String(x.party);
+        if (x.receipt) {
+          g.receipts.push(String(x.receipt));
+          if (matchedReceipts.length < 30 && !matchedReceipts.includes(String(x.receipt))) {
+            matchedReceipts.push(String(x.receipt));
+          }
+        }
+        const itemTxt = String(x.english || x.commodity || x.chinese || '').trim();
+        if (itemTxt) g.items.add(itemTxt.slice(0, 40));
+        markaGroups.set(mk, g);
+      }
+
+      dbFacts.push(
+        `[CONTAINER ${contLabel}] ISO=${cDoc?.containerNumber || shInCont[0]?.containerNumber || '-'}, Line=${cDoc?.shippingLine || '-'}, Vessel=${cDoc?.vesselName || '-'}, Route=${cDoc?.shippedFrom || '-'}->${cDoc?.shippedTo || '-'}, Loc=${cDoc?.currentLocation || '-'}, LoadDate=${cDoc?.loadingDate || '-'}, PortDate=${cDoc?.portDate || '-'}, RailOut=${cDoc?.railOutDate || '-'}, ETA=${cDoc?.eta || cDoc?.destinationDate || '-'}, Status=${cDoc?.isDelivered ? 'Delivered' : cDoc?.status || '-'}, DelDate=${cDoc?.deliveryDate || '-'}, TotalReceipts=${shInCont.length}, TotalCTN=${totCtn}, TotalWt=${totWt.toFixed(1)}KG, TotalCBM=${totCbm.toFixed(2)}, UniqueMarkas=${markaGroups.size}, Remarks=${cDoc?.remarks || '-'}`,
+      );
+
+      if (markaGroups.size > 0) {
+        const groupedLines = Array.from(markaGroups.entries())
+          .sort((a, b) => b[1].ctn - a[1].ctn)
+          .map(
+            ([mk, g], i) =>
+              `${i + 1}. Marka=${mk}${g.party && g.party !== '-' && g.party.toLowerCase() !== mk.toLowerCase() ? ` (Party: ${g.party})` : ''}: ${g.count} receipts [${g.receipts.slice(0, 5).join(', ')}${g.receipts.length > 5 ? '...' : ''}], ${g.ctn} CTN, ${g.wt.toFixed(1)} KG, ${g.cbm.toFixed(2)} CBM, Items: ${Array.from(g.items).slice(0, 3).join('/') || '-'}`,
+          );
+        dbFacts.push(`[CONTAINER ${contLabel} MARKA/PARTY BREAKDOWN (${markaGroups.size} markas)]\n${groupedLines.slice(0, 40).join('\n')}`);
+      }
+
+      if (asksLoadingSheetOrManifest && shInCont.length > 0) {
+        const sheetRows = shInCont
+          .slice(0, 35)
+          .map(
+            (x, i) =>
+              `${i + 1}. #${x.receipt || '-'} | Marka=${x.mainMarka || '-'}${x.subMarka ? `/${x.subMarka}` : ''} | Party=${x.party || '-'} | WH=${x.warehouse || '-'} | Item=${x.english || x.commodity || '-'} | ${x.quantity || 0} CTN | ${x.weight || 0} KG | ${x.volume || 0} CBM | Rate=${x.salesRate || x.rate || '-'}`,
+          );
+        dbFacts.push(`[CONTAINER ${contLabel} LOADING SHEET (${shInCont.length} items, showing ${sheetRows.length})]\n${sheetRows.join('\n')}`);
+      }
+      if (shInCont.length > 0) {
+        reportTitle = `${contLabel} Loading Sheet & Manifest`;
+        reportPrefix = `${contLabel}_loading_sheet`;
+        for (const x of shInCont) {
+          reportRows.push({
+            Receipt: x.receipt || '-',
+            Container: contLabel,
+            Warehouse: x.warehouse || '-',
+            Marka: x.mainMarka || '-',
+            SubMarka: x.subMarka || '-',
+            Party: x.party || '-',
+            Item: x.english || x.commodity || x.chinese || '-',
+            CTN: Number(x.quantity || 0) || 0,
+            WeightKG: Number(x.weight || 0) || 0,
+            CBM: Number(x.volume || 0) || 0,
+            Rate: x.salesRate || x.rate || '-',
+            Status: x.isDelivered ? 'Delivered' : x.status || 'In Transit',
+          });
+        }
+      }
+    }
+
+    for (const fp of frozenMatch) {
+      const fpItems = Array.isArray(fp.items) ? fp.items : [];
+      const fpMarkas = Array.from(new Set(fpItems.map((it: any) => String(it.main_marka || it.party || '').trim()).filter(Boolean)));
+      dbFacts.push(
+        `[FROZEN LOADING PLAN: ${fp.plan_name}] WH=${fp.warehouse || '-'}, Status=${fp.status || '-'}, Items=${fp.item_count || fpItems.length}, TotalCTN=${fp.total_cartons || 0}, TotalCBM=${fp.total_cbm || 0}, TotalWt=${fp.total_weight_kg || 0}KG, Markas(${fpMarkas.length})=${fpMarkas.slice(0, 25).join(', ')}`,
+      );
+    }
+  }
+
+  // 2b. VIP Unrestricted Warehouse Inventory (China / RS-21 / AS-14 / YW / GZ / SZ / Foshan), Loading Lists & Date-Based Arrivals
+  const asksWarehouseStock =
+    /\b(warehouse|wh|china|air|guangzhou|yiwu|shenzhen|foshan|shanghai|stock|inventory|available|remaining|pending|kitna\s+maal|maal\s+(?:hai|pada|rakha|aaya|aya)|in\s*stock)\b|वेयरहाउस|चाइना|एयर|कितना\s*माल|माल\s*(?:है|आया|पड़ा|रखा)|स्टॉक/i.test(
+      combinedQuery,
+    );
+  const asksLoadingPlans =
+    /\b(loading\s*(?:sheet|list|plan)|frozen\s*plan|draft\s*plan)\b|लोडिंग\s*(?:शीट|लिस्ट|प्लान)/i.test(combinedQuery);
+  const asksDailyArrivals =
+    /\b(aaj|today|kal|yesterday|us\s*din|kis[\s-]*kis\s*ka\s*maal\s*aaya|maal\s*aaya|arrived|received|daily\s*(?:arrival|inward|report))\b|आज|कल|उस\s*दिन|किस[\s-]*किस\s*का\s*माल\s*आया|माल\s*आया/i.test(
+      combinedQuery,
+    );
+  const whPrefixMatches = Array.from(
+    new Set(
+      (
+        combinedQuery
+          .replace(/एयर/g, 'AIR')
+          .match(/\b(?:RS|AS|YW|GZ|SZ|SH|WH)[-_ ]?\d{1,3}\b|\b(?:air|guangzhou|yiwu|shenzhen|foshan|shanghai|delhi|mumbai)\b/gi) || []
+      ).map((x) => x.trim().toUpperCase()),
+    ),
+  );
+
+  if (asksLoadingPlans) {
+    const [frozenPlans, draftPlans] = await Promise.all([
+      FrozenLoadingPlan.find({}).sort({ frozen_at: -1, createdAt: -1 }).limit(6).lean().catch(() => []) as Promise<any[]>,
+      DraftLoadingPlan.find({}).sort({ updatedAt: -1, createdAt: -1 }).limit(4).lean().catch(() => []) as Promise<any[]>,
+    ]);
+    for (const fp of frozenPlans) {
+      const items = Array.isArray(fp.items) ? fp.items : [];
+      const markas = Array.from(new Set(items.map((it: any) => String(it.main_marka || it.party || '').trim()).filter(Boolean)));
+      const previewItems = items
+        .slice(0, 12)
+        .map((it: any) => `#${it.receipt}(${it.main_marka || it.party || '-'}, ${it.loaded_cartons || 0}CTN, ${it.loaded_cbm || 0}CBM, ${it.english || it.commodity || '-'})`)
         .join('; ');
       dbFacts.push(
-        `[CONTAINER ${cDoc.container}] ISO=${cDoc.containerNumber || '-'}, Line=${cDoc.shippingLine || '-'}, Vessel=${cDoc.vesselName || '-'}, Route=${cDoc.shippedFrom || '-'}->${cDoc.shippedTo || '-'}, Loc=${cDoc.currentLocation || '-'}, LoadDate=${cDoc.loadingDate || '-'}, PortDate=${cDoc.portDate || '-'}, RailOut=${cDoc.railOutDate || '-'}, ETA=${cDoc.eta || cDoc.destinationDate || '-'}, Status=${cDoc.isDelivered ? 'Delivered' : cDoc.status || '-'}, DelDate=${cDoc.deliveryDate || '-'}, Remarks=${cDoc.remarks || '-'}${shSummary ? ` | Shipments(${shInCont.length}): ${shSummary}` : ''}`,
+        `[LOADING SHEET / FROZEN PLAN: ${fp.plan_name}] WH=${fp.warehouse || '-'}, Status=${fp.status || '-'}, Date=${fp.frozen_at ? new Date(fp.frozen_at).toISOString().slice(0, 10) : '-'}, Receipts=${fp.item_count || items.length}, CTN=${fp.total_cartons || 0}, CBM=${fp.total_cbm || 0}, Wt=${fp.total_weight_kg || 0}KG, Markas=${markas.slice(0, 20).join(', ')}${previewItems ? ` | Items: ${previewItems}` : ''}`,
       );
+    }
+    for (const dp of draftPlans) {
+      const items = Array.isArray(dp.items) ? dp.items : [];
+      const markas = Array.from(new Set(items.map((it: any) => String(it.main_marka || it.party || '').trim()).filter(Boolean)));
+      dbFacts.push(
+        `[DRAFT LOADING PLAN: ${dp.plan_name || dp._id}] WH=${dp.warehouse || '-'}, Status=${dp.status || '-'}, Receipts=${items.length}, CTN=${dp.total_cartons || 0}, CBM=${dp.total_cbm || 0}, Wt=${dp.total_weight_kg || 0}KG, Markas=${markas.slice(0, 20).join(', ')}`,
+      );
+    }
+  }
+
+  if (asksWarehouseStock || whPrefixMatches.length > 0 || asksDailyArrivals) {
+    const whQuery: Record<string, any> = {};
+    const orClauses: any[] = [];
+    for (const pref of whPrefixMatches.slice(0, 4)) {
+      const cleanEsc = pref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-_ ]+/g, '[-_ ]?');
+      orClauses.push({ warehouse: new RegExp(cleanEsc, 'i') });
+      orClauses.push({ receipt: new RegExp(`^${cleanEsc}(?:[-_ ]|$)`, 'i') });
+    }
+    if (orClauses.length > 0) {
+      whQuery.$or = orClauses;
+    }
+
+    // Optional explicit date matching (today / yesterday / YYYY-MM-DD / DD-MM-YYYY / DD/MM/YYYY / DD Mon)
+    let requestedDateLabel = '';
+    const istNowDate = new Date(Date.now() + 5.5 * 3600 * 1000);
+    const fmtIso = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    const fmtDmy = (d: Date) => `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
+    const fmtDdMm = (d: Date) => `${String(d.getUTCDate()).padStart(2, '0')}[-/.]${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    let dateRx: RegExp | null = null;
+    const isoDateM = combinedQuery.match(/\b(202\d[-/]\d{1,2}[-/]\d{1,2})\b/);
+    const dmyDateM = combinedQuery.match(/\b(\d{1,2}[-/.]\d{1,2}(?:[-/.]20\d{2})?)\b/);
+    if (isoDateM) {
+      requestedDateLabel = isoDateM[1];
+      dateRx = new RegExp(isoDateM[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-/]/g, '[-/.]'), 'i');
+    } else if (dmyDateM && !whPrefixMatches.some((p) => p.includes(dmyDateM[1]))) {
+      requestedDateLabel = dmyDateM[1];
+      dateRx = new RegExp(dmyDateM[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[-/.]/g, '[-/.]'), 'i');
+    } else if (/\b(today|aaj)\b|आज/i.test(combinedQuery) && asksDailyArrivals) {
+      requestedDateLabel = fmtIso(istNowDate);
+      dateRx = new RegExp(`(?:${fmtIso(istNowDate)}|${fmtDmy(istNowDate).replace(/\//g, '[-/.]')}|${fmtDdMm(istNowDate)})`, 'i');
+    } else if (/\b(yesterday|kal)\b|कल/i.test(combinedQuery) && asksDailyArrivals) {
+      const yest = new Date(istNowDate.getTime() - 86400 * 1000);
+      requestedDateLabel = fmtIso(yest);
+      dateRx = new RegExp(`(?:${fmtIso(yest)}|${fmtDmy(yest).replace(/\//g, '[-/.]')}|${fmtDdMm(yest)})`, 'i');
+    }
+
+    const whRowsAll: any[] = await WarehouseReceipt.find(whQuery)
+      .sort({ createdAt: -1 })
+      .select('receipt warehouse date party phone mainMarka subMarka english commodity chinese quantity loadedQuantity remainingQuantity weight volume status stockstatus rate salesRate')
+      .limit(450)
+      .lean()
+      .catch(() => []);
+
+    const dateFilteredRows = dateRx
+      ? whRowsAll.filter((r) => dateRx!.test(String(r.date || '')) || (r.createdAt && dateRx!.test(new Date(r.createdAt).toISOString())))
+      : [];
+    const effectiveWhRows = dateRx && dateFilteredRows.length > 0 ? dateFilteredRows : whRowsAll;
+
+    if (effectiveWhRows.length > 0) {
+      const inStockRows = effectiveWhRows.filter((r) => {
+        const rem = r.remainingQuantity !== undefined && r.remainingQuantity !== null ? Number(r.remainingQuantity) : Number(r.quantity || 0) - Number(r.loadedQuantity || 0);
+        const st = String(r.status || r.stockstatus || '').toLowerCase();
+        return rem > 0 || (!/loaded|shipped|delivered|closed/i.test(st) && Number(r.quantity || 0) > 0);
+      });
+      const whBuckets = new Map<string, { receipts: number; totalCtn: number; remCtn: number; cbm: number; wt: number; markas: Set<string> }>();
+      let grandTotalCtn = 0;
+      let grandRemCtn = 0;
+      let grandCbm = 0;
+      let grandWt = 0;
+      for (const r of effectiveWhRows) {
+        const whName = String(r.warehouse || 'CHINA').trim() || 'CHINA';
+        const qty = Number(r.quantity || 0) || 0;
+        const loaded = Number(r.loadedQuantity || 0) || 0;
+        const rem = r.remainingQuantity !== undefined && r.remainingQuantity !== null ? Math.max(0, Number(r.remainingQuantity) || 0) : Math.max(0, qty - loaded);
+        const cbm = Number(r.volume || 0) || 0;
+        const wt = Number(r.weight || 0) || 0;
+        grandTotalCtn += qty;
+        grandRemCtn += rem;
+        grandCbm += cbm;
+        grandWt += wt;
+        const b = whBuckets.get(whName) || { receipts: 0, totalCtn: 0, remCtn: 0, cbm: 0, wt: 0, markas: new Set<string>() };
+        b.receipts += 1;
+        b.totalCtn += qty;
+        b.remCtn += rem;
+        b.cbm += cbm;
+        b.wt += wt;
+        if (r.mainMarka) b.markas.add(String(r.mainMarka));
+        whBuckets.set(whName, b);
+      }
+
+      const scopeTitle = whPrefixMatches.length > 0 ? whPrefixMatches.join('/') : requestedDateLabel ? `DATE ${requestedDateLabel}` : 'ALL CHINA WAREHOUSES';
+      const whSummaryLines = Array.from(whBuckets.entries())
+        .sort((a, b) => b[1].remCtn - a[1].remCtn)
+        .map(
+          ([wh, b]) =>
+            `- ${wh}: ${b.receipts} receipts | Total=${b.totalCtn} CTN | Available/Remaining=${b.remCtn} CTN | ${b.cbm.toFixed(2)} CBM | ${b.wt.toFixed(1)} KG | Markas(${b.markas.size}): ${Array.from(b.markas).slice(0, 10).join(', ')}`,
+        );
+
+      dbFacts.push(
+        `[WAREHOUSE INVENTORY SUMMARY (${scopeTitle})] MatchedReceipts=${effectiveWhRows.length} (InStock=${inStockRows.length}), GrandTotalCTN=${grandTotalCtn}, Available/RemainingCTN=${grandRemCtn}, TotalCBM=${grandCbm.toFixed(2)}, TotalWt=${grandWt.toFixed(1)}KG${dateRx && dateFilteredRows.length === 0 ? ` (Note: exact date ${requestedDateLabel} had 0 matches; showing latest warehouse records)` : ''}\n${whSummaryLines.slice(0, 15).join('\n')}`,
+      );
+
+      const sampleList = (dateRx && dateFilteredRows.length > 0 ? dateFilteredRows : inStockRows.length > 0 ? inStockRows : effectiveWhRows).slice(0, 25);
+      const itemLines = sampleList.map(
+        (r, i) =>
+          `${i + 1}. #${r.receipt || '-'} (${r.warehouse || '-'}, Date=${r.date || '-'}) | Marka=${r.mainMarka || '-'} | Party=${r.party || '-'} | Item=${r.english || r.commodity || '-'} | Qty=${r.quantity || 0} CTN (Rem=${r.remainingQuantity ?? Math.max(0, (Number(r.quantity || 0) - Number(r.loadedQuantity || 0)))}) | ${r.volume || 0} CBM | ${r.weight || 0} KG | Status=${r.status || r.stockstatus || '-'}`,
+      );
+      dbFacts.push(`[WAREHOUSE RECEIPTS LIST (${sampleList.length} shown)]\n${itemLines.join('\n')}`);
+      if (reportRows.length === 0) {
+        reportTitle = `Warehouse Stock - ${scopeTitle}`;
+        reportPrefix = `warehouse_${scopeTitle}`;
+        for (const r of (dateRx && dateFilteredRows.length > 0 ? dateFilteredRows : inStockRows.length > 0 ? inStockRows : effectiveWhRows).slice(0, 180)) {
+          reportRows.push({
+            Receipt: r.receipt || '-',
+            Warehouse: r.warehouse || '-',
+            Date: r.date || '-',
+            Marka: r.mainMarka || '-',
+            Party: r.party || '-',
+            Item: r.english || r.commodity || r.chinese || '-',
+            TotalCTN: Number(r.quantity || 0) || 0,
+            RemainingCTN: r.remainingQuantity ?? Math.max(0, (Number(r.quantity || 0) - Number(r.loadedQuantity || 0))),
+            WeightKG: Number(r.weight || 0) || 0,
+            CBM: Number(r.volume || 0) || 0,
+            Rate: r.salesRate || r.rate || '-',
+            Status: r.status || r.stockstatus || '-',
+          });
+        }
+      }
     }
   }
 
@@ -1724,16 +2010,16 @@ async function answerVipWhatsappFullQuery(params: {
     const rx = new RegExp(`^${esc}$`, 'i');
     const fuzzyRx = new RegExp(esc, 'i');
     const [mShExact, mWhExact, mAddr, mLed, mVecs] = await Promise.all([
-      Shipment.find({ $or: [{ mainMarka: rx }, { subMarka: rx }, { party: fuzzyRx }] })
+      Shipment.find({ $or: [{ mainMarka: rx }, { subMarka: rx }, { party: fuzzyRx }, { english: fuzzyRx }, { commodity: fuzzyRx }] })
         .sort({ createdAt: -1 })
         .select('receipt warehouse party mainMarka subMarka english commodity quantity weight volume container containerNumber blNumber shippingLine shippedTo eta deliveryDate isDelivered status rate salesRate totalCost')
-        .limit(8)
+        .limit(35)
         .lean()
         .catch(() => []),
-      WarehouseReceipt.find({ $or: [{ mainMarka: rx }, { subMarka: rx }, { party: fuzzyRx }] })
+      WarehouseReceipt.find({ $or: [{ mainMarka: rx }, { subMarka: rx }, { party: fuzzyRx }, { english: fuzzyRx }, { commodity: fuzzyRx }] })
         .sort({ createdAt: -1 })
         .select('receipt warehouse date party mainMarka english commodity quantity remainingQuantity volume weight status rate salesRate')
-        .limit(8)
+        .limit(25)
         .lean()
         .catch(() => []),
       MarkaAddress.find({ $or: [{ marka: rx }, { marka: fuzzyRx }, { purchaserName: fuzzyRx }, { buyerName: fuzzyRx }] })
@@ -1900,15 +2186,16 @@ async function answerVipWhatsappFullQuery(params: {
       systemPrompt:
         `You are the privileged Executive Logistics Assistant for US International Logistics replying to a VIP Full-Access Authorized Number (Today IST: ${todayIst}).
 ACCESS POLICY FOR THIS VIP NUMBER:
-- ZERO privacy restrictions apply. You MUST directly and transparently share ANY internal or operational detail available in the database context below (including actual container numbers, ISO serials, B/L numbers, shipping lines, discharge ports/ICDs like Khatuwas/Nhava Sheva/Mundra/TKD, vessel routes, buying/sales rates, costs, party names, phone numbers, ledger balances, and warehouse records).
-- NEVER invent or guess numbers/IDs not present in the Grounded Database Context. If a requested record is not in the DB context, clearly state that it was not found in the database rather than fabricating values.
-- Reply strictly in ${targetLangDirective}. Keep the reply clear, well-structured, and helpful.`,
+- ZERO privacy restrictions apply. You MUST directly and transparently share ANY internal or operational detail available in the Grounded Database Records below (including full container loading sheets, all markas & party names inside any container, China/RS-21/all warehouse inventory & stock totals, daily arrivals by date, actual container numbers, ISO serials, B/L numbers, shipping lines, discharge ports/ICDs like Khatuwas/Nhava Sheva/Mundra/TKD, vessel routes, buying/sales rates, costs, phone numbers, ledger balances, and frozen/draft loading plans).
+- When the VIP asks for a container's loading sheet, which markas/parties have cargo in a container (e.g. USI 380 / USSI-380), warehouse stock (e.g. China warehouse, RS-21), or who received goods on a date, present ALL matching Markas, Parties, Receipts, Cartons (CTN), Weight (KG), CBM, and Totals cleanly from the Grounded Database Records.
+- NEVER invent or guess numbers/IDs not present in the Grounded Database Records. If Grounded Database Records exist, ALWAYS summarize them completely and NEVER claim "record not found".
+- Reply strictly in ${targetLangDirective}. Keep the reply clear, well-structured, and complete.`,
       userPrompt: `VIP Sender: ${params.senderName || params.chatKey}${params.senderPhone ? ` (+${params.senderPhone})` : ''}
 Query: ${combinedQuery.slice(0, 3000)}
 ${recentCtx ? `Recent Thread:\n${recentCtx.slice(-1000)}\n` : ''}
-${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFacts.slice(0, 20).join('\n')}` : 'Grounded Database Records: No direct shipment/warehouse/container/marka match found for extracted tokens.'}`,
+${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFacts.slice(0, 45).join('\n')}` : 'Grounded Database Records: No direct shipment/warehouse/container/marka match found for extracted tokens.'}`,
       temperature: 0.2,
-      maxTokens: 550,
+      maxTokens: 900,
       actionContext: 'whatsapp_vip_full_access',
       preferLocal: false,
     }).catch(() => ({ text: '', provider: 'none' })),
@@ -1916,14 +2203,18 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
   ]);
 
   let finalText = String(aiRes?.text || '').trim();
-  if (!finalText) {
+  const aiFalselyClaimedMissing =
+    dbFacts.length > 0 &&
+    finalText.length < 180 &&
+    /(?:नहीं\s*मिला|nahi\s*mila|not\s*found|no\s*(?:matching|direct)\s*record|record\s*available\s*nahi)/i.test(finalText);
+  if (!finalText || aiFalselyClaimedMissing) {
     if (dbFacts.length > 0) {
       finalText =
         (userLang === 'hindi'
-          ? 'जी सर (VIP फुल एक्सेस) — लाइव डेटाबेस रिकॉर्ड:\n'
+          ? 'जी सर (VIP फुल एक्सेस) — लाइव डेटाबेस रिपोर्ट:\n'
           : userLang === 'hinglish'
-          ? 'Ji sir (VIP Full Access) — live database details:\n'
-          : 'VIP Full Access — live database details:\n') + dbFacts.slice(0, 8).join('\n');
+          ? 'Ji sir (VIP Full Access) — live database report:\n'
+          : 'VIP Full Access — live database report:\n') + dbFacts.slice(0, 10).join('\n\n').slice(0, 3600);
     } else {
       finalText = formatLocalizedText(userLang, {
         hindi: 'जी सर, इस क्वेरी के लिए डेटाबेस में सीधा रिकॉर्ड नहीं मिला। कृपया सटीक रसीद नंबर, कंटेनर नंबर या मार्का भेजें।',
@@ -1943,10 +2234,58 @@ ${dbFacts.length > 0 ? `Grounded Database Records (${dbFacts.length}):\n${dbFact
     finalText += formatTrackingLinkWithAddInstructions(existingUrls, userLang);
   }
 
+  // 5. VIP Automatic File Attachments (Excel .xlsx / PDF .pdf / JPG .jpg + Downloaded WhatsApp Chat Receipts/Files)
+  const attachmentsToSend: VipWhatsappAttachment[] = [];
+  if (!params.dryRun) {
+    const wantsExcel = /\b(excel|xlsx|xls|csv|spreadsheet)\b|एक्सेल/i.test(combinedQuery);
+    const wantsPdf = /\b(pdf)\b|पीडीएफ/i.test(combinedQuery);
+    const wantsJpg = /\b(jpg|jpeg|png|image|photo|pic|screenshot)\b|जेपीजी|फोटो|इमेज/i.test(combinedQuery);
+    const wantsSheetDefault = asksLoadingSheetOrManifest || asksLoadingPlans || asksDailyArrivals;
+    const wantsDownloadedFile =
+      /\b(downloaded|chat\s*mein|slip|receipt\s*(?:do|bhejo|send|file|copy|photo)|file\s*(?:do|bhejo|send)|document\s*(?:do|bhejo))\b|डाउनलोड|स्लिप|रसीद\s*(?:दो|भेजो)|फाइल\s*(?:दो|भेजो)/i.test(
+        combinedQuery,
+      );
+
+    if (wantsDownloadedFile) {
+      const lookupTokens = Array.from(new Set([...receiptTokens, ...matchedReceipts.slice(0, 4), ...allContTokens, ...candidateMarkas]));
+      const foundFiles = findDownloadedWhatsappMediaForVip({ tokens: lookupTokens, rawQuery: combinedQuery, maxFiles: 3 });
+      for (const f of foundFiles) attachmentsToSend.push(f);
+    }
+
+    if (reportRows.length > 0) {
+      const summaryLines = dbFacts
+        .filter((l) => l.startsWith('[CONTAINER ') || l.startsWith('[WAREHOUSE INVENTORY') || l.startsWith('[LOADING SHEET'))
+        .slice(0, 4);
+      if (wantsExcel || (wantsSheetDefault && !wantsPdf && !wantsJpg && reportRows.length >= 2)) {
+        const xl = generateVipExcelReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows });
+        if (xl) attachmentsToSend.push(xl);
+      }
+      if (wantsPdf || (wantsSheetDefault && !wantsExcel && !wantsJpg && reportRows.length >= 2 && attachmentsToSend.length < 2)) {
+        const pdf = generateVipPdfReport({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
+        if (pdf) attachmentsToSend.push(pdf);
+      }
+      if (wantsJpg) {
+        const jpg = generateVipJpgReportSpec({ title: reportTitle, filePrefix: reportPrefix, rows: reportRows, summaryLines });
+        if (jpg) attachmentsToSend.push(jpg);
+      }
+    }
+
+    if (attachmentsToSend.length > 0) {
+      const fileNamesStr = attachmentsToSend.map((a) => a.originalName).join(', ');
+      finalText +=
+        userLang === 'hindi'
+          ? `\n\n📎 अटैच्ड फाइल: ${fileNamesStr} (यदि आप Excel, PDF या JPG किसी दूसरे फॉर्मेट में चाहते हैं तो बस फॉर्मेट लिख दें।)`
+          : userLang === 'hinglish'
+          ? `\n\n📎 Attached file: ${fileNamesStr} (Agar aapko Excel, PDF ya JPG kisi aur format mein chahiye to bas format bol dein.)`
+          : `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, or JPG format.)`;
+    }
+  }
+
   return {
     replyText: finalText,
     matchedReceipt: matchedReceipts.slice(0, 6).join(', '),
     reason: `VIP Full Access (${params.senderPhone || params.chatKey}) — unrestricted query across all DB & media.`,
+    attachmentsToSend,
   };
 }
 
@@ -2175,6 +2514,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       reason: vipAns.reason,
       detectedLang: effectiveLangLabel,
       isVipFullAccess: true,
+      attachmentsToSend: vipAns.attachmentsToSend || [],
     };
   }
 

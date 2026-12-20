@@ -683,6 +683,123 @@ def _quote_reply_incoming_bubble(page: Any, target_bubble: Optional[Dict[str, An
     return False
 
 
+def _render_html_to_jpg_file(page: Any, html_content: str, out_path: str) -> bool:
+    """Renders a styled VIP report HTML table to a crisp high-res JPG image via Playwright Chromium."""
+    if not html_content or not out_path:
+        return False
+    tmp_page = None
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        tmp_page = page.context.new_page()
+        tmp_page.set_viewport_size({"width": 1180, "height": 800})
+        tmp_page.set_content(html_content, wait_until="load", timeout=10000)
+        tmp_page.screenshot(path=out_path, type="jpeg", quality=90, full_page=True)
+        return os.path.exists(out_path) and os.path.getsize(out_path) > 500
+    except Exception:
+        return False
+    finally:
+        try:
+            if tmp_page is not None:
+                tmp_page.close()
+        except Exception:
+            pass
+
+
+def _send_whatsapp_file_attachment(page: Any, file_path: str, caption: str = "", mime_type: str = "") -> bool:
+    """Attaches and sends a generated Excel (.xlsx), PDF (.pdf), JPG (.jpg), or downloaded receipt file directly in the open WhatsApp chat."""
+    try:
+        if not file_path or not os.path.exists(file_path):
+            return False
+        abs_media_dir = os.path.abspath(os.path.join(os.path.dirname(KNOWN_CHATS_PATH), "whatsapp_media"))
+        abs_file = os.path.abspath(file_path)
+        if not abs_file.startswith(abs_media_dir):
+            return False
+
+        is_img = bool(
+            mime_type.startswith("image/")
+            or abs_file.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+        )
+        # Click Attach (+) icon in footer
+        attach_clicked = False
+        for asel in (
+            'footer button[aria-label*="Attach" i]',
+            'footer span[data-icon="plus"]',
+            'footer span[data-icon="plus-rounded"]',
+            'footer span[data-icon="clip"]',
+            'footer [data-testid="clip"]',
+        ):
+            loc = page.locator(asel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=2500)
+                attach_clicked = True
+                time.sleep(0.5)
+                break
+        if not attach_clicked:
+            return False
+
+        # Pick appropriate hidden file input (image/video input for JPG/PNG, document input for Excel/PDF/TXT)
+        file_input = None
+        if is_img:
+            cand = page.locator('input[type="file"][accept*="image" i]').first
+            if cand.count() > 0:
+                file_input = cand
+        if file_input is None:
+            cand = page.locator('input[type="file"][accept="*"]').first
+            if cand.count() > 0:
+                file_input = cand
+        if file_input is None:
+            cand = page.locator('input[type="file"]').last
+            if cand.count() > 0:
+                file_input = cand
+        if file_input is None:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+        file_input.set_input_files(abs_file)
+        time.sleep(1.6)
+
+        # Optional caption in WhatsApp attachment preview modal
+        if caption:
+            try:
+                cap_box = page.locator('div[contenteditable="true"][aria-label*="caption" i], div[contenteditable="true"][data-lexical-editor="true"]').first
+                if cap_box.count() > 0 and cap_box.is_visible():
+                    cap_box.click()
+                    page.keyboard.insert_text(caption[:220])
+                    time.sleep(0.35)
+            except Exception:
+                pass
+
+        # Click visible Send button in attachment preview overlay
+        sent = False
+        for ssel in (
+            'div[role="button"][aria-label="Send" i]',
+            'button[aria-label="Send" i]',
+            'span[data-icon="send"]',
+            'span[data-icon="wds-ic-send-filled"]',
+        ):
+            sloc = page.locator(ssel).last
+            if sloc.count() > 0 and sloc.is_visible():
+                sloc.click(timeout=3000)
+                sent = True
+                time.sleep(1.3)
+                break
+        if not sent:
+            page.keyboard.press("Enter")
+            time.sleep(1.2)
+            sent = True
+        return sent
+    except Exception as exc:
+        print(f"[WHATSAPP ATTACHMENT SEND ERROR]: {exc}", flush=True)
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return False
+
+
 def _human_type_and_send(
     page: Any,
     text: str,
@@ -2256,6 +2373,26 @@ def _handle_open_chat_if_needed(
                         )
                     events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", reply_to_send, effective_conf, effective_src)
                     print(f"[REPLIED conf={effective_conf}] {header_title}: {reply_to_send[:70]}", flush=True)
+                    # VIP File Attachments: send generated Excel / PDF / JPG reports or retrieved downloaded receipts!
+                    vip_attachments = res.get("attachmentsToSend") or []
+                    if isinstance(vip_attachments, list) and vip_attachments:
+                        for att in vip_attachments[:3]:
+                            try:
+                                fpath = str(att.get("filePath") or "")
+                                render_html = str(att.get("renderJpgHtml") or "")
+                                if render_html and fpath:
+                                    _render_html_to_jpg_file(page, render_html, fpath)
+                                if fpath and os.path.exists(fpath):
+                                    ok_att = _send_whatsapp_file_attachment(
+                                        page,
+                                        fpath,
+                                        caption=str(att.get("caption") or ""),
+                                        mime_type=str(att.get("mimeType") or ""),
+                                    )
+                                    if ok_att:
+                                        print(f"[VIP ATTACHMENT SENT] {header_title}: {os.path.basename(fpath)}", flush=True)
+                            except Exception:
+                                pass
                     defers_to_coordinator = (
                         effective_src == "READ_MANDATORY_ACK"
                         or bool(

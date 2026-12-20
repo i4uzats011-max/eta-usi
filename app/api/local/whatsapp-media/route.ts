@@ -3,7 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import { getAuthenticatedUser, isAnyAuthenticated } from '@/lib/auth';
 import { connectToDatabase } from '@/lib/mongodb';
-import { isPostgresEnabled, getPgCollection } from '@/lib/postgres';
+import { isPostgresEnabled } from '@/lib/postgres';
+import { getPgCollection } from '@/lib/pgModelAdapter';
 import WhatsappQaVector from '@/models/WhatsappQaVector';
 
 export const dynamic = 'force-dynamic';
