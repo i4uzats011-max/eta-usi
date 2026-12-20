@@ -1473,15 +1473,17 @@ export async function analyzeAndRespondWhatsappQuery(params: {
           phoneNumber: senderPhone,
           receipt: cleanRec,
           isSandboxPreview: params.chatKey === 'employee_sandbox_test',
-        }),
+        }).catch(() => ({ matched100Pct: false, reason: 'db_offline', partyLabel: '' })),
         Shipment.find({ receipt: rx })
           .select('receipt english commodity quantity cbm volume weight mainMarka subMarka container containerNumber status eta deliveryDate isDelivered')
           .limit(2)
-          .lean(),
+          .lean()
+          .catch(() => []),
         WarehouseReceipt.find({ receipt: rx })
           .select('receipt english commodity quantity volume weight status date mainMarka')
           .limit(2)
-          .lean(),
+          .lean()
+          .catch(() => []),
       ]);
 
       if (partyCheck.matched100Pct) {
@@ -1669,7 +1671,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         phoneNumber: senderPhone,
         container: cleanCont,
         isSandboxPreview: params.chatKey === 'employee_sandbox_test',
-      }),
+      }).catch(() => ({ matched100Pct: false, reason: 'db_offline', partyLabel: '' })),
     ]);
 
     if (contDoc) {
@@ -1771,6 +1773,18 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
+  // If bare ETA/status query had NO prior receipts or containers in history, ask politely for receipt/marka instead of guessing
+  if (candidateConf < effectiveThreshold && isBareEtaHistoryQuery && targetReceipts.length === 0) {
+    candidateConf = 0.88;
+    candidateSource = 'ML_VECTOR_MEMORY';
+    candidateReply =
+      userLang === 'hindi'
+        ? 'जी सर, मुझे आपके चैट इतिहास में अभी कोई रसीद या शिपमेंट नंबर नहीं मिला। कृपया अपना रसीद नंबर या मार्का (जैसे 261215042) भेजें, मैं तुरंत ETA व स्टेटस बताता हूँ।'
+        : userLang === 'hinglish'
+        ? 'Ji sir, aapki chat history mein abhi koi receipt ya shipment number nahi mila. Kripya apna receipt no. ya marka (jaise 261215042) bhejein, main turant ETA update share karta hoon 👍'
+        : "Hi! I couldn't find any prior receipt or shipment reference in your chat history yet. Please share your receipt number or shipment code (e.g. 261215042) so I can share the latest ETA.";
+  }
+
   // 2. Check Learned Human Q&A Vector Memory + Retrieved RAG Chunks -> Local Ollama Conversational AI
   if (candidateConf < effectiveThreshold) {
     const ragPool = await WhatsappQaVector.find({
@@ -1779,7 +1793,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       .sort({ learnedFromHuman: -1, createdAt: -1 })
       .limit(240)
       .select('questionText replyText imageSummary vectorWeights learnedFromHuman confidenceScore')
-      .lean();
+      .lean()
+      .catch(() => []);
 
     const rankedRag: Array<{ doc: any; sim: number }> = [];
     for (const doc of ragPool as any[]) {

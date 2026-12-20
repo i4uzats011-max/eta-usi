@@ -247,4 +247,26 @@ test('WhatsApp asks confirmation on ambiguous IDs (USA 385 / USSI 385 / bare 385
 
   const emptyAudio = await transcribeWhatsappAudioNote('', 'audio/ogg');
   assert.equal(emptyAudio, '');
+
+  // Bare "ETA" without history asks politely for receipt number (never "What's your ETA?")
+  const bareEtaNoHist = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'bare_eta_empty_history',
+    messageText: 'ETA',
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(bareEtaNoHist.shouldReply, true);
+  assert.match(bareEtaNoHist.replyText, /receipt|marka|रसीद/i);
+  assert.doesNotMatch(bareEtaNoHist.replyText, /what's your eta/i);
+
+  // Bare "ETA" WITH receipt in chat history resolves that receipt from history
+  const bareEtaWithHist = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'bare_eta_with_history',
+    messageText: 'ETA',
+    recentChatContext: 'user: 261215042',
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(bareEtaWithHist.shouldReply, true);
+  assert.match(bareEtaWithHist.replyText, /261215042/);
 });
