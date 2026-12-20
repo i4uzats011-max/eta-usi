@@ -60,8 +60,9 @@ async function fetchJson(url, options = {}, timeoutMs = 20000) {
 
 async function ensureCoreServicesHealthy() {
   const actions = [];
+  const buildIdExists = fs.existsSync(path.join(APP_DIR, '.next', 'BUILD_ID'));
   const health = await fetchJson('http://127.0.0.1:3000/', {}, 8000);
-  if (!health.ok) {
+  if (!health.ok && buildIdExists) {
     actions.push('restarted_pm2_eta_usi');
     safeExec('pm2 restart eta-usi || pm2 start ecosystem.config.js');
   }

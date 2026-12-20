@@ -130,7 +130,7 @@ jobs:
             CRON_BACKUP="30 18 * * * cd $HOME/eta-usi && $NODE_BIN scripts/backup_postgres_to_supabase.js --trigger=midnight_cron >> $HOME/eta-usi/ml_customs/data/supabase_backup.log 2>&1"
             CRON_WATCHDOG="*/5 * * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js --health-only >> $HOME/eta-usi/ml_customs/data/vps_autonomous_watchdog.log 2>&1"
             CRON_RECURSIVE="*/30 * * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
-            (crontab -l 2>/dev/null | grep -v "backup_postgres_to_supabase.js" | grep -v "vps_autonomous_loop.js" ; echo "$CRON_BACKUP" ; echo "$CRON_WATCHDOG" ; echo "$CRON_RECURSIVE") | crontab - || true
+            { crontab -l 2>/dev/null | grep -v "backup_postgres_to_supabase.js" | grep -v "vps_autonomous_loop.js" || true; echo "$CRON_BACKUP"; echo "$CRON_WATCHDOG"; echo "$CRON_RECURSIVE"; } | crontab -
             echo "SCHEDULED_AUTONOMOUS_CRONS=BACKUP_12AM_IST+WATCHDOG_5M+RECURSIVE_ML_30M"
 
             for i in $(seq 1 30); do
