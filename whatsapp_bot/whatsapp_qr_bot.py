@@ -76,6 +76,14 @@ def _ensure_sqlite_wa_table() -> None:
         )
         """
     )
+    clear_marker = os.path.join(DATA_STORE_DIR, ".clear_sqlite_wa_history")
+    if os.path.exists(clear_marker):
+        try:
+            conn.execute("DELETE FROM whatsapp_chat_history")
+            conn.execute("DELETE FROM whatsapp_qa_vectors")
+            os.remove(clear_marker)
+        except Exception:
+            pass
     conn.commit()
     conn.close()
 
@@ -355,7 +363,7 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
 
 
 def _load_bot_config() -> Dict[str, Any]:
-    default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "no_copy") or "no_copy").strip().lower()
+    default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "sync_all") or "sync_all").strip().lower()
     cfg = {
         "mlModeEnabled": True,
         "confidenceThreshold": 0.50,
@@ -363,7 +371,7 @@ def _load_bot_config() -> Dict[str, Any]:
         "billingGroupName": "bill",
         "loginMode": os.environ.get("WHATSAPP_LOGIN_MODE", "qr"),
         "pairingPhone": os.environ.get("WHATSAPP_PAIRING_PHONE", ""),
-        "dataSyncMode": "sync_all" if default_sync == "sync_all" else "no_copy",
+        "dataSyncMode": "no_copy" if default_sync == "no_copy" else "sync_all",
     }
     if os.path.exists(BOT_CONFIG_PATH):
         try:
@@ -375,8 +383,8 @@ def _load_bot_config() -> Dict[str, Any]:
                 cfg["billingGroupName"] = str(loaded.get("billingGroupName", "bill") or "bill").strip()
                 cfg["loginMode"] = str(loaded.get("loginMode", cfg["loginMode"]) or "qr").strip().lower()
                 cfg["pairingPhone"] = str(loaded.get("pairingPhone", cfg["pairingPhone"]) or "").strip()
-                raw_sync = str(loaded.get("dataSyncMode", cfg["dataSyncMode"]) or "no_copy").strip().lower()
-                cfg["dataSyncMode"] = "sync_all" if raw_sync == "sync_all" else "no_copy"
+                raw_sync = str(loaded.get("dataSyncMode", cfg["dataSyncMode"]) or "sync_all").strip().lower()
+                cfg["dataSyncMode"] = "no_copy" if raw_sync == "no_copy" else "sync_all"
         except Exception:
             pass
     return cfg
@@ -401,8 +409,12 @@ def _write_qr_status(
     pending_human: Optional[Dict[str, Any]] = None,
     pairing_code: Optional[str] = None,
     login_mode: str = "qr",
-    data_sync_mode: str = "no_copy",
+    data_sync_mode: str = "sync_all",
     account_owner_phone: str = "",
+    account_owner_name: str = "",
+    connected_at: str = "",
+    sync_progress: str = "",
+    page_hint: str = "",
 ) -> None:
     os.makedirs(DATA_STORE_DIR, exist_ok=True)
     if qr_png_bytes:
@@ -410,7 +422,7 @@ def _write_qr_status(
         with open(tmp_img, "wb") as img_fp:
             img_fp.write(qr_png_bytes)
         os.replace(tmp_img, QR_IMAGE_PATH)
-    elif status == "connected" and os.path.exists(QR_IMAGE_PATH):
+    elif status in ("connected", "syncing") and os.path.exists(QR_IMAGE_PATH):
         try:
             os.remove(QR_IMAGE_PATH)
         except Exception:
@@ -433,10 +445,14 @@ def _write_qr_status(
         "status": status,
         "detail": detail,
         "hasQrImage": bool(qr_png_bytes or (status == "qr_ready" and os.path.exists(QR_IMAGE_PATH))),
-        "pairingCode": "" if status == "connected" else (pairing_code or ""),
+        "pairingCode": "" if status in ("connected", "syncing") else (pairing_code or ""),
         "loginMode": login_mode or "qr",
-        "dataSyncMode": "sync_all" if data_sync_mode == "sync_all" else "no_copy",
+        "dataSyncMode": "no_copy" if data_sync_mode == "no_copy" else "sync_all",
         "accountOwnerPhone": account_owner_phone or "",
+        "accountOwnerName": account_owner_name or "",
+        "connectedAt": connected_at or "",
+        "syncProgress": sync_progress or "",
+        "pageHint": page_hint or "",
         "pid": os.getpid(),
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "events": existing_events[-50:],
@@ -636,12 +652,27 @@ def _save_bot_state(st: Dict[str, Any]) -> None:
 
 
 def _dismiss_whatsapp_modals(page: Any) -> bool:
-    """Closes any blocking WhatsApp popup modal (e.g. 'The number ... isn't on WhatsApp') so clicks never stall."""
+    """Closes any blocking WhatsApp popup modal (e.g. 'Use here', 'OK', 'The number ... isn't on WhatsApp')."""
     dismissed = False
     try:
+        # First handle "WhatsApp is open in another window -> Use here" blocker even outside standard modal roles
+        for use_sel in (
+            'button:has-text("Use here")',
+            '[role="button"]:has-text("Use here")',
+            'button:has-text("यहाँ उपयोग करें")',
+            'button:has-text("Use Here")',
+        ):
+            u_btn = page.locator(use_sel).first
+            if u_btn.count() > 0 and u_btn.is_visible():
+                u_btn.click()
+                time.sleep(1.0)
+                return True
+
         modal = page.locator('div[role="dialog"], div[data-animate-modal-popup="true"], div[data-animate-modal-body="true"]')
         if modal.count() > 0 and modal.first.is_visible():
             for bsel in (
+                'button:has-text("Use here")',
+                'button:has-text("Continue")',
                 'button:has-text("OK")',
                 'button:has-text("Ok")',
                 '[role="button"]:has-text("OK")',
@@ -652,7 +683,7 @@ def _dismiss_whatsapp_modals(page: Any) -> bool:
                 btn = modal.first.locator(bsel).first
                 if btn.count() > 0 and btn.is_visible():
                     btn.click()
-                    time.sleep(0.35)
+                    time.sleep(0.4)
                     dismissed = True
                     break
             if not dismissed:
@@ -730,39 +761,110 @@ def _open_chat_by_name(page: Any, chat_name: str) -> bool:
     return False
 
 
-def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes]]:
-    """Detects whether WhatsApp Web has chat list ready (#pane-side / grid / unread), showing QR, or loading."""
+def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes], str]:
+    """Detects whether WhatsApp Web is connected, authenticated-and-syncing, showing QR, or still loading."""
+    _dismiss_whatsapp_modals(page)
+
     for conn_sel in (
         "#pane-side",
+        "#side",
+        'div[data-testid="chat-list"]',
         'div[aria-label*="Chat list" i]',
+        'div[contenteditable="true"][data-tab="3"]',
+        'button[aria-label*="New chat" i]',
+        'span[data-icon="new-chat-outline"]',
         'div[role="grid"]',
         'span[data-icon="unread-count"]',
         'span[aria-label*="unread" i]',
     ):
         try:
             if page.locator(conn_sel).count() > 0:
-                return "connected", None
+                return "connected", None, ""
         except Exception:
             pass
 
+    # If WhatsApp shows an expired QR overlay ("Click to reload QR code"), click it automatically
+    for reload_sel in (
+        'button:has-text("Click to reload QR")',
+        '[role="button"]:has-text("reload QR")',
+        '[data-testid="qrcode"] button',
+        'span[data-icon="refresh-large"]',
+        '[aria-label*="Reload QR" i]',
+    ):
+        try:
+            rloc = page.locator(reload_sel).first
+            if rloc.count() > 0 and rloc.is_visible():
+                rloc.click()
+                time.sleep(1.5)
+                break
+        except Exception:
+            continue
+
     qr_selectors = [
-        'div[data-testid="qrcode"]',
+        'div[data-testid="qrcode"] canvas',
         'div[data-ref] canvas',
         'canvas[aria-label*="Scan" i]',
         'canvas[aria-label*="QR" i]',
+        'div[data-testid="qrcode"] svg',
+        'div[data-ref] svg',
+        'div[data-testid="qrcode"]',
         'div[data-ref]',
+        'img[alt*="Scan" i]',
     ]
     for sel in qr_selectors:
         try:
             loc = page.locator(sel).first
             if loc.count() > 0 and loc.is_visible():
+                bb = loc.bounding_box()
+                if bb and (bb.get("width", 0) < 90 or bb.get("height", 0) < 90):
+                    continue
                 png = loc.screenshot()
                 if png and len(png) > 500:
-                    return "qr_ready", png
+                    return "qr_ready", png, ""
         except Exception:
             continue
 
-    return "loading", None
+    # Distinguish post-scan "Authenticated & Syncing Chats" vs pre-login "Loading QR page"
+    hint_text = ""
+    is_authenticated_syncing = False
+    try:
+        diag = page.evaluate(
+            """() => {
+              const bodyTxt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
+              let hasAuthKeys = false;
+              let widHint = '';
+              try {
+                for (let i = 0; i < localStorage.length; i++) {
+                  const k = localStorage.key(i) || '';
+                  const v = localStorage.getItem(k) || '';
+                  if (/last-wid|WALid|WANoiseInfo|WABrowserId/i.test(k) && v && v.length > 4) {
+                    if (/last-wid|WALid/i.test(k)) hasAuthKeys = true;
+                  }
+                  const m = v.match(/(\\d{10,15})(?::\\d+)?@(?:s\\.whatsapp\\.net|c\\.us)/);
+                  if (m && !widHint) widHint = m[1];
+                }
+              } catch {}
+              const syncingText = /(?:downloading\\s+(?:recent\\s+)?messages|organizing\\s+your\\s+messages|loading\\s+(?:your\\s+)?chats|connecting\\.{0,3}$|trying\\s+to\\s+reach\\s+phone|logging\\s+in|starting\\s+up|chats\\s+are\\s+syncing)/i.test(bodyTxt);
+              const loginScreenText = /(?:use\\s+whatsapp\\s+on\\s+your\\s+computer|steps\\s+to\\s+log\\s+in|scan\\s+the\\s+qr|log\\s+in\\s+to\\s+whatsapp\\s+web|link\\s+with\\s+phone\\s+number)/i.test(bodyTxt);
+              return {
+                snippet: bodyTxt.slice(0, 180),
+                hasAuthKeys,
+                syncingText,
+                loginScreenText,
+                widHint,
+              };
+            }"""
+        )
+        if isinstance(diag, dict):
+            hint_text = str(diag.get("snippet") or "").strip()
+            if (diag.get("hasAuthKeys") or diag.get("syncingText")) and not diag.get("loginScreenText"):
+                is_authenticated_syncing = True
+    except Exception:
+        pass
+
+    if is_authenticated_syncing:
+        return "syncing", None, hint_text or "Authenticated — downloading messages & chats..."
+    return "loading", None, hint_text
 
 
 def _extract_open_chat_title(page: Any) -> str:
@@ -968,16 +1070,127 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
         return []
 
 
-def _extract_logged_in_owner_phone(page: Any) -> str:
-    """Reads the currently logged-in WhatsApp account mobile digits from WhatsApp Web localStorage."""
+def _extract_logged_in_owner_info(page: Any, state: Optional[Dict[str, Any]] = None) -> tuple[str, str]:
+    """Reads the currently logged-in WhatsApp account mobile digits & display name from localStorage / IndexedDB / Profile drawer."""
+    owner_phone = ""
+    owner_name = ""
     try:
-        raw = page.evaluate(
-            "() => localStorage.getItem('last-wid-md') || localStorage.getItem('last-wid') || ''"
+        info = page.evaluate(
+            """async () => {
+              let phone = '';
+              let name = '';
+              const collectPhoneFromStr = (str) => {
+                if (!str || phone) return;
+                const jid = String(str).match(/(\\d{10,15})(?::\\d+)?@(?:s\\.whatsapp\\.net|c\\.us)/i);
+                if (jid && jid[1]) {
+                  phone = jid[1];
+                }
+              };
+              try {
+                collectPhoneFromStr(localStorage.getItem('last-wid-md') || '');
+                collectPhoneFromStr(localStorage.getItem('last-wid') || '');
+                for (let i = 0; i < localStorage.length; i++) {
+                  const k = localStorage.key(i) || '';
+                  const v = localStorage.getItem(k) || '';
+                  if (/wid|me|user|phone/i.test(k)) {
+                    collectPhoneFromStr(v);
+                    if (!name && /pushname|name/i.test(k)) {
+                      const clean = String(v).replace(/["']/g, '').trim();
+                      if (clean && clean.length <= 45) name = clean;
+                    }
+                  }
+                }
+              } catch {}
+
+              if (!phone && typeof indexedDB !== 'undefined') {
+                try {
+                  const db = await new Promise((resolve) => {
+                    const req = indexedDB.open('wawc');
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => resolve(null);
+                    setTimeout(() => resolve(null), 1200);
+                  });
+                  if (db && db.objectStoreNames) {
+                    for (const storeName of ['user', 'keyval', 'contact']) {
+                      if (!db.objectStoreNames.contains(storeName)) continue;
+                      const rows = await new Promise((res) => {
+                        try {
+                          const tx = db.transaction(storeName, 'readonly');
+                          const st = tx.objectStore(storeName);
+                          const g = st.getAll(undefined, 25);
+                          g.onsuccess = () => res(g.result || []);
+                          g.onerror = () => res([]);
+                        } catch {
+                          res([]);
+                        }
+                      });
+                      for (const r of rows) {
+                        const s = JSON.stringify(r || '');
+                        collectPhoneFromStr(s);
+                        if (phone) break;
+                      }
+                      if (phone) break;
+                    }
+                    try { db.close(); } catch {}
+                  }
+                } catch {}
+              }
+              return { phone, name };
+            }"""
         )
-        m = re.search(r"(\d{10,15})", str(raw or ""))
-        return m.group(1) if m else ""
+        if isinstance(info, dict):
+            owner_phone = re.sub(r"\D", "", str(info.get("phone") or ""))
+            owner_name = str(info.get("name") or "").strip()
     except Exception:
-        return ""
+        pass
+
+    # Fallback: read own phone/name once from WhatsApp Web left profile drawer if localStorage had @lid only
+    if not owner_phone and state is not None and not state.get("_checked_profile_drawer"):
+        state["_checked_profile_drawer"] = True
+        try:
+            for psel in (
+                'header [data-testid="menu-bar-profile-pic"]',
+                '#side header button[aria-label*="Profile" i]',
+                '#side header div[role="button"] img',
+                '#side header span[data-icon="default-user"]',
+                'header [aria-label*="Profile" i]',
+            ):
+                ploc = page.locator(psel).first
+                if ploc.count() > 0 and ploc.is_visible():
+                    ploc.click()
+                    time.sleep(1.1)
+                    drawer_txt = page.evaluate("() => (document.querySelector('#app') || document.body).innerText || ''")
+                    m_tel = re.search(r"(\+\d[\d\s\-]{8,16}\d)", str(drawer_txt or ""))
+                    if m_tel:
+                        d = re.sub(r"\D", "", m_tel.group(1))
+                        if 10 <= len(d) <= 15:
+                            owner_phone = d
+                    for bsel in ('button[aria-label="Back"]', '[data-icon="back"]', '[aria-label*="Back" i]'):
+                        bloc = page.locator(bsel).first
+                        if bloc.count() > 0 and bloc.is_visible():
+                            bloc.click()
+                            time.sleep(0.4)
+                            break
+                    else:
+                        page.keyboard.press("Escape")
+                        time.sleep(0.4)
+                    break
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+
+    if not owner_phone and state is not None:
+        owner_phone = str(state.get("account_owner_phone") or "")
+    if not owner_name and state is not None:
+        owner_name = str(state.get("account_owner_name") or "")
+    return owner_phone, owner_name
+
+
+def _extract_logged_in_owner_phone(page: Any) -> str:
+    phone, _ = _extract_logged_in_owner_info(page, None)
+    return phone
 
 
 def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
@@ -1478,7 +1691,7 @@ def _sync_next_chat_batch_concurrently(
         return
     try:
         rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
-        total_scan = min(45, rows.count())
+        total_scan = min(250, rows.count())
         if total_scan <= 0:
             return
         cursor = int(state.get("sync_cursor", 0))
@@ -1496,6 +1709,10 @@ def _sync_next_chat_batch_concurrently(
         for idx in range(cursor, end_idx):
             try:
                 item = rows.nth(idx)
+                try:
+                    item.scroll_into_view_if_needed(timeout=1800)
+                except Exception:
+                    pass
                 if item.locator('span[aria-label*="unread" i], span[aria-label*="अपठित"], span[data-icon="unread-count"], [data-testid="icon-unread-count"]').count() > 0:
                     continue
                 _human_mouse_hover(page, item)
@@ -1504,7 +1721,10 @@ def _sync_next_chat_batch_concurrently(
                 header_title = _extract_open_chat_title(page)
                 if not header_title or header_title == "WhatsApp Client":
                     continue
-                bubbles_list = _list_chat_bubbles_with_direction(page)[-18:]
+                bubbles_list = _list_chat_bubbles_with_direction(page)[-20:]
+                resolved_p = _extract_open_chat_phone(page, bubbles_list, header_title, state)
+                if resolved_p and header_title:
+                    state.setdefault("resolved_chat_phones", {})[header_title] = resolved_p
                 in_buf: List[str] = []
                 out_buf: List[str] = []
                 for b in bubbles_list:
@@ -1532,6 +1752,7 @@ def _sync_next_chat_batch_concurrently(
                     history_batch.append({
                         "chatKey": header_title,
                         "senderName": header_title,
+                        "phoneNumber": resolved_p,
                         "messageText": " | ".join(in_buf[-4:]),
                         "replyText": " | ".join(out_buf[-2:]) if out_buf else "",
                         "messageType": "chat_history_sync",
@@ -1583,6 +1804,7 @@ def _sync_next_chat_batch_concurrently(
             print(f"[WHATSAPP-ML] Chat History Synced {end_idx}/{total_scan} -> {sync_res}", flush=True)
 
         state["sync_cursor"] = end_idx
+        state["sync_total_scan"] = total_scan
         if end_idx >= total_scan:
             state["initial_history_synced"] = True
             state["last_history_sync_ts"] = time.time()
@@ -1693,9 +1915,9 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                 pass
 
         new_contacts: List[Dict[str, Any]] = []
-        for step in range(8):
+        for step in range(45):
             rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
-            cnt = min(50, rows.count())
+            cnt = min(60, rows.count())
             for idx in range(cnt):
                 try:
                     row_el = rows.nth(idx)
@@ -1727,8 +1949,18 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                 except Exception:
                     continue
             try:
-                page.evaluate("() => { const p = document.querySelector('#pane-side'); if (p) p.scrollTop += 460; }")
-                time.sleep(0.35)
+                at_end = page.evaluate(
+                    """() => {
+                      const p = document.querySelector('#pane-side');
+                      if (!p) return true;
+                      const prev = p.scrollTop;
+                      p.scrollTop += 420;
+                      return p.scrollTop === prev || (p.scrollTop + p.clientHeight >= p.scrollHeight - 16);
+                    }"""
+                )
+                time.sleep(0.28)
+                if at_end:
+                    break
             except Exception:
                 break
 
@@ -1738,7 +1970,7 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
             pass
 
         with open(KNOWN_CHATS_PATH, "w", encoding="utf-8") as fp:
-            json.dump(list(seen.values())[:1000], fp, ensure_ascii=False, indent=2)
+            json.dump(list(seen.values())[:3000], fp, ensure_ascii=False, indent=2)
 
         if sync_to_db and new_contacts:
             for i in range(0, len(new_contacts), 50):
@@ -1986,7 +2218,7 @@ def run_whatsapp_qr_bot() -> None:
     try:
         with sync_playwright() as p:
             headless_mode = os.environ.get("WHATSAPP_HEADLESS", "1") != "0"
-            launch_args = ["--disable-blink-features=AutomationControlled"]
+            launch_args = ["--disable-blink-features=AutomationControlled", "--window-size=1280,860"]
             if os.name != "nt":
                 launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
             if headless_mode:
@@ -1997,24 +2229,26 @@ def run_whatsapp_qr_bot() -> None:
                 user_data_dir=SESSION_DIR,
                 headless=headless_mode,
                 accept_downloads=True,
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
                 args=launch_args,
                 viewport={"width": 1280, "height": 860} if headless_mode else None,
             )
             context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             page = context.pages[0] if context.pages else context.new_page()
             _write_qr_status("loading", "Loading https://web.whatsapp.com ...", events=events, pending_human=state.get("pending_human"))
-            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
+            page.goto("https://web.whatsapp.com", wait_until="domcontentloaded", timeout=45000)
             print("[WHATSAPP-ML] WhatsApp Web opened. Waiting for QR scan or existing session...", flush=True)
 
             last_pairing_attempt_ts = 0.0
             active_pairing_code = ""
             last_sidebar_snapshot_ts = 0.0
+            loading_since_ts = time.time()
+            last_reload_ts = loading_since_ts
 
             while True:
                 try:
                     cfg = _load_bot_config()
-                    wa_status, qr_png = _detect_wa_page_state_and_capture_qr(page)
+                    wa_status, qr_png, page_hint = _detect_wa_page_state_and_capture_qr(page)
 
                     if wa_status != "connected":
                         if cfg.get("loginMode") == "pairing" and cfg.get("pairingPhone") and wa_status in ("qr_ready", "loading"):
@@ -2030,6 +2264,7 @@ def run_whatsapp_qr_bot() -> None:
                                         pending_human=state.get("pending_human"),
                                         pairing_code=active_pairing_code,
                                         login_mode="pairing",
+                                        data_sync_mode=cfg.get("dataSyncMode", "sync_all"),
                                     )
                                     time.sleep(2.5)
                                     continue
@@ -2042,6 +2277,8 @@ def run_whatsapp_qr_bot() -> None:
                                         events=events,
                                         pending_human=state.get("pending_human"),
                                         login_mode="pairing",
+                                        data_sync_mode=cfg.get("dataSyncMode", "sync_all"),
+                                        page_hint=page_hint,
                                     )
                                     time.sleep(3.0)
                                     continue
@@ -2053,12 +2290,31 @@ def run_whatsapp_qr_bot() -> None:
                                     pending_human=state.get("pending_human"),
                                     pairing_code=active_pairing_code,
                                     login_mode="pairing",
+                                    data_sync_mode=cfg.get("dataSyncMode", "sync_all"),
                                 )
                                 time.sleep(2.5)
                                 continue
 
                         active_pairing_code = ""
-                        detail = "Scan this WhatsApp QR from Linked Devices on your phone." if wa_status == "qr_ready" else "Loading WhatsApp Web & syncing chats..."
+                        sync_owner_phone, sync_owner_name = ("", "")
+                        if wa_status == "syncing":
+                            sync_owner_phone, sync_owner_name = _extract_logged_in_owner_info(page, state)
+                        if wa_status == "loading" and (time.time() - loading_since_ts >= 40) and (time.time() - last_reload_ts >= 40):
+                            print(f"[WHATSAPP-ML] WhatsApp Web still loading after 40s (hint={page_hint[:80]}). Reloading...", flush=True)
+                            try:
+                                page.reload(wait_until="domcontentloaded", timeout=35000)
+                            except Exception:
+                                pass
+                            last_reload_ts = time.time()
+
+                        if wa_status == "qr_ready":
+                            loading_since_ts = time.time()
+                            detail = "Scan this WhatsApp QR from Linked Devices on your phone."
+                        elif wa_status == "syncing":
+                            detail = f"Login Verified{f' (+{sync_owner_phone})' if sync_owner_phone else ''} — WhatsApp Web is downloading chats & syncing..."
+                        else:
+                            detail = f"Waiting for WhatsApp Web QR or active session{f' ({page_hint[:90]})' if page_hint else '...'}"
+
                         _write_qr_status(
                             wa_status,
                             detail,
@@ -2066,25 +2322,38 @@ def run_whatsapp_qr_bot() -> None:
                             events=events,
                             pending_human=state.get("pending_human"),
                             login_mode=cfg.get("loginMode", "qr"),
-                            data_sync_mode=cfg.get("dataSyncMode", "no_copy"),
+                            data_sync_mode=cfg.get("dataSyncMode", "sync_all"),
+                            account_owner_phone=sync_owner_phone,
+                            account_owner_name=sync_owner_name,
+                            page_hint=page_hint,
                         )
-                        time.sleep(2.5)
+                        time.sleep(2.2)
                         continue
 
                     active_pairing_code = ""
-                    owner_phone = _extract_logged_in_owner_phone(page)
+                    owner_phone, owner_name = _extract_logged_in_owner_info(page, state)
+                    connected_at = state.setdefault("connected_at", datetime.now(timezone.utc).isoformat())
                     if owner_phone and state.get("account_owner_phone") != owner_phone:
                         state["account_owner_phone"] = owner_phone
+                        if owner_name:
+                            state["account_owner_name"] = owner_name
                         _save_bot_state(state)
-                    is_sync_all = cfg.get("dataSyncMode") == "sync_all"
+                    is_sync_all = cfg.get("dataSyncMode") != "no_copy"
                     if is_sync_all and (time.time() - last_sidebar_snapshot_ts >= 60):
                         _snapshot_known_chats_from_sidebar(page, owner_phone=owner_phone, sync_to_db=True)
                         last_sidebar_snapshot_ts = time.time()
 
+                    sync_cur = int(state.get("sync_cursor", 0))
+                    sync_tot = int(state.get("sync_total_scan", 0))
+                    sync_prog = (
+                        "All chats & contacts synced"
+                        if state.get("initial_history_synced")
+                        else (f"Downloading chats ({sync_cur}/{sync_tot})" if sync_tot > 0 else "Downloading contacts & chats...")
+                    )
                     if is_sync_all:
-                        sync_label = "Live Auto-Reply + Syncing Contacts & Profiles" if not state.get("initial_history_synced") else "Connected · Full Sync & Live Auto-Reply Active"
+                        sync_label = f"Connected{f' (+{owner_phone})' if owner_phone else ''} · {sync_prog}"
                     else:
-                        sync_label = "Connected · Privacy No-Copy Testing Mode (Zero DB Save)"
+                        sync_label = f"Connected{f' (+{owner_phone})' if owner_phone else ''} · Privacy No-Copy Testing Mode (Zero DB Save)"
                     _write_qr_status(
                         "connected",
                         sync_label if cfg["mlModeEnabled"] else "Connected · Manual Monitoring Mode (ML Auto-Reply OFF)",
@@ -2093,6 +2362,9 @@ def run_whatsapp_qr_bot() -> None:
                         login_mode=cfg.get("loginMode", "qr"),
                         data_sync_mode=cfg.get("dataSyncMode", "sync_all"),
                         account_owner_phone=owner_phone,
+                        account_owner_name=owner_name,
+                        connected_at=connected_at,
+                        sync_progress=sync_prog,
                     )
 
                     _dismiss_whatsapp_modals(page)

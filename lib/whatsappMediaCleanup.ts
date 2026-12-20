@@ -143,9 +143,22 @@ export function purgeWhatsappDiskMediaAndCaches(params: {
     if (isAll) {
       clearedCacheEntries += Object.keys(botState.pending_human || {}).length;
       botState.pending_human = {};
+      botState.replied_sigs = {};
+      botState.resolved_chat_phones = {};
+      botState.bot_sent_out_sigs = {};
       botState.sync_cursor = 0;
+      botState.sync_total_scan = 0;
       botState.initial_history_synced = false;
+      delete botState.account_owner_phone;
+      delete botState.account_owner_name;
+      delete botState.connected_at;
       changed = true;
+      try {
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.writeFileSync(path.join(dataDir, '.clear_sqlite_wa_history'), new Date().toISOString(), 'utf-8');
+      } catch {
+        // non-fatal marker write
+      }
     } else if (botState.pending_human && typeof botState.pending_human === 'object') {
       for (const k of Object.keys(botState.pending_human)) {
         if (chatKeySet.has(k)) {

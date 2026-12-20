@@ -29,12 +29,17 @@ import {
 interface WaState {
   isVercel: boolean;
   user?: { username: string; role: string; name?: string };
-  status: 'loading' | 'qr_ready' | 'pairing_ready' | 'connected' | 'stopped' | 'error' | 'local_only_redirect';
+  status: 'loading' | 'syncing' | 'qr_ready' | 'pairing_ready' | 'connected' | 'stopped' | 'error' | 'local_only_redirect';
   detail: string;
   pairingCode?: string;
   loginMode?: 'qr' | 'pairing';
   pairingPhone?: string;
   accountOwnerPhone?: string;
+  accountOwnerName?: string;
+  connectedAt?: string;
+  syncProgress?: string;
+  pageHint?: string;
+  botLogTail?: string[];
   dataSyncMode?: 'no_copy' | 'sync_all';
   updatedAt: string | null;
   botRunning: boolean;
@@ -134,8 +139,10 @@ export default function PrivateWhatsappQrPage() {
   const [selectedLoginMode, setSelectedLoginMode] = useState<'qr' | 'pairing'>('qr');
   const [pairingPhoneInput, setPairingPhoneInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
-  const [selectedDataSyncMode, setSelectedDataSyncMode] = useState<'no_copy' | 'sync_all'>('no_copy');
+  const [selectedDataSyncMode, setSelectedDataSyncMode] = useState<'no_copy' | 'sync_all'>('sync_all');
   const [syncModeInitialized, setSyncModeInitialized] = useState(false);
+  const [purgeBusy, setPurgeBusy] = useState(false);
+  const [purgeFeedback, setPurgeFeedback] = useState('');
 
   // 1-by-1 Anti-Ban Public Broadcast to All Mobile Numbers
   const [broadcastMessage, setBroadcastMessage] = useState('');
@@ -233,6 +240,36 @@ export default function PrivateWhatsappQrPage() {
       await fetchState();
     } finally {
       setActionBusy(false);
+    }
+  };
+
+  const handlePurgeOldHistory = async (clearSession: boolean) => {
+    setPurgeBusy(true);
+    setPurgeFeedback('');
+    try {
+      const res = await fetch('/api/local/whatsapp-qr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'purge_old_history',
+          clearSession,
+          restartBot: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setSelectedDataSyncMode('sync_all');
+        setPurgeFeedback(
+          clearSession
+            ? `✅ पुरानी चैट हिस्ट्री (${data.deletedVectors || 0} vectors, ${data.deletedProfiles || 0} profiles) डिलीट कर दी गई है और नया QR सेशन शुरू हो रहा है (VIP नंबर सुरक्षित हैं)।`
+            : `✅ पुरानी चैट हिस्ट्री (${data.deletedVectors || 0} vectors, ${data.deletedProfiles || 0} profiles) डिलीट हो गई है। मौजूदा लॉगिन अब नए सिरे से सभी कॉन्टैक्ट्स व चैट डाउनलोड करेगा (VIP नंबर सुरक्षित हैं)।`,
+        );
+        await fetchState();
+      } else {
+        setPurgeFeedback(`⚠️ ${data?.error || 'Could not clear history.'}`);
+      }
+    } finally {
+      setPurgeBusy(false);
     }
   };
 
@@ -488,6 +525,29 @@ export default function PrivateWhatsappQrPage() {
                 <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold uppercase flex items-center gap-1">
                   <ShieldCheck className="w-3 h-3" /> Anti-Leak ML Always ON
                 </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase border ${
+                    status === 'connected'
+                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                      : status === 'syncing'
+                      ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                      : status === 'qr_ready'
+                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                      : 'bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {status === 'connected'
+                    ? `CONNECTED${waState?.accountOwnerPhone ? ` · +${waState.accountOwnerPhone}` : ''}`
+                    : status === 'syncing'
+                    ? `LOGGED IN · SYNCING CHATS${waState?.accountOwnerPhone ? ` (+${waState.accountOwnerPhone})` : ''}`
+                    : status === 'qr_ready'
+                    ? 'QR READY TO SCAN'
+                    : status === 'pairing_ready'
+                    ? 'PAIRING CODE READY'
+                    : waState?.botRunning
+                    ? 'BOT LOADING'
+                    : 'BOT STOPPED'}
+                </span>
               </div>
               <p className="text-xs text-slate-400">
                 ML Rule: <strong className="text-emerald-300">Reply ONLY if safe &amp; known &ge; {Math.round((waState?.confidenceThreshold || 0.50) * 100)}%</strong> · <strong className="text-cyan-300">100% Party Match Guard</strong> · <strong className="text-amber-300">Human Anti-Ban Cadence</strong> ({waState?.pendingNotificationCount ?? 0} queued alerts)
@@ -533,19 +593,22 @@ export default function PrivateWhatsappQrPage() {
               <div className="space-y-4">
                 <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-3">
                   <CheckCircle2 className="w-8 h-8 text-emerald-400 shrink-0 mt-0.5" />
-                  <div className="min-w-0 flex-1 space-y-1">
+                  <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-black text-emerald-300">WhatsApp Web Connected 24/7 on VPS</span>
-                      {waState?.accountOwnerPhone && (
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-mono text-[10px] font-bold">
-                          +{waState.accountOwnerPhone}
-                        </span>
-                      )}
+                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/25 border border-emerald-400/50 text-emerald-100 font-mono text-[11px] font-black">
+                        {waState?.accountOwnerPhone
+                          ? `Logged In Mobile: +${waState.accountOwnerPhone}${waState?.accountOwnerName ? ` (${waState.accountOwnerName})` : ''}`
+                          : 'Logged In · Fetching Mobile Number...'}
+                      </span>
                       <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] font-bold">
                         24/7 Background Active · Safe to close tab or PC
                       </span>
                     </div>
-                    <div className="text-xs text-slate-400">{waState?.detail || 'Listening for incoming unread chats & images...'}</div>
+                    <div className="text-xs text-slate-300">{waState?.detail || 'Listening for incoming unread chats & images...'}</div>
+                    {waState?.syncProgress && (
+                      <div className="text-[11px] font-mono text-cyan-300">{waState.syncProgress}</div>
+                    )}
                   </div>
                 </div>
 
@@ -680,8 +743,16 @@ export default function PrivateWhatsappQrPage() {
 
                 <div className="flex flex-wrap gap-2">
                   <button
-                    disabled={actionBusy}
-                    onClick={() => handleBotAction('restart_qr', { clearSession: true })}
+                    disabled={actionBusy || purgeBusy}
+                    onClick={() => handlePurgeOldHistory(false)}
+                    className="w-full py-2 px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {purgeBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    <span>Delete Old History Only &amp; Re-Sync Current Number (VIP Safe)</span>
+                  </button>
+                  <button
+                    disabled={actionBusy || purgeBusy}
+                    onClick={() => handleBotAction('restart_qr', { clearSession: true, dataSyncMode: selectedDataSyncMode })}
                     className="flex-1 py-2 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" /> Re-Scan New QR
@@ -694,6 +765,11 @@ export default function PrivateWhatsappQrPage() {
                     <Power className="w-3.5 h-3.5" /> Stop Bot
                   </button>
                 </div>
+                {purgeFeedback && (
+                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-200">
+                    {purgeFeedback}
+                  </div>
+                )}
               </div>
             ) : status === 'pairing_ready' && waState?.pairingCode ? (
               <div className="text-center space-y-4">
@@ -809,29 +885,36 @@ export default function PrivateWhatsappQrPage() {
                 </div>
               </div>
             ) : (
-              /* WHATSAPP DUAL-MODE LOADING & LAUNCHER */
+              /* WHATSAPP DUAL-MODE LOADING / SYNCING & LAUNCHER */
               <div className="py-5 text-center space-y-4">
                 <div className="relative w-16 h-16 mx-auto">
                   <div className="absolute inset-0 rounded-full border-4 border-emerald-500/20" />
-                  <div className={`absolute inset-0 rounded-full border-4 border-emerald-400 border-t-transparent ${status === 'loading' ? 'animate-spin' : ''}`} />
-                  <MessageSquare className="w-7 h-7 text-emerald-400 absolute inset-0 m-auto" />
+                  <div className={`absolute inset-0 rounded-full border-4 ${status === 'syncing' ? 'border-cyan-400' : 'border-emerald-400'} border-t-transparent ${status === 'loading' || status === 'syncing' ? 'animate-spin' : ''}`} />
+                  <MessageSquare className={`w-7 h-7 ${status === 'syncing' ? 'text-cyan-400' : 'text-emerald-400'} absolute inset-0 m-auto`} />
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <h2 className="text-base font-black text-white">
                     {status === 'stopped'
                       ? 'WhatsApp VPS Session — Mode & Privacy Setup'
                       : status === 'error'
                       ? 'WhatsApp Session Error'
+                      : status === 'syncing'
+                      ? 'WhatsApp Logged In! Syncing Chats & Contacts...'
                       : 'WhatsApp Web Loading (Generating QR)...'}
                   </h2>
-                  <p className={`text-xs max-w-xs mx-auto ${status === 'error' ? 'text-rose-300' : 'text-slate-400'}`}>
+                  {waState?.accountOwnerPhone && (
+                    <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-mono text-xs font-black">
+                      Connected Mobile: +{waState.accountOwnerPhone}
+                    </div>
+                  )}
+                  <p className={`text-xs max-w-sm mx-auto break-words ${status === 'error' ? 'text-rose-300' : status === 'syncing' ? 'text-cyan-200' : 'text-slate-400'}`}>
                     {status === 'stopped'
-                      ? 'नीचे केवल टेस्टिंग (Zero DB Copy) या मॉडल ट्रेनिंग सहमति टिक करके QR / Phone Code से लॉगिन करें।'
+                      ? 'नीचे Full Sync (डिफ़ॉल्ट ON) या No-Copy टेस्टिंग मोड चुनकर QR / Phone Code से लॉगिन करें।'
                       : waState?.detail || 'Launching Chromium on Hostinger VPS & rendering WhatsApp QR...'}
                   </p>
                 </div>
 
-                {/* Explicit Model Data-Sharing Consent Checkbox (Default unchecked = No-Copy Bot-Only Testing) */}
+                {/* Explicit Model Data-Sharing Consent Checkbox */}
                 {modelShareConsentBox}
 
                 <div className="grid grid-cols-2 gap-2 max-w-sm mx-auto">
@@ -869,9 +952,9 @@ export default function PrivateWhatsappQrPage() {
                     />
                   </div>
                 )}
-                <div className="flex gap-2 justify-center">
+                <div className="flex flex-wrap gap-2 justify-center">
                   <button
-                    disabled={actionBusy || (selectedLoginMode === 'pairing' && !pairingPhoneInput.trim())}
+                    disabled={actionBusy || purgeBusy || (selectedLoginMode === 'pairing' && !pairingPhoneInput.trim())}
                     onClick={() =>
                       handleBotAction(status === 'stopped' || status === 'error' ? 'start' : 'restart_qr', {
                         loginMode: selectedLoginMode,
@@ -890,7 +973,34 @@ export default function PrivateWhatsappQrPage() {
                         : 'Reload WhatsApp QR'}
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    disabled={actionBusy || purgeBusy}
+                    onClick={() => handlePurgeOldHistory(true)}
+                    className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {purgeBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    <span>Clear Old History &amp; Fresh QR</span>
+                  </button>
                 </div>
+
+                {purgeFeedback && (
+                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-200 max-w-md mx-auto">
+                    {purgeFeedback}
+                  </div>
+                )}
+
+                {Array.isArray(waState?.botLogTail) && waState.botLogTail.length > 0 && (
+                  <div className="mt-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-left max-w-md mx-auto space-y-1">
+                    <div className="text-[10px] font-bold text-slate-400 uppercase flex items-center justify-between">
+                      <span>Live VPS Bot Diagnostic Logs</span>
+                      <span className="font-mono">{waState?.botRunning ? 'PID Active' : 'Idle'}</span>
+                    </div>
+                    <pre className="text-[10px] font-mono text-slate-300 whitespace-pre-wrap break-all max-h-28 overflow-y-auto leading-tight">
+                      {waState.botLogTail.slice(-10).join('\n')}
+                    </pre>
+                  </div>
+                )}
               </div>
             )}
 

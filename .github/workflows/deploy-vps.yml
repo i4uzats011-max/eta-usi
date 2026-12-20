@@ -81,6 +81,19 @@ jobs:
             npm install --legacy-peer-deps
             npm run build
 
+            WAS_BOT_RUNNING=0
+            if pgrep -f "whatsapp_bot.whatsapp_qr_bot" >/dev/null 2>&1 || pgrep -f "whatsapp_session" >/dev/null 2>&1; then
+              WAS_BOT_RUNNING=1
+            fi
+            pkill -9 -f "whatsapp_bot.whatsapp_qr_bot" >/dev/null 2>&1 || true
+            pkill -9 -f "whatsapp_session" >/dev/null 2>&1 || true
+            rm -f ml_customs/data/whatsapp_bot.pid ml_customs/data/whatsapp_session/SingletonLock ml_customs/data/whatsapp_session/SingletonCookie ml_customs/data/whatsapp_session/SingletonSocket >/dev/null 2>&1 || true
+
+            if [ ! -f "ml_customs/data/.wa_legacy_purged_v1" ]; then
+              node scripts/purge_legacy_wa_history.js || true
+              touch ml_customs/data/.wa_legacy_purged_v1 || true
+            fi
+
             if pm2 jlist | grep -q '"exec_mode":"cluster_mode"'; then
               pm2 reload ecosystem.config.js --update-env
             else
@@ -91,6 +104,19 @@ jobs:
               pm2 start ecosystem.config.js
             fi
             pm2 save
+
+            WA_PY=""
+            for cand in /opt/wa-venv/bin/python "$PWD/.venv-wa/bin/python" python3; do
+              if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import playwright" >/dev/null 2>&1; then
+                WA_PY="$cand"
+                break
+              fi
+            done
+            if [ -n "$WA_PY" ] && { [ -d "ml_customs/data/whatsapp_session" ] || [ "$WAS_BOT_RUNNING" = "1" ]; }; then
+              WHATSAPP_HEADLESS=1 WHATSAPP_DATA_SYNC_MODE=sync_all LOCAL_APP_URL=http://127.0.0.1:3000 nohup "$WA_PY" -m whatsapp_bot.whatsapp_qr_bot >> ml_customs/data/whatsapp_bot.log 2>&1 < /dev/null &
+              echo $! > ml_customs/data/whatsapp_bot.pid
+              echo "STARTED_WHATSAPP_BOT_PID=$(cat ml_customs/data/whatsapp_bot.pid)"
+            fi
 
             for i in $(seq 1 30); do
               if curl -fsS http://127.0.0.1:3000/ > /dev/null; then
