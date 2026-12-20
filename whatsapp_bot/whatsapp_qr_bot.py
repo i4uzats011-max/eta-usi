@@ -597,8 +597,101 @@ def _human_mouse_hover(page: Any, box: Any) -> None:
         pass
 
 
-def _human_type_and_send(page: Any, text: str, slow_human_typing: bool = False) -> bool:
-    """Human-like anti-ban typing using Unicode-safe chunked insert_text (100% reliable for Hindi/Chinese/Tamil/Punjabi/Emojis & URLs)."""
+def _quote_reply_incoming_bubble(page: Any, target_bubble: Optional[Dict[str, Any]]) -> bool:
+    """Quotes/tags the exact incoming WhatsApp message bubble so the customer clearly sees which message is being answered."""
+    if not target_bubble:
+        return False
+    try:
+        msg_uid = str(target_bubble.get("msg_uid") or target_bubble.get("msgUid") or "").strip()
+        loc = None
+        if msg_uid and not msg_uid.startswith("idx_") and not msg_uid.startswith("["):
+            safe_uid = msg_uid.replace("\\", "\\\\").replace('"', '\\"')
+            cand = page.locator(f'#main [data-id="{safe_uid}"]').first
+            if cand.count() > 0:
+                loc = cand
+        if loc is None and target_bubble.get("dom_idx") is not None:
+            dom_sel = "#main [data-id]" if target_bubble.get("used_data_id") else "#main div.message-in, #main div.message-out"
+            cand = page.locator(dom_sel).nth(int(target_bubble.get("dom_idx", 0)))
+            if cand.count() > 0:
+                loc = cand
+        if loc is None:
+            return False
+
+        try:
+            loc.scroll_into_view_if_needed(timeout=1800)
+        except Exception:
+            pass
+
+        def _has_quote_bar() -> bool:
+            try:
+                return (
+                    page.locator(
+                        'footer [data-testid="quoted-message"], '
+                        'footer button[aria-label*="Cancel reply" i], '
+                        'footer span[data-icon="x"], '
+                        'footer span[data-icon="close-context"]'
+                    ).count()
+                    > 0
+                )
+            except Exception:
+                return False
+
+        # Method 1: Hover message bubble -> click context chevron -> click Reply
+        try:
+            _human_mouse_hover(page, loc)
+            time.sleep(0.22)
+            chev = loc.locator(
+                'span[data-icon="down-context"], '
+                'span[data-icon="chevron"], '
+                'span[data-icon="ic-chevron-down-menu"], '
+                'button[aria-label*="Context menu" i], '
+                '[data-testid="icon-down-context"]'
+            ).first
+            if chev.count() > 0 and chev.is_visible():
+                chev.click(timeout=1800)
+                time.sleep(0.25)
+                reply_item = page.locator(
+                    'div[role="application"] li:has-text("Reply"), '
+                    'ul li:has-text("Reply"), '
+                    'div[role="button"][aria-label="Reply" i], '
+                    'li:has-text("जवाब दें"), '
+                    '[data-testid="mi-msg-reply"]'
+                ).first
+                if reply_item.count() > 0 and reply_item.is_visible():
+                    reply_item.click(timeout=1800)
+                    time.sleep(0.25)
+                    if _has_quote_bar():
+                        return True
+        except Exception:
+            pass
+
+        # Method 2: WhatsApp Web native double-click on message container opens quote-reply bar
+        try:
+            box_rect = loc.bounding_box()
+            if box_rect and box_rect.get("width", 0) > 20 and box_rect.get("height", 0) > 12:
+                # Click near the right/inner edge of the incoming bubble row (avoids clicking links or media thumbnails)
+                click_x = box_rect["x"] + min(box_rect["width"] - 14.0, max(18.0, box_rect["width"] * 0.86))
+                click_y = box_rect["y"] + min(22.0, box_rect["height"] * 0.5)
+                page.mouse.dblclick(click_x, click_y)
+                time.sleep(0.28)
+                if _has_quote_bar():
+                    return True
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return False
+
+
+def _human_type_and_send(
+    page: Any,
+    text: str,
+    slow_human_typing: bool = False,
+    target_bubble: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Human-like anti-ban typing using Unicode-safe chunked insert_text, optionally quote-replying (tagging) the exact incoming bubble."""
+    if target_bubble:
+        _quote_reply_incoming_bubble(page, target_bubble)
     box = _locate_message_composer(page)
     if box is None:
         return False
@@ -1556,6 +1649,14 @@ def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], 
 
     if b.get("hasImg"):
         try:
+            # If WhatsApp shows a manual download overlay on an older image, trigger download first
+            dl_img_btn = loc.locator("[data-icon='media-download'], button[aria-label*='Download' i]").first
+            if dl_img_btn.count() > 0 and dl_img_btn.is_visible() and loc.locator("img[src^='blob:']").count() == 0:
+                try:
+                    dl_img_btn.click(timeout=2000)
+                    page.wait_for_timeout(1200)
+                except Exception:
+                    pass
             img_el = loc.locator("img[src^='blob:'], img[src^='data:image']")
             if img_el.count() > 0:
                 try:
@@ -1629,7 +1730,7 @@ def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], 
                 if suggested:
                     pdf_name = str(suggested)
                 dl_path = dl.path()
-                if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 15 * 1024 * 1024:
+                if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) <= 25 * 1024 * 1024:
                     with open(dl_path, "rb") as pf:
                         raw_bytes = pf.read()
                     low_name = pdf_name.lower()
@@ -1714,6 +1815,8 @@ def _extract_trailing_incoming_bubbles(
 
         if q_text or img_b64 or pdf_b64 or audio_b64 or b.get("hasImg") or b.get("hasPdf") or b.get("hasVoice"):
             out_items.append({
+                "dom_idx": int(b.get("domIdx", 0)),
+                "used_data_id": bool(b.get("usedDataId", False)),
                 "msg_uid": msg_uid,
                 "raw_sig": raw_sig,
                 "msg_sig": msg_sig,
@@ -1796,6 +1899,63 @@ def _parse_pre_plain_epoch(pre_plain: str) -> Optional[float]:
     return min(candidates, key=lambda x: abs(x - now_ts))
 
 
+def _classify_media_kind_and_mime(orig_name: str, raw_bytes: bytes, default_kind: str, default_mime: str, default_ext: str) -> tuple[str, str, str]:
+    ext = os.path.splitext(orig_name or "")[1].lower()
+    if not ext or len(ext) > 7:
+        if raw_bytes[:4] == b"\x89PNG":
+            ext = ".png"
+        elif raw_bytes[:3] == b"\xff\xd8\xff":
+            ext = ".jpg"
+        elif raw_bytes[:4] == b"%PDF":
+            ext = ".pdf"
+        elif raw_bytes[:4] == b"OggS":
+            ext = ".ogg"
+        elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+            ext = ".webp"
+        elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+            ext = ".wav"
+        elif raw_bytes[:3] == b"ID3":
+            ext = ".mp3"
+        else:
+            ext = default_ext
+
+    if ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic"):
+        mime = "image/png" if ext == ".png" else "image/webp" if ext == ".webp" else "image/gif" if ext == ".gif" else "image/jpeg"
+        return "image", mime, ext
+    if ext == ".pdf":
+        return "pdf", "application/pdf", ext
+    if ext in (".xlsx", ".xls", ".csv", ".ods"):
+        mime = (
+            "text/csv"
+            if ext == ".csv"
+            else "application/vnd.ms-excel"
+            if ext == ".xls"
+            else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        return "excel", mime, ext
+    if ext in (".txt", ".log", ".md", ".json", ".xml", ".rtf"):
+        mime = "application/json" if ext == ".json" else "text/plain"
+        return "text", mime, ext
+    if ext in (".docx", ".doc"):
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if ext == ".docx" else "application/msword"
+        return "word", mime, ext
+    if ext in (".ogg", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".amr", ".webm"):
+        mime = "audio/mpeg" if ext == ".mp3" else "audio/wav" if ext == ".wav" else "audio/mp4" if ext == ".m4a" else "audio/ogg"
+        return "audio", mime, ext
+    if ext in (".mp4", ".mov", ".mkv"):
+        return "video", "video/mp4", ext
+    return default_kind, default_mime, ext
+
+
+def _extract_quick_text_preview(raw_bytes: bytes, ext: str) -> str:
+    try:
+        if ext in (".txt", ".csv", ".json", ".md", ".log", ".xml", ".rtf"):
+            return raw_bytes[:4096].decode("utf-8", errors="ignore").replace("\r", " ").strip()[:400]
+    except Exception:
+        pass
+    return ""
+
+
 def _save_incoming_media_for_preview(
     chat_title: str,
     sender_phone: str,
@@ -1805,8 +1965,10 @@ def _save_incoming_media_for_preview(
     audio_b64: Optional[str],
     audio_mime: Optional[str],
     caption: str = "",
+    msg_uid: str = "",
+    direction: str = "in",
 ) -> List[Dict[str, Any]]:
-    """Persists incoming WhatsApp images, PDFs, and audio notes to ml_customs/data/whatsapp_media/ for live web preview & download."""
+    """Persists ALL WhatsApp media files (JPG/PNG, PDF, Excel/CSV, TXT, Word, Voice/Audio, Docs) to ml_customs/data/whatsapp_media/ with SHA-1 deduplication & profiling metadata."""
     saved: List[Dict[str, Any]] = []
     if not (img_b64 or pdf_b64 or audio_b64):
         return saved
@@ -1818,57 +1980,75 @@ def _save_incoming_media_for_preview(
         ts_ms = int(time.time() * 1000)
         safe_chat = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(chat_title or "chat"))[:28].strip("_") or "chat"
 
-        def _write_item(kind: str, raw_b64: str, orig_name: str, mime: str, default_ext: str) -> None:
+        existing: List[Dict[str, Any]] = []
+        if os.path.exists(index_path):
+            try:
+                raw_idx = json.load(open(index_path, "r", encoding="utf-8"))
+                if isinstance(raw_idx, list):
+                    existing = raw_idx
+            except Exception:
+                existing = []
+
+        existing_keys = {
+            (str(x.get("chatKey") or "").strip().lower(), str(x.get("fileSha1") or ""))
+            for x in existing
+            if x.get("fileSha1")
+        }
+
+        def _write_item(default_kind: str, raw_b64: str, orig_name: str, default_mime: str, default_ext: str) -> None:
             clean_b64 = raw_b64.split("base64,", 1)[-1].strip()
             raw_bytes = base64.b64decode(clean_b64)
-            if not raw_bytes or len(raw_bytes) > 15 * 1024 * 1024:
+            if not raw_bytes or len(raw_bytes) > 25 * 1024 * 1024:
                 return
-            ext = os.path.splitext(orig_name or "")[1].lower()
-            if not ext or len(ext) > 6:
-                if raw_bytes[:4] == b"\x89PNG":
-                    ext = ".png"
-                elif raw_bytes[:3] == b"\xff\xd8\xff":
-                    ext = ".jpg"
-                elif raw_bytes[:4] == b"%PDF":
-                    ext = ".pdf"
-                else:
-                    ext = default_ext
-            fname = f"{ts_ms}_{safe_chat}_{kind}{ext}"
+            sha1_hex = hashlib.sha1(raw_bytes).hexdigest()[:16]
+            dedupe_key = (str(chat_title or "Client").strip().lower(), sha1_hex)
+            if dedupe_key in existing_keys:
+                # Return existing entry so profiling still links it without duplicating disk file
+                for ex in existing:
+                    if str(ex.get("chatKey") or "").strip().lower() == dedupe_key[0] and str(ex.get("fileSha1") or "") == sha1_hex:
+                        saved.append(ex)
+                        return
+                return
+
+            kind, mime, ext = _classify_media_kind_and_mime(orig_name, raw_bytes, default_kind, default_mime, default_ext)
+            safe_orig_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", os.path.splitext(os.path.basename(orig_name or ""))[0])[:28].strip("_")
+            stem_part = f"_{safe_orig_stem}" if safe_orig_stem else ""
+            fname = f"{ts_ms}_{safe_chat}_{kind}{stem_part}_{sha1_hex[:6]}{ext}"
             fpath = os.path.join(media_dir, fname)
             with open(fpath, "wb") as mf:
                 mf.write(raw_bytes)
-            saved.append({
-                "id": f"{ts_ms}_{kind}_{len(saved)}",
+            text_prev = _extract_quick_text_preview(raw_bytes, ext)
+            rec = {
+                "id": f"{ts_ms}_{kind}_{sha1_hex[:8]}",
                 "chatKey": str(chat_title or "Client"),
                 "senderPhone": str(sender_phone or ""),
                 "kind": kind,
                 "fileName": fname,
                 "originalName": str(orig_name or fname),
                 "mimeType": mime,
-                "caption": str(caption or "")[:160],
+                "fileSizeBytes": len(raw_bytes),
+                "fileSha1": sha1_hex,
+                "msgUid": str(msg_uid or ""),
+                "direction": "out" if direction == "out" else "in",
+                "caption": str(caption or "")[:200],
+                "extractedSummary": text_prev,
                 "createdAt": datetime.now(timezone.utc).isoformat(),
-            })
+            }
+            existing_keys.add(dedupe_key)
+            existing.append(rec)
+            saved.append(rec)
 
         if img_b64:
             _write_item("image", img_b64, f"image_{ts_ms}.jpg", "image/jpeg", ".jpg")
         if pdf_b64:
-            _write_item("pdf", pdf_b64, str(pdf_name or f"document_{ts_ms}.pdf"), "application/pdf", ".pdf")
+            _write_item("document", pdf_b64, str(pdf_name or f"document_{ts_ms}.pdf"), "application/octet-stream", ".pdf")
         if audio_b64:
             a_mime = str(audio_mime or "audio/ogg")
             a_ext = ".mp3" if "mp3" in a_mime or "mpeg" in a_mime else ".wav" if "wav" in a_mime else ".m4a" if "mp4" in a_mime else ".ogg"
             _write_item("audio", audio_b64, f"voice_{ts_ms}{a_ext}", a_mime, a_ext)
 
         if saved:
-            existing: List[Dict[str, Any]] = []
-            if os.path.exists(index_path):
-                try:
-                    raw_idx = json.load(open(index_path, "r", encoding="utf-8"))
-                    if isinstance(raw_idx, list):
-                        existing = raw_idx
-                except Exception:
-                    existing = []
-            existing.extend(saved)
-            existing = existing[-300:]
+            existing = existing[-5000:]
             tmp_idx = f"{index_path}.tmp"
             with open(tmp_idx, "w", encoding="utf-8") as idxf:
                 json.dump(existing, idxf, ensure_ascii=False, indent=2)
@@ -1980,9 +2160,10 @@ def _handle_open_chat_if_needed(
                 seen_q_in_burst.add(norm_q)
             new_items_in_pass += 1
 
+            saved_media_recs: List[Dict[str, Any]] = []
             if not no_copy_mode and (img_b64 or pdf_b64 or audio_b64):
-                _save_incoming_media_for_preview(
-                    header_title, item_phone, img_b64, pdf_b64, pdf_name, audio_b64, audio_mime, q_text
+                saved_media_recs = _save_incoming_media_for_preview(
+                    header_title, item_phone, img_b64, pdf_b64, pdf_name, audio_b64, audio_mime, q_text, msg_uid=msg_uid, direction="in"
                 )
 
             res = _call_local_whatsapp_ml({
@@ -1998,6 +2179,7 @@ def _handle_open_chat_if_needed(
                 "pdfFileName": pdf_name,
                 "audioBase64": audio_b64,
                 "audioMimeType": audio_mime,
+                "savedMediaFiles": saved_media_recs,
                 "chatWasOpenedOnWhatsapp": False,
                 "noCopy": no_copy_mode,
             })
@@ -2030,7 +2212,7 @@ def _handle_open_chat_if_needed(
                     if bill_res.get("autoBillApproved") and bill_res.get("matched") and bill_res.get("replySummary"):
                         if _can_send_under_antiban_quota(state):
                             time.sleep(random.uniform(2.8, 5.8))
-                            if _human_type_and_send(page, bill_res["replySummary"]):
+                            if _human_type_and_send(page, bill_res["replySummary"], target_bubble=item):
                                 norm_sent = re.sub(r"\s+", " ", bill_res["replySummary"].strip().lower())[:72]
                                 if norm_sent:
                                     bot_sent_map.setdefault(header_title, []).append(norm_sent)
@@ -2059,7 +2241,7 @@ def _handle_open_chat_if_needed(
                     break
                 delay_s = min(6.5, max(2.8, float(res.get("humanDelayMs", 3200)) / 1000.0)) if (pass_idx == 0 and idx_b == 0) else random.uniform(2.0, 3.6)
                 time.sleep(delay_s)
-                if _human_type_and_send(page, reply_to_send):
+                if _human_type_and_send(page, reply_to_send, target_bubble=item):
                     time.sleep(0.8)
                     norm_sent = re.sub(r"\s+", " ", reply_to_send.strip().lower())[:72]
                     if norm_sent:
@@ -2176,6 +2358,18 @@ def _sync_next_chat_batch_concurrently(
     """
     if cfg.get("dataSyncMode") != "sync_all":
         return
+    # Allow manual web trigger OR one-time v2 media-archive backfill to re-scan chats for ALL files (JPG/PDF/Excel/TXT/Voice)
+    rescan_flag = os.path.join(os.path.dirname(KNOWN_CHATS_PATH), "whatsapp_media_rescan.flag")
+    if os.path.exists(rescan_flag) or state.get("media_archive_version") != "v2":
+        try:
+            if os.path.exists(rescan_flag):
+                os.remove(rescan_flag)
+        except Exception:
+            pass
+        state["media_archive_version"] = "v2"
+        state["sync_cursor"] = 0
+        state["initial_history_synced"] = False
+        _save_bot_state(state)
     if state.get("initial_history_synced"):
         return
     try:
@@ -2216,35 +2410,68 @@ def _sync_next_chat_batch_concurrently(
                     state.setdefault("resolved_chat_phones", {})[header_title] = resolved_p
                 in_buf: List[str] = []
                 out_buf: List[str] = []
+                chat_media_saved: List[Dict[str, Any]] = []
+                archived_uids = state.setdefault("archived_media_uids", {})
+                media_downloads_in_chat = 0
                 for b in bubbles_list:
                     direction = "out" if b.get("dir") == "out" else "in"
                     txt = str(b.get("text") or "").strip()
+                    b_uid = str(b.get("msgUid") or "")
+                    has_any_media = bool(b.get("hasImg") or b.get("hasPdf") or b.get("hasVoice"))
+                    if has_any_media and media_downloads_in_chat < 8:
+                        uid_key = f"{header_title}::{b_uid}"
+                        if uid_key not in archived_uids:
+                            try:
+                                m_img, m_pdf, m_pdf_name, m_audio, m_audio_mime = _extract_bubble_media(page, b)
+                                if m_img or m_pdf or m_audio:
+                                    recs = _save_incoming_media_for_preview(
+                                        header_title,
+                                        resolved_p,
+                                        m_img,
+                                        m_pdf,
+                                        m_pdf_name,
+                                        m_audio,
+                                        m_audio_mime,
+                                        txt,
+                                        msg_uid=b_uid,
+                                        direction=direction,
+                                    )
+                                    if recs:
+                                        chat_media_saved.extend(recs)
+                                        media_downloads_in_chat += 1
+                                        archived_uids[uid_key] = time.time()
+                            except Exception:
+                                pass
                     if not txt:
                         if b.get("hasImg"):
                             txt = "[Image Attachment]"
                         elif b.get("hasPdf"):
                             dname = str(b.get("pdfName") or "document.pdf")
-                            txt = f"[PDF: {dname}]" if dname.lower().endswith(".pdf") else f"[DOC: {dname}]"
+                            txt = f"[PDF: {dname}]" if dname.lower().endswith(".pdf") else f"[FILE: {dname}]"
                         elif b.get("hasVoice"):
                             txt = "[Voice Note]"
                     if not txt:
                         continue
                     conn.execute(
                         "INSERT INTO whatsapp_chat_history (chat_key, direction, message_type, message_text, synced_at) VALUES (?, ?, ?, ?, ?)",
-                        (header_title, direction, "text", txt[:600], now_iso),
+                        (header_title, direction, "media" if has_any_media else "text", txt[:600], now_iso),
                     )
                     if direction == "in":
                         in_buf.append(txt)
                     else:
                         out_buf.append(txt)
-                if in_buf:
+                if len(archived_uids) > 4000:
+                    keep_keys = list(archived_uids.keys())[-2500:]
+                    state["archived_media_uids"] = {k: archived_uids[k] for k in keep_keys}
+                if in_buf or chat_media_saved:
                     history_batch.append({
                         "chatKey": header_title,
                         "senderName": header_title,
                         "phoneNumber": resolved_p,
-                        "messageText": " | ".join(in_buf[-4:]),
-                        "replyText": " | ".join(out_buf[-2:]) if out_buf else "",
-                        "messageType": "chat_history_sync",
+                        "messageText": " | ".join(in_buf[-6:]) if in_buf else f"[Saved {len(chat_media_saved)} Media Files]",
+                        "replyText": " | ".join(out_buf[-3:]) if out_buf else "",
+                        "messageType": "document" if chat_media_saved else "chat_history_sync",
+                        "mediaFiles": chat_media_saved,
                     })
             except Exception:
                 continue

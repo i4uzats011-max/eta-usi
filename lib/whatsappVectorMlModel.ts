@@ -287,6 +287,18 @@ export function normalizeWhatsappLanguage(raw?: unknown): WhatsappLanguage | nul
   return WHATSAPP_LANG_SET.has(v as WhatsappLanguage) ? (v as WhatsappLanguage) : null;
 }
 
+export interface SavedWhatsappMediaMeta {
+  id?: string;
+  kind?: string;
+  fileName: string;
+  originalName?: string;
+  mimeType?: string;
+  fileSizeBytes?: number;
+  caption?: string;
+  extractedSummary?: string;
+  createdAt?: string;
+}
+
 async function upsertWhatsappChatProfile(params: {
   chatKey: string;
   accountOwnerPhone?: string;
@@ -298,6 +310,7 @@ async function upsertWhatsappChatProfile(params: {
   markas?: string[];
   topicSnippet?: string;
   profileChunk?: string;
+  mediaFiles?: SavedWhatsappMediaMeta[];
 }) {
   try {
     if (!params.chatKey || params.chatKey === 'employee_sandbox_test') return null;
@@ -314,15 +327,47 @@ async function upsertWhatsappChatProfile(params: {
 
     const existingDoc: any = await chatProfilesCol.findOne(profileFilter).catch(() => null);
     const existingChunks: string[] = Array.isArray(existingDoc?.profileChunks) ? existingDoc.profileChunks : [];
-    const rawChunk = String(params.profileChunk || params.topicSnippet || '').replace(/\s+/g, ' ').trim();
+    const incomingMedia: SavedWhatsappMediaMeta[] = Array.isArray(params.mediaFiles)
+      ? params.mediaFiles.filter((m) => m && m.fileName)
+      : [];
+    const mediaNoteText = incomingMedia
+      .slice(0, 4)
+      .map((m) => {
+        const k = String(m.kind || 'file').toUpperCase();
+        const nm = String(m.originalName || m.fileName).slice(0, 50);
+        const sm = String(m.extractedSummary || m.caption || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        return `[${k}: ${nm}${sm ? ` — ${sm}` : ''}]`;
+      })
+      .join(' ');
+    const rawChunk = `${String(params.profileChunk || params.topicSnippet || '').replace(/\s+/g, ' ').trim()}${
+      mediaNoteText ? ` ${mediaNoteText}` : ''
+    }`.trim();
     const formattedChunk = rawChunk
       ? `[${new Date().toISOString().slice(0, 10)}|${params.lang.toUpperCase()}]${
           params.markas?.length ? ` Marka:${params.markas.join(',')}` : ''
-        }${params.receipts?.length ? ` Rcpt:${params.receipts.join(',')}` : ''} — ${rawChunk.slice(0, 260)}`
+        }${params.receipts?.length ? ` Rcpt:${params.receipts.join(',')}` : ''} — ${rawChunk.slice(0, 320)}`
       : '';
     const mergedChunks = formattedChunk
-      ? Array.from(new Set([...existingChunks, formattedChunk])).slice(-24)
+      ? Array.from(new Set([...existingChunks, formattedChunk])).slice(-36)
       : existingChunks;
+
+    const existingMedia: SavedWhatsappMediaMeta[] = Array.isArray(existingDoc?.mediaFiles) ? existingDoc.mediaFiles : [];
+    const mediaByFile = new Map<string, SavedWhatsappMediaMeta>();
+    for (const m of [...existingMedia, ...incomingMedia]) {
+      if (!m || !m.fileName) continue;
+      mediaByFile.set(m.fileName, {
+        id: m.id || m.fileName,
+        kind: m.kind || 'document',
+        fileName: m.fileName,
+        originalName: m.originalName || m.fileName,
+        mimeType: m.mimeType || 'application/octet-stream',
+        fileSizeBytes: Number(m.fileSizeBytes || 0),
+        caption: String(m.caption || '').slice(0, 180),
+        extractedSummary: String(m.extractedSummary || '').slice(0, 300),
+        createdAt: m.createdAt || new Date().toISOString(),
+      });
+    }
+    const mergedMediaFiles = Array.from(mediaByFile.values()).slice(-120);
 
     const mergedMarkas = Array.from(
       new Set([...(Array.isArray(existingDoc?.linkedMarkas) ? existingDoc.linkedMarkas : []), ...(params.markas || [])])
@@ -349,6 +394,7 @@ async function upsertWhatsappChatProfile(params: {
       `Lang: ${params.lang}`,
       mergedMarkas.length ? `Markas: ${mergedMarkas.join(', ')}` : '',
       mergedReceipts.length ? `Receipts: ${mergedReceipts.join(', ')}` : '',
+      mergedMediaFiles.length ? `Saved Files: ${mergedMediaFiles.length}` : '',
       mergedChunks.length ? `Recent Context: ${mergedChunks.slice(-3).join(' || ')}` : '',
     ].filter(Boolean);
 
@@ -359,7 +405,9 @@ async function upsertWhatsappChatProfile(params: {
       lang: params.lang,
       lastInteractionAt: new Date(),
       profileChunks: mergedChunks,
-      profileSummaryText: summaryParts.join(' · ').slice(0, 1200),
+      mediaFiles: mergedMediaFiles,
+      mediaFilesCount: mergedMediaFiles.length,
+      profileSummaryText: summaryParts.join(' · ').slice(0, 1400),
     };
     if (ownerFull) {
       setFields.accountOwnerPhone = ownerFull;
@@ -1941,6 +1989,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   pdfFileName?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  savedMediaFiles?: SavedWhatsappMediaMeta[];
   chatWasOpenedOnWhatsapp?: boolean;
   dryRun?: boolean;
   noCopy?: boolean;
@@ -2201,6 +2250,12 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const contextEntities = recentCtx
     ? extractWhatsappStructuredEntities(`${combinedQuery} ${recentCtx}`)
     : entities;
+  const enrichedSavedMedia: SavedWhatsappMediaMeta[] = Array.isArray(params.savedMediaFiles)
+    ? params.savedMediaFiles.map((m) => ({
+        ...m,
+        extractedSummary: String(m.extractedSummary || attachmentSummary || '').slice(0, 300),
+      }))
+    : [];
   const chatProfile = params.noCopy
     ? existingProfileDoc
     : await upsertWhatsappChatProfile({
@@ -2213,7 +2268,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         receipts: entities.receipts,
         markas: entities.markas,
         topicSnippet: rawText,
-        profileChunk: combinedQuery.slice(0, 260),
+        profileChunk: combinedQuery.slice(0, 320),
+        mediaFiles: enrichedSavedMedia,
       });
   const profileMarkas: string[] = Array.isArray(chatProfile?.linkedMarkas) ? chatProfile.linkedMarkas : [];
 
@@ -3235,6 +3291,7 @@ export async function ingestWhatsappChatHistory(params: {
     messageText: string;
     replyText?: string;
     messageType?: 'text' | 'image' | 'document' | 'voice' | 'chat_history_sync';
+    mediaFiles?: SavedWhatsappMediaMeta[];
   }>;
   accountOwnerPhone?: string;
   noCopy?: boolean;
@@ -3260,22 +3317,47 @@ export async function ingestWhatsappChatHistory(params: {
   for (const item of items) {
     const chatKey = String(item.chatKey || '').trim();
     const qText = String(item.messageText || '').trim();
-    if (!chatKey || !qText) continue;
+    const mediaList: SavedWhatsappMediaMeta[] = Array.isArray(item.mediaFiles)
+      ? item.mediaFiles.filter((m) => m && m.fileName)
+      : [];
+    if (!chatKey || (!qText && mediaList.length === 0)) continue;
 
-    const existingFilter: Record<string, any> = { chatKey, questionText: qText };
+    const mediaTextContext = mediaList
+      .map((m) => `${m.originalName || m.fileName} ${m.caption || ''} ${m.extractedSummary || ''}`)
+      .join(' ')
+      .trim();
+    const combined = `${chatKey} ${qText} ${mediaTextContext} ${item.replyText || ''}`;
+    const entities = extractWhatsappStructuredEntities(combined);
+    const phone = extractWhatsappPhoneDigits(item.phoneNumber || chatKey || item.senderName);
+    const resolvedHistoryLang =
+      detectExplicitWhatsappLanguage(qText) || chatLangCache.get(chatKey) || detectWhatsappLanguage(qText || mediaTextContext);
+
+    const existingFilter: Record<string, any> = { chatKey, questionText: qText || `[Media: ${mediaList[0]?.originalName || 'file'}]` };
     if (ownerFull) existingFilter.accountOwnerPhone = ownerFull;
     const existing = await WhatsappQaVector.findOne(existingFilter)
       .select('_id')
       .lean()
       .catch(() => null);
     if (existing) {
+      if (mediaList.length > 0) {
+        await upsertWhatsappChatProfile({
+          chatKey,
+          accountOwnerPhone: ownerFull,
+          senderName: String(item.senderName || chatKey),
+          phoneNumber: phone,
+          lang: resolvedHistoryLang,
+          containers: entities.containers,
+          receipts: entities.receipts,
+          markas: entities.markas,
+          topicSnippet: qText || mediaTextContext.slice(0, 140),
+          profileChunk: `${qText || ''} ${mediaTextContext}`.trim().slice(0, 320),
+          mediaFiles: mediaList,
+        });
+      }
       skippedDup++;
       continue;
     }
 
-    const combined = `${chatKey} ${qText} ${item.replyText || ''}`;
-    const entities = extractWhatsappStructuredEntities(combined);
-    const phone = extractWhatsappPhoneDigits(item.phoneNumber || chatKey || item.senderName);
     const tokens = tokenizeForVector(combined);
     const vec = buildSparseTfVector(combined);
 
@@ -3291,8 +3373,9 @@ export async function ingestWhatsappChatHistory(params: {
       accountOwnerLast10: ownerLast10,
       senderName: String(item.senderName || chatKey),
       phoneNumber: phone,
-      messageType: item.messageType || 'chat_history_sync',
-      questionText: qText,
+      messageType: item.messageType || (mediaList.length > 0 ? 'document' : 'chat_history_sync'),
+      questionText: qText || `[Media: ${mediaList.map((m) => m.originalName || m.fileName).join(', ')}]`,
+      imageSummary: mediaTextContext.slice(0, 450),
       normalizedTokens: tokens,
       vectorWeights: vec,
       replyText: safeReply,
@@ -3307,8 +3390,6 @@ export async function ingestWhatsappChatHistory(params: {
       partyVerifiedMatch: Boolean(phone && (entities.markas.length > 0 || entities.receipts.length > 0)),
     }).catch(() => {});
 
-    const resolvedHistoryLang =
-      detectExplicitWhatsappLanguage(qText) || chatLangCache.get(chatKey) || detectWhatsappLanguage(qText);
     await upsertWhatsappChatProfile({
       chatKey,
       accountOwnerPhone: ownerFull,
@@ -3318,8 +3399,9 @@ export async function ingestWhatsappChatHistory(params: {
       containers: entities.containers,
       receipts: entities.receipts,
       markas: entities.markas,
-      topicSnippet: qText,
-      profileChunk: `${qText}${safeReply ? ` -> Reply: ${safeReply}` : ''}`.slice(0, 260),
+      topicSnippet: qText || mediaTextContext.slice(0, 140),
+      profileChunk: `${qText}${mediaTextContext ? ` | Files: ${mediaTextContext.slice(0, 140)}` : ''}${safeReply ? ` -> Reply: ${safeReply}` : ''}`.slice(0, 320),
+      mediaFiles: mediaList,
     });
     stored++;
   }

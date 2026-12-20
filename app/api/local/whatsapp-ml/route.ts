@@ -13,11 +13,11 @@ import {
 function isServerNoCopyTestingMode(): boolean {
   try {
     const cfgPath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_bot_config.json');
-    if (!fs.existsSync(cfgPath)) return true;
+    if (!fs.existsSync(cfgPath)) return false;
     const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-    return raw?.dataSyncMode !== 'sync_all';
+    return raw?.dataSyncMode === 'no_copy';
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -101,6 +101,7 @@ export async function POST(req: NextRequest) {
       pdfFileName: body?.pdfFileName ? String(body.pdfFileName) : undefined,
       audioBase64: body?.audioBase64 ? String(body.audioBase64) : undefined,
       audioMimeType: body?.audioMimeType ? String(body.audioMimeType) : undefined,
+      savedMediaFiles: Array.isArray(body?.savedMediaFiles) ? body.savedMediaFiles : undefined,
       chatWasOpenedOnWhatsapp: Boolean(body?.chatWasOpenedOnWhatsapp),
       noCopy,
     });
