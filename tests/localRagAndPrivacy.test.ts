@@ -12,8 +12,10 @@ import {
   analyzeAndRespondWhatsappQuery,
   computeRemainingDaysUntilEta,
   containsWhatsappCustomerPrivateData,
+  extractWhatsappStructuredEntities,
   formatDiplomaticEtaWindow,
   ingestWhatsappChatHistory,
+  isRecentChinaDateReceiptCode,
   learnWhatsappHumanReply,
 } from '../lib/whatsappVectorMlModel';
 
@@ -168,4 +170,40 @@ test('WhatsApp confidential query stays silent if unopened, and safely acknowled
   assert.equal(opened.shouldReply, true);
   assert.ok(opened.replyText.length >= 10);
   assert.doesNotMatch(opened.replyText, /Khatuwas|BL|B\/L|margin/i);
+});
+
+test('WhatsApp replies warmly with US International Logistic welcome on Hi/Hello and parses all 4+ receipt numbers', async () => {
+  const greet = await analyzeAndRespondWhatsappQuery({
+    chatKey: 'greeting_test',
+    messageText: 'Hi',
+    dryRun: true,
+    noCopy: true,
+  });
+  assert.equal(greet.shouldReply, true);
+  assert.equal(greet.replyText, 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?');
+
+  const ent = extractWhatsappStructuredEntities(
+    'Please check 261215042\n26121901234\nRS-21-104\nYW-55-088',
+  );
+  assert.deepEqual(ent.receipts, ['261215042', '26121901234', 'RS-21-104', 'YW-55-088']);
+});
+
+test('isRecentChinaDateReceiptCode identifies ±2 days YYMMDD China receipts and ETA avoids day countdowns', () => {
+  const refMs = Date.UTC(2026, 11, 20, 4, 0, 0); // 2026-12-20 IST
+  assert.equal(isRecentChinaDateReceiptCode('26122001234', refMs), true);
+  assert.equal(isRecentChinaDateReceiptCode('26121901234', refMs), true);
+  assert.equal(isRecentChinaDateReceiptCode('26121801234', refMs), true);
+  assert.equal(isRecentChinaDateReceiptCode('26122201234', refMs), true);
+  assert.equal(isRecentChinaDateReceiptCode('261215042', refMs), false);
+  assert.equal(isRecentChinaDateReceiptCode('9876543210', refMs), false);
+
+  const futureDate = new Date(Date.now() + 5.5 * 3600 * 1000 + 30 * 24 * 3600 * 1000);
+  const iso = `${futureDate.getUTCFullYear()}-${String(futureDate.getUTCMonth() + 1).padStart(2, '0')}-${String(futureDate.getUTCDate()).padStart(2, '0')}`;
+  const durReply = formatDiplomaticEtaWindow(iso, 'hindi', 'duration');
+  assert.doesNotMatch(durReply, /\b30\s*(?:दिन|days|din)/i);
+  assert.match(durReply, /हफ्ते|मंडे|महीने/);
+
+  const dateReply = formatDiplomaticEtaWindow(iso, 'hindi', 'date');
+  assert.doesNotMatch(dateReply, /\b30\s*(?:दिन|days|din)/i);
+  assert.match(dateReply, /\d+\s+[A-Za-z]{3}/);
 });

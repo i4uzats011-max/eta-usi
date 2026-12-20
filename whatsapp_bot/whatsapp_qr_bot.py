@@ -625,8 +625,12 @@ def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], 
     return img_b64, pdf_b64, pdf_name
 
 
-def _extract_trailing_incoming_bubbles(page: Any, max_trailing: int = 5) -> tuple[str, List[Dict[str, Any]]]:
-    """Extracts contact title and all consecutive trailing incoming bubbles after our last outgoing reply."""
+def _extract_trailing_incoming_bubbles(
+    page: Any,
+    max_trailing: int = 10,
+    bot_sent_prefixes: Optional[set[str]] = None,
+) -> tuple[str, List[Dict[str, Any]]]:
+    """Extracts contact title and unreplied trailing incoming bubbles (even when rapid questions arrived while bot sent an earlier reply)."""
     header_title = "Client"
     for hsel in ("#main header span[dir='auto']", "#main header span[title]", "header span[dir='auto']", "header span[title]"):
         try:
@@ -640,12 +644,18 @@ def _extract_trailing_incoming_bubbles(page: Any, max_trailing: int = 5) -> tupl
             continue
 
     bubbles = _list_chat_bubbles_with_direction(page)
-    if not bubbles or bubbles[-1].get("dir") == "out":
+    if not bubbles:
         return header_title, []
 
+    sent_set = bot_sent_prefixes or set()
     trailing: List[Dict[str, Any]] = []
-    for b in reversed(bubbles):
+    # Walk backwards across up to last 18 bubbles; stop at any human/historical 'out' reply,
+    # while skipping over replies just sent by our own bot so rapid multi-questions remain visible!
+    for b in reversed(bubbles[-18:]):
         if b.get("dir") == "out":
+            norm_out = re.sub(r"\s+", " ", str(b.get("text") or "").strip().lower())[:72]
+            if norm_out and norm_out in sent_set:
+                continue
             break
         trailing.append(b)
     trailing.reverse()
@@ -742,171 +752,188 @@ def _handle_open_chat_if_needed(
     baseline_only: bool = False,
     connected_ts: float = 0.0,
 ) -> bool:
-    header_title, trailing_items = _extract_trailing_incoming_bubbles(page, max_trailing=5)
-    if not trailing_items:
-        return False
-
-    if baseline_only:
-        for item in trailing_items:
-            q_text = item["text"]
-            msg_uid = str(item.get("msg_uid") or "")
-            raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}:{item['pdf_name'] or ''}"
-            msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
-            state.setdefault("replied_sigs", {})[msg_sig] = time.time()
-        _save_bot_state(state)
-        return False
-
+    bot_sent_map = state.setdefault("bot_sent_out_sigs", {})
     no_copy_mode = cfg.get("dataSyncMode") == "no_copy"
     owner_phone = str(state.get("account_owner_phone") or "")
     handled_any = False
     replies_in_burst = 0
     seen_q_in_burst: set[str] = set()
 
-    all_bubbles = _list_chat_bubbles_with_direction(page)
-    ctx_lines: List[str] = []
-    for cb in all_bubbles[:-len(trailing_items)][-6:]:
-        c_txt = str(cb.get("text") or "").strip()
-        if c_txt:
-            ctx_lines.append(f"{'Me' if cb.get('dir') == 'out' else header_title}: {c_txt[:180]}")
-    recent_ctx_str = "\n".join(ctx_lines)
+    # Up to 3 rapid passes so any new questions arriving while Q1 was thinking are also answered sequentially 1-by-1!
+    for pass_idx in range(3):
+        header_title, initial_check_items = _extract_trailing_incoming_bubbles(page, max_trailing=10)
+        sent_prefixes = set(str(x) for x in bot_sent_map.get(header_title, []))
+        header_title, trailing_items = _extract_trailing_incoming_bubbles(page, max_trailing=10, bot_sent_prefixes=sent_prefixes)
+        if not trailing_items:
+            break
 
-    for idx_b, item in enumerate(trailing_items):
-        q_text = item["text"]
-        msg_uid = str(item.get("msg_uid") or "")
-        pre_plain = str(item.get("pre_plain") or "")
-        img_b64 = item["img_b64"]
-        pdf_b64 = item["pdf_b64"]
-        pdf_name = item["pdf_name"]
-        prior_burst_ctx = [str(p.get("text") or "").strip()[:180] for p in trailing_items[:idx_b] if str(p.get("text") or "").strip()]
-        item_recent_ctx = "\n".join(ctx_lines + [f"{header_title}: {t}" for t in prior_burst_ctx])
-        raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
-        msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
-        if raw_sig in state.get("replied_sigs", {}) or msg_sig in state.get("replied_sigs", {}):
-            continue
+        if baseline_only:
+            for item in trailing_items:
+                q_text = item["text"]
+                msg_uid = str(item.get("msg_uid") or "")
+                raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if item['img_b64'] else 0}::{1 if item['pdf_b64'] else 0}:{item['pdf_name'] or ''}"
+                msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+                state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+            _save_bot_state(state)
+            return False
 
-        msg_ts = _parse_pre_plain_epoch(pre_plain)
-        fresh_cutoff = max(connected_ts - 180.0, time.time() - 1200.0) if connected_ts > 0 else (time.time() - 1200.0)
-        if msg_ts is not None and msg_ts < fresh_cutoff:
+        all_bubbles = _list_chat_bubbles_with_direction(page)
+        ctx_lines: List[str] = []
+        for cb in all_bubbles[:-len(trailing_items)][-6:]:
+            c_txt = str(cb.get("text") or "").strip()
+            if c_txt:
+                ctx_lines.append(f"{'Me' if cb.get('dir') == 'out' else header_title}: {c_txt[:180]}")
+        recent_ctx_str = "\n".join(ctx_lines)
+
+        new_items_in_pass = 0
+        for idx_b, item in enumerate(trailing_items):
+            q_text = item["text"]
+            msg_uid = str(item.get("msg_uid") or "")
+            pre_plain = str(item.get("pre_plain") or "")
+            img_b64 = item["img_b64"]
+            pdf_b64 = item["pdf_b64"]
+            pdf_name = item["pdf_name"]
+            prior_burst_ctx = [str(p.get("text") or "").strip()[:180] for p in trailing_items[:idx_b] if str(p.get("text") or "").strip()]
+            item_recent_ctx = "\n".join(ctx_lines + [f"{header_title}: {t}" for t in prior_burst_ctx])
+            raw_sig = f"{header_title}::{msg_uid}::{q_text[:100]}::{1 if img_b64 else 0}::{1 if pdf_b64 else 0}:{pdf_name or ''}"
+            msg_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+            if raw_sig in state.get("replied_sigs", {}) or msg_sig in state.get("replied_sigs", {}):
+                continue
+
+            msg_ts = _parse_pre_plain_epoch(pre_plain)
+            fresh_cutoff = max(connected_ts - 180.0, time.time() - 1200.0) if connected_ts > 0 else (time.time() - 1200.0)
+            if msg_ts is not None and msg_ts < fresh_cutoff:
+                state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+                continue
+
+            norm_q = re.sub(r"\s+", " ", q_text.strip().lower())
+            if norm_q and norm_q in seen_q_in_burst and not img_b64 and not pdf_b64:
+                state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+                continue
+            if norm_q:
+                seen_q_in_burst.add(norm_q)
+            new_items_in_pass += 1
+
+            res = _call_local_whatsapp_ml({
+                "action": "query",
+                "chatKey": header_title,
+                "accountOwnerPhone": owner_phone,
+                "senderName": header_title,
+                "messageText": q_text,
+                "recentChatContext": item_recent_ctx,
+                "imageBase64": img_b64,
+                "pdfBase64": pdf_b64,
+                "pdfFileName": pdf_name,
+                "chatWasOpenedOnWhatsapp": True,
+                "noCopy": no_copy_mode,
+            })
             state.setdefault("replied_sigs", {})[msg_sig] = time.time()
-            continue
+            handled_any = True
+            conf_score = float(res.get("confidenceScore", 0))
+            min_conf = float(cfg.get("confidenceThreshold", 0.50))
 
-        norm_q = re.sub(r"\s+", " ", q_text.strip().lower())
-        if norm_q and norm_q in seen_q_in_burst and not img_b64 and not pdf_b64:
-            state.setdefault("replied_sigs", {})[msg_sig] = time.time()
-            continue
-        if norm_q:
-            seen_q_in_burst.add(norm_q)
-
-        res = _call_local_whatsapp_ml({
-            "action": "query",
-            "chatKey": header_title,
-            "accountOwnerPhone": owner_phone,
-            "senderName": header_title,
-            "messageText": q_text,
-            "recentChatContext": item_recent_ctx,
-            "imageBase64": img_b64,
-            "pdfBase64": pdf_b64,
-            "pdfFileName": pdf_name,
-            "chatWasOpenedOnWhatsapp": True,
-            "noCopy": no_copy_mode,
-        })
-        state.setdefault("replied_sigs", {})[msg_sig] = time.time()
-        handled_any = True
-        conf_score = float(res.get("confidenceScore", 0))
-        min_conf = float(cfg.get("confidenceThreshold", 0.50))
-
-        # Dispatcher Auto-Bill & E-Way Hook
-        billing_kw_list = [k.strip().lower() for k in str(cfg.get("billingGroupName") or "bill").split(",") if k.strip()]
-        group_name_matched = any(k in header_title.lower() for k in billing_kw_list)
-        looks_like_dispatcher_payload = bool(
-            (img_b64 and re.search(r"\b(?:ussi|usi|mm|ctn|carton|pallet|plt|marka)\b", q_text, re.I))
-            or (
-                re.search(r"\b[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{3,4}\b", q_text, re.I)
-                and re.search(r"\b(?:ussi|usi|mm)[-_ ]?\d{1,5}|\d{1,5}\s*(?:ctn|carton|pallet|plt)\b", q_text, re.I)
+            # Dispatcher Auto-Bill & E-Way Hook
+            billing_kw_list = [k.strip().lower() for k in str(cfg.get("billingGroupName") or "bill").split(",") if k.strip()]
+            group_name_matched = any(k in header_title.lower() for k in billing_kw_list)
+            looks_like_dispatcher_payload = bool(
+                (img_b64 and re.search(r"\b(?:ussi|usi|mm|ctn|carton|pallet|plt|marka)\b", q_text, re.I))
+                or (
+                    re.search(r"\b[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{3,4}\b", q_text, re.I)
+                    and re.search(r"\b(?:ussi|usi|mm)[-_ ]?\d{1,5}|\d{1,5}\s*(?:ctn|carton|pallet|plt)\b", q_text, re.I)
+                )
             )
-        )
-        if (group_name_matched or looks_like_dispatcher_payload) and (q_text or img_b64):
-            try:
-                bill_res = _call_local_whatsapp_ml({
-                    "action": "dispatcher_bill_parse",
-                    "chatKey": header_title,
-                    "senderName": header_title,
-                    "messageText": q_text,
-                    "imageBase64": img_b64,
-                })
-                if bill_res.get("autoBillApproved") and bill_res.get("matched") and bill_res.get("replySummary"):
-                    if _can_send_under_antiban_quota(state):
-                        time.sleep(random.uniform(2.8, 5.8))
-                        if _human_type_and_send(page, bill_res["replySummary"]):
-                            _record_sent_timestamp(state)
-                            state.setdefault("last_reply_ts", {})[header_title] = time.time()
-                            conf_pct = float(bill_res.get("billConfidence", 0.95) or 0.95)
-                            events = _append_event(events, "DISPATCHER_AUTOBILL", header_title, q_text or "[Vehicle Image]", bill_res["replySummary"], conf_pct, "BILL_GROUP_ML")
-                            replies_in_burst += 1
-                            if replies_in_burst >= 3:
-                                break
-                            continue
-            except Exception:
-                pass
+            if (group_name_matched or looks_like_dispatcher_payload) and (q_text or img_b64):
+                try:
+                    bill_res = _call_local_whatsapp_ml({
+                        "action": "dispatcher_bill_parse",
+                        "chatKey": header_title,
+                        "senderName": header_title,
+                        "messageText": q_text,
+                        "imageBase64": img_b64,
+                    })
+                    if bill_res.get("autoBillApproved") and bill_res.get("matched") and bill_res.get("replySummary"):
+                        if _can_send_under_antiban_quota(state):
+                            time.sleep(random.uniform(2.8, 5.8))
+                            if _human_type_and_send(page, bill_res["replySummary"]):
+                                norm_sent = re.sub(r"\s+", " ", bill_res["replySummary"].strip().lower())[:72]
+                                if norm_sent:
+                                    bot_sent_map.setdefault(header_title, []).append(norm_sent)
+                                    bot_sent_map[header_title] = bot_sent_map[header_title][-25:]
+                                _record_sent_timestamp(state)
+                                state.setdefault("last_reply_ts", {})[header_title] = time.time()
+                                conf_pct = float(bill_res.get("billConfidence", 0.95) or 0.95)
+                                events = _append_event(events, "DISPATCHER_AUTOBILL", header_title, q_text or "[Vehicle Image]", bill_res["replySummary"], conf_pct, "BILL_GROUP_ML")
+                                replies_in_burst += 1
+                                if replies_in_burst >= 8:
+                                    break
+                                continue
+                except Exception:
+                    pass
 
-        reply_to_send = str(res.get("replyText") or "").strip()
-        effective_conf = conf_score
-        effective_src = str(res.get("replySource", "ML") or "ML")
-        should_send_now = bool(cfg["mlModeEnabled"] and res.get("shouldReply") and reply_to_send and conf_score >= min_conf)
-        if cfg["mlModeEnabled"] and not should_send_now:
-            # Strict Rule: since #main chat is already opened & read (Blue Tick), always reply safely before moving on!
-            reply_to_send = "Haanji sir, aapka message read kar liya hai — humare coordinator details verify karke abhi update share karte hain 👍"
-            effective_conf = max(conf_score, 0.78)
-            effective_src = "READ_MANDATORY_ACK"
-            should_send_now = True
+            reply_to_send = str(res.get("replyText") or "").strip()
+            effective_conf = conf_score
+            effective_src = str(res.get("replySource", "ML") or "ML")
+            should_send_now = bool(cfg["mlModeEnabled"] and res.get("shouldReply") and reply_to_send and conf_score >= min_conf)
+            if cfg["mlModeEnabled"] and not should_send_now:
+                reply_to_send = "Haanji sir, aapka message read kar liya hai — humare coordinator details verify karke abhi update share karte hain 👍"
+                effective_conf = max(conf_score, 0.78)
+                effective_src = "READ_MANDATORY_ACK"
+                should_send_now = True
 
-        if should_send_now:
-            if not _can_send_under_antiban_quota(state):
-                print("[ANTI-BAN QUOTA] Hourly/Daily reply cap reached; deferring safely.", flush=True)
-                break
-            delay_s = min(7.5, max(3.5, float(res.get("humanDelayMs", 3800)) / 1000.0)) if idx_b == 0 else random.uniform(2.5, 4.2)
-            time.sleep(delay_s)
-            if _human_type_and_send(page, reply_to_send):
-                time.sleep(1.0)
-                _record_sent_timestamp(state)
-                state.setdefault("last_reply_ts", {})[header_title] = time.time()
-                if not no_copy_mode:
-                    _save_local_qa_log(
-                        header_title, header_title, q_text, reply_to_send,
-                        effective_src, effective_conf, False
-                    )
-                events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", reply_to_send, effective_conf, effective_src)
-                print(f"[REPLIED conf={effective_conf}] {header_title}: {reply_to_send[:70]}", flush=True)
-                replies_in_burst += 1
-                if replies_in_burst >= 3:
+            if should_send_now:
+                if not _can_send_under_antiban_quota(state):
+                    print("[ANTI-BAN QUOTA] Hourly/Daily reply cap reached; deferring safely.", flush=True)
                     break
-        else:
-            out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
-            last_out_prev = out_texts[-1] if out_texts else ""
-            q_disp = q_text or res.get("imageSummary", "") or "[Image Query]"
-            state.setdefault("pending_human", {})[header_title] = {
-                "question": q_disp,
-                "imageSummary": res.get("imageSummary", ""),
-                "last_seen_out": last_out_prev,
-                "confidence": conf_score,
-                "employeeInternalContext": res.get("employeeInternalContext", ""),
-                "employeeSuggestedDraft": res.get("employeeSuggestedDraft", ""),
-                "ts": time.time(),
-            }
-            events = _append_event(
-                events,
-                "NO_REPLY_SILENT",
-                header_title,
-                q_disp,
-                "",
-                conf_score,
-                "SILENT_UNKNOWN" if cfg["mlModeEnabled"] else "MANUAL_ONLY",
-            )
-            print(f"[SILENT conf={conf_score}] No auto-reply to '{header_title}' — Employee Assist queued", flush=True)
+                delay_s = min(6.5, max(2.8, float(res.get("humanDelayMs", 3200)) / 1000.0)) if (pass_idx == 0 and idx_b == 0) else random.uniform(2.0, 3.6)
+                time.sleep(delay_s)
+                if _human_type_and_send(page, reply_to_send):
+                    time.sleep(0.8)
+                    norm_sent = re.sub(r"\s+", " ", reply_to_send.strip().lower())[:72]
+                    if norm_sent:
+                        bot_sent_map.setdefault(header_title, []).append(norm_sent)
+                        bot_sent_map[header_title] = bot_sent_map[header_title][-25:]
+                    _record_sent_timestamp(state)
+                    state.setdefault("last_reply_ts", {})[header_title] = time.time()
+                    if not no_copy_mode:
+                        _save_local_qa_log(
+                            header_title, header_title, q_text, reply_to_send,
+                            effective_src, effective_conf, False
+                        )
+                    events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", reply_to_send, effective_conf, effective_src)
+                    print(f"[REPLIED conf={effective_conf}] {header_title}: {reply_to_send[:70]}", flush=True)
+                    replies_in_burst += 1
+                    if replies_in_burst >= 8:
+                        break
+            else:
+                out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
+                last_out_prev = out_texts[-1] if out_texts else ""
+                q_disp = q_text or res.get("imageSummary", "") or "[Image Query]"
+                state.setdefault("pending_human", {})[header_title] = {
+                    "question": q_disp,
+                    "imageSummary": res.get("imageSummary", ""),
+                    "last_seen_out": last_out_prev,
+                    "confidence": conf_score,
+                    "employeeInternalContext": res.get("employeeInternalContext", ""),
+                    "employeeSuggestedDraft": res.get("employeeSuggestedDraft", ""),
+                    "ts": time.time(),
+                }
+                events = _append_event(
+                    events,
+                    "NO_REPLY_SILENT",
+                    header_title,
+                    q_disp,
+                    "",
+                    conf_score,
+                    "SILENT_UNKNOWN" if cfg["mlModeEnabled"] else "MANUAL_ONLY",
+                )
+                print(f"[SILENT conf={conf_score}] No auto-reply to '{header_title}' — Employee Assist queued", flush=True)
 
-        if q_text:
-            ctx_lines.append(f"{header_title}: {q_text[:180]}")
-            recent_ctx_str = "\n".join(ctx_lines[-6:])
+            if q_text:
+                ctx_lines.append(f"{header_title}: {q_text[:180]}")
+                recent_ctx_str = "\n".join(ctx_lines[-6:])
+
+        if new_items_in_pass == 0 or replies_in_burst >= 8:
+            break
 
     if handled_any:
         _save_bot_state(state)
