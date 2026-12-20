@@ -47,6 +47,7 @@ import DeveloperWhatsappDataPanel from '@/components/DeveloperWhatsappDataPanel'
 import DeveloperSelfHealingPanel from '@/components/DeveloperSelfHealingPanel';
 import DeveloperAiUsagePivotPanel from '@/components/DeveloperAiUsagePivotPanel';
 import DeveloperSupabaseBackupPanel from '@/components/DeveloperSupabaseBackupPanel';
+import DeveloperSystemChatPanel from '@/components/DeveloperSystemChatPanel';
 
 interface VisitorLogItem {
   _id: string;
@@ -129,7 +130,7 @@ export default function VisitorLogsPage() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters & Pagination
-  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data' | 'self-healing' | 'ai-pivot' | 'supabase-backup'>('stream');
+  const [activeTab, setActiveTab] = useState<'stream' | 'ips' | 'analytics' | 'users' | 'api-telemetry' | 'ml-models' | 'whatsapp-data' | 'self-healing' | 'ai-pivot' | 'supabase-backup' | 'system-chat'>('stream');
   const [streamType, setStreamType] = useState<'all' | 'public_link' | 'other'>('public_link');
   const [streamCounts, setStreamCounts] = useState<{ all: number; publicLink: number; other: number }>({
     all: 0,
@@ -541,6 +542,20 @@ export default function VisitorLogsPage() {
               <span>Supabase Backup (12AM)</span>
             </button>
 
+            {/* Direct Developer AI System Chat Panel */}
+            <button
+              onClick={() => setActiveTab('system-chat')}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border font-medium transition flex items-center space-x-1.5 text-xs ${
+                activeTab === 'system-chat'
+                  ? 'bg-violet-500 text-white border-violet-400 font-bold shadow-md'
+                  : 'bg-violet-950/60 border-violet-800/60 hover:bg-violet-900/50 text-violet-300'
+              }`}
+              title="Direct Interactive Chat with Autonomous System AI (Live KVM 4, ML & Persistent Instructions)"
+            >
+              <Terminal className="w-3.5 h-3.5 text-violet-300" />
+              <span>AI System Chat</span>
+            </button>
+
             {/* Change Passwords */}
             <button
               onClick={() => setShowPasswordModal(true)}
@@ -824,7 +839,7 @@ export default function VisitorLogsPage() {
             </div>
 
             {/* Time Period Filter */}
-            {activeTab !== 'users' && activeTab !== 'api-telemetry' && activeTab !== 'ml-models' && activeTab !== 'whatsapp-data' && (
+            {activeTab !== 'users' && activeTab !== 'api-telemetry' && activeTab !== 'ml-models' && activeTab !== 'whatsapp-data' && activeTab !== 'ai-pivot' && activeTab !== 'supabase-backup' && activeTab !== 'system-chat' && (
               <div className="flex items-center space-x-2 text-xs font-mono">
                 <span className="text-slate-400 hidden sm:inline">Period:</span>
                 <select
@@ -846,7 +861,7 @@ export default function VisitorLogsPage() {
           </div>
 
           {/* Search & Device Quick-Filters */}
-          {activeTab !== 'users' && activeTab !== 'api-telemetry' && activeTab !== 'ml-models' && (
+          {activeTab !== 'users' && activeTab !== 'api-telemetry' && activeTab !== 'ml-models' && activeTab !== 'ai-pivot' && activeTab !== 'supabase-backup' && activeTab !== 'system-chat' && (
             <div className="flex flex-wrap items-center justify-between gap-3">
               {/* Search Input */}
               <div className="relative flex-1 min-w-[240px]">
@@ -1478,6 +1493,13 @@ export default function VisitorLogsPage() {
         {activeTab === 'supabase-backup' && (
           <div className="pt-2">
             <DeveloperSupabaseBackupPanel />
+          </div>
+        )}
+
+        {/* TAB 11: Interactive Developer AI System Chat */}
+        {activeTab === 'system-chat' && (
+          <div className="pt-2">
+            <DeveloperSystemChatPanel />
           </div>
         )}
       </main>
