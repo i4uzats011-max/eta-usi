@@ -153,8 +153,8 @@ _STYLE_PROMPTS = {
         "Keep brand names, tracking IDs, codes, all digits (0-9), and URLs strictly in English/digits unchanged."
     ),
     "hinglish": (
-        "Write in friendly Indian Hinglish (Hindi words written in Roman/Latin script naturally mixed with simple business English, "
-        "e.g. 'Namaskar ...' or 'Hello ji ... aapka shipment update ready hai'). Keep all numbers, codes, and URLs strictly unchanged."
+        "Write in friendly Indian Hinglish (Hindi words written cleanly in Roman/English letters mixed with simple business English; "
+        "do NOT add extra greetings before the client's name). Keep all numbers, codes, and URLs strictly unchanged."
     ),
     "casual_english": (
         "Write in warm, approachable casual English with short natural sentences and everyday phrasing. "
@@ -165,13 +165,13 @@ _STYLE_PROMPTS = {
         "Keep all numbers, codes, and URLs strictly unchanged."
     ),
     "chinese": (
-        "Write in polite, natural Simplified Chinese (简体中文). Keep brand names, tracking IDs, codes, digits (0-9), and URLs verbatim."
+        "Translate faithfully into polite Simplified Chinese (简体中文). Keep brand names, tracking IDs, codes, digits (0-9), and URLs verbatim."
     ),
     "tamil": (
-        "Write in polite, natural Tamil using Tamil script (தமிழ்). Keep tracking IDs, codes, digits (0-9), and URLs verbatim."
+        "Translate faithfully and concisely into polite Tamil (தமிழ்). Do NOT invent new words or commentary. Keep tracking IDs, codes, digits (0-9), and URLs verbatim."
     ),
     "punjabi": (
-        "Write in warm, polite Punjabi using Gurmukhi script (ਪੰਜਾਬੀ). Keep tracking IDs, codes, digits (0-9), and URLs verbatim."
+        "Translate faithfully and warmly into polite Punjabi using Gurmukhi script (ਪੰਜਾਬੀ). Do NOT leave the body untranslated or add notes. Keep tracking IDs, codes, digits (0-9), and URLs verbatim."
     ),
 }
 
@@ -304,6 +304,7 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
         with urllib.request.urlopen(req, timeout=12.0) as resp:
             raw_json = json.loads(resp.read().decode("utf-8", errors="ignore"))
             ai_txt = str((raw_json.get("message") or {}).get("content") or "").strip().strip('"').strip("'")
+            ai_txt = re.split(r"\n+\s*(?:please note:|note:|this response adheres)", ai_txt, maxsplit=1, flags=re.I)[0].strip()
             ratio = len(ai_txt) / max(1, len(base_tpl))
             script_rx_map = {
                 "hindi": r"[\u0900-\u097F]",
@@ -314,14 +315,16 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
             script_ok = style not in script_rx_map or bool(re.search(script_rx_map[style], ai_txt))
             if (
                 ai_txt
-                and 0.5 <= ratio <= 2.75
+                and 0.45 <= ratio <= 2.75
                 and script_ok
-                and not ai_txt.lower().startswith(("here is", "sure,", "certainly", "note:"))
+                and not ai_txt.lower().startswith(("here is", "sure,", "certainly", "note:", "please note"))
+                and "this response adheres" not in ai_txt.lower()
                 and "```" not in ai_txt
                 and _preserves_broadcast_facts(base_tpl, ai_txt)
             ):
                 if spaced_phone.strip() and last10 and not any(seg in ai_txt for seg in (last10, p1) if seg):
-                    ai_txt = f"{ai_txt}\n({spaced_phone})" if seed_num % 2 == 0 else f"Ref:{spaced_phone}\n{ai_txt}"
+                    phone_line = spaced_phone.strip() if spaced_phone.strip().startswith("(") else f"({spaced_phone.strip()})"
+                    ai_txt = f"{ai_txt}\n{phone_line}" if seed_num % 2 == 0 else f"Ref:{spaced_phone}\n{ai_txt}"
                 if is_named and display_name.lower() not in ai_txt.lower():
                     ai_txt = f"{greet}  {display_name} ,{gap}{ai_txt}"
                 return ai_txt
