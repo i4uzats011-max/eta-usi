@@ -118,6 +118,12 @@ jobs:
               echo "STARTED_WHATSAPP_BOT_PID=$(cat ml_customs/data/whatsapp_bot.pid)"
             fi
 
+            # Ensure Gemma 4 E4B (multimodal chat+vision, fallback Gemma 3 4B) + lightweight ML embedding model are pulled in background without blocking deploy
+            if command -v ollama >/dev/null 2>&1; then
+              setsid nohup bash -lc 'ollama list | grep -qi "gemma4:e4b" || ollama pull gemma4:e4b || ollama pull gemma3:4b; ollama list | grep -qi "nomic-embed-text" || ollama pull nomic-embed-text' >> ml_customs/data/ollama_pull.log 2>&1 < /dev/null &
+              echo "SCHEDULED_OLLAMA_MODEL_SYNC=gemma4:e4b+nomic-embed-text"
+            fi
+
             for i in $(seq 1 30); do
               if curl -fsS http://127.0.0.1:3000/ > /dev/null; then
                 echo "LIVE_BUILD_VERIFIED_ON_PORT_3000"

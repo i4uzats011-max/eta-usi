@@ -216,7 +216,10 @@ async function resolveAvailableOllamaVisionModel(ollamaUrl: string): Promise<str
       : [];
     const visionCandidates = [
       ...(preferred ? [preferred] : []),
-      ...names.filter((n) => /(?:vision|llava|moondream|qwen2\.?5vl|minicpm-v|bakllava)/i.test(n)),
+      ...names.filter((n) => /^gemma4(?::|$)/i.test(n)),
+      ...names.filter((n) => /^qwen(?:2\.?5|3)-?vl/i.test(n)),
+      ...names.filter((n) => /^gemma3:(?:4b|12b|27b)/i.test(n)),
+      ...names.filter((n) => /(?:vision|llava|moondream|qwen2\.?5vl|qwen3-?vl|minicpm-v|bakllava)/i.test(n)),
     ];
     const selected = visionCandidates[0] || null;
     ollamaVisionCache = { checkedAt: Date.now(), model: selected };
@@ -297,7 +300,7 @@ export async function analyzeWhatsappImageWithMlModel(params: {
           messages: [{ role: 'user', content: prompt, images: [cleanB64] }],
           stream: false,
           keep_alive: '10m',
-          options: { temperature: 0.1, num_predict: 220 },
+          options: { temperature: 0.1, num_predict: 260, num_ctx: 4096 },
         },
         { timeout: 14000 },
       );

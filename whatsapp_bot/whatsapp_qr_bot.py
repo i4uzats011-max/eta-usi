@@ -222,7 +222,7 @@ def _preserves_broadcast_facts(source_text: str, candidate_text: str) -> bool:
     return True
 
 
-_OLLAMA_REACHABLE_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": True}
+_OLLAMA_REACHABLE_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": True, "model": ""}
 
 
 def _is_ollama_reachable(ollama_url: str) -> bool:
@@ -230,14 +230,29 @@ def _is_ollama_reachable(ollama_url: str) -> bool:
     if now - float(_OLLAMA_REACHABLE_CACHE.get("ts", 0.0)) < 60.0:
         return bool(_OLLAMA_REACHABLE_CACHE.get("ok", True))
     ok = False
+    chosen_model = ""
     try:
         req = urllib.request.Request(f"{ollama_url}/api/tags", method="GET")
         with urllib.request.urlopen(req, timeout=2.0) as resp:
             ok = 200 <= int(getattr(resp, "status", 200)) < 500
+            if ok:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                names = [str(m.get("name") or "").strip() for m in (payload.get("models") or []) if m.get("name")]
+                chat_names = [n for n in names if not re.search(r"embed|nomic-embed|bge-|mxbai-embed", n, re.I)]
+                env_m = str(os.environ.get("OLLAMA_CHAT_MODEL") or os.environ.get("OLLAMA_MODEL") or "").strip()
+                prefs = ([env_m] if env_m else []) + ["gemma4:e4b", "gemma3:4b", "gemma4:e2b", "gemma2:2b"]
+                for p in prefs:
+                    hit = next((n for n in chat_names if n.lower() == p.lower() or n.lower().startswith(p.lower())), "")
+                    if hit:
+                        chosen_model = hit
+                        break
+                if not chosen_model and chat_names:
+                    chosen_model = chat_names[0]
     except Exception:
         ok = False
     _OLLAMA_REACHABLE_CACHE["ts"] = now
     _OLLAMA_REACHABLE_CACHE["ok"] = ok
+    _OLLAMA_REACHABLE_CACHE["model"] = chosen_model
     return ok
 
 
@@ -305,9 +320,14 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
         fallback_msg = f"{base_tpl}{gap}{greet} {display_name} | Ref:{spaced_phone}\n{signoff_map[style]}"
 
     ollama_url = str(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
-    ollama_model = str(os.environ.get("OLLAMA_CHAT_MODEL") or "gemma2:2b").strip()
     if not _is_ollama_reachable(ollama_url):
         return fallback_msg
+    ollama_model = str(
+        _OLLAMA_REACHABLE_CACHE.get("model")
+        or os.environ.get("OLLAMA_CHAT_MODEL")
+        or os.environ.get("OLLAMA_MODEL")
+        or "gemma4:e4b"
+    ).strip()
     try:
         sys_prompt = (
             f"Target style: {_STYLE_LABELS[style]}. {_STYLE_PROMPTS[style]} "
@@ -322,7 +342,8 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
                 {"role": "user", "content": f"Original broadcast message:\n{base_tpl}"},
             ],
             "stream": False,
-            "options": {"temperature": 0.4, "num_predict": 260},
+            "keep_alive": "15m",
+            "options": {"temperature": 0.4, "num_predict": 260, "num_ctx": 4096},
         }).encode("utf-8")
         req = urllib.request.Request(
             f"{ollama_url}/api/chat",

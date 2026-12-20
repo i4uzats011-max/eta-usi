@@ -83,10 +83,10 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
   {
     routeId: 'ollama::local',
     provider: 'ollama',
-    model: process.env.OLLAMA_MODEL || 'gemma2:2b',
+    model: process.env.OLLAMA_MODEL || 'gemma4:e4b',
     rpmLimit: 120,
     otpmLimit: 120000,
-    timeoutMs: 20000,
+    timeoutMs: 22000,
     priorityRank: 7,
   },
 ];
@@ -98,7 +98,7 @@ const USAGE_CEILING = 0.99;
 const runtimeState = new Map<string, RouteRuntimeMetrics>();
 const semanticPromptCache = new Map<string, { text: string; provider: AiProviderName; cachedAt: number }>();
 const PROMPT_CACHE_TTL_MS = 180_000;
-let cachedOllamaHealth: { url: string; ok: boolean; checkedAt: number } | null = null;
+let cachedOllamaHealth: { url: string; ok: boolean; model: string; checkedAt: number } | null = null;
 
 function resolveOllamaBaseUrl(): string {
   if (typeof window !== 'undefined') return '';
@@ -106,21 +106,41 @@ function resolveOllamaBaseUrl(): string {
   return (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/$/, '');
 }
 
+const PREFERRED_OLLAMA_CHAT_MODELS = ['gemma4:e4b', 'gemma3:4b', 'gemma4:e2b', 'gemma2:2b'];
+
+function pickInstalledOllamaChatModel(installedNames: string[], preferredEnv: string): string {
+  const cleanList = installedNames.filter((n) => n && !/embed|nomic-embed|bge-|mxbai-embed/i.test(n));
+  if (preferredEnv) {
+    const exactEnv = cleanList.find((n) => n.toLowerCase() === preferredEnv.toLowerCase() || n.toLowerCase().startsWith(`${preferredEnv.toLowerCase()}:`));
+    if (exactEnv) return exactEnv;
+  }
+  for (const pref of PREFERRED_OLLAMA_CHAT_MODELS) {
+    const hit = cleanList.find((n) => n.toLowerCase() === pref || n.toLowerCase().startsWith(pref));
+    if (hit) return hit;
+  }
+  return cleanList[0] || preferredEnv || 'gemma4:e4b';
+}
+
 export async function isOllamaReachable(forceRefresh = false): Promise<{ available: boolean; baseUrl: string; model: string }> {
   const baseUrl = resolveOllamaBaseUrl();
-  const model = (process.env.OLLAMA_MODEL || 'gemma2:2b').trim();
-  if (!baseUrl) return { available: false, baseUrl: '', model };
+  const preferredEnv = (process.env.OLLAMA_MODEL || '').trim();
+  const fallbackModel = preferredEnv || 'gemma4:e4b';
+  if (!baseUrl) return { available: false, baseUrl: '', model: fallbackModel };
   if (!forceRefresh && cachedOllamaHealth && cachedOllamaHealth.url === baseUrl && Date.now() - cachedOllamaHealth.checkedAt < 45_000) {
-    return { available: cachedOllamaHealth.ok, baseUrl, model };
+    return { available: cachedOllamaHealth.ok, baseUrl, model: cachedOllamaHealth.model };
   }
   try {
     const resp = await axios.get(`${baseUrl}/api/tags`, { timeout: 1200 });
     const ok = resp.status >= 200 && resp.status < 300;
-    cachedOllamaHealth = { url: baseUrl, ok, checkedAt: Date.now() };
-    return { available: ok, baseUrl, model };
+    const names: string[] = Array.isArray(resp.data?.models)
+      ? resp.data.models.map((m: any) => String(m?.name || '').trim()).filter(Boolean)
+      : [];
+    const resolvedModel = pickInstalledOllamaChatModel(names, preferredEnv);
+    cachedOllamaHealth = { url: baseUrl, ok, model: resolvedModel, checkedAt: Date.now() };
+    return { available: ok, baseUrl, model: resolvedModel };
   } catch {
-    cachedOllamaHealth = { url: baseUrl, ok: false, checkedAt: Date.now() };
-    return { available: false, baseUrl, model };
+    cachedOllamaHealth = { url: baseUrl, ok: false, model: fallbackModel, checkedAt: Date.now() };
+    return { available: false, baseUrl, model: fallbackModel };
   }
 }
 
@@ -385,10 +405,11 @@ export async function executeBalancedAiCompletion(params: {
             model: route.model,
             messages: chatMessages,
             stream: false,
-            keep_alive: '30m',
+            keep_alive: '15m',
             options: {
               temperature,
               num_predict: effTokens,
+              num_ctx: 4096,
             },
           },
           { headers: { 'Content-Type': 'application/json' }, timeout: route.timeoutMs }
