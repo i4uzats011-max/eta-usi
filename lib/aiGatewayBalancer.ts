@@ -32,7 +32,7 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: 'openai/gpt-oss-120b',
     rpmLimit: 30,
     otpmLimit: 30000,
-    timeoutMs: 5500,
+    timeoutMs: 12000,
     priorityRank: 1,
   },
   {
@@ -41,8 +41,17 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: 'openai/gpt-oss-20b',
     rpmLimit: 30,
     otpmLimit: 30000,
-    timeoutMs: 5000,
+    timeoutMs: 10000,
     priorityRank: 2,
+  },
+  {
+    routeId: 'groq::llama-3.3-70b-versatile',
+    provider: 'groq',
+    model: 'llama-3.3-70b-versatile',
+    rpmLimit: 30,
+    otpmLimit: 12000,
+    timeoutMs: 10000,
+    priorityRank: 3,
   },
   {
     routeId: 'nvidia::nemotron',
@@ -50,8 +59,8 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b',
     rpmLimit: 4,
     otpmLimit: 12000,
-    timeoutMs: 6000,
-    priorityRank: 3,
+    timeoutMs: 8000,
+    priorityRank: 4,
   },
   {
     routeId: 'xai::grok-3-mini',
@@ -59,8 +68,8 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: process.env.XAI_MODEL || process.env.GROK_MODEL || 'grok-3-mini',
     rpmLimit: 10,
     otpmLimit: 12000,
-    timeoutMs: 6500,
-    priorityRank: 4,
+    timeoutMs: 9000,
+    priorityRank: 5,
   },
   {
     routeId: 'groq::qwen/qwen3.8-27b',
@@ -68,8 +77,8 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: 'qwen/qwen3.8-27b',
     rpmLimit: 15,
     otpmLimit: 900, // strict safety margin under 1000 OTPM cap
-    timeoutMs: 4500,
-    priorityRank: 5,
+    timeoutMs: 8000,
+    priorityRank: 6,
   },
   {
     routeId: 'gemini::gemini-2.5-flash',
@@ -77,8 +86,8 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     model: 'gemini-2.5-flash',
     rpmLimit: 15,
     otpmLimit: 60000,
-    timeoutMs: 6500,
-    priorityRank: 6,
+    timeoutMs: 9000,
+    priorityRank: 7,
   },
   {
     routeId: 'ollama::local',
@@ -87,7 +96,7 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     rpmLimit: 120,
     otpmLimit: 120000,
     timeoutMs: 10000,
-    priorityRank: 7,
+    priorityRank: 8,
   },
 ];
 
@@ -459,7 +468,12 @@ export async function executeBalancedAiCompletion(params: {
       metrics.failCount++;
       metrics.consecutiveErrors++;
       metrics.lastError = `HTTP ${status}: ${apiErr.slice(0, 140)}`;
-      metrics.cooldownUntilMs = Date.now() + parseRetryAfterMs(apiErr, status);
+      // Circuit-break disabled/revoked 401/403 API keys for 30 minutes so healthy providers & Ollama never stall
+      const cooldownMs =
+        status === 401 || status === 403 || /service account is deleted or disabled/i.test(apiErr)
+          ? 30 * 60 * 1000
+          : parseRetryAfterMs(apiErr, status);
+      metrics.cooldownUntilMs = Date.now() + cooldownMs;
       if (route.provider === 'ollama') cachedOllamaHealth = null;
 
       console.warn(`[AIGateway] Route ${route.routeId} paused -> failing over cleanly [${status}]:`, apiErr.slice(0, 140));
