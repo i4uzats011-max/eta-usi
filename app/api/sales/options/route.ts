@@ -63,7 +63,7 @@ export async function GET(req: NextRequest) {
       .filter((m: any) => typeof m === 'string' && m.trim().length > 0)
       .sort();
 
-    const payload = {
+    return {
       success: true,
       warehouses: warehouses.length > 0 ? warehouses : ['Guangzhou', 'Yiwu', 'Ningbo', 'Shenzhen', 'Foshan'],
       dates,
