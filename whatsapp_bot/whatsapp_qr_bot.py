@@ -1487,12 +1487,17 @@ def _extract_open_chat_phone(
                           const w = window.innerWidth || 1280;
                           const out = [];
                           const drawer = document.querySelector('[data-testid="chat-info-drawer"], [data-testid="contact-info-drawer"]');
-                          if (drawer) out.push(drawer.innerText || '');
-                          for (const el of document.querySelectorAll('section, aside, span[dir="auto"], a[href^="tel:"]')) {
-                            const r = el.getBoundingClientRect();
-                            if (r.width > 40 && r.left > w * 0.58) {
-                              const t = el.innerText || el.getAttribute('href') || '';
-                              if (t) out.push(t);
+                          if (drawer) {
+                            out.push(drawer.innerText || '');
+                          } else {
+                            // Never read #main chat bubbles (which contain 10-digit receipt numbers!)
+                            for (const el of document.querySelectorAll('section, aside, a[href^="tel:"]')) {
+                              if (el.closest('#main')) continue;
+                              const r = el.getBoundingClientRect();
+                              if (r.width > 40 && r.left > w * 0.62) {
+                                const t = el.innerText || el.getAttribute('href') || '';
+                                if (t) out.push(t);
+                              }
                             }
                           }
                           return out.join(' \\n ');
@@ -1500,7 +1505,8 @@ def _extract_open_chat_phone(
                     )
                     txt_s = str(drawer_txt or "")
                     if txt_s and not re.search(r"group\s*info|participants|members|created\s+by", txt_s, re.I):
-                        for m_d in re.finditer(r"(\+\d[\d\s\-]{7,16}\d|\b\d{10,13}\b)", txt_s):
+                        # Strictly match international +CC formatted phone numbers (never bare 10-digit receipt numbers or @lid IDs!)
+                        for m_d in re.finditer(r"(\+\d{1,3}[\s\-]?\d[\d\s\-]{7,14}\d)", txt_s):
                             digs = re.sub(r"\D", "", m_d.group(0))
                             if 10 <= len(digs) <= 15:
                                 d10 = digs[-10:]

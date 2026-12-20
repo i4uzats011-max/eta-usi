@@ -341,7 +341,8 @@ export async function analyzeWhatsappImageWithMlModel(params: {
       for (const gKey of geminiKeys) {
         if ((geminiVisionKeyDisabledUntil.get(gKey) || 0) > Date.now()) continue;
         try {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${gKey}`;
+          const gModel = (process.env.GEMINI_VISION_MODEL || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${gModel}:generateContent?key=${encodeURIComponent(gKey)}`;
           const resp = await axios.post(
             url,
             {

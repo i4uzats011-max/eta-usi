@@ -102,12 +102,21 @@ const DEFAULT_ROUTES: AiProviderRoute[] = [
     priorityRank: 5,
   },
   {
-    routeId: 'gemini::gemini-2.5-flash',
+    routeId: 'gemini::gemini-3.5-flash-lite',
     provider: 'gemini',
-    model: 'gemini-2.5-flash',
+    model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
     rpmLimit: 15,
     otpmLimit: 60000,
     timeoutMs: 9000,
+    priorityRank: 4,
+  },
+  {
+    routeId: 'gemini::gemini-3.5-flash',
+    provider: 'gemini',
+    model: 'gemini-3.5-flash',
+    rpmLimit: 10,
+    otpmLimit: 60000,
+    timeoutMs: 10000,
     priorityRank: 6,
   },
   {

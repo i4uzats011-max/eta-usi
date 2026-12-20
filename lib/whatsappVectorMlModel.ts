@@ -14,6 +14,7 @@ import DraftLoadingPlan from '@/models/DraftLoadingPlan';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import { executeDualAiCompletion } from '@/lib/dualAiService';
+import { parseProviderApiKeyList } from '@/lib/aiGatewayBalancer';
 import { resolveMultiSiteEtaWithMl } from '@/lib/multiSiteEtaTrackingMl';
 import { getLatestTradeNewsForContext } from '@/lib/tradeNewsService';
 import {
@@ -88,27 +89,31 @@ async function extractAnyWhatsappDocumentText(fileBase64?: string, fileName?: st
   if (buf.subarray(0, 4).toString('latin1') === '%PDF' || low.endsWith('.pdf')) {
     const r = await extractPdfTextWithFallback(buf, { maxChars: 6000 });
     if (r?.text) return `PDF(${safeName}): ${r.text.slice(0, 2500)}`;
-    // Fallback for scanned/complex PDFs via Gemini Flash PDF reader
+    // Fallback for scanned/complex PDFs via Gemini Flash PDF reader (multi-key rotation)
     try {
-      const geminiKey =
-        process.env.GEMINI_API_KEY ||
-        (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
-      if (geminiKey) {
-        const resp = await axios.post(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`,
-          {
-            contents: [{
-              parts: [
-                { text: `Extract all receipt numbers, shipment numbers, marks, items, quantities, CBM/KG, and questions from this document (${safeName}) concisely.` },
-                { inlineData: { mimeType: 'application/pdf', data: cleanB64 } },
-              ],
-            }],
-            generationConfig: { temperature: 0.1, maxOutputTokens: 300 },
-          },
-          { timeout: 14000 },
-        );
-        const gTxt = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-        if (gTxt) return `PDF-AI(${safeName}): ${gTxt.slice(0, 2500)}`;
+      const fallbackGemini = typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '';
+      const geminiKeys = parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], fallbackGemini);
+      const gModel = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+      for (const gk of geminiKeys) {
+        try {
+          const resp = await axios.post(
+            `https://generativelanguage.googleapis.com/v1beta/models/${gModel}:generateContent?key=${encodeURIComponent(gk)}`,
+            {
+              contents: [{
+                parts: [
+                  { text: `Extract all receipt numbers, shipment numbers, marks, items, quantities, CBM/KG, and questions from this document (${safeName}) concisely.` },
+                  { inlineData: { mimeType: 'application/pdf', data: cleanB64 } },
+                ],
+              }],
+              generationConfig: { temperature: 0.1, maxOutputTokens: 300 },
+            },
+            { timeout: 14000 },
+          );
+          const gTxt = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+          if (gTxt) return `PDF-AI(${safeName}): ${gTxt.slice(0, 2500)}`;
+        } catch {
+          // try next Gemini key
+        }
       }
     } catch {
       // ignore fallback error
@@ -157,29 +162,33 @@ export async function transcribeWhatsappAudioNote(audioBase64?: string, audioMim
   const mime = String(audioMimeType || 'audio/ogg').split(';')[0].trim() || 'audio/ogg';
 
   try {
-    const geminiKey =
-      process.env.GEMINI_API_KEY ||
-      (typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '');
-    if (geminiKey) {
-      const resp = await axios.post(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey.trim()}`,
-        {
-          contents: [
-            {
-              parts: [
-                {
-                  text: 'Transcribe this customer WhatsApp voice note accurately in original Hindi/Hinglish/English words. Preserve every spoken receipt number, tracking code (like USSI-380), item name, carton/KG/CBM number, or question verbatim. Return ONLY the transcript text.',
-                },
-                { inlineData: { mimeType: mime, data: cleanB64 } },
-              ],
-            },
-          ],
-          generationConfig: { temperature: 0.05, maxOutputTokens: 260 },
-        },
-        { timeout: 15000 },
-      );
-      const t = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-      if (t) return t;
+    const fallbackGemini = typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '';
+    const geminiKeys = parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], fallbackGemini);
+    const gModel = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+    for (const gk of geminiKeys) {
+      try {
+        const resp = await axios.post(
+          `https://generativelanguage.googleapis.com/v1beta/models/${gModel}:generateContent?key=${encodeURIComponent(gk)}`,
+          {
+            contents: [
+              {
+                parts: [
+                  {
+                    text: 'Transcribe this customer WhatsApp voice note accurately in original Hindi/Hinglish/English words. Preserve every spoken receipt number, tracking code (like USSI-380), item name, carton/KG/CBM number, or question verbatim. Return ONLY the transcript text.',
+                  },
+                  { inlineData: { mimeType: mime, data: cleanB64 } },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.05, maxOutputTokens: 260 },
+          },
+          { timeout: 15000 },
+        );
+        const t = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+        if (t) return t;
+      } catch {
+        // try next Gemini key
+      }
     }
   } catch {
     // fallback to Whisper below
