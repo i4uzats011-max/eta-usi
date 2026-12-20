@@ -60,10 +60,10 @@ async function fetchJson(url, options = {}, timeoutMs = 20000) {
 
 async function ensureCoreServicesHealthy() {
   const actions = [];
-  const health = await fetchJson('http://127.0.0.1:3000/api/health', {}, 8000);
+  const health = await fetchJson('http://127.0.0.1:3000/', {}, 8000);
   if (!health.ok) {
     actions.push('restarted_pm2_eta_usi');
-    safeExec('pm2 restart eta-usi || pm2 start npm --name eta-usi -- start');
+    safeExec('pm2 restart eta-usi || pm2 start ecosystem.config.js');
   }
   const ollama = await fetchJson('http://127.0.0.1:11434/api/tags', {}, 5000);
   if (!ollama.ok) {
