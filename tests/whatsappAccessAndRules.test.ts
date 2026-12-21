@@ -18,6 +18,22 @@ import {
   containsWhatsappCustomerPrivateData,
   detectExtraCustomerLanguageName,
 } from '@/lib/whatsappVectorMlModel';
+import {
+  clearVipMarkaSessionMemory,
+  executeVipMarkaSelectionReport,
+} from '@/lib/vipMarkaSelectionWorkflow';
+import {
+  decideStaffVipApproval,
+  getStaffApprovalQueue,
+  getVerifiedCustomerReceiptsFromGroupIntelligence,
+  isParticipantClassifiedStaff,
+  saveGroupIntelligenceState,
+  syncWhatsappGroupIntelligence,
+} from '@/lib/whatsappGroupIntelligence';
+import {
+  didUserExplicitlyRequestExactLocation,
+  stripPrivateLocationFromText,
+} from '@/lib/whatsappUserPreferenceMl';
 import { scoreWhatsappImageFeatures } from '@/lib/whatsappImageMlModel';
 import { bumpAppCacheVersion } from '@/lib/redis';
 import Shipment from '@/models/Shipment';
@@ -201,6 +217,140 @@ test(
         isDelivered: false,
         status: 'In Transit',
       },
+      {
+        _id: 'sh_h2a_1',
+        receipt: '261216001',
+        warehouse: 'YIWU',
+        party: 'H2A IMPEX',
+        mainMarka: 'H2A',
+        partyPhone: '9900000801',
+        english: 'Power Tools',
+        quantity: 30,
+        weight: 300,
+        volume: 2.1,
+        cbm: 2.1,
+        container: 'USSI-380',
+        containerNumber: 'MSCU1234567',
+        shippedFrom: 'NINGBO',
+        shippedTo: 'KHATUWAS',
+        currentLocation: 'KHATUWAS ICD',
+        eta: '2027-01-12',
+        isDelivered: false,
+        status: 'In Transit',
+        salesRate: '72/kg',
+      },
+      {
+        _id: 'sh_h2a_2',
+        receipt: '261216002',
+        warehouse: 'GUANGZHOU',
+        party: 'H2A DELHI',
+        mainMarka: 'H2A-01',
+        partyPhone: '9900000802',
+        english: 'Hardware Hinges',
+        quantity: 50,
+        weight: 410,
+        volume: 3.4,
+        cbm: 3.4,
+        container: 'USSI-383',
+        containerNumber: 'MSCU9876543',
+        shippedFrom: 'NANSHA',
+        shippedTo: 'MUNDRA',
+        currentLocation: 'MUNDRA PORT',
+        eta: '2027-01-18',
+        isDelivered: false,
+        status: 'In Transit',
+      },
+      {
+        _id: 'sh_h2a_3',
+        receipt: '261216003',
+        warehouse: 'YIWU',
+        party: 'H2A OLD',
+        mainMarka: 'H2A-DEL',
+        partyPhone: '9900000803',
+        english: 'Kitchen Ware',
+        quantity: 25,
+        weight: 190,
+        volume: 1.8,
+        cbm: 1.8,
+        container: 'USSI-350',
+        shippedTo: 'TKD',
+        currentLocation: 'DELIVERED',
+        eta: '2026-11-20',
+        deliveryDate: '2026-11-22',
+        isDelivered: true,
+        status: 'Delivered',
+      },
+      {
+        _id: 'sh_h2a_4',
+        receipt: '261216004',
+        warehouse: 'SHENZHEN',
+        party: 'ABC H2A',
+        mainMarka: 'ABC-H2A',
+        partyPhone: '9900000804',
+        english: 'Solar Lamps',
+        quantity: 40,
+        weight: 320,
+        volume: 2.5,
+        cbm: 2.5,
+        container: 'USSI-383',
+        shippedTo: 'KHATUWAS',
+        currentLocation: 'NHAVA SHEVA',
+        eta: '2027-01-20',
+        isDelivered: false,
+        status: 'In Transit',
+      },
+      {
+        _id: 'sh_siraj_1',
+        receipt: '261217001',
+        warehouse: 'YIWU',
+        party: 'SIRAJ TRADERS',
+        mainMarka: 'SIRAJ',
+        partyPhone: '9900000901',
+        english: 'Glass Bottles',
+        quantity: 60,
+        weight: 450,
+        volume: 3.1,
+        cbm: 3.1,
+        container: 'USSI-380',
+        eta: '2027-01-25',
+        isDelivered: false,
+        status: 'In Transit',
+      },
+      {
+        _id: 'sh_siraj_2',
+        receipt: '261217002',
+        warehouse: 'GUANGZHOU',
+        party: 'SIRAJ DELHI',
+        mainMarka: 'SIRAJ-DEL',
+        partyPhone: '9900000902',
+        english: 'Ceramic Mugs',
+        quantity: 45,
+        weight: 360,
+        volume: 2.4,
+        cbm: 2.4,
+        container: 'USSI-383',
+        eta: '2027-01-28',
+        isDelivered: false,
+        status: 'In Transit',
+      },
+    ];
+
+    const sampleWarehouseReceipts = [
+      {
+        _id: 'wh_h2a_1',
+        receipt: '261216901',
+        warehouse: 'RS-21',
+        date: '2026-12-19',
+        party: 'H2A IMPEX',
+        mainMarka: 'H2A',
+        english: 'LED Drivers',
+        quantity: 20,
+        loadedQuantity: 0,
+        remainingQuantity: 20,
+        weight: 160,
+        volume: 1.2,
+        status: 'In Stock',
+      },
     ];
 
     const sampleContainers = [
@@ -285,8 +435,15 @@ test(
       stubModel(Shipment, 'Shipment', 'findOne', (filter: any) =>
         makeChainQuery(sampleShipments.find((d) => matchSimpleFilter(d, filter)) || null),
       );
-      stubModel(WarehouseReceipt, 'WarehouseReceipt', 'find', () => makeChainQuery([]));
-      stubModel(WarehouseReceipt, 'WarehouseReceipt', 'findOne', () => makeChainQuery(null));
+      stubModel(WarehouseReceipt, 'WarehouseReceipt', 'find', (filter: any) =>
+        makeChainQuery(sampleWarehouseReceipts.filter((d) => matchSimpleFilter(d, filter))),
+      );
+      stubModel(WarehouseReceipt, 'WarehouseReceipt', 'findOne', (filter: any) =>
+        makeChainQuery(sampleWarehouseReceipts.find((d) => matchSimpleFilter(d, filter)) || null),
+      );
+      stubModel(Container, 'Container', 'find', (filter: any) =>
+        makeChainQuery(sampleContainers.filter((d) => matchSimpleFilter(d, filter))),
+      );
       stubModel(Container, 'Container', 'findOne', (filter: any) =>
         makeChainQuery(sampleContainers.find((d) => matchSimpleFilter(d, filter)) || null),
       );
@@ -450,34 +607,68 @@ test(
       assert.doesNotMatch(deniedMarka.replyText, /261215042|LED Ceiling|120 CTN|tok_kks_existing/);
       assert.match(deniedMarka.replyText, /Receipt Number|Container Code|profile/i);
 
-      // 4b. Non-VIP Marka query WITH registered phone (9900000001) -> eligible! Public summary + existing link, zero private leaks
-      const eligiblePhoneMarka = await analyzeAndRespondWhatsappQuery({
+      // 4b. Non-VIP Marka query WITH registered phone (9900000001) -> STILL BLOCKED (Marka search is strictly VIP-only!)
+      const blockedPhoneMarka = await analyzeAndRespondWhatsappQuery({
         chatKey: '919900000001@c.us',
         senderPhone: '9900000001',
         messageText: 'Marka KKS कब आएगा?',
         dryRun: true,
         noCopy: true,
       });
-      assert.equal(eligiblePhoneMarka.shouldReply, true);
-      assert.equal(eligiblePhoneMarka.suppressAutoAck, false);
-      assert.match(eligiblePhoneMarka.replyText, /KKS/);
-      assert.match(eligiblePhoneMarka.replyText, /261215042/);
-      assert.match(eligiblePhoneMarka.replyText, /\/track\/tok_kks_existing/);
-      assert.match(eligiblePhoneMarka.replyText, /Add Receipt/);
-      assert.doesNotMatch(eligiblePhoneMarka.replyText, /MBL-SECRET-9988|KHATUWAS|185000/i);
+      assert.equal(blockedPhoneMarka.shouldReply, true);
+      assert.equal(blockedPhoneMarka.suppressAutoAck, true);
+      assert.doesNotMatch(blockedPhoneMarka.replyText, /261215042|LED Ceiling|120 CTN|tok_kks_existing/);
+      assert.match(blockedPhoneMarka.replyText, /VIP|रसीद नंबर|Receipt Number/i);
 
-      // 4c. Non-VIP Marka query verified ONLY via authentic receipt image stored in chat history (9822233344) -> eligible!
-      const eligibleDocMarka = await analyzeAndRespondWhatsappQuery({
+      // 4c. Non-VIP Marka query even with prior authentic image in history (9822233344) -> STILL BLOCKED (VIP-only Marka policy!)
+      const blockedDocMarka = await analyzeAndRespondWhatsappQuery({
         chatKey: 'verified_img_chat',
         senderPhone: '9822233344',
         messageText: 'Marka KKS shipment status?',
         dryRun: true,
         noCopy: true,
       });
-      assert.equal(eligibleDocMarka.shouldReply, true);
-      assert.equal(eligibleDocMarka.suppressAutoAck, false);
-      assert.match(eligibleDocMarka.replyText, /261215042/);
-      assert.match(eligibleDocMarka.replyText, /\/track\/tok_kks_existing/);
+      assert.equal(blockedDocMarka.shouldReply, true);
+      assert.equal(blockedDocMarka.suppressAutoAck, true);
+      assert.doesNotMatch(blockedDocMarka.replyText, /261215042|LED Ceiling|tok_kks_existing/);
+
+      // 4d. Group messaging is strictly DISABLED for ALL chats (including VIP numbers!)
+      const grpVipBlocked = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'Dispatch Team Group',
+        senderName: 'Boss',
+        senderPhone: '9266120876',
+        isGroupChat: true,
+        messageText: 'USSI-380 eta',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(grpVipBlocked.shouldReply, false);
+      assert.equal(grpVipBlocked.replyText, '');
+
+      // 4e. Public Bare "ETA" requires >=95% phone-linked verification & outputs ONLY Container + Arrival Date (zero Marka/Receipt/Item/Link)
+      const phoneBareEta = await analyzeAndRespondWhatsappQuery({
+        chatKey: '919900000001@c.us',
+        senderPhone: '9900000001',
+        messageText: 'ETA',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(phoneBareEta.shouldReply, true);
+      assert.ok(phoneBareEta.confidenceScore >= 0.95, `Expected >=0.95 confidence, got ${phoneBareEta.confidenceScore}`);
+      assert.match(phoneBareEta.replyText, /USSI-380/);
+      assert.doesNotMatch(phoneBareEta.replyText, /KKS|261215042|LED|tok_kks_existing|MSCU1234567|KHATUWAS/i);
+
+      const unlinkedBareEta = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'unlinked_bare_eta_user',
+        senderPhone: '9811122233',
+        messageText: 'ETA',
+        recentChatContext: 'Client: Receipt 261215042 status?\nMe: Receipt #261215042 transit',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(unlinkedBareEta.shouldReply, true);
+      assert.doesNotMatch(unlinkedBareEta.replyText, /USSI-380|261215042|KKS/i);
+      assert.match(unlinkedBareEta.replyText, /Receipt Number|रसीद नंबर/i);
 
       // 5. Multilingual support verification (Chinese, Tamil, Punjabi, Hindi, Gujarati detection)
       const zhRes = await analyzeAndRespondWhatsappQuery({
@@ -522,12 +713,12 @@ test(
       });
       assert.equal(privUnopened.shouldReply, false);
 
-      // 7. VIP lowercase/partial marka ("ecc" -> matches "ECC-DEL") returns full details without silent miss
+      // 7. VIP lowercase/partial marka ("ecc" -> single matching mainMarka "ECC-DEL") returns full details without silent miss
       const vipEccRes = await analyzeAndRespondWhatsappQuery({
         chatKey: 'Boss ECC',
         senderName: 'Boss',
         senderPhone: '9266120876',
-        messageText: 'ecc',
+        messageText: 'ecc bl and rate',
         dryRun: true,
         noCopy: true,
       });
@@ -535,6 +726,237 @@ test(
       assert.equal(vipEccRes.isVipFullAccess, true);
       assert.equal(vipEccRes.replySource, 'VIP_FULL_ACCESS');
       assert.match(vipEccRes.replyText, /261215777|ECC-DEL|MBL-ECC-777/);
+      // Exact location/port (KHATUWAS) MUST stay hidden unless explicitly asked!
+      assert.doesNotMatch(vipEccRes.replyText, /KHATUWAS/i);
+
+      // 8. VIP Multi-Marka Numbered Hierarchy ("H2A" -> 1..4 + 0 All + 0T All Transit + loading list + PNG/JPG/Excel + On-Demand Location)
+      clearVipMarkaSessionMemory();
+      const vipPhone = '8383897299';
+      const step1 = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'H2A',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(step1.shouldReply, true);
+      assert.match(step1.replyText, /1\.\s*\*H2A\*/);
+      assert.match(step1.replyText, /2\.\s*\*H2A-01\*/);
+      assert.match(step1.replyText, /3\.\s*\*H2A-DEL\*/);
+      assert.match(step1.replyText, /4\.\s*\*ABC-H2A\*/);
+      assert.match(step1.replyText, /\*0\*/);
+      assert.match(step1.replyText, /\*0T\*/);
+
+      // Select "1 2 3" (without transit -> shows both In Transit & Delivered for #1, #2, #3; hides exact port location!)
+      const step2 = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: '1 2 3',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(step2.shouldReply, true);
+      assert.match(step2.replyText, /261216001/);
+      assert.match(step2.replyText, /261216002/);
+      assert.match(step2.replyText, /261216003/);
+      assert.doesNotMatch(step2.replyText, /261216004/);
+      assert.doesNotMatch(step2.replyText, /KHATUWAS|MUNDRA|NHAVA SHEVA|TKD/i);
+
+      // Follow-up: "transit wale hi goods dene do" -> narrows active selection (1,2,3) to In Transit only (drops #3 Delivered)
+      const step3 = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'transit wale hi goods dene do',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(step3.replyText, /261216001/);
+      assert.match(step3.replyText, /261216002/);
+      assert.doesNotMatch(step3.replyText, /261216003/);
+
+      // Select "0" -> ALL 4 Markas (All Statuses)
+      const step4All = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: '0',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(step4All.replyText, /261216001/);
+      assert.match(step4All.replyText, /261216003/);
+      assert.match(step4All.replyText, /261216004/);
+
+      // Select "0T" -> ALL Markas, In Transit Only (excludes #3 Delivered)
+      const step5ZeroT = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: '0T',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(step5ZeroT.replyText, /261216001/);
+      assert.match(step5ZeroT.replyText, /261216002/);
+      assert.match(step5ZeroT.replyText, /261216004/);
+      assert.doesNotMatch(step5ZeroT.replyText, /261216003/);
+
+      // Select "1 4 loading list" -> Loading List mode
+      const step6Loading = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: '1 4 loading list',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(step6Loading.replyText, /Loading List/i);
+      assert.match(step6Loading.replyText, /261216001/);
+      assert.match(step6Loading.replyText, /261216004/);
+      assert.doesNotMatch(step6Loading.replyText, /261216002|261216003/);
+
+      // Explicit exact location follow-up ("1 exactly kahan hai?") -> reveals KHATUWAS ICD on demand!
+      const step7ExactLoc = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: '1 exactly kahan hai?',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(step7ExactLoc.replyText, /KHATUWAS/i);
+
+      // Export PNG + JPG + Excel + PDF spec & On-Demand Location stripping check
+      assert.equal(didUserExplicitlyRequestExactLocation('H2A 1 2 4'), false);
+      assert.equal(didUserExplicitlyRequestExactLocation('USSI-380 exactly kahan hai?'), true);
+      assert.equal(stripPrivateLocationFromText('Container USSI-380 at Khatuwas ICD', true).includes('Khatuwas'), false);
+
+      const exportSpec = await executeVipMarkaSelectionReport({
+        selectedMarkas: ['H2A', 'ABC-H2A'],
+        transitOnly: true,
+        mode: 'loading_list',
+        wantsJpg: true,
+        wantsPng: true,
+        wantsExcel: true,
+        wantsPdf: true,
+        wantsAllFormats: false,
+        userPrefs: {
+          userKey: vipPhone,
+          excludedColumns: [],
+          includedColumns: [],
+          hideActualContainer: false,
+          preferredFormat: '',
+          customInstructions: [],
+          updatedAt: '',
+        },
+        allowActualContainerOnDemand: false,
+        allowExactLocationOnDemand: false,
+        dryRun: false,
+      });
+      assert.ok(exportSpec.attachmentsToSend.some((a) => a.mimeType === 'image/png' && a.renderPngHtml));
+      assert.ok(exportSpec.attachmentsToSend.some((a) => a.mimeType === 'image/jpeg' && a.renderJpgHtml));
+      assert.ok(exportSpec.attachmentsToSend.some((a) => a.originalName.endsWith('.xlsx')));
+      assert.ok(exportSpec.attachmentsToSend.some((a) => a.originalName.endsWith('.pdf')));
+      assert.equal('Location' in exportSpec.reportRows[0], false);
+      assert.equal('ISO' in exportSpec.reportRows[0], false);
+      // 9. Warehouse details mode + Devanagari ("मार्का सिराज") + incomplete spelling ("SRJ") + Hindi "H2A मार्का। डिटेल्स"
+      const step8Wh = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: '1 warehouse details',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(step8Wh.replyText, /Warehouse Details/i);
+      assert.match(step8Wh.replyText, /261216901/);
+      assert.match(step8Wh.replyText, /RS-21/);
+
+      const hindiMarkaPrompt = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP H2A Hindi',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'H2A मार्का। डिटेल्स',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(hindiMarkaPrompt.replyText, /1\.\s*\*H2A\*/);
+      assert.match(hindiMarkaPrompt.replyText, /4\.\s*\*ABC-H2A\*/);
+
+      const devanagariSiraj = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP Siraj Hindi',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'मार्का सिराज',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(devanagariSiraj.replyText, /1\.\s*\*SIRAJ\*/);
+      assert.match(devanagariSiraj.replyText, /2\.\s*\*SIRAJ-DEL\*/);
+
+      const fuzzySrj = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP Siraj Fuzzy',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'marka SRJ',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(fuzzySrj.replyText, /1\.\s*\*SIRAJ\*/);
+      assert.match(fuzzySrj.replyText, /2\.\s*\*SIRAJ-DEL\*/);
+
+      // 10. Customer-Share-Safe ("to share" / "share karne ke liye") hides Rate, Cost, B/L, ISO, Location, Party
+      const shareExport = await executeVipMarkaSelectionReport({
+        selectedMarkas: ['H2A'],
+        transitOnly: false,
+        mode: 'loading_list',
+        wantsJpg: false,
+        wantsPng: false,
+        wantsExcel: false,
+        wantsPdf: true,
+        wantsAllFormats: false,
+        userPrefs: {
+          userKey: vipPhone,
+          excludedColumns: [],
+          includedColumns: [],
+          hideActualContainer: false,
+          preferredFormat: '',
+          customInstructions: [],
+          updatedAt: '',
+        },
+        allowActualContainerOnDemand: true,
+        allowExactLocationOnDemand: true,
+        customerShareSafe: true,
+        dryRun: false,
+      });
+      assert.ok(shareExport.reportRows.length > 0);
+      assert.equal('Party' in shareExport.reportRows[0], false);
+      assert.equal('ISO' in shareExport.reportRows[0], false);
+      assert.equal('Location' in shareExport.reportRows[0], false);
+      assert.equal('Rate' in shareExport.reportRows[0], false);
+      for (const att of shareExport.attachmentsToSend) {
+        if (fs.existsSync(att.filePath)) fs.unlinkSync(att.filePath);
+      }
+
+      // 11. VIP Problem Feedback ("H2A marka problem not showing" / screenshot caption) auto-logs & diagnoses
+      const probRes = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP Problem Chat',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'H2A marka problem not showing',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(probRes.shouldReply, true);
+      assert.match(probRes.replyText, /Problem Logged & Learned/i);
+      assert.match(probRes.replyText, /H2A/);
+
+      for (const att of exportSpec.attachmentsToSend) {
+        if (fs.existsSync(att.filePath)) fs.unlinkSync(att.filePath);
+      }
     } finally {
       for (const [obj, key, orig] of patches.reverse()) {
         obj[key] = orig;
@@ -571,3 +993,115 @@ test('All-Image ML classifier categorizes receipt slips, carton marka marks, and
   assert.equal(productFeat.category, 'PRODUCT_RATE_PHOTO');
   assert.equal(productFeat.itemName, 'Men Running Shoes');
 });
+
+test(
+  'Group intelligence stays read-only, flags >4-group staff for manual VIP approval (never >10 auto-VIP), and isolates customer receipts',
+  withPreservedRegistryFile(async () => {
+    const intelPath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_group_intelligence.json');
+    const hadIntel = fs.existsSync(intelPath);
+    const prevIntelRaw = hadIntel ? fs.readFileSync(intelPath, 'utf-8') : '';
+    try {
+      await saveGroupIntelligenceState({
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        groups: {},
+        participants: {},
+        customerProfiles: {},
+      });
+
+      const fourGroups = Array.from({ length: 4 }, (_, i) => ({
+        groupJid: `12036300000000000${i + 1}@g.us`,
+        groupName: `Customer Group ${i + 1}`,
+        participants: [
+          { phone: '+91 98111 00004', name: 'Customer FourGroups' },
+          { phone: '+91 98222 00005', name: 'Staff FiveGroups' },
+        ],
+      }));
+      const fifthGroup = {
+        groupJid: '120363000000000005@g.us',
+        groupName: 'Internal Staff Group 5',
+        participants: [{ phone: '+91 98222 00005', name: 'Staff FiveGroups' }],
+      };
+
+      const res = await syncWhatsappGroupIntelligence({
+        groups: [...fourGroups, fifthGroup],
+        observedMessages: [
+          {
+            chatKey: 'Customer Group 1',
+            chatJid: '120363000000000001@g.us',
+            isGroup: true,
+            senderPhone: '9811100004',
+            senderName: 'Customer FourGroups',
+            text: 'Receipt 261216001 S2A status?',
+          },
+          {
+            chatKey: 'Customer FourGroups',
+            chatJid: '919811100004@c.us',
+            isGroup: false,
+            senderPhone: '9811100004',
+            senderName: 'Customer FourGroups',
+            text: 'ETA 261216001',
+          },
+          {
+            chatKey: 'Customer Group 1',
+            chatJid: '120363000000000001@g.us',
+            isGroup: true,
+            senderPhone: '9822200005',
+            senderName: 'Staff FiveGroups',
+            text: 'Check 261216099',
+          },
+        ],
+      });
+
+      assert.equal(res.totalGroups, 5);
+      assert.equal(res.totalStaffDetected, 1);
+
+      const custStaff = await isParticipantClassifiedStaff('9811100004');
+      assert.equal(custStaff.isStaff, false);
+      assert.equal(custStaff.groupCount, 4);
+
+      const custReceipts = await getVerifiedCustomerReceiptsFromGroupIntelligence('9811100004');
+      assert.equal(custReceipts.isStaffExcluded, false);
+      assert.ok(custReceipts.receipts.includes('261216001'));
+      assert.ok(custReceipts.confidence >= 0.95);
+
+      const staffCheck = await isParticipantClassifiedStaff('9822200005');
+      assert.equal(staffCheck.isStaff, true);
+      assert.equal(staffCheck.groupCount, 5);
+      assert.equal(staffCheck.approvalStatus, 'pending_approval');
+
+      // Staff >4 groups (or even >10 groups) MUST NOT receive auto-VIP without manual Approve click
+      assert.equal((await isWhatsappFullAccessPhone('9822200005')).isVip, false);
+      const staffReceipts = await getVerifiedCustomerReceiptsFromGroupIntelligence('9822200005');
+      assert.equal(staffReceipts.isStaffExcluded, true);
+      assert.deepEqual(staffReceipts.receipts, []);
+
+      const queueBefore = await getStaffApprovalQueue();
+      assert.equal(queueBefore.thresholdGroups, 4);
+      assert.equal(queueBefore.pendingCount, 1);
+      assert.equal(queueBefore.candidates[0]?.phone10, '9822200005');
+
+      const approved = await decideStaffVipApproval({
+        participantKey: '9822200005',
+        decision: 'approve',
+        decidedBy: 'test_admin',
+      });
+      assert.equal(approved.ok, true);
+      assert.equal(approved.entry?.approvalStatus, 'approved');
+      assert.equal((await isWhatsappFullAccessPhone('9822200005')).isVip, true);
+    } finally {
+      await saveGroupIntelligenceState({
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        groups: {},
+        participants: {},
+        customerProfiles: {},
+      });
+      if (hadIntel) {
+        fs.writeFileSync(intelPath, prevIntelRaw, 'utf-8');
+      } else if (fs.existsSync(intelPath)) {
+        fs.unlinkSync(intelPath);
+      }
+    }
+  }),
+);

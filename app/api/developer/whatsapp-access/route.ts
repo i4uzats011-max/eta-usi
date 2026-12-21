@@ -6,6 +6,7 @@ import {
   getWhatsappFullAccessNumbers,
   removeWhatsappFullAccessNumber,
 } from '@/lib/whatsappAccessRegistry';
+import { decideStaffVipApproval, getStaffApprovalQueue } from '@/lib/whatsappGroupIntelligence';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,12 +28,16 @@ export async function GET(req: NextRequest) {
   if (!auth.ok) return auth.res;
 
   await connectToDatabase().catch(() => {});
-  const numbers = await getWhatsappFullAccessNumbers(true);
+  const [numbers, staffQueue] = await Promise.all([
+    getWhatsappFullAccessNumbers(true),
+    getStaffApprovalQueue().catch(() => null),
+  ]);
   return NextResponse.json({
     success: true,
     appliesToAllWhatsappLogins: true,
     noPrivacyRestrictions: true,
     numbers,
+    staffApprovalQueue: staffQueue,
   });
 }
 
@@ -43,6 +48,29 @@ export async function POST(req: NextRequest) {
   try {
     await connectToDatabase().catch(() => {});
     const body = await req.json().catch(() => ({}));
+    const action = String(body?.action || '').trim();
+    if (action === 'approve_staff_vip' || action === 'reject_staff_vip') {
+      const decRes = await decideStaffVipApproval({
+        participantKey: String(body?.participantKey || body?.phone || ''),
+        phone: body?.phone ? String(body.phone) : undefined,
+        decision: action === 'approve_staff_vip' ? 'approve' : 'reject',
+        decidedBy: auth.user.username || 'developer',
+      });
+      const numbers = await getWhatsappFullAccessNumbers(true);
+      if (!decRes.ok) {
+        return NextResponse.json(
+          { success: false, error: decRes.error, numbers, staffApprovalQueue: decRes.queue },
+          { status: 400 },
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        entry: decRes.entry,
+        numbers,
+        staffApprovalQueue: decRes.queue,
+      });
+    }
+
     const phone = String(body?.phone || '').trim();
     const label = String(body?.label || '').trim();
 

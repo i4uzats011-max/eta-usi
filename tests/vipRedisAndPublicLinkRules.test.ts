@@ -546,3 +546,70 @@ test('Adaptive Computation, MoE Sparse Router, Distillation Auto-Rollback, Reaso
   assert.equal(trail.steps.length, 2);
   assert.equal(trail.moeDecision.primaryExpert, 'receipt_ocr_vision_expert');
 });
+
+test('VIP ETA JPG/Excel 8-column layout keeps Container visible and supports dynamic Add/Remove columns', async () => {
+  const etaRows = [
+    {
+      Receipt: '261216001',
+      Warehouse: 'YIWU',
+      Container: 'USSI-380',
+      Goods: 'Power Tools',
+      CBM: 2.1,
+      Weight: 300,
+      Carton: 30,
+      Date: '2027-01-12',
+    },
+    {
+      Receipt: '261216002',
+      Warehouse: 'GUANGZHOU',
+      Container: 'USSI-383',
+      Goods: 'Hardware Hinges',
+      CBM: 3.4,
+      Weight: 410,
+      Carton: 50,
+      Date: '2027-01-18',
+    },
+  ];
+
+  // Exact column order + Container visibility + Weight/Carton totals in JPG table HTML
+  assert.deepEqual(Object.keys(etaRows[0]), ['Receipt', 'Warehouse', 'Container', 'Goods', 'CBM', 'Weight', 'Carton', 'Date']);
+  const etaJpg = generateVipJpgReportSpec({ title: 'H2A ETA Report', filePrefix: 'test_eta_cols', rows: etaRows });
+  assert.ok(etaJpg && etaJpg.renderJpgHtml);
+  assert.ok(etaJpg.renderJpgHtml.includes('>Container<'));
+  assert.ok(etaJpg.renderJpgHtml.includes('USSI-380'));
+  assert.ok(etaJpg.renderJpgHtml.includes('>Weight<'));
+  assert.ok(etaJpg.renderJpgHtml.includes('>Carton<'));
+  assert.ok(etaJpg.renderJpgHtml.includes('80 CTN') || etaJpg.renderJpgHtml.includes('>80<'));
+
+  // Dynamic "remove the date" and "add the date" column preferences
+  const prefPath = `${process.cwd()}/ml_customs/data/whatsapp_user_preferences.json`;
+  const hadPref = fs.existsSync(prefPath);
+  const prevPrefRaw = hadPref ? fs.readFileSync(prefPath, 'utf-8') : '';
+  const uniqueUser = `eta_col_pref_${Date.now()}`;
+  try {
+    const removedPref = await learnUserWhatsappPreferencesFromMessage({
+      phoneOrChatKey: uniqueUser,
+      rawText: 'remove the date and remove warehouse',
+    });
+    assert.ok(removedPref.profile.excludedColumns.includes('Date'));
+    assert.ok(removedPref.profile.excludedColumns.includes('Warehouse'));
+    const afterRemove = applyUserPreferencesToReportRows(etaRows, removedPref.profile);
+    assert.equal('Date' in afterRemove[0], false);
+    assert.equal('Warehouse' in afterRemove[0], false);
+    assert.equal(afterRemove[0].Container, 'USSI-380');
+    assert.equal(afterRemove[0].Carton, 30);
+
+    const addedBackPref = await learnUserWhatsappPreferencesFromMessage({
+      phoneOrChatKey: uniqueUser,
+      rawText: 'add the date',
+    });
+    assert.equal(addedBackPref.profile.excludedColumns.includes('Date'), false);
+    assert.ok(addedBackPref.profile.excludedColumns.includes('Warehouse'));
+    const afterAddBack = applyUserPreferencesToReportRows(etaRows, addedBackPref.profile);
+    assert.equal(afterAddBack[0].Date, '2027-01-12');
+    assert.equal('Warehouse' in afterAddBack[0], false);
+  } finally {
+    if (hadPref) fs.writeFileSync(prefPath, prevPrefRaw, 'utf-8');
+    else if (fs.existsSync(prefPath)) fs.unlinkSync(prefPath);
+  }
+});

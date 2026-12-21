@@ -737,7 +737,7 @@ def _delete_last_outgoing_message_for_everyone(page: Any) -> bool:
 
 
 def _render_html_to_jpg_file(page: Any, html_content: str, out_path: str) -> bool:
-    """Renders a styled VIP report HTML table to a crisp high-res JPG image via Playwright Chromium."""
+    """Renders a styled VIP report HTML table to a crisp high-res JPG or PNG image via Playwright Chromium."""
     if not html_content or not out_path:
         return False
     tmp_page = None
@@ -746,10 +746,13 @@ def _render_html_to_jpg_file(page: Any, html_content: str, out_path: str) -> boo
         tmp_page = page.context.new_page()
         tmp_page.set_viewport_size({"width": 1280, "height": 840})
         tmp_page.set_content(html_content, wait_until="load", timeout=10000)
-        tmp_page.screenshot(path=out_path, type="jpeg", quality=92, full_page=True)
+        if out_path.lower().endswith(".png"):
+            tmp_page.screenshot(path=out_path, type="png", full_page=True)
+        else:
+            tmp_page.screenshot(path=out_path, type="jpeg", quality=92, full_page=True)
         return os.path.exists(out_path) and os.path.getsize(out_path) > 500
     except Exception as exc:
-        print(f"[WHATSAPP JPG RENDER ERROR]: {exc}", flush=True)
+        print(f"[WHATSAPP IMAGE RENDER ERROR]: {exc}", flush=True)
         return False
     finally:
         try:
@@ -1697,30 +1700,200 @@ def _mark_existing_coordinator_ack_chats_unread(
 
 
 def _is_open_chat_group(page: Any, bubbles: Optional[List[Dict[str, Any]]] = None, header_title: str = "") -> bool:
-    """Strictly detects whether the active WhatsApp chat is a Group chat (multiple members / @g.us) so personal phone auto-linking NEVER runs on groups."""
+    """Strictly detects whether the active WhatsApp chat is a Group chat (@g.us JID, header participants/avatar, multi-sender bubbles, IndexedDB) so machine replies NEVER go to groups."""
     for b in (bubbles or []):
         if "@g.us" in str(b.get("msgUid") or "").lower():
             return True
     try:
-        hdr_sub = page.evaluate(
-            """() => {
+        hdr_info = page.evaluate(
+            """async (title) => {
               const hdr = document.querySelector('#main header');
-              return hdr ? (hdr.innerText || '') : '';
-            }"""
+              const hdrText = hdr ? (hdr.innerText || '') : '';
+              const hasGroupIcon = !!(hdr && hdr.querySelector('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]'));
+              let idbIsGroup = false;
+              try {
+                const want = String(title || '').trim().toLowerCase();
+                if (want && typeof indexedDB !== 'undefined') {
+                  for (const dbName of ['model-storage', 'wawc']) {
+                    const db = await new Promise((resolve) => {
+                      try {
+                        const req = indexedDB.open(dbName);
+                        req.onsuccess = () => resolve(req.result);
+                        req.onerror = () => resolve(null);
+                        setTimeout(() => resolve(null), 700);
+                      } catch { resolve(null); }
+                    });
+                    if (!db || !db.objectStoreNames || !db.objectStoreNames.contains('chat')) {
+                      try { if (db) db.close(); } catch {}
+                      continue;
+                    }
+                    try {
+                      const rows = await new Promise((res) => {
+                        try {
+                          const tx = db.transaction('chat', 'readonly');
+                          const g = tx.objectStore('chat').getAll(undefined, 500);
+                          g.onsuccess = () => res(g.result || []);
+                          g.onerror = () => res([]);
+                        } catch { res([]); }
+                      });
+                      for (const r of rows) {
+                        const nm = String(r?.name || r?.formattedTitle || '').trim().toLowerCase();
+                        const jid = String(r?.id || r?.wid || '');
+                        if (nm && nm === want && (jid.includes('@g.us') || r?.isGroup)) {
+                          idbIsGroup = true;
+                          break;
+                        }
+                      }
+                    } finally {
+                      try { db.close(); } catch {}
+                    }
+                    if (idbIsGroup) break;
+                  }
+                }
+              } catch {}
+              return { hdrText, hasGroupIcon, idbIsGroup };
+            }""",
+            header_title,
         )
-        sub_s = str(hdr_sub or "")
-        if re.search(r"\b(?:participants|members|group\s*info|tap\s+here\s+for\s+group|click\s+here\s+for\s+group)\b", sub_s, re.I):
-            return True
-        # Group header subtitle usually lists 2+ comma-separated member names (e.g. "Alice, Bob, You")
-        for line in sub_s.splitlines()[1:]:
-            if line.count(",") >= 2 and not re.search(r"last\s+seen|online|typing", line, re.I):
+        if isinstance(hdr_info, dict):
+            if hdr_info.get("hasGroupIcon") or hdr_info.get("idbIsGroup"):
                 return True
+            sub_s = str(hdr_info.get("hdrText") or "")
+            if re.search(r"\b(?:participants|members|group\s*info|tap\s+here\s+for\s+group|click\s+here\s+for\s+group)\b|सदस्य|ग्रुप\s*जानकारी", sub_s, re.I):
+                return True
+            # Group header subtitle lists comma-separated member names (e.g. "Alice, Bob, You" or "Ravi, +91...")
+            for line in sub_s.splitlines()[1:]:
+                if line.count(",") >= 1 and not re.search(r"last\s+seen|online|typing|tap\s+here|click\s+here", line, re.I):
+                    return True
     except Exception:
         pass
+    distinct_phones = {str(b.get("senderPhone") or "") for b in (bubbles or []) if b.get("dir") == "in" and b.get("senderPhone")}
+    if len(distinct_phones) >= 2:
+        return True
+    if any(b.get("hasGroupSenderTag") for b in (bubbles or []) if b.get("dir") == "in"):
+        return True
     t_low = str(header_title or "").lower()
-    if t_low.count("/") >= 2 or re.search(r"\b(group|team|dispatch|dispach|final\s+loading|cargo\s+system)\b", t_low):
+    if re.search(r"\b(group|team|dispatch|dispach|final\s+loading|cargo\s+system)\b", t_low):
         return True
     return False
+
+
+def _sync_indexeddb_group_intelligence(page: Any, owner_phone: str = "") -> None:
+    """Passively reads IndexedDB group-metadata, chat names, and contact phone mappings so >4-group staff & customer profiles stay synced across new & existing groups."""
+    try:
+        payload = page.evaluate(
+            """async () => {
+              const outGroups = [];
+              try {
+                if (typeof indexedDB === 'undefined') return outGroups;
+                for (const dbName of ['model-storage', 'wawc']) {
+                  const db = await new Promise((resolve) => {
+                    try {
+                      const req = indexedDB.open(dbName);
+                      req.onsuccess = () => resolve(req.result);
+                      req.onerror = () => resolve(null);
+                      setTimeout(() => resolve(null), 900);
+                    } catch { resolve(null); }
+                  });
+                  if (!db || !db.objectStoreNames) {
+                    try { if (db) db.close(); } catch {}
+                    continue;
+                  }
+                  const readAll = async (storeName, limitN = 2500) => {
+                    if (!db.objectStoreNames.contains(storeName)) return [];
+                    return await new Promise((res) => {
+                      const rows = [];
+                      try {
+                        const tx = db.transaction(storeName, 'readonly');
+                        const cur = tx.objectStore(storeName).openCursor();
+                        cur.onsuccess = (ev) => {
+                          const c = ev.target.result;
+                          if (!c || rows.length >= limitN) return res(rows);
+                          rows.push(c.value);
+                          c.continue();
+                        };
+                        cur.onerror = () => res(rows);
+                      } catch { res(rows); }
+                    });
+                  };
+                  const [chats, metas, contacts, participantsRows] = await Promise.all([
+                    readAll('chat', 1500),
+                    readAll('group-metadata', 1000),
+                    readAll('contact', 4000),
+                    readAll('participant', 1200),
+                  ]);
+                  try { db.close(); } catch {}
+
+                  const contactMap = new Map();
+                  for (const c of contacts) {
+                    const idRaw = String(c?.id?._serialized || c?.id || '').trim();
+                    if (!idRaw) continue;
+                    const pnRaw = String(c?.phoneNumber?._serialized || c?.phoneNumber || (idRaw.endsWith('@c.us') || idRaw.endsWith('@s.whatsapp.net') ? idRaw : '')).replace(/@.*/, '');
+                    const nm = String(c?.name || c?.shortName || c?.pushname || '').trim();
+                    const prev = contactMap.get(idRaw) || {};
+                    contactMap.set(idRaw, { phone: pnRaw || prev.phone || '', name: nm || prev.name || '' });
+                  }
+
+                  const chatNameMap = new Map();
+                  for (const ch of chats) {
+                    const cid = String(ch?.id?._serialized || ch?.id || '').trim();
+                    const nm = String(ch?.name || ch?.formattedTitle || ch?.subject || '').trim();
+                    if (cid && nm) chatNameMap.set(cid, nm);
+                  }
+                  for (const gm of metas) {
+                    const gid = String(gm?.id?._serialized || gm?.id || '').trim();
+                    const subj = String(gm?.subject || gm?.name || '').trim();
+                    if (gid && subj) chatNameMap.set(gid, subj);
+                  }
+
+                  const groupPartMap = new Map();
+                  const addPart = (gid, pRaw) => {
+                    if (!gid || !gid.endsWith('@g.us') || !pRaw) return;
+                    const pid = String(pRaw?.id?._serialized || pRaw?.id || pRaw?._serialized || pRaw || '').trim();
+                    if (!pid) return;
+                    if (!groupPartMap.has(gid)) groupPartMap.set(gid, new Set());
+                    groupPartMap.get(gid).add(pid);
+                  };
+
+                  for (const pr of participantsRows) {
+                    const gid = String(pr?.groupId?._serialized || pr?.groupId || pr?.id?._serialized || pr?.id || '').trim();
+                    for (const p of (Array.isArray(pr?.participants) ? pr.participants : [])) addPart(gid, p);
+                  }
+                  for (const gm of metas) {
+                    const gid = String(gm?.id?._serialized || gm?.id || '').trim();
+                    for (const p of (Array.isArray(gm?.participants) ? gm.participants : [])) addPart(gid, p);
+                  }
+
+                  for (const [gid, pSet] of groupPartMap.entries()) {
+                    const gName = chatNameMap.get(gid) || gid;
+                    const parts = [];
+                    for (const pid of pSet) {
+                      const cInfo = contactMap.get(pid) || {};
+                      parts.push({
+                        lid: pid.includes('@lid') ? pid : '',
+                        phone: cInfo.phone || (pid.endsWith('@c.us') ? pid.replace(/@.*/, '') : ''),
+                        name: cInfo.name || '',
+                      });
+                    }
+                    if (parts.length > 0) {
+                      outGroups.push({ groupJid: gid, groupName: gName, participants: parts });
+                    }
+                  }
+                  if (outGroups.length > 0) break;
+                }
+              } catch {}
+              return outGroups;
+            }"""
+        )
+        if isinstance(payload, list) and len(payload) > 0:
+            _call_local_whatsapp_ml({
+                "action": "sync_group_intelligence",
+                "accountOwnerPhone": owner_phone,
+                "groups": payload[:250],
+            })
+            print(f"[GROUP INTEL SYNC] Synced {len(payload)} group rosters to >4-group staff approval queue.", flush=True)
+    except Exception:
+        pass
 
 
 def _extract_open_chat_phone(
@@ -1988,6 +2161,30 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                 const msgUid = String(dataIdAttr || prePlain || ('idx_' + domIdx)).trim();
                 const jidM = String(dataIdAttr || '').match(/(?:^|_)(?:true|false)_(\\d{10,15})@(?:c\\.us|s\\.whatsapp\\.net)|(\\d{10,15})@(?:c\\.us|s\\.whatsapp\\.net)/i);
                 const senderPhone = (jidM && (jidM[1] || jidM[2])) ? (jidM[1] || jidM[2]) : '';
+                const preSender = prePlain.includes(']') ? prePlain.split(']').pop().replace(/:\\s*$/, '').trim().toLowerCase() : '';
+                const hasAuthorHeaderEl = !!(
+                  dir === 'in' &&
+                  (
+                    el.querySelector('[data-testid="author"], [data-testid="msg-author"]') ||
+                    Array.from(el.querySelectorAll('span[dir="auto"], span[aria-label]')).some((sp) => {
+                      if (sp.closest('[data-testid="quoted-message"]') || sp.closest('.selectable-text') || sp.closest('[data-testid="selectable-text"]')) return false;
+                      if (sp.closest('[data-testid="msg-meta"]')) return false;
+                      const txt = (sp.innerText || '').trim();
+                      if (!txt || txt.length > 48 || /^\\d{1,2}:\\d{2}/.test(txt)) return false;
+                      const copyEl = el.querySelector('[data-pre-plain-text], .copyable-text');
+                      if (!copyEl) return false;
+                      return !!(sp.compareDocumentPosition(copyEl) & Node.DOCUMENT_POSITION_FOLLOWING);
+                    })
+                  )
+                );
+                const hasGroupSenderTag = !!(
+                  dir === 'in' &&
+                  (
+                    String(dataIdAttr || '').includes('@g.us') ||
+                    hasAuthorHeaderEl ||
+                    (hdrName && preSender && preSender !== 'you' && preSender !== hdrName)
+                  )
+                );
                 const docEl = el.querySelector('[title*="." i], [data-testid="document-thumb"] [title], [data-icon*="document" i]');
                 const docTitleText = docEl ? (docEl.getAttribute('title') || docEl.innerText || '').trim() : '';
                 out.push({
@@ -1995,6 +2192,7 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                   usedDataId,
                   msgUid,
                   senderPhone,
+                  hasGroupSenderTag,
                   prePlain,
                   dir,
                   text: txtParts.join(' ').trim(),
@@ -2595,7 +2793,50 @@ def _handle_open_chat_if_needed(
             break
 
         is_group_chat = _is_open_chat_group(page, all_bubbles, header_title)
-        sender_phone = "" if is_group_chat else _extract_open_chat_phone(page, all_bubbles, header_title, state)
+        if is_group_chat:
+            # STRICT POLICY: Never reply in groups, but PASSIVELY read participant messages to enrich customer profiles & >4-group staff list.
+            if header_title:
+                state.setdefault("known_group_chats", {})[header_title] = time.time()
+            observed_group_msgs = []
+            group_jid_seen = ""
+            for b in all_bubbles:
+                mu = str(b.get("msgUid") or "")
+                m_gid = re.search(r"([0-9]{10,22}@g\.us)", mu, re.I)
+                if m_gid and not group_jid_seen:
+                    group_jid_seen = m_gid.group(1)
+            for item in trailing_items:
+                msg_sig = str(item.get("msg_sig") or "")
+                if msg_sig:
+                    state.setdefault("replied_sigs", {})[msg_sig] = time.time()
+                q_obs = str(item.get("text") or "").strip()
+                sp_obs = re.sub(r"\D", "", str(item.get("sender_phone") or ""))
+                pre_obs = str(item.get("pre_plain") or "")
+                sn_obs = ""
+                if "]" in pre_obs:
+                    sn_obs = pre_obs.split("]", 1)[1].rstrip(": ").strip()
+                if q_obs or sp_obs or sn_obs:
+                    observed_group_msgs.append({
+                        "chatKey": header_title,
+                        "chatJid": group_jid_seen or header_title,
+                        "isGroup": True,
+                        "senderPhone": sp_obs,
+                        "senderName": sn_obs,
+                        "text": q_obs[:220],
+                    })
+            if not no_copy_mode and observed_group_msgs:
+                try:
+                    _call_local_whatsapp_ml({
+                        "action": "sync_group_intelligence",
+                        "accountOwnerPhone": owner_phone,
+                        "observedMessages": observed_group_msgs[:10],
+                        "noCopy": no_copy_mode,
+                    })
+                except Exception:
+                    pass
+            _save_bot_state(state)
+            return False
+
+        sender_phone = _extract_open_chat_phone(page, all_bubbles, header_title, state)
         if sender_phone and header_title and not is_group_chat:
             state.setdefault("resolved_chat_phones", {})[header_title] = sender_phone
 
@@ -2752,6 +2993,17 @@ def _handle_open_chat_if_needed(
                     # Non-VIP Customer SLA: natural human-like pacing (30s to 5m window; keeps anti-ban & local Gemma 4 super smooth)
                     delay_s = random.uniform(28.0, 44.0) if (pass_idx == 0 and idx_b == 0) else random.uniform(8.0, 16.0)
                 time.sleep(delay_s)
+                # MANDATORY PRE-SEND CHECK: Re-verify chat is strictly Personal right before sending (never send into any group)
+                pre_send_title = _extract_open_chat_title(page)
+                pre_send_bubbles = _list_chat_bubbles_with_direction(page)
+                if _is_open_chat_group(page, pre_send_bubbles, pre_send_title) or (
+                    pre_send_title and pre_send_title in state.get("known_group_chats", {})
+                ):
+                    if pre_send_title:
+                        state.setdefault("known_group_chats", {})[pre_send_title] = time.time()
+                    _save_bot_state(state)
+                    print(f"[PRE-SEND GROUP BLOCK] Aborted send to group chat '{pre_send_title}'", flush=True)
+                    return False
                 if _human_type_and_send(page, reply_to_send, target_bubble=item):
                     time.sleep(0.8)
                     norm_sent = re.sub(r"\s+", " ", reply_to_send.strip().lower())[:72]
@@ -2767,13 +3019,13 @@ def _handle_open_chat_if_needed(
                         )
                     events = _append_event(events, "ML_REPLIED", header_title, q_text or "[Image]", reply_to_send, effective_conf, effective_src)
                     print(f"[REPLIED conf={effective_conf}] {header_title}: {reply_to_send[:70]}", flush=True)
-                    # VIP File Attachments: send generated Excel / PDF / JPG reports or retrieved downloaded receipts!
+                    # VIP File Attachments: send generated Excel / PDF / JPG / PNG reports or retrieved downloaded receipts!
                     vip_attachments = res.get("attachmentsToSend") or []
                     if isinstance(vip_attachments, list) and vip_attachments:
                         for att in vip_attachments[:3]:
                             try:
                                 fpath = str(att.get("filePath") or "")
-                                render_html = str(att.get("renderJpgHtml") or "")
+                                render_html = str(att.get("renderJpgHtml") or att.get("renderPngHtml") or "")
                                 render_pdf_html = str(att.get("renderPdfHtml") or "")
                                 if render_html and fpath:
                                     _render_html_to_jpg_file(page, render_html, fpath)
@@ -3319,9 +3571,22 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         if not is_broadcast and not _can_send_under_antiban_quota(state):
             continue
         target_chat = str(job.get("chatKey") or "").strip()
-        target_phone = re.sub(r"\D", "", str(job.get("phone") or ""))
+        target_phone = re.sub(r"\D", "", str(job.get("phone") or job.get("verifiedPhone") or ""))
         msg_text = str(job.get("messageText") or "").strip()
         job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
+        # STRICT POLICY: Never send machine notifications/broadcasts to groups or entries without a 10+ digit personal phone
+        is_group_target = (
+            len(target_phone) < 10
+            or "@g.us" in target_chat.lower()
+            or target_chat in state.get("known_group_chats", {})
+            or target_chat.count("/") >= 2
+            or bool(re.search(r"\b(group|team|dispatch|dispach|cargo\s+system)\b", target_chat, re.I))
+        )
+        if is_group_target:
+            if is_broadcast:
+                _upsert_broadcast_log(job, "not_sent", "Skipped (group or missing personal phone)")
+            processed_idx = i
+            break
         if not msg_text:
             if is_broadcast:
                 _upsert_broadcast_log(job, "not_sent", "Skipped (empty message text)")
@@ -3349,6 +3614,16 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         sent_ok = False
         type_started = time.time()
         if chat_opened:
+            pre_send_q_title = _extract_open_chat_title(page)
+            if _is_open_chat_group(page, _list_chat_bubbles_with_direction(page), pre_send_q_title):
+                if pre_send_q_title:
+                    state.setdefault("known_group_chats", {})[pre_send_q_title] = time.time()
+                if is_broadcast:
+                    _upsert_broadcast_log(job, "not_sent", "Blocked at pre-send check (group chat)")
+                processed_idx = i
+                _save_bot_state(state)
+                print(f"[PRE-SEND QUEUE GROUP BLOCK] Aborted send to '{pre_send_q_title}'", flush=True)
+                break
             if is_broadcast:
                 msg_text = _personalize_broadcast_before_send(job, int(time.time()) + i)
                 job["messageText"] = msg_text
@@ -3596,6 +3871,11 @@ def run_whatsapp_qr_bot() -> None:
                     is_sync_all = cfg.get("dataSyncMode") != "no_copy"
                     if is_sync_all and (time.time() - last_sidebar_snapshot_ts >= 60):
                         _snapshot_known_chats_from_sidebar(page, owner_phone=owner_phone, sync_to_db=True)
+                        last_group_intel_ts = float(state.get("last_group_intel_sync_ts") or 0)
+                        if time.time() - last_group_intel_ts >= 180:
+                            _sync_indexeddb_group_intelligence(page, owner_phone=owner_phone)
+                            state["last_group_intel_sync_ts"] = time.time()
+                            _save_bot_state(state)
                         last_sidebar_snapshot_ts = time.time()
 
                     sync_cur = int(state.get("sync_cursor", 0))
@@ -3703,6 +3983,31 @@ def run_whatsapp_qr_bot() -> None:
                             try:
                                 raw_row_multiline = (row_el.inner_text() or "") if (row_el is not None and row_el.count() > 0) else ""
                                 row_title_pre, preview_msg_pre, has_media_pre = _extract_sidebar_row_parts(row_el, raw_row_multiline)
+                                has_group_icon = bool(
+                                    row_el is not None
+                                    and row_el.count() > 0
+                                    and row_el.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() > 0
+                                )
+                                has_sidebar_sender_prefix = bool(
+                                    row_el is not None
+                                    and row_el.count() > 0
+                                    and row_el.evaluate(
+                                        """(r) => {
+                                            const spans = Array.from(r.querySelectorAll('span[dir="auto"]'));
+                                            return spans.some(s => /^~\\s*\\S+/.test((s.innerText || '').trim()));
+                                        }"""
+                                    )
+                                )
+                                if (
+                                    has_group_icon
+                                    or has_sidebar_sender_prefix
+                                    or (row_title_pre and row_title_pre in state.get("known_group_chats", {}))
+                                    or (row_title_pre and re.search(r"\b(group|team|dispatch|dispach|cargo\s+system)\b", row_title_pre, re.I))
+                                ):
+                                    if row_title_pre:
+                                        state.setdefault("known_group_chats", {})[row_title_pre] = now_unread_ts
+                                    skipped_unread_map[row_sig_k] = now_unread_ts + 300.0
+                                    continue
                                 badge_txt = re.sub(r"\D", "", (badge.inner_text() or "").strip())
                                 unread_num = int(badge_txt) if badge_txt.isdigit() else 1
                                 pre_phone = ""
@@ -3795,6 +4100,8 @@ def run_whatsapp_qr_bot() -> None:
                                 and row_sig != last_top_row_sig
                                 and not has_out_icon
                                 and first_row.count() > 0
+                                and first_row.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() == 0
+                                and not any(g.lower() in row_sig.lower() for g in state.get("known_group_chats", {}).keys() if g)
                                 and not _is_row_locked_for_coordinator(row_sig, state, now_unread_ts)
                                 and _preview_safe_to_open(row_sig)
                             ):

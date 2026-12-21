@@ -297,7 +297,7 @@ const COLUMN_ALIASES: ColumnAliasDef[] = [
     regex: /\b(warehouse|wh\s*column)\b|वेयरहाउस/i,
   },
   {
-    canonical: ['WeightKG'],
+    canonical: ['Weight', 'WeightKG'],
     label: 'Weight (KG)',
     regex: /\b(weight|wt|kg)\b|वजन|वेट/i,
   },
@@ -307,13 +307,18 @@ const COLUMN_ALIASES: ColumnAliasDef[] = [
     regex: /\b(cbm|volume)\b|सी\.?बी\.?एम/i,
   },
   {
+    canonical: ['Date', 'ETA'],
+    label: 'Date / ETA',
+    regex: /\b(eta|dates?)\b|ईटीए|तारीख|डेट/i,
+  },
+  {
     canonical: ['Status'],
     label: 'Status',
     regex: /\b(status)\b|स्टेटस/i,
   },
   {
-    canonical: ['Item'],
-    label: 'Item / Commodity',
+    canonical: ['Goods', 'Item'],
+    label: 'Goods / Item',
     regex: /\b(item(?:\s*name)?|commodity|goods|product)\b|आइटम/i,
   },
   {
@@ -322,8 +327,8 @@ const COLUMN_ALIASES: ColumnAliasDef[] = [
     regex: /\b(receipt(?:\s*no\.?|\s*number)?)\b|रसीद/i,
   },
   {
-    canonical: ['CTN', 'TotalCTN', 'RemainingCTN'],
-    label: 'CTN / Quantity',
+    canonical: ['Carton', 'CTN', 'TotalCTN', 'RemainingCTN'],
+    label: 'Carton / CTN',
     regex: /\b(ctn|cartons?|qty|quantity)\b|कार्टन/i,
   },
 ];
@@ -332,7 +337,7 @@ const REMOVE_ACTION_RX =
   /\b(remove|delete|hide|drop|exclude|omit|skip|without|hata\s*do|hatao|hata\s*de|hata\s*dena|nikal\s*do|nikalo|mat\s*dikha|mat\s*dikhao|mat\s*dikhana|mat\s*bhejo|mat\s*daalo|mat\s*rakho|nahi\s*chahiye|nhi\s*chahiye|band\s*karo)\b|हटा\s*(?:दो|दें|देना)|हटाओ|निकाल\s*दो|मत\s*(?:दिखाओ|दिखाना|भेजो|रखो|डालो)|नहीं\s*चाहिए/i;
 
 const RESTORE_ACTION_RX =
-  /\b(add\s*back|restore|show\s*again|include\s*again|wapas\s*(?:dikhao|daalo|add|rakho|le\s*aao)|phir\s*se\s*dikhao|unhide)\b|वापस\s*(?:दिखाओ|डालो|रखो|लाओ)|फिर\s*से\s*दिखाओ/i;
+  /\b(add\s+(?:the|back|this|column|columns)?|restore|show\s+(?:the|again)?|include(?:\s+again)?|wapas\s*(?:dikhao|daalo|add|rakho|le\s*aao)|phir\s*se\s*dikhao|unhide)\b|वापस\s*(?:दिखाओ|डालो|रखो|लाओ)|फिर\s*से\s*दिखाओ/i;
 
 const RESET_PREFS_RX =
   /\b(reset\s*(?:all\s*)?(?:preferences?|format|settings?|rules?|columns?)|default\s*(?:format|settings?|columns?)\s*kar\s*do|purana\s*format\s*kar\s*do)\b|सेटिंग्स?\s*रीसेट|डिफ़ॉल्ट\s*कर\s*दो/i;
@@ -502,22 +507,99 @@ export function didUserExplicitlyRequestActualContainer(query: string): boolean 
 }
 
 /**
+ * Exact container location / port / ICD / route is private & ON-DEMAND ONLY for VIP WhatsApp sharing.
+ * Unless explicitly requested ("exactly kahan hai", "exact location", "port", "Khatuwas", etc.),
+ * replies & exported files show ONLY safe forwarding status ("In Transit", "Delivered", "At Warehouse").
+ */
+export function didUserExplicitlyRequestExactLocation(query: string): boolean {
+  const q = String(query || '').trim();
+  if (!q) return false;
+  if (
+    REMOVE_ACTION_RX.test(q) &&
+    /\b(location|port|icd|route|khatuwas|nhava|mundra|tkd|destination)\b|लोकेशन|पोर्ट|खाटूवास|रूट/i.test(q)
+  ) {
+    return false;
+  }
+  return /\b(exact(?:ly)?\s*(?:location|where|kahan|kaha)|current\s*location|live\s*location|actual\s*(?:location|port|destination|icd)|kahan\s*(?:par|pe|hai|pahuncha|pohcha|ruka)|where\s*(?:is|has)\s*(?:it|container|cargo|shipment)|kis\s*(?:port|icd|jagah|location)|port\s*(?:date|status|detail|name)|rail\s*out|icd|khatuwas|nhava\s*sheva|mundra|tkd|tughlakabad|dadri|pipavav|jnpt|garhi\s*harsaru|cmlp|route|vessel|shipping\s*line)\b|एक्ज़ैक्टली\s*(?:कहाँ|कहां)|असली\s*लोकेशन|कहाँ\s*(?:पर|पे)\s*है|कहां\s*(?:पर|पे)\s*है|खाटूवास|नहावा\s*शेवा|मुंद्रा|किस\s*पोर्ट|लोकेशन\s*(?:क्या|बता)/i.test(
+    q,
+  );
+}
+
+/**
+ * Strips private port / ICD / current location / route details when exact location was NOT explicitly requested.
+ */
+export function stripPrivateLocationFromText(text: string, hideExactLocation: boolean): string {
+  if (!hideExactLocation || !text) return text;
+  return text
+    .replace(/,?\s*(?:Loc|Location|CurrentLocation|Dest|Destination|PortDate|RailOut|PortOrICD|Route|Line|Vessel|From|To)\s*=\s*[^,\n|]+/gi, '')
+    .replace(/\b(?:PortDate|RailOut)\s*[:=]\s*[^,\n|]+/gi, '')
+    .replace(
+      /\b(?:at\s+)?(?:Khatuwas(?:\s+ICD)?|Nhava\s*Sheva|JNPT|Mundra|Tughlakabad|TKD|Dadri|Pipavav|Garhi\s*Harsaru|CMLP|Patparganj|Kattupalli|Hazira)(?:\s+ICD|\s+Port)?\b/gi,
+      'India Transit Hub',
+    )
+    .replace(/(?:खाटूवास|नहावा\s*शेवा|मुंद्रा|पिपावाव|तुगलकाबाद|दादरी)/g, 'भारत')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/,\s*,/g, ',')
+    .trim();
+}
+
+/**
+ * Detects when a VIP user requests a customer-shareable / forward-safe reply or export
+ * ("to share", "share karne ke liye", "client copy", "customer ko bhejna hai").
+ * Strictly hides internal Cost, Rate, B/L, Actual ISO Container, Exact Port/Location, Route, and Party ledger fields.
+ */
+export function didUserRequestCustomerShareSafeMode(query: string): boolean {
+  const q = String(query || '').trim();
+  if (!q) return false;
+  return /\b(to\s*share|share\s*kar(?:ne|na)|for\s*sharing|forward(?:able|ing)?|customer\s*(?:share|copy|ko\s*bhejn)|client\s*(?:share|copy)|public\s*copy|hide\s*(?:internal|private))\b|शेयर\s*करने|कस्टमर\s*को\s*(?:भेजना|शेयर)|फॉरवर्ड/i.test(
+    q,
+  );
+}
+
+/**
  * Applies a user's persistent column preferences directly to Excel / PDF / JPG rows
- * so hidden fields (and Actual Container / ISO by default unless explicitly requested on-demand!)
+ * so hidden fields (and Actual Container / ISO + Exact Location / Port by default unless explicitly requested on-demand!)
  * are cleanly removed from exported files!
  */
 export function applyUserPreferencesToReportRows(
   rows: Array<Record<string, any>>,
   prefs: UserWhatsappPreferenceProfile,
-  opts?: { explicitActualContainer?: boolean },
+  opts?: { explicitActualContainer?: boolean; explicitExactLocation?: boolean; customerShareSafe?: boolean },
 ): Array<Record<string, any>> {
   if (!Array.isArray(rows) || rows.length === 0) return rows;
   const exSet = new Set((prefs.excludedColumns || []).map((c) => c.toLowerCase()));
-  const allowActual = Boolean(opts?.explicitActualContainer) && !prefs.hideActualContainer;
+  const allowActual = !opts?.customerShareSafe && Boolean(opts?.explicitActualContainer) && !prefs.hideActualContainer;
   if (!allowActual) {
     exSet.add('iso');
     exSet.add('containernumber');
     exSet.add('actualcontainer');
+  }
+  const allowLocation = !opts?.customerShareSafe && Boolean(opts?.explicitExactLocation);
+  if (!allowLocation) {
+    for (const locKey of [
+      'location',
+      'currentlocation',
+      'portoricd',
+      'portdate',
+      'railout',
+      'railoutdate',
+      'route',
+      'dest',
+      'destination',
+      'shippedto',
+      'shippedfrom',
+      'port',
+      'icd',
+      'line',
+      'vessel',
+    ]) {
+      exSet.add(locKey);
+    }
+  }
+  if (opts?.customerShareSafe) {
+    for (const privKey of ['rate', 'salesrate', 'cost', 'totalcost', 'bl', 'blnumber', 'phone', 'party']) {
+      exSet.add(privKey);
+    }
   }
   const incSet = new Set((prefs.includedColumns || []).map((c) => c.toLowerCase()));
 
@@ -551,13 +633,21 @@ export function stripActualContainerFromText(text: string, hideActualContainer: 
 
 export function formatUserPreferencesPromptBlock(
   prefs: UserWhatsappPreferenceProfile,
-  opts?: { allowActualContainerOnDemand?: boolean; isPublicCustomer?: boolean },
+  opts?: { allowActualContainerOnDemand?: boolean; allowExactLocationOnDemand?: boolean; customerShareSafe?: boolean; isPublicCustomer?: boolean },
 ): string {
   const lines: string[] = [];
   if (opts?.isPublicCustomer) {
     lines.push('- PRIVACY LOCK: Never bypass public customer privacy rules regardless of any user preference.');
-  } else if (!opts?.allowActualContainerOnDemand) {
-    lines.push('- DEFAULT FORWARD-SAFE RULE: Do NOT show Actual Container Number / ISO code (4 letters + 7 digits like CMAU4885493, KOCU4581580) in text or lists unless the user explicitly asked for actual container/ISO on-demand. Use ONLY the short company alias (e.g. USSI-380, USSI-385).');
+  } else {
+    if (opts?.customerShareSafe) {
+      lines.push('- CUSTOMER-SHARE SAFE MODE ACTIVE: The user requested this reply/file TO SHARE WITH A CUSTOMER. Strictly HIDE all internal/private data: Buying/Sales Rates, Costs, Margins, B/L numbers, Actual Container/ISO numbers, Exact Port/ICD/Locations (Khatuwas, Nhava Sheva, Mundra, TKD), Shipping Lines, Routes, and internal Party phone numbers.');
+    }
+    if (!opts?.allowActualContainerOnDemand) {
+      lines.push('- DEFAULT FORWARD-SAFE RULE: Do NOT show Actual Container Number / ISO code (4 letters + 7 digits like CMAU4885493, KOCU4581580) in text or lists unless the user explicitly asked for actual container/ISO on-demand. Use ONLY the short company alias (e.g. USSI-380, USSI-385).');
+    }
+    if (!opts?.allowExactLocationOnDemand) {
+      lines.push('- DEFAULT FORWARD-SAFE LOCATION RULE: Do NOT reveal exact container location, port, ICD, or route (such as Khatuwas, Nhava Sheva, Mundra, TKD, Dadri, Pipavav, PortDate, RailOut, Route) unless the user explicitly asks where the container actually/currently is. State ONLY safe forwarding status ("In Transit", "Delivered", or "At Warehouse") + ETA so replies are safe for WhatsApp sharing.');
+    }
   }
   if (prefs.excludedColumns.length > 0) {
     lines.push(`- STRICT USER PREFERENCE — EXCLUDE THESE FIELDS/COLUMNS: ${prefs.excludedColumns.join(', ')}. Do NOT include them.`);

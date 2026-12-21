@@ -326,7 +326,10 @@ export async function runNightlySelfHealingCycle(opts?: {
         .limit(200)
         .lean()
         .catch(() => []),
-      WhatsappQaVector.find({ createdAt: { $gte: since }, confidenceScore: { $lt: 0.68 } })
+      WhatsappQaVector.find({
+        createdAt: { $gte: since },
+        $or: [{ confidenceScore: { $lt: 0.68 } }, { messageType: 'vip_problem_feedback' }],
+      })
         .select('questionText confidenceScore replySource chatKey')
         .sort({ createdAt: -1 })
         .limit(80)
@@ -357,6 +360,21 @@ export async function runNightlySelfHealingCycle(opts?: {
       if (fs.existsSync(botLogPath)) {
         const tail = fs.readFileSync(botLogPath, 'utf-8').split(/\r?\n/).slice(-180);
         botLogLines = tail.filter((l) => /Traceback|ERROR|Exception|Timeout/i.test(l)).slice(-40);
+      }
+      const probLogPath = path.join(repoRoot, 'ml_customs', 'data', 'vip_problem_learning_log.json');
+      if (fs.existsSync(probLogPath)) {
+        const probItems = JSON.parse(fs.readFileSync(probLogPath, 'utf-8'));
+        if (Array.isArray(probItems)) {
+          for (const p of probItems.slice(-20)) {
+            if (!p?.problemText) continue;
+            waMisses.push({
+              questionText: `[VIP PROBLEM] ${p.problemText}${p.screenshotSummary ? ` | Screenshot: ${p.screenshotSummary}` : ''}`,
+              confidenceScore: 0.35,
+              replySource: 'VIP_PROBLEM_FEEDBACK',
+              chatKey: p.reportedBy || 'vip',
+            });
+          }
+        }
       }
     } catch {
       // non-fatal

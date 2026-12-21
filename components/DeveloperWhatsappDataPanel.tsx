@@ -28,6 +28,33 @@ interface VipAccessNumber {
   addedAt: string;
 }
 
+interface StaffApprovalCandidate {
+  participantKey: string;
+  phone10: string;
+  displayName: string;
+  groupNames: string[];
+  groupCount: number;
+  approvalStatus: 'pending_approval' | 'approved' | 'rejected' | 'already_vip' | 'not_staff';
+  mentionedReceipts: string[];
+  lastSeenAt: string;
+}
+
+interface StaffApprovalQueueData {
+  thresholdGroups: number;
+  pendingCount: number;
+  approvedCount: number;
+  totalGroupsTracked: number;
+  candidates: StaffApprovalCandidate[];
+  customerProfiles: Array<{
+    phone10: string;
+    displayName: string;
+    groupCount: number;
+    linkedReceipts: string[];
+    confidenceScore: number;
+    profileNote: string;
+  }>;
+}
+
 interface WaAccountBucket {
   accountOwnerPhone: string;
   profilesCount: number;
@@ -76,6 +103,9 @@ export default function DeveloperWhatsappDataPanel() {
   const [newVipLabel, setNewVipLabel] = useState('');
   const [vipSaving, setVipSaving] = useState(false);
   const [vipBanner, setVipBanner] = useState('');
+  const [staffQueue, setStaffQueue] = useState<StaffApprovalQueueData | null>(null);
+  const [staffDecisionBusy, setStaffDecisionBusy] = useState<string | null>(null);
+  const [staffPhoneOverrides, setStaffPhoneOverrides] = useState<Record<string, string>>({});
 
   const loadVipNumbers = useCallback(async () => {
     setVipLoading(true);
@@ -84,6 +114,7 @@ export default function DeveloperWhatsappDataPanel() {
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.numbers)) {
         setVipNumbers(data.numbers);
+        if (data.staffApprovalQueue) setStaffQueue(data.staffApprovalQueue);
       }
     } catch {
       // ignore transient error
@@ -144,6 +175,37 @@ export default function DeveloperWhatsappDataPanel() {
       }
     } finally {
       setVipSaving(false);
+    }
+  };
+
+  const handleStaffApprovalDecision = async (candidate: StaffApprovalCandidate, decision: 'approve' | 'reject') => {
+    setStaffDecisionBusy(candidate.participantKey);
+    setVipBanner('');
+    try {
+      const overridePhone = String(staffPhoneOverrides[candidate.participantKey] || candidate.phone10 || '').trim();
+      const res = await fetch('/api/developer/whatsapp-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: decision === 'approve' ? 'approve_staff_vip' : 'reject_staff_vip',
+          participantKey: candidate.participantKey,
+          phone: overridePhone,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        if (Array.isArray(data.numbers)) setVipNumbers(data.numbers);
+        if (data.staffApprovalQueue) setStaffQueue(data.staffApprovalQueue);
+        setVipBanner(
+          decision === 'approve'
+            ? `✅ Approved Staff (${candidate.displayName || overridePhone}) for VIP Full Access.`
+            : `🚫 Kept ${candidate.displayName || candidate.participantKey} un-authorized (Rejected VIP).`,
+        );
+      } else {
+        setVipBanner(`⚠️ ${data?.error || 'Failed to update staff approval.'}`);
+      }
+    } finally {
+      setStaffDecisionBusy(null);
     }
   };
 
@@ -292,6 +354,117 @@ export default function DeveloperWhatsappDataPanel() {
                 </button>
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+      {/* MANUAL STAFF VIP APPROVAL QUEUE (> 4 GROUPS) */}
+      <div className="bg-slate-950 border border-amber-500/40 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-black text-white flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-400" />
+              <span>Detected Staff (&gt; 4 Groups) · Manual VIP Approval Queue</span>
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+              4 से अधिक WhatsApp ग्रुप्स में मौजूद प्रतिभागी स्वतः Staff चिन्हित होते हैं, परंतु VIP ऑथराइजेशन तब तक नहीं मिलती जब तक आप यहाँ Approve बटन न दबाएं। Non-staff (≤4 ग्रुप्स) के ग्रुप व पर्सनल मैसेज से ग्राहक प्रोफाइल (रसीद मैपिंग) बनती है।
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
+              {staffQueue?.pendingCount || 0} Pending Approval
+            </span>
+            <span className="px-2 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-300 text-[10px]">
+              {staffQueue?.totalGroupsTracked || 0} Groups · {staffQueue?.customerProfiles?.length || 0} Client Profiles
+            </span>
+          </div>
+        </div>
+
+        {!staffQueue || staffQueue.candidates.length === 0 ? (
+          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 text-[11px]">
+            No participants detected in &gt;4 groups yet. Live WhatsApp Web group sync populates this approval list automatically.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {staffQueue.candidates.slice(0, 40).map((c) => {
+              const busy = staffDecisionBusy === c.participantKey;
+              const isApproved = c.approvalStatus === 'approved' || c.approvalStatus === 'already_vip';
+              const isRejected = c.approvalStatus === 'rejected';
+              return (
+                <div key={c.participantKey} className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <Users className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span className="font-black text-white truncate">{c.displayName || c.phone10 || c.participantKey}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
+                          {c.groupCount} Groups
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        {c.phone10 ? `+${c.phone10.length === 10 ? `91 ${c.phone10}` : c.phone10}` : `LID: ${c.participantKey}`} ·{' '}
+                        <span
+                          className={
+                            isApproved
+                              ? 'text-emerald-300 font-bold'
+                              : isRejected
+                              ? 'text-rose-300 font-bold'
+                              : 'text-amber-300 font-bold'
+                          }
+                        >
+                          {c.approvalStatus === 'already_vip'
+                            ? 'Already Authorized VIP'
+                            : c.approvalStatus === 'approved'
+                            ? 'Approved VIP'
+                            : c.approvalStatus === 'rejected'
+                            ? 'Rejected (Not VIP)'
+                            : 'Pending Manual Approval'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  {c.groupNames.length > 0 && (
+                    <div className="text-[10px] text-slate-500 truncate" title={c.groupNames.join(', ')}>
+                      Groups: {c.groupNames.slice(0, 3).join(' · ')}
+                      {c.groupNames.length > 3 ? ` +${c.groupNames.length - 3}` : ''}
+                    </div>
+                  )}
+                  {!c.phone10 && !isApproved && (
+                    <input
+                      type="text"
+                      value={staffPhoneOverrides[c.participantKey] || ''}
+                      onChange={(e) =>
+                        setStaffPhoneOverrides((prev) => ({ ...prev, [c.participantKey]: e.target.value }))
+                      }
+                      placeholder="Enter 10-digit phone to approve..."
+                      className="w-full px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[11px] text-white outline-none focus:border-amber-400"
+                    />
+                  )}
+                  <div className="flex items-center gap-2 pt-0.5">
+                    {!isApproved && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleStaffApprovalDecision(c, 'approve')}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] cursor-pointer disabled:opacity-50"
+                      >
+                        {busy ? 'Saving...' : 'Approve VIP'}
+                      </button>
+                    )}
+                    {!isRejected && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleStaffApprovalDecision(c, 'reject')}
+                        className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

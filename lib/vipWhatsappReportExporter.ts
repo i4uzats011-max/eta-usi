@@ -9,6 +9,7 @@ export interface VipWhatsappAttachment {
   mimeType: string;
   caption: string;
   renderJpgHtml?: string;
+  renderPngHtml?: string;
   renderPdfHtml?: string;
 }
 
@@ -255,12 +256,13 @@ function buildCleanSpreadsheetReportHtml(params: {
   const hasSummary = Array.isArray(params.summaryLines) && params.summaryLines.length > 0;
   const allHeaders = hasRows ? Object.keys(params.rows[0]) : [];
   // Drop completely empty or redundant columns to keep mobile JPG / landscape PDF crisp and wide
+  const isEtaTableLayout = allHeaders.includes('Receipt') && allHeaders.includes('Goods') && (allHeaders.includes('Date') || allHeaders.includes('Carton'));
   const headers = allHeaders
-    .filter((h) => h !== 'Container' || new Set(params.rows.map((r) => String(r[h] ?? ''))).size > 1)
+    .filter((h) => isEtaTableLayout || h !== 'Container' || new Set(params.rows.map((r) => String(r[h] ?? ''))).size > 1)
     .filter((h) => h !== 'SubMarka' || params.rows.some((r) => String(r[h] ?? '').trim() && String(r[h]).trim() !== '-'))
     .slice(0, 10);
 
-  const numericCols = new Set(['CTN', 'TotalCTN', 'RemainingCTN', 'WeightKG', 'CBM']);
+  const numericCols = new Set(['CTN', 'Carton', 'TotalCTN', 'RemainingCTN', 'WeightKG', 'Weight', 'CBM']);
   const totals: Record<string, number> = {};
   if (hasRows) {
     for (const h of headers) {
@@ -275,13 +277,14 @@ function buildCleanSpreadsheetReportHtml(params: {
   const kpiPills: Array<{ label: string; value: string }> = [];
   if (hasRows) {
     kpiPills.push({ label: 'Total Rows', value: String(params.rows.length) });
-    const ctnSum = totals['CTN'] ?? totals['TotalCTN'];
+    const ctnSum = totals['CTN'] ?? totals['Carton'] ?? totals['TotalCTN'];
     if (ctnSum !== undefined && ctnSum > 0) kpiPills.push({ label: 'Total CTN', value: String(Math.round(ctnSum)) });
     if (totals['RemainingCTN'] !== undefined && totals['RemainingCTN'] > 0) {
       kpiPills.push({ label: 'Available CTN', value: String(Math.round(totals['RemainingCTN'])) });
     }
-    if (totals['WeightKG'] !== undefined && totals['WeightKG'] > 0) {
-      kpiPills.push({ label: 'Total Weight', value: `${totals['WeightKG'].toFixed(1)} KG` });
+    const wtSum = totals['WeightKG'] ?? totals['Weight'];
+    if (wtSum !== undefined && wtSum > 0) {
+      kpiPills.push({ label: 'Total Weight', value: `${wtSum.toFixed(1)} KG` });
     }
     if (totals['CBM'] !== undefined && totals['CBM'] > 0) {
       kpiPills.push({ label: 'Total CBM', value: `${totals['CBM'].toFixed(2)} CBM` });
@@ -305,7 +308,12 @@ function buildCleanSpreadsheetReportHtml(params: {
     .map((h, i) => {
       if (i === 0) return `<td class="tot-lbl">TOTAL (${params.rows.length})</td>`;
       if (h in totals) {
-        const val = h === 'CBM' ? totals[h].toFixed(2) : h === 'WeightKG' ? totals[h].toFixed(1) : String(Math.round(totals[h]));
+        const val =
+          h === 'CBM'
+            ? totals[h].toFixed(2)
+            : h === 'WeightKG' || h === 'Weight'
+            ? totals[h].toFixed(1)
+            : String(Math.round(totals[h]));
         return `<td class="num tot-val">${escapeHtml(val)}</td>`;
       }
       return `<td></td>`;
@@ -326,7 +334,7 @@ function buildCleanSpreadsheetReportHtml(params: {
                     ? '-'
                     : h === 'CBM' && !isNaN(Number(raw))
                     ? Number(raw).toFixed(2)
-                    : h === 'WeightKG' && !isNaN(Number(raw))
+                    : (h === 'WeightKG' || h === 'Weight') && !isNaN(Number(raw))
                     ? Number(raw).toFixed(1)
                     : String(raw);
                 return `<td class="${numericCols.has(h) ? 'num' : ''}">${escapeHtml(txt)}</td>`;
@@ -406,6 +414,47 @@ export function generateVipJpgReportSpec(params: {
       mimeType: 'image/jpeg',
       caption: params.caption || `${params.title} - JPG`,
       renderJpgHtml: html,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function generateVipPngReportSpec(params: {
+  title: string;
+  subtitle?: string;
+  filePrefix: string;
+  rows: Array<Record<string, any>>;
+  summaryLines?: string[];
+  caption?: string;
+}): VipWhatsappAttachment | null {
+  try {
+    const hasRows = Array.isArray(params.rows) && params.rows.length > 0;
+    const hasSummary = Array.isArray(params.summaryLines) && params.summaryLines.length > 0;
+    if (!hasRows && !hasSummary) return null;
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    const ts = Date.now();
+    const slug = safeSlug(params.filePrefix || params.title);
+    const fileName = `vip_${slug}_${ts}.png`;
+    const filePath = path.join(MEDIA_DIR, fileName);
+
+    const istStamp = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' IST';
+    const html = buildCleanSpreadsheetReportHtml({
+      title: params.title,
+      subtitle: params.subtitle || `US International Logistics | Generated ${istStamp}`,
+      rows: params.rows || [],
+      summaryLines: params.summaryLines || [],
+      maxRows: 90,
+      forPdf: false,
+    });
+
+    return {
+      fileName,
+      filePath,
+      originalName: `${slug}.png`,
+      mimeType: 'image/png',
+      caption: params.caption || `${params.title} - PNG`,
+      renderPngHtml: html,
     };
   } catch {
     return null;

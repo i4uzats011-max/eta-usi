@@ -11,6 +11,7 @@ import {
   parseDispatcherWhatsappToAutoBill,
 } from '@/lib/whatsappVectorMlModel';
 import { runCentralMasterRecursiveController } from '@/lib/masterRecursiveMlController';
+import { syncWhatsappGroupIntelligence } from '@/lib/whatsappGroupIntelligence';
 
 function isServerNoCopyTestingMode(): boolean {
   try {
@@ -56,6 +57,52 @@ export async function POST(req: NextRequest) {
     const action = String(body?.action || 'query');
     const noCopy = body?.noCopy !== undefined ? Boolean(body.noCopy) : isServerNoCopyTestingMode();
     const accountOwnerPhone = String(body?.accountOwnerPhone || '').replace(/\D/g, '');
+    const isGroupChat = Boolean(body?.isGroupChat) || /@g\.us$/i.test(String(body?.chatKey || ''));
+
+    if (action === 'sync_group_intelligence') {
+      const syncRes = await syncWhatsappGroupIntelligence({
+        groups: Array.isArray(body?.groups) ? body.groups : [],
+        observedMessages: Array.isArray(body?.observedMessages) ? body.observedMessages : [],
+        dryRun: noCopy,
+      });
+      return NextResponse.json({
+        success: true,
+        newPendingStaffCount: syncRes.newPendingStaffCount,
+        totalGroups: syncRes.totalGroups,
+        totalStaffDetected: syncRes.totalStaffDetected,
+        totalCustomerProfiles: syncRes.totalCustomerProfiles,
+      });
+    }
+
+    if (isGroupChat && (action === 'query' || action === 'dispatcher_bill_parse')) {
+      if (!noCopy && (body?.messageText || body?.senderName || body?.senderPhone)) {
+        await syncWhatsappGroupIntelligence({
+          groups: Array.isArray(body?.groups) ? body.groups : undefined,
+          observedMessages: [
+            {
+              chatKey: String(body?.chatKey || ''),
+              chatJid: String(body?.chatJid || body?.chatKey || ''),
+              isGroup: true,
+              senderPhone: body?.senderPhone ? String(body.senderPhone) : '',
+              senderLid: body?.senderLid ? String(body.senderLid) : '',
+              senderName: String(body?.senderName || ''),
+              text: String(body?.messageText || ''),
+            },
+          ],
+        }).catch(() => {});
+      }
+      return NextResponse.json({
+        success: true,
+        shouldReply: false,
+        replyText: '',
+        confidenceScore: 0,
+        replySource: 'SILENT_UNCONFIDENT',
+        matched: false,
+        autoBillApproved: false,
+        replySummary: '',
+        reason: 'Group messaging disabled — personal profile numbers only (read-only observation logged).',
+      });
+    }
 
     if (action === 'ingest_chat_history') {
       const res = await ingestWhatsappChatHistory({
