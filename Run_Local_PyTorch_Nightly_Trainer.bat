@@ -12,6 +12,7 @@ set "TARGET_SSH_KEY=%LOCAL_SSH_DIR%\hostinger_eta_vps"
 
 set "SSH_KEY="
 if exist "%TARGET_SSH_KEY%" set "SSH_KEY=%TARGET_SSH_KEY%"
+if not defined SSH_KEY if exist "%LOCAL_SSH_DIR%\hostinger_eta_vps_usi" set "SSH_KEY=%LOCAL_SSH_DIR%\hostinger_eta_vps_usi"
 if not defined SSH_KEY if exist "%~dp0hostinger_eta_vps" set "SSH_KEY=%~dp0hostinger_eta_vps"
 if not defined SSH_KEY if exist "%~dp0hostinger_eta_vps.pem" set "SSH_KEY=%~dp0hostinger_eta_vps.pem"
 if not defined SSH_KEY if exist "%~dp0hostinger_eta_vps.key" set "SSH_KEY=%~dp0hostinger_eta_vps.key"
@@ -29,13 +30,16 @@ goto AFTER_SSH_DETECT
 
 :SAVE_LOCAL_SSH_KEY
 if /i "%SSH_KEY%"=="%TARGET_SSH_KEY%" goto LOCK_SSH_ACL
+if /i "%SSH_KEY%"=="%LOCAL_SSH_DIR%\hostinger_eta_vps_usi" goto LOCK_SSH_ACL
 if not exist "%LOCAL_SSH_DIR%" mkdir "%LOCAL_SSH_DIR%" >nul 2>&1
 copy /Y "%SSH_KEY%" "%TARGET_SSH_KEY%" >nul 2>&1
 if not exist "%TARGET_SSH_KEY%" goto LOCK_SSH_ACL
 set "SSH_KEY=%TARGET_SSH_KEY%"
 echo [OK] Saved SSH key safely to local profile: %TARGET_SSH_KEY%
 :LOCK_SSH_ACL
-icacls "%SSH_KEY%" /inheritance:r /grant:r "%USERNAME%:R" >nul 2>&1
+attrib -R -H -S "%SSH_KEY%" >nul 2>&1
+takeown /F "%SSH_KEY%" >nul 2>&1
+powershell -NoProfile -Command "$p=$env:SSH_KEY; if($p -and (Test-Path $p)){ $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; icacls $p /inheritance:r /grant:r ('*'+$sid+':(F)') 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null }" >nul 2>&1
 :AFTER_SSH_DETECT
 
 echo ============================================================================
@@ -151,7 +155,9 @@ if not exist "%LOCAL_SSH_DIR%" mkdir "%LOCAL_SSH_DIR%" >nul 2>&1
 copy /Y "%MANUAL_KEY_PATH%" "%TARGET_SSH_KEY%" >nul 2>&1
 if not exist "%TARGET_SSH_KEY%" goto SHOW_MODES
 set "SSH_KEY=%TARGET_SSH_KEY%"
-icacls "%SSH_KEY%" /inheritance:r /grant:r "%USERNAME%:R" >nul 2>&1
+attrib -R -H -S "%SSH_KEY%" >nul 2>&1
+takeown /F "%SSH_KEY%" >nul 2>&1
+powershell -NoProfile -Command "$p=$env:SSH_KEY; if($p -and (Test-Path $p)){ $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; icacls $p /inheritance:r /grant:r ('*'+$sid+':(F)') 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null }" >nul 2>&1
 echo [OK] Saved SSH key safely to %TARGET_SSH_KEY%
 goto SHOW_MODES
 
