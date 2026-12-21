@@ -135,6 +135,17 @@ test('resolveWhatsappLanguageWithHistory detects Chinese, Hindi, English, Hingli
     'hindi',
   );
 
+  // Outgoing "Me:" bot replies containing Chinese supplier names in DB must NEVER switch the customer's language to Chinese
+  assert.equal(
+    resolveWhatsappLanguageWithHistory({
+      currentText: 'USSI-380 loading list',
+      recentChatContext:
+        'shahabuddin Bhaiya: Receipt 261215042\nMe: *Warehouse Receipt #261215042* - *Party:* 优斯国际贸易',
+      savedProfileLang: 'english',
+    }),
+    'english',
+  );
+
   // Diplomatic ETA phrasing works cleanly for Chinese, Tamil, and Punjabi
   assert.match(formatDiplomaticEtaWindow('2026-12-28', 'chinese'), /[\u4E00-\u9FFF]/);
   assert.match(formatDiplomaticEtaWindow('2026-12-28', 'tamil'), /[\u0B80-\u0BFF]/);

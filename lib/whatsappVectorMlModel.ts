@@ -926,7 +926,7 @@ export function resolveWhatsappLanguageWithHistory(params: {
     .filter(Boolean);
   for (let i = ctxLines.length - 1; i >= 0; i--) {
     const line = ctxLines[i];
-    if (/^(?:bot|assistant|you|team|us\s+international)\s*:/i.test(line)) continue;
+    if (/^(?:bot|assistant|you|me|team|us\s+international)\s*:/i.test(line)) continue;
     const cleaned = line.replace(/^(?:client|customer|user|incoming)\s*:\s*/i, '');
     const histLang = detectExplicitWhatsappLanguage(cleaned);
     if (histLang) return histLang;
@@ -1709,7 +1709,9 @@ async function answerVipWhatsappFullQuery(params: {
   entities: { receipts: string[]; containers: string[]; markas: string[]; vehicles: string[] };
   dryRun?: boolean;
 }): Promise<{ replyText: string; matchedReceipt: string; reason: string; attachmentsToSend?: VipWhatsappAttachment[] }> {
-  const { combinedQuery, recentCtx, entities, userLang, extraLang } = params;
+  const { combinedQuery, recentCtx, entities } = params;
+  // VIP Full-Access replies must ALWAYS be strictly in English regardless of incoming language or chat history.
+  const vipLang: WhatsappLanguage = 'english';
   // Live Developer / Owner System Rule Update via WhatsApp (persists immediately for Ollama + Cloud AI replies)
   const isDevInstruction =
     !params.dryRun &&
@@ -1718,12 +1720,7 @@ async function answerVipWhatsappFullQuery(params: {
     );
   if (isDevInstruction && params.rawText.trim().length >= 12) {
     const totalRules = saveDeveloperLiveRule(params.rawText.trim(), params.senderPhone || params.chatKey);
-    const ack =
-      userLang === 'hindi'
-        ? `✅ जी सर (डेवलपर निर्देश सेव हो गया) — आपका नियम सिस्टम और Ollama/AI मेमोरी में तुरंत अपडेट कर दिया गया है (कुल सक्रिय नियम: ${totalRules})। अब से सभी जवाब इसी निर्देश का पालन करेंगे।`
-        : userLang === 'hinglish'
-        ? `✅ Ji sir (Developer instruction saved) — aapka rule system aur Ollama/AI memory mein turant update kar diya gaya hai (total active rules: ${totalRules}). Ab se sabhi replies is rule ko follow karenge.`
-        : `✅ Developer instruction saved and synced into live AI/Ollama system memory (total active rules: ${totalRules}). All subsequent replies will follow this rule.`;
+    const ack = `✅ Developer instruction saved and synced into live AI/Ollama system memory (total active rules: ${totalRules}). All subsequent replies will follow this rule.`;
     return {
       replyText: ack,
       matchedReceipt: '',
@@ -1760,11 +1757,7 @@ async function answerVipWhatsappFullQuery(params: {
     );
   if (asksDeveloperTabSecrets) {
     const devGuard =
-      userLang === 'hindi'
-        ? 'जी सर, सुरक्षा नीति के तहत डेवलपर टैब (API keys, सर्वर कॉन्फ़िग और AI यूसेज पिवट) को WhatsApp चैट से बाहर रखा गया है — कृपया इसे सीधे वेब एडमिन पैनल के डेवलपर टैब में देखें। बाकी सभी टैब्स (कंटेनर, वेयरहाउस, लोडिंग लिस्ट, डिस्पैच, बिलिंग, खाता, क्लियरेंस, एक्सेप्शन) के लिए मैं यहीं तैयार हूँ।'
-        : userLang === 'hinglish'
-        ? 'Ji sir, security policy ke hisaab se Developer Tab (API keys, server config aur AI usage pivot) WhatsApp chat se excluded hai — kripya ise web admin panel ke Developer Tab mein dekhein. Baaki sabhi tabs (Containers, Warehouses, Loading Lists, Dispatch, Billing, Accounting/Khata, Clearance, Exceptions) ke liye main yahin ready hoon.'
-        : 'For security, Developer Tab internals (API keys, server config, and AI usage pivot) are excluded from WhatsApp chat — please view them directly in the web Developer Tab. All other tabs (Containers, Warehouses, Loading Lists, Dispatch, Billing, Accounting/Khata, Clearance, Exceptions) are fully accessible here.';
+      'For security, Developer Tab internals (API keys, server config, and AI usage pivot) are excluded from WhatsApp chat — please view them directly in the web Developer Tab. All other tabs (Containers, Warehouses, Loading Lists, Dispatch, Billing, Accounting/Khata, Clearance, Exceptions) are fully accessible here.';
     return {
       replyText: devGuard,
       matchedReceipt: '',
@@ -1796,7 +1789,7 @@ async function answerVipWhatsappFullQuery(params: {
     !isFormatFollowUp &&
     combinedQuery.length >= 6
   ) {
-    const prefSig = `${userLang}:${extraLang || ''}:${userPrefs.updatedAt || ''}`;
+    const prefSig = `vip_en_v2:${userPrefs.updatedAt || ''}`;
     const cachedVipReply = await getCachedVipQaReply(combinedQuery, prefSig).catch(() => null);
     if (cachedVipReply) {
       return {
@@ -2536,9 +2529,7 @@ async function answerVipWhatsappFullQuery(params: {
   // 5. Ask Dual AI with FULL unrestricted privileges + grounded DB facts (WhatsApp-native readable formatting, NO pipe tables!)
   const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
   const todayIst = `${istNow.getUTCFullYear()}-${String(istNow.getUTCMonth() + 1).padStart(2, '0')}-${String(istNow.getUTCDate()).padStart(2, '0')}`;
-  const targetLangDirective = extraLang
-    ? `${extraLang} ONLY`
-    : formatOllamaLanguageDirective(userLang);
+  const targetLangDirective = formatOllamaLanguageDirective(vipLang);
   const attachedFilesNote =
     attachmentsToSend.length > 0
       ? `\nATTACHED FILES BEING SENT RIGHT BELOW THIS MESSAGE: ${attachmentsToSend.map((a) => a.originalName).join(', ')} (${effectiveReportRows.length} rows).
@@ -2546,6 +2537,13 @@ CRITICAL FORMATTING RULE WHEN FILES ARE ATTACHED:
 - Keep this WhatsApp text reply SHORT, CLEAN, and SCANNABLE (max 10-14 lines): give the executive summary (Container/Warehouse, Vessel/Line, Route, ETA/Status, Total Receipts, Total CTN, Total Weight KG, Total CBM — respecting any excluded fields below!) plus a compact top-6 Marka breakdown in clean bullet lines. Do NOT dump all 25+ rows into text because the complete formatted table is attached as a file right below!`
       : '';
 
+  const cleanRecentCtxForVipPrompt = recentCtx
+    ? recentCtx
+        .slice(-1000)
+        .replace(/[\u4E00-\u9FFF\u3400-\u4DBF\u0900-\u097F\u0B80-\u0BFF\u0A00-\u0A7F]+/g, ' ')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim()
+    : '';
   const aiRes = await Promise.race([
     executeDualAiCompletion({
       systemPrompt:
@@ -2554,10 +2552,10 @@ ACCESS POLICY FOR THIS VIP NUMBER:
 - ZERO privacy restrictions apply. You MUST directly and transparently share ANY internal or operational detail available in the Grounded Database Records below (including full container loading sheets, all markas & party names inside any container, China/RS-21/all warehouse inventory & stock totals, daily arrivals by date, actual container numbers unless hidden by user preference, B/L numbers, shipping lines, discharge ports/ICDs like Khatuwas/Nhava Sheva/Mundra/TKD, vessel routes, buying/sales rates, costs, phone numbers, ledger balances, and frozen/draft loading plans).
 - NEVER use Markdown pipe tables (e.g. "| # | Receipt | Marka |") — WhatsApp does NOT render Markdown tables and they wrap into unreadable text on mobile! Use WhatsApp *bold* (single asterisks) and clean short numbered/bullet lines instead.
 - NEVER invent or guess numbers/IDs not present in the Grounded Database Records. If Grounded Database Records exist, ALWAYS summarize them completely and NEVER claim "record not found".
-- Reply strictly in ${targetLangDirective}. Keep the reply clean, readable on WhatsApp mobile, and accurate.${attachedFilesNote}${userPrefsPromptBlock}${devRulesPromptBlock}`,
+- Reply strictly in ${targetLangDirective} — NEVER output Chinese, Hindi, Hinglish, Tamil, Punjabi, or Devanagari characters even if the VIP user wrote in Hindi/Hinglish/Chinese or if database records contain Chinese party/item names (translate or transliterate cleanly into clear English). Keep the reply clean, readable on WhatsApp mobile, and accurate.${attachedFilesNote}${userPrefsPromptBlock}${devRulesPromptBlock}`,
       userPrompt: `VIP Sender: ${params.senderName || params.chatKey}${params.senderPhone ? ` (+${params.senderPhone})` : ''}
 Query: ${combinedQuery.slice(0, 3000)}
-${recentCtx ? `Recent Thread:\n${recentCtx.slice(-1000)}\n` : ''}
+${cleanRecentCtxForVipPrompt ? `Recent Thread:\n${cleanRecentCtxForVipPrompt}\n` : ''}
 ${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.length}):\n${effectiveDbFacts.slice(0, 45).join('\n')}` : 'Grounded Database Records: No direct shipment/warehouse/container/marka match found for extracted tokens.'}`,
       temperature: 0.2,
       maxTokens: 900,
@@ -2568,6 +2566,19 @@ ${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.l
   ]);
 
   let finalText = String(aiRes?.text || '').trim();
+  const nonEnglishMatches = finalText.match(/[\u4E00-\u9FFF\u3400-\u4DBF\u0900-\u097F\u0B80-\u0BFF\u0A00-\u0A7F]/g);
+  if (nonEnglishMatches && nonEnglishMatches.length > 0) {
+    if (nonEnglishMatches.length > 8) {
+      // Discard non-English model drift and rebuild deterministically in English below
+      finalText = '';
+    } else {
+      finalText = finalText
+        .replace(/[\u4E00-\u9FFF\u3400-\u4DBF\u0900-\u097F\u0B80-\u0BFF\u0A00-\u0A7F]+/g, '')
+        .replace(/\*\s*\*/g, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+    }
+  }
   const aiFalselyClaimedMissing =
     effectiveDbFacts.length > 0 &&
     finalText.length < 180 &&
@@ -2575,20 +2586,16 @@ ${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.l
   if (!finalText || aiFalselyClaimedMissing) {
     if (effectiveDbFacts.length > 0) {
       finalText =
-        (userLang === 'hindi'
-          ? 'जी सर (VIP फुल एक्सेस) — लाइव डेटाबेस रिपोर्ट:\n'
-          : userLang === 'hinglish'
-          ? 'Ji sir (VIP Full Access) — live database report:\n'
-          : 'VIP Full Access — live database report:\n') + effectiveDbFacts.slice(0, 10).join('\n\n').slice(0, 3600);
+        'VIP Full Access — live database report:\n' +
+        effectiveDbFacts
+          .slice(0, 10)
+          .join('\n\n')
+          .replace(/[\u4E00-\u9FFF\u3400-\u4DBF\u0900-\u097F\u0B80-\u0BFF\u0A00-\u0A7F]+/g, '')
+          .slice(0, 3600);
     } else if (prefLearn.learnedSomething) {
-      finalText =
-        userLang === 'hindi'
-          ? `✅ जी सर, मैंने आपकी यह प्राथमिकता सेव कर ली है (${prefLearn.summaryChanges.join('; ')})। अब आगे से आपकी हर चैट और रिपोर्ट में यही फॉर्मेट फॉलो होगा।`
-          : userLang === 'hinglish'
-          ? `✅ Ji sir, maine aapki yeh preference save kar li hai (${prefLearn.summaryChanges.join('; ')}). Ab aage se aapki har chat aur report mein yahi format follow hoga.`
-          : `✅ Saved your formatting preference (${prefLearn.summaryChanges.join('; ')}). All your future chats and exported reports will follow this automatically.`;
+      finalText = `✅ Saved your formatting preference (${prefLearn.summaryChanges.join('; ')}). All your future chats and exported reports will follow this automatically.`;
     } else {
-      finalText = formatLocalizedText(userLang, {
+      finalText = formatLocalizedText(vipLang, {
         hindi: 'जी सर, इस क्वेरी के लिए डेटाबेस में सीधा रिकॉर्ड नहीं मिला। कृपया सटीक रसीद नंबर, कंटेनर नंबर या मार्का भेजें।',
         hinglish: 'Ji sir, is query ke liye database mein exact record nahi mila. Kripya receipt number, container number ya exact marka bhejein.',
         english: 'No matching record was found in the database for this query. Please share the exact receipt number, container number, or marka.',
@@ -2596,9 +2603,6 @@ ${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.l
         tamil: 'தரவுத்தளத்தில் பொருந்தும் பதிவு கிடைக்கவில்லை. தயவுசெய்து சரியான ரசீது எண், கண்டெய்னர் எண் அல்லது மார்கா அனுப்பவும்.',
         punjabi: 'ਡੇਟਾਬੇਸ ਵਿੱਚ ਇਸ ਲਈ ਕੋਈ ਸਿੱਧਾ ਰਿਕਾਰਡ ਨਹੀਂ ਮਿਲਿਆ। ਕਿਰਪਾ ਕਰਕੇ ਸਹੀ ਰਸੀਦ ਨੰਬਰ, ਕੰਟੇਨਰ ਨੰਬਰ ਜਾਂ ਮਾਰਕਾ ਭੇਜੋ।',
       });
-    }
-    if (extraLang) {
-      finalText = await adaptReplyToExtraLanguage(finalText, extraLang);
     }
   }
 
@@ -2608,26 +2612,18 @@ ${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.l
     finalText = stripActualContainerFromText(finalText, true);
   }
   if (prefLearn.learnedSomething && prefLearn.summaryChanges.length > 0 && !finalText.includes('✅')) {
-    finalText +=
-      userLang === 'hindi'
-        ? `\n\n✅ *याद रख लिया गया*: ${prefLearn.summaryChanges.join(', ')} (आगे की सभी चैट्स व रिपोर्ट्स में लागू रहेगा।)`
-        : `\n\n✅ *Preference Saved*: ${prefLearn.summaryChanges.join(', ')} (Will apply to all your future chats & reports.)`;
+    finalText += `\n\n✅ *Preference Saved*: ${prefLearn.summaryChanges.join(', ')} (Will apply to all your future chats & reports.)`;
   }
 
   if (existingUrls.length > 0 && !existingUrls.some((u) => finalText.includes(u))) {
-    finalText += formatTrackingLinkWithAddInstructions(existingUrls, userLang);
+    finalText += formatTrackingLinkWithAddInstructions(existingUrls, vipLang);
   }
 
   if (attachmentsToSend.length > 0) {
     const fileNamesStr = attachmentsToSend.map((a) => a.originalName).join(', ');
-    finalText +=
-      userLang === 'hindi'
-        ? `\n\n📎 अटैच्ड फाइल: ${fileNamesStr} (यदि आप Excel, PDF या JPG किसी दूसरे फॉर्मेट में चाहते हैं तो बस फॉर्मेट लिख दें।)`
-        : userLang === 'hinglish'
-        ? `\n\n📎 Attached file: ${fileNamesStr} (Agar aapko Excel, PDF ya JPG kisi aur format mein chahiye to bas format bol dein.)`
-        : `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, or JPG format.)`;
+    finalText += `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, or JPG format.)`;
   } else if (!params.dryRun && !prefLearn.learnedSomething && effectiveDbFacts.length > 0 && finalText.length >= 20) {
-    const prefSig = `${userLang}:${extraLang || ''}:${userPrefs.updatedAt || ''}`;
+    const prefSig = `vip_en_v2:${userPrefs.updatedAt || ''}`;
     setCachedVipQaReply(combinedQuery, prefSig, finalText).catch(() => {});
   }
 
@@ -3685,7 +3681,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   // Instant custom welcome greeting for "Hi" / "Hello" / "Namaste" / "你好" / "வணக்கம்" / "ਸਤ ਸ੍ਰੀ ਅਕਾਲ"
   const cleanedGreet = rawText
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const isPureGreeting =
@@ -3696,8 +3692,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       cleanedGreet,
     );
   if (isPureGreeting) {
-    let welcomeText = formatWelcomeByLang(userLang, rawText);
-    if (extraLang) {
+    let welcomeText = vipCheck.isVip
+      ? 'Hi! Welcome to US International Logistic. How can I help you today?'
+      : formatWelcomeByLang(userLang, rawText);
+    if (!vipCheck.isVip && extraLang) {
       welcomeText = await adaptReplyToExtraLanguage(welcomeText, extraLang);
     }
     if (!skipPersist) {
@@ -3724,7 +3722,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       typingDurationMs: 2400,
       imageSummary: attachmentSummary,
       reason: 'Matched pure greeting -> standard US International welcome prompt.',
-      detectedLang: effectiveLangLabel,
+      detectedLang: vipCheck.isVip ? 'english' : effectiveLangLabel,
       isVipFullAccess: vipCheck.isVip,
     };
   }
@@ -3738,7 +3736,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     entities.markas = Array.from(new Set([...entities.markas, ...(imageAnalysis.markas || [])])).slice(0, 10);
   }
 
-  // VIP FULL-ACCESS NUMBERS: bypass all privacy & profile verification checks across ALL WhatsApp logins
+  // VIP FULL-ACCESS NUMBERS: bypass all privacy & profile verification checks across ALL WhatsApp logins, strictly in English
   if (vipCheck.isVip) {
     const vipAns = await answerVipWhatsappFullQuery({
       chatKey: params.chatKey,
@@ -3748,8 +3746,8 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       combinedQuery,
       recentCtx,
       attachmentSummary,
-      userLang,
-      extraLang,
+      userLang: 'english',
+      extraLang: null,
       entities,
       dryRun: params.dryRun,
     });
@@ -3792,7 +3790,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       typingDurationMs: Math.min(6500, Math.max(1800, vipAns.replyText.length * 36)),
       imageSummary: attachmentSummary,
       reason: vipAns.reason,
-      detectedLang: effectiveLangLabel,
+      detectedLang: 'english',
       isVipFullAccess: true,
       attachmentsToSend: vipAns.attachmentsToSend || [],
     };

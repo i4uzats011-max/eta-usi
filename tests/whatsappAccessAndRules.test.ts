@@ -323,9 +323,40 @@ test(
         assert.equal(vipRes.shouldReply, true, `VIP ${vipNum} must always reply`);
         assert.equal(vipRes.replySource, 'VIP_FULL_ACCESS');
         assert.equal(vipRes.isVipFullAccess, true);
+        assert.equal(vipRes.detectedLang, 'english');
+        assert.doesNotMatch(vipRes.replyText, /[\u4E00-\u9FFF\u0900-\u097F]|Aapka Public Tracking Link|\bJi sir\b/i);
         assert.match(vipRes.replyText, /MBL[-‑]SECRET[-‑]9988|KHATUWAS|185000|261215042/i);
         assert.match(vipRes.replyText, /\/track\/tok_kks_existing/);
       }
+
+      // 1b. VIP replies stay strictly English even on Hindi/Chinese/Hinglish prompts, Chinese Me: history, or greetings
+      const vipGreeting = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'shahabuddin Bhaiya',
+        senderName: 'shahabuddin Bhaiya',
+        senderPhone: '9266120876',
+        messageText: 'नमस्ते',
+        recentChatContext: 'Me: *Party:* 优斯国际贸易',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(vipGreeting.shouldReply, true);
+      assert.equal(vipGreeting.isVipFullAccess, true);
+      assert.equal(vipGreeting.detectedLang, 'english');
+      assert.equal(vipGreeting.replyText, 'Hi! Welcome to US International Logistic. How can I help you today?');
+
+      const vipNotFoundZhHist = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'shahabuddin Bhaiya',
+        senderName: 'shahabuddin Bhaiya',
+        senderPhone: '9266120876',
+        messageText: 'ZZZZNONEXISTENT999',
+        recentChatContext: 'shahabuddin Bhaiya: 给我发一下\nMe: *USSI-380 装货概览* 优斯国际贸易',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.equal(vipNotFoundZhHist.shouldReply, true);
+      assert.equal(vipNotFoundZhHist.isVipFullAccess, true);
+      assert.equal(vipNotFoundZhHist.detectedLang, 'english');
+      assert.doesNotMatch(vipNotFoundZhHist.replyText, /[\u4E00-\u9FFF\u0900-\u097F]|Aapka Public Tracking Link|\bJi sir\b/i);
 
       // 2a. Non-VIP user querying Receipt #261215042 -> NO profile check required, Item/Marka/WH/Container/Rate + existing link + Add Receipt guide returned
       const recRes = await analyzeAndRespondWhatsappQuery({
