@@ -1135,7 +1135,7 @@ export async function executeVipMarkaSelectionReport(params: {
     return { replyText: emptyMsg, matchedReceipts, reportRows, attachmentsToSend: [], dbFacts };
   }
 
-  const totalCtn = rawRows.reduce((acc, r) => acc + (Number(r.CTN) || 0), 0);
+  const totalCtn = rawRows.reduce((acc, r) => acc + (Number(r.CTN ?? r.Carton) || 0), 0);
   const totalCbm = rawRows.reduce((acc, r) => acc + (Number(r.CBM) || 0), 0);
   const header =
     `*${modeTitle} (${scopeLabel})* — ${cleanMarkas.join(', ')}\n` +

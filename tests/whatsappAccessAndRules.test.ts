@@ -963,6 +963,7 @@ test(
         noCopy: true,
       });
       assert.match(ecgSelectOne.replyText, /261218001/);
+      assert.match(ecgSelectOne.replyText, /Total:\s*1\s*entries\s*\|\s*20\s*CTN/i);
 
       const ecgReopenBare = await analyzeAndRespondWhatsappQuery({
         chatKey: 'VIP ECG Typo',
