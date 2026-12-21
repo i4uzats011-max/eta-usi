@@ -333,6 +333,40 @@ test(
         isDelivered: false,
         status: 'In Transit',
       },
+      {
+        _id: 'sh_ecg_1',
+        receipt: '261218001',
+        warehouse: 'YIWU',
+        party: 'ECG TRADERS',
+        mainMarka: 'ECG',
+        partyPhone: '9900000951',
+        english: 'Switches',
+        quantity: 20,
+        weight: 180,
+        volume: 1.5,
+        cbm: 1.5,
+        container: 'USSI-380',
+        eta: '2027-01-22',
+        isDelivered: false,
+        status: 'In Transit',
+      },
+      {
+        _id: 'sh_ecg_2',
+        receipt: '261218002',
+        warehouse: 'GUANGZHOU',
+        party: 'ECG CP IMPEX',
+        mainMarka: 'ECG/CP',
+        partyPhone: '9900000952',
+        english: 'Sensors',
+        quantity: 15,
+        weight: 110,
+        volume: 1.1,
+        cbm: 1.1,
+        container: 'USSI-383',
+        eta: '2027-01-24',
+        isDelivered: false,
+        status: 'In Transit',
+      },
     ];
 
     const sampleWarehouseReceipts = [
@@ -907,6 +941,39 @@ test(
       });
       assert.match(fuzzySrj.replyText, /1\.\s*\*SIRAJ\*/);
       assert.match(fuzzySrj.replyText, /2\.\s*\*SIRAJ-DEL\*/);
+
+      // Common typo "makra ecg" + selecting "0" + re-typing bare "ECG" later all open numbered hierarchy cleanly
+      const makraEcgPrompt = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP ECG Typo',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'makra ecg',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(makraEcgPrompt.replyText, /1\.\s*\*ECG\*/);
+      assert.match(makraEcgPrompt.replyText, /2\.\s*\*ECG\/CP\*/);
+
+      const ecgSelectOne = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP ECG Typo',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: '1',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(ecgSelectOne.replyText, /261218001/);
+
+      const ecgReopenBare = await analyzeAndRespondWhatsappQuery({
+        chatKey: 'VIP ECG Typo',
+        senderName: 'VIP Director',
+        senderPhone: vipPhone,
+        messageText: 'ECG',
+        dryRun: true,
+        noCopy: true,
+      });
+      assert.match(ecgReopenBare.replyText, /1\.\s*\*ECG\*/);
+      assert.match(ecgReopenBare.replyText, /2\.\s*\*ECG\/CP\*/);
 
       // 10. Customer-Share-Safe ("to share" / "share karne ke liye") hides Rate, Cost, B/L, ISO, Location, Party
       const shareExport = await executeVipMarkaSelectionReport({

@@ -78,17 +78,19 @@ const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const l1Sessions = new Map<string, VipMarkaSessionState>();
 
 const MARKA_SEARCH_STOPWORDS = new Set([
-  'MARKA', 'MARK', 'SEARCH', 'FIND', 'SHOW', 'GET', 'GIVE', 'LIST', 'OPTION', 'OPTIONS',
+  'MARKA', 'MARK', 'MAKRA', 'MARAK', 'MRKA', 'MARKAA', 'MARKE', 'MRK', 'MAKA',
+  'SEARCH', 'FIND', 'SHOW', 'GET', 'GIVE', 'LIST', 'OPTION', 'OPTIONS',
   'ETA', 'STATUS', 'UPDATE', 'TRACK', 'TRACKING', 'DELIVERY', 'DATE', 'LOADING', 'SHEET',
   'PLAN', 'MANIFEST', 'PACKING', 'TRANSIT', 'IN', 'DELIVERED', 'PENDING', 'RUNNING',
-  'GOODS', 'MAAL', 'CARGO', 'ITEMS', 'ITEM', 'ALL', 'SAB', 'ONLY', 'WALE', 'HI', 'SIR',
-  'JI', 'OK', 'OKAY', 'YES', 'FINAL', 'CONFIRM', 'SUBMIT', 'DONE', 'PLEASE', 'KA', 'KI',
-  'KE', 'KO', 'SE', 'MEIN', 'ME', 'PAR', 'PE', 'AUR', 'AND', 'OR', 'FOR', 'OF', 'THE',
+  'WAREHOUSE', 'GODOWN', 'STOCK', 'INVENTORY', 'AVAILABLE', 'REMAINING',
+  'GOODS', 'MAAL', 'CARGO', 'ITEMS', 'ITEM', 'ALL', 'SAB', 'ONLY', 'WALE', 'WAALE', 'VALE', 'WALI', 'VALA', 'HI', 'SIR',
+  'JI', 'BHAI', 'BHAIYA', 'CHECK', 'DEKHO', 'DEKHNA', 'BATANA', 'KARO', 'KRO', 'OK', 'OKAY', 'YES', 'FINAL', 'CONFIRM', 'SUBMIT', 'DONE', 'PLEASE', 'PLZ', 'PLS', 'KA', 'KI',
+  'KE', 'KO', 'SE', 'MEIN', 'ME', 'PAR', 'PE', 'AUR', 'AND', 'OR', 'FOR', 'OF', 'THE', 'TO',
   'CHAHIYE', 'BATAO', 'BATAIYE', 'DIKHAO', 'DE', 'DO', 'DENGE', 'DENA', 'DIJIYE', 'BHEJO',
   'SEND', 'JPG', 'JPEG', 'PNG', 'PDF', 'EXCEL', 'XLSX', 'XLS', 'CSV', 'FORMAT', 'FORMATS',
   'PHOTO', 'IMAGE', 'PIC', 'WITH', 'WITHOUT', 'ACTUAL', 'CONTAINER', 'NUMBER', 'RATE',
   'COST', 'BL', 'PORT', 'DETAILS', 'DETAIL', 'INFO', 'REPORT', 'HI', 'HELLO', 'HEY',
-  'KYA', 'KAB', 'AAYEGA', 'HOGA', 'HAI', 'HAIN', 'MUJHE', 'MERA', 'MERI', 'MERE', 'HUMKO',
+  'KYA', 'KAHAN', 'WHERE', 'EXACTLY', 'KAB', 'AAYEGA', 'HOGA', 'HAI', 'HAIN', 'MUJHE', 'MERA', 'MERI', 'MERE', 'HUMKO',
 ]);
 
 function normalizeSessionKey(rawKey: string): string {
@@ -319,7 +321,7 @@ export function extractVipMarkaSearchIntent(
     );
 
   const terms = new Set<string>();
-  const hindiStopwords = new Set(['डिटेल्स', 'डिटेल', 'लिस्ट', 'स्टेटस', 'ईटीए', 'ट्रांजिट', 'डिलीवर्ड', 'लोडिंग', 'मार्का', 'मार्क', 'के', 'का', 'की', 'को', 'से', 'में', 'पर', 'और', 'बताओ', 'दिखाओ', 'चाहिए', 'भेजो', 'दो', 'दे', 'देना', 'है', 'हैं', 'क्या', 'होगा']);
+  const hindiStopwords = new Set(['डिटेल्स', 'डिटेल', 'लिस्ट', 'स्टेटस', 'ईटीए', 'ट्रांजिट', 'डिलीवर्ड', 'लोडिंग', 'मार्का', 'मार्क', 'के', 'का', 'की', 'को', 'से', 'में', 'पर', 'और', 'बताओ', 'दिखाओ', 'चाहिए', 'भेजो', 'दो', 'दे', 'देना', 'है', 'हैं', 'क्या', 'होगा', 'कहाँ', 'कहां', 'वाला', 'वाले', 'वाली', 'सारे', 'सभी', 'सिर्फ']);
   const normalizeCapturedMarka = (rawTok: string): string => {
     const t = String(rawTok || '').trim();
     if (!t || hindiStopwords.has(t)) return '';
@@ -327,11 +329,11 @@ export function extractVipMarkaSearchIntent(
     return asc.length >= 2 && !MARKA_SEARCH_STOPWORDS.has(asc) && !/^\d+$/.test(asc) ? asc : '';
   };
 
-  for (const m of s.matchAll(/(?:\b(?:marka|mark)\b|मार्का|मार्क)\s*[:=\-#]?\s*([A-Za-z0-9\u0900-\u097F][A-Za-z0-9\u0900-\u097F/_-]{1,22})/gi)) {
+  for (const m of s.matchAll(/(?:\b(?:marka?|makra|marak|mrka|markaa|marke|mrk|maka)\b|मार्का|मार्क)\s*[:=\-#]?\s*([A-Za-z0-9\u0900-\u097F][A-Za-z0-9\u0900-\u097F/_-]{1,22})/gi)) {
     const tok = normalizeCapturedMarka(m[1]);
     if (tok) terms.add(tok);
   }
-  for (const m of s.matchAll(/(?:^|[\s,;.।!?])([A-Za-z0-9\u0900-\u097F][A-Za-z0-9\u0900-\u097F/_-]{1,22})\s+(?:marka\b|mark\b|मार्का|मार्क)/gi)) {
+  for (const m of s.matchAll(/(?:^|[\s,;.।!?])([A-Za-z0-9\u0900-\u097F][A-Za-z0-9\u0900-\u097F/_-]{1,22})\s+(?:marka?\b|makra\b|marak\b|mrka\b|markaa\b|marke\b|mrk\b|maka\b|मार्का|मार्क)/gi)) {
     const tok = normalizeCapturedMarka(m[1]);
     if (tok) terms.add(tok);
   }
@@ -384,7 +386,7 @@ export function extractVipMarkaSearchIntent(
     }
   }
 
-  const hasExplicitMarkaWord = /\b(?:marka|mark)\b|मार्का|मार्क/i.test(s);
+  const hasExplicitMarkaWord = /\b(?:marka?|makra|marak|mrka|markaa|marke|mrk|maka)\b|मार्का|मार्क/i.test(s);
   const searchTerms = Array.from(terms).slice(0, 4);
   return {
     isMarkaIntent: searchTerms.length > 0 && (hasExplicitMarkaWord || searchTerms.length === 1),
@@ -676,11 +678,13 @@ export function parseVipMarkaSelectionInput(
     if (n >= 1 && n <= maxIdx) pickedIndices.add(n);
   }
 
-  // Fresh prompt like "H2A मार्का। डिटेल्स" / "S2A marka details" without option numbers starts a new hierarchy search
+  // Fresh prompt like "H2A मार्का। डिटेल्स" / "makra ecg" / re-typing bare search term after selection starts a fresh hierarchy search
   const hasExplicitNumericIndices = pickedIndices.size > 0;
-  const hasFreshMarkaKeyword = /\b(?:marka|details?|detail)\b|मार्का|डिटेल्स|डिटेल/i.test(s);
+  const hasFreshMarkaKeyword = /\b(?:marka?|makra|marak|mrka|markaa|marke|mrk|maka|details?|detail)\b|मार्का|मार्क|डिटेल्स|डिटेल/i.test(s);
+  const reTypedSameSearchTerm =
+    !session.awaitingSelection && s.trim().toUpperCase() === session.searchTerm.trim().toUpperCase();
   if (
-    hasFreshMarkaKeyword &&
+    (hasFreshMarkaKeyword || reTypedSameSearchTerm) &&
     !hasExplicitNumericIndices &&
     !hasStandaloneZero &&
     !hasZeroT &&
@@ -849,7 +853,7 @@ export async function executeVipMarkaSelectionReport(params: {
   dbFacts: string[];
 }> {
   const cleanMarkas = Array.from(new Set(params.selectedMarkas.map((m) => String(m || '').trim().toUpperCase()).filter(Boolean)));
-  const mkRegexes = cleanMarkas.map((m) => new RegExp(`^${escapeRegex(m)}$`, 'i'));
+  const mkRegexes = cleanMarkas.map((m) => new RegExp(`^\\s*${escapeRegex(m)}\\s*$`, 'i'));
 
   const [shDocsRaw, whDocsRaw] = await Promise.all([
     Shipment.find({ $or: [{ mainMarka: { $in: mkRegexes } }, { subMarka: { $in: mkRegexes } }] })

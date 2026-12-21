@@ -1924,9 +1924,11 @@ async function answerVipWhatsappFullQuery(params: {
     }
   }
 
-  // Fast Redis QA Cache for repeated text-only VIP questions (skip when file attachment or preference update is requested)
+  // Fast Redis QA Cache for repeated text-only VIP questions (skip when Marka hierarchy lookup, file attachment, or preference update is requested)
+  const preMarkaCheck = extractVipMarkaSearchIntent(params.rawText, entities);
   if (
     !params.dryRun &&
+    !preMarkaCheck.isMarkaIntent &&
     !prefLearn.learnedSomething &&
     !wantsExcel &&
     !wantsPdf &&
@@ -1936,7 +1938,7 @@ async function answerVipWhatsappFullQuery(params: {
     !isFormatFollowUp &&
     combinedQuery.length >= 6
   ) {
-    const prefSig = `vip_en_v3:${userPrefs.updatedAt || ''}:loc=${allowExactLocationOnDemand ? '1' : '0'}:iso=${allowActualContainerOnDemand ? '1' : '0'}`;
+    const prefSig = `vip_en_v4:${userPrefs.updatedAt || ''}:loc=${allowExactLocationOnDemand ? '1' : '0'}:iso=${allowActualContainerOnDemand ? '1' : '0'}`;
     const cachedVipReply = await getCachedVipQaReply(combinedQuery, prefSig).catch(() => null);
     if (cachedVipReply) {
       return {
@@ -2877,8 +2879,8 @@ ${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.l
   if (attachmentsToSend.length > 0) {
     const fileNamesStr = attachmentsToSend.map((a) => a.originalName).join(', ');
     finalText += `\n\n📎 Attached file: ${fileNamesStr} (Let me know if you also want Excel, PDF, JPG, or PNG format.)`;
-  } else if (!params.dryRun && !prefLearn.learnedSomething && effectiveDbFacts.length > 0 && finalText.length >= 20) {
-    const prefSig = `vip_en_v3:${userPrefs.updatedAt || ''}:loc=${allowExactLocationOnDemand ? '1' : '0'}:iso=${allowActualContainerOnDemand ? '1' : '0'}`;
+  } else if (!params.dryRun && !markaIntent.isMarkaIntent && !prefLearn.learnedSomething && effectiveDbFacts.length > 0 && finalText.length >= 20) {
+    const prefSig = `vip_en_v4:${userPrefs.updatedAt || ''}:loc=${allowExactLocationOnDemand ? '1' : '0'}:iso=${allowActualContainerOnDemand ? '1' : '0'}`;
     setCachedVipQaReply(combinedQuery, prefSig, finalText).catch(() => {});
   }
 
