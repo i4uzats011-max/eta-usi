@@ -196,6 +196,9 @@ def _upsert_broadcast_log(
         if job_id:
             for idx, row in enumerate(logs):
                 if str(row.get("jobId") or "") == job_id:
+                    # Never downgrade an already-sent entry to not_sent
+                    if row.get("status") == "sent" and status == "not_sent":
+                        return row.get("sentOrder")
                     logs[idx] = {**row, **entry}
                     updated = True
                     break
@@ -3878,6 +3881,9 @@ def _record_sent_group_coverage_and_dedupe_queue(
         ):
             jb_p10 = re.sub(r"\D", "", str(jb.get("phone") or ""))[-10:]
             if jb_p10 and jb_p10 in cov_map:
+                if _is_target_handled_in_campaign(campaign_id, str(jb.get("chatKey") or ""), jb_p10, False, state, include_group_cov=False):
+                    skipped_count += 1
+                    continue
                 cov_grp = str(cov_map[jb_p10].get("groupName") or group_name)
                 _upsert_broadcast_log(
                     jb,
@@ -3913,12 +3919,13 @@ def _is_target_handled_in_campaign(
     phone: str,
     is_group: bool,
     state: Dict[str, Any],
+    include_group_cov: bool = True,
 ) -> bool:
     keys = _normalize_target_match_keys(chat_title, phone, is_group)
     if not keys:
         return True
     p10 = re.sub(r"\D", "", str(phone or ""))[-10:]
-    if not is_group and len(p10) == 10 and _should_skip_group_members_in_campaign():
+    if include_group_cov and not is_group and len(p10) == 10 and _should_skip_group_members_in_campaign():
         cov_map = state.get("broadcast_group_covered_members", {}).get(campaign_id, {})
         if p10 in cov_map:
             return True
@@ -3935,11 +3942,12 @@ def _is_target_handled_in_campaign(
                         continue
                     if r.get("status") not in ("sent", "not_sent"):
                         continue
+                    r_is_grp = str(r.get("targetType") or "") == "group" or bool(r.get("isGroup"))
                     r_p10 = re.sub(r"\D", "", str(r.get("phone") or ""))[-10:]
                     r_name = re.sub(r"\s+", " ", str(r.get("name") or r.get("chatKey") or "").strip().lower())
-                    if not is_group and p10 and r_p10 == p10:
+                    if not is_group and not r_is_grp and p10 and r_p10 == p10:
                         return True
-                    if t_norm and r_name == t_norm:
+                    if r_is_grp == bool(is_group) and t_norm and r_name == t_norm:
                         return True
         except Exception:
             pass
@@ -4036,9 +4044,10 @@ def _maybe_send_inbound_priority_broadcast(
                         continue
                     if campaign_id and jb.get("campaignId") and str(jb.get("campaignId")) != campaign_id:
                         continue
+                    jb_is_grp = str(jb.get("targetType") or "") == "group" or bool(jb.get("isGroup"))
                     jb_p10 = re.sub(r"\D", "", str(jb.get("phone") or ""))[-10:]
                     jb_name = re.sub(r"\s+", " ", str(jb.get("name") or jb.get("chatKey") or "").strip().lower())
-                    if (not is_group and p10 and jb_p10 == p10) or (t_norm and jb_name == t_norm):
+                    if (not is_group and not jb_is_grp and p10 and jb_p10 == p10) or (jb_is_grp == bool(is_group) and t_norm and jb_name == t_norm):
                         matched_job = jb
                         matched_idx = idx
                         break
@@ -4235,9 +4244,12 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
         is_group_broadcast = is_broadcast and (str(job.get("targetType") or "") == "group" or bool(job.get("isGroup")))
 
-        # Skip owner's own connected phone, group-covered members, & already-handled targets
+        # Skip owner's own connected phone, already-handled targets, & group-covered members
         if is_broadcast and not is_group_broadcast and owner_10 and target_phone[-10:] == owner_10:
             _upsert_broadcast_log(job, "not_sent", "Skipped (connected WhatsApp owner number)")
+            processed_idx = i
+            break
+        if is_broadcast and campaign_id and _is_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state, include_group_cov=False):
             processed_idx = i
             break
         if is_broadcast and not is_group_broadcast and campaign_id and _should_skip_group_members_in_campaign():
@@ -4255,9 +4267,6 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, False, state)
                 processed_idx = i
                 break
-        if is_broadcast and campaign_id and _is_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state):
-            processed_idx = i
-            break
 
         # STRICT POLICY: Non-broadcast transactional notifications (rates/bills) NEVER go to groups; contact broadcasts require 10+ digit personal phone
         if not is_group_broadcast:
