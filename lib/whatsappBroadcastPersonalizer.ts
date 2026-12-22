@@ -11,7 +11,9 @@ export type BroadcastLanguageMode = 'auto_mix' | BroadcastLanguageStyle;
 export interface BroadcastPersonalizeContact {
   name?: string;
   phone?: string;
+  contactRefPhone?: string;
   chatKey?: string;
+  isGroup?: boolean;
   hasIncomingText?: boolean;
   isSavedContact?: boolean;
   preferredLang?: string;
@@ -76,24 +78,34 @@ export function resolveBroadcastLanguageStyle(
 }
 
 /**
- * Formats mobile number with subtle natural spacing/grouping variations
- * while keeping the actual 10-digit mobile number readable.
+ * Formats the connected WhatsApp support/contact reference number with diverse
+ * anti-ban prefix & spacing variations (+91, 91, +, space splits) so bulk messages
+ * remain readable while avoiding identical spam fingerprints.
  */
 export function formatBroadcastPhoneWithSpacing(rawPhone?: string, variant = 0): string {
   const digits = String(rawPhone || '').replace(/\D/g, '');
   if (!digits) return '';
   const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
-  const p1 = last10.slice(0, 5);
-  const p2 = last10.slice(5);
-  const cc = digits.length > 10 ? `+${digits.slice(0, digits.length - 10)}` : '+91';
+  const p5a = last10.slice(0, 5);
+  const p5b = last10.slice(5);
+  const p4a = last10.slice(0, 4);
+  const p3b = last10.slice(4, 7);
+  const p3c = last10.slice(7);
+  const ccNum = digits.length > 10 ? digits.slice(0, digits.length - 10) : '91';
 
-  const mode = Math.abs(variant) % 6;
-  if (mode === 0) return ` ${cc} ${p1} ${p2} `;
-  if (mode === 1) return `${cc}-${p1}-${p2}`;
-  if (mode === 2) return `(${last10})`;
-  if (mode === 3) return `${p1}  ${p2}`;
-  if (mode === 4) return ` ${cc} ${last10}`;
-  return `${p1}-${p2} `;
+  const variants = [
+    `+${ccNum} ${p5a} ${p5b}`,
+    `${ccNum} ${p5a} ${p5b}`,
+    `+${p5a} ${p5b}`,
+    `+${ccNum}-${p5a}-${p5b}`,
+    `${ccNum}-${p4a} ${p3b} ${p3c}`,
+    `+${ccNum} ${p4a} ${p3b}${p3c}`,
+    `+ ${ccNum} ${p5a}  ${p5b}`,
+    `${p5a} ${p5b}`,
+    `+${ccNum} ${p4a} ${p3b} ${p3c}`,
+    `${ccNum} ${last10}`,
+  ];
+  return variants[Math.abs(variant) % variants.length];
 }
 
 export function resolveSpintax(text: string, seed: number): string {
@@ -138,20 +150,23 @@ export function personalizeBroadcastWithStyle(
   if (!cleanTemplate) return { messageText: '', languageStyle };
 
   const seed = hashSeed(`${contact.phone || ''}:${contact.name || ''}:${index}`) + index * 7;
-  const rawName = String(contact.name || '').trim();
-  const named = isNamedContactLabel(rawName);
+  const isGroup = Boolean(contact.isGroup);
+  const rawName = String(contact.name || contact.chatKey || '').trim();
+  const named = isNamedContactLabel(rawName) && !/@g\.us$/i.test(rawName);
   const unnamedByStyle: Record<BroadcastLanguageStyle, string> = {
-    hindi: 'सर',
-    hinglish: 'Sir',
-    casual_english: 'Sir',
-    proper_english: 'Valued Client',
-    chinese: '先生/女士',
-    tamil: 'சார்',
-    punjabi: 'ਜੀ',
+    hindi: isGroup ? 'सभी सदस्य' : 'सर',
+    hinglish: isGroup ? 'Team' : 'Sir',
+    casual_english: isGroup ? 'Everyone' : 'Sir',
+    proper_english: isGroup ? 'Team Members' : 'Valued Client',
+    chinese: isGroup ? '各位' : '先生/女士',
+    tamil: isGroup ? 'அனைவருக்கும்' : 'சார்',
+    punjabi: isGroup ? 'ਸਭ ਨੂੰ' : 'ਜੀ',
   };
   const displayName = named ? rawName : unnamedByStyle[languageStyle];
-  const cleanPhone = String(contact.phone || '').replace(/\D/g, '');
-  const spacedPhone = formatBroadcastPhoneWithSpacing(cleanPhone, seed);
+  // Contact Reference strictly uses the connected WhatsApp business number (never the recipient's or personal number)
+  const rawContactRef = String(contact.contactRefPhone || '').replace(/\D/g, '');
+  const cleanPhone = rawContactRef;
+  const spacedPhone = cleanPhone ? formatBroadcastPhoneWithSpacing(cleanPhone, seed) : '';
 
   // Mix Devanagari/Roman Namaskar & Hello/हलो naturally across recipients to prevent spam fingerprints
   const greetingMap: Record<BroadcastLanguageStyle, string[]> = {
@@ -194,79 +209,115 @@ export function personalizeBroadcastWithStyle(
   const nameLeadPad = seed % 2 === 0 ? ' ' : '';
   const nameTailPad = seed % 3 === 0 ? ' ' : '';
   const formattedName = `${nameLeadPad}${displayName}${nameTailPad}`;
-  const phoneTag = spacedPhone ? `(${spacedPhone})` : '';
 
-  const openTemplatesByStyle: Record<BroadcastLanguageStyle, string[]> = {
-    hindi: [
-      `${greetingWord} ${formattedName}${phoneTag ? ` ${phoneTag}` : ''},`,
-      `${greetingWord} ${formattedName} जी —`,
-      `${formattedName} जी (${greetingWord}),`,
-    ],
-    hinglish: [
-      `${greetingWord} ${formattedName}${phoneTag ? ` ${phoneTag}` : ''},`,
-      `${greetingWord} ${formattedName} ji —`,
-      `${formattedName} ji, ${greetingWord.toLowerCase()},`,
-    ],
-    proper_english: [
-      `Dear ${formattedName}${phoneTag ? ` ${phoneTag}` : ''},`,
-      `Greetings ${formattedName} —`,
-      `Hello ${formattedName}, please find this update:`,
-    ],
-    casual_english: [
-      `${greetingWord} ${formattedName}${phoneTag ? ` ${phoneTag}` : ''},`,
-      `${greetingWord} ${formattedName}!`,
-      `Hi ${formattedName} — quick update:`,
-    ],
-    chinese: [
-      `${greetingWord} ${formattedName}${phoneTag ? ` ${phoneTag}` : ''}，`,
-      `${formattedName} ${greetingWord} — 最新货运通知：`,
-    ],
-    tamil: [
-      `${greetingWord} ${formattedName}${phoneTag ? ` ${phoneTag}` : ''},`,
-      `${formattedName} ${greetingWord} — புதிய தகவல்:`,
-    ],
-    punjabi: [
-      `${greetingWord} ${formattedName}${phoneTag ? ` ${phoneTag}` : ''},`,
-      `${formattedName} ਜੀ (${greetingWord}) —`,
-    ],
-  };
+  const openTemplatesByStyle: Record<BroadcastLanguageStyle, string[]> = isGroup
+    ? {
+        hindi: [
+          `${greetingWord} सभी को (${formattedName.trim()}),`,
+          `${greetingWord} टीम — ${formattedName.trim()}:`,
+          `${formattedName.trim()} (${greetingWord} जी),`,
+        ],
+        hinglish: [
+          `${greetingWord} everyone (${formattedName.trim()}),`,
+          `${greetingWord} Team — ${formattedName.trim()}:`,
+          `${formattedName.trim()} — ${greetingWord} sabhi ko,`,
+        ],
+        proper_english: [
+          `Dear ${formattedName.trim()} members,`,
+          `Greetings everyone (${formattedName.trim()}) —`,
+          `Hello ${formattedName.trim()}, please note this update:`,
+        ],
+        casual_english: [
+          `${greetingWord} everyone — ${formattedName.trim()}!`,
+          `${greetingWord} team (${formattedName.trim()}),`,
+          `Hi all (${formattedName.trim()}) — quick update:`,
+        ],
+        chinese: [
+          `${greetingWord} 各位（${formattedName.trim()}）：`,
+          `${formattedName.trim()} 群友${greetingWord} — 最新通知：`,
+        ],
+        tamil: [
+          `${greetingWord} அனைவருக்கும் (${formattedName.trim()}),`,
+          `${formattedName.trim()} குழு நண்பர்களுக்கு ${greetingWord}:`,
+        ],
+        punjabi: [
+          `${greetingWord} ਸਭ ਨੂੰ (${formattedName.trim()}),`,
+          `${formattedName.trim()} ਟੀਮ (${greetingWord}) —`,
+        ],
+      }
+    : {
+        hindi: [
+          `${greetingWord} ${formattedName},`,
+          `${greetingWord} ${formattedName} जी —`,
+          `${formattedName} जी (${greetingWord}),`,
+        ],
+        hinglish: [
+          `${greetingWord} ${formattedName},`,
+          `${greetingWord} ${formattedName} ji —`,
+          `${formattedName} ji, ${greetingWord.toLowerCase()},`,
+        ],
+        proper_english: [
+          `Dear ${formattedName},`,
+          `Greetings ${formattedName} —`,
+          `Hello ${formattedName}, please find this update:`,
+        ],
+        casual_english: [
+          `${greetingWord} ${formattedName},`,
+          `${greetingWord} ${formattedName}!`,
+          `Hi ${formattedName} — quick update:`,
+        ],
+        chinese: [
+          `${greetingWord} ${formattedName}，`,
+          `${formattedName} ${greetingWord} — 最新货运通知：`,
+        ],
+        tamil: [
+          `${greetingWord} ${formattedName},`,
+          `${formattedName} ${greetingWord} — புதிய தகவல்:`,
+        ],
+        punjabi: [
+          `${greetingWord} ${formattedName},`,
+          `${formattedName} ਜੀ (${greetingWord}) —`,
+        ],
+      };
   const openTemplates = openTemplatesByStyle[languageStyle];
   const openLine = openTemplates[seed % openTemplates.length];
 
   const phoneMissingFromOpen = Boolean(spacedPhone) && !openLine.includes(spacedPhone.trim());
-  const defaultPhoneTag = spacedPhone ? (seed % 2 === 0 ? `Ref:${spacedPhone}` : `(${spacedPhone})`) : '';
+  const defaultPhoneTag = spacedPhone
+    ? (seed % 3 === 0 ? `Contact Ref: ${spacedPhone}` : seed % 3 === 1 ? `Support / Ref: ${spacedPhone}` : `(${spacedPhone})`)
+    : '';
 
   const signOffByStyle: Record<BroadcastLanguageStyle, string[]> = {
     hindi: [
       defaultPhoneTag,
-      `${defaultPhoneTag ? `${defaultPhoneTag} • ` : ''}यूएस इंटरनेशनल लॉजिस्टिक्स 🙏`,
-      `${formattedName}${spacedPhone ? ` • ${spacedPhone}` : ''} | धन्यवाद 👍`,
+      `${defaultPhoneTag ? `संपर्क नंबर: ${spacedPhone} • ` : ''}यूएस इंटरनेशनल लॉजिस्टिक्स 🙏`,
+      `${formattedName.trim()}${spacedPhone ? ` | मदद हेतु: ${spacedPhone}` : ''} | धन्यवाद 👍`,
     ],
     hinglish: [
       defaultPhoneTag,
-      `${defaultPhoneTag ? `${defaultPhoneTag} — ` : ''}US International Logistic 🙏`,
-      `${formattedName}${spacedPhone ? ` • ${spacedPhone}` : ''} | Shukriya 👍`,
+      `${defaultPhoneTag ? `Contact: ${spacedPhone} — ` : ''}US International Logistic 🙏`,
+      `US International Logistic${spacedPhone ? ` • ${spacedPhone}` : ''} | Shukriya 👍`,
     ],
     proper_english: [
       defaultPhoneTag ? `Contact Reference: ${spacedPhone.trim()}\nWarm regards,\nUS International Logistics` : 'Warm regards,\nUS International Logistics',
-      `${formattedName}${spacedPhone ? ` (${spacedPhone})` : ''} | Sincerely, US International Logistics`,
+      `Warm regards,\nUS International Logistics${spacedPhone ? ` | ${spacedPhone}` : ''}`,
     ],
     casual_english: [
       defaultPhoneTag,
-      `${defaultPhoneTag ? `${defaultPhoneTag} — ` : ''}US International Logistic 👍`,
-      `${formattedName}${spacedPhone ? ` • ${spacedPhone}` : ''} — Thanks!`,
+      `${defaultPhoneTag ? `Contact: ${spacedPhone} — ` : ''}US International Logistic 👍`,
+      `US International Logistic${spacedPhone ? ` • ${spacedPhone}` : ''} — Thanks!`,
     ],
     chinese: [
-      `${defaultPhoneTag ? `${defaultPhoneTag} • ` : ''}US International Logistics 谢谢`,
-      `${formattedName}${spacedPhone ? ` • ${spacedPhone}` : ''} | 感谢配合`,
+      `${defaultPhoneTag ? `联系: ${spacedPhone} • ` : ''}US International Logistics 谢谢`,
+      `US International Logistics${spacedPhone ? ` • ${spacedPhone}` : ''} | 感谢配合`,
     ],
     tamil: [
-      `${defaultPhoneTag ? `${defaultPhoneTag} • ` : ''}US International Logistics நன்றி 🙏`,
-      `${formattedName}${spacedPhone ? ` • ${spacedPhone}` : ''} | நன்றி 👍`,
+      `${defaultPhoneTag ? `தொடர்பு: ${spacedPhone} • ` : ''}US International Logistics நன்றி 🙏`,
+      `US International Logistics${spacedPhone ? ` • ${spacedPhone}` : ''} | நன்றி 👍`,
     ],
     punjabi: [
-      `${defaultPhoneTag ? `${defaultPhoneTag} • ` : ''}US International Logistics ਧੰਨਵਾਦ 🙏`,
-      `${formattedName}${spacedPhone ? ` • ${spacedPhone}` : ''} | ਸ਼ੁਕਰੀਆ 👍`,
+      `${defaultPhoneTag ? `ਸੰਪਰਕ: ${spacedPhone} • ` : ''}US International Logistics ਧੰਨਵਾਦ 🙏`,
+      `US International Logistics${spacedPhone ? ` • ${spacedPhone}` : ''} | ਸ਼ੁਕਰੀਆ 👍`,
     ],
   };
   const signOffPool = signOffByStyle[languageStyle];
@@ -284,13 +335,13 @@ export function personalizeBroadcastWithStyle(
     } else if (layout === 1) {
       finalMsg = `${openLine} ${arrangedBody}${signOff ? `  ${signOff}` : ''}`;
     } else if (layout === 2) {
-      const footerRef = `${formattedName} •${spacedPhone}`;
-      finalMsg = `${arrangedBody}\n\n[${footerRef.trim()}]${
+      const footerRef = spacedPhone ? `Contact Reference: ${spacedPhone}` : formattedName.trim();
+      finalMsg = `${arrangedBody}\n\n[${footerRef}]${
         languageStyle === 'proper_english' ? '\nWarm regards,\nUS International Logistics' : ''
       }`;
     } else {
-      finalMsg = `${openLine.includes(displayName) ? openLine : `${greetingWord} ${formattedName},`}\n${arrangedBody}\n${
-        spacedPhone ? `${languageStyle === 'proper_english' ? 'Phone' : 'Mob'}:${spacedPhone}` : ''
+      finalMsg = `${openLine.includes(displayName) ? openLine : `${greetingWord} ${formattedName.trim()},`}\n${arrangedBody}\n${
+        spacedPhone ? `${languageStyle === 'proper_english' ? 'Contact' : 'Helpline'}: ${spacedPhone}` : ''
       }`.trim();
     }
   } else if (signOff && seed % 2 === 0) {

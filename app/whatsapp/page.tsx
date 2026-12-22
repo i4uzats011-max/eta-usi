@@ -3,6 +3,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import WhatsappLiveChatViewer from '@/components/WhatsappLiveChatViewer';
+import WhatsappBulkCampaignTab, {
+  type BroadcastCampaignInfo,
+  type BroadcastStatsData,
+} from '@/components/WhatsappBulkCampaignTab';
 import {
   ArrowLeft,
   Bot,
@@ -52,38 +56,11 @@ interface WaState {
   billingGroupName?: string;
   pendingNotificationCount?: number;
   pendingBroadcastCount?: number;
+  broadcastGroupsCount?: number;
   broadcastContactsCount?: number;
-  broadcastStats?: {
-    summary: {
-      total: number;
-      sent: number;
-      pending: number;
-      notSent: number;
-      chattedFirstCount: number;
-      savedCount: number;
-      sentLastHour: number;
-      sentToday: number;
-      hourlyCap: number;
-      dailyCap: number;
-    };
-    rows: Array<{
-      jobId: string;
-      name: string;
-      phone: string;
-      chatKey: string;
-      priorityTier: 1 | 2 | 3;
-      priorityLabel: string;
-      hasIncomingText: boolean;
-      isSavedContact: boolean;
-      languageStyle?: string;
-      preferredLang?: string;
-      messagePreview: string;
-      status: 'sent' | 'queued' | 'not_sent';
-      reason: string;
-      queuedAt: string;
-      processedAt: string | null;
-    }>;
-  };
+  broadcastTotalTargetsCount?: number;
+  broadcastCampaign?: BroadcastCampaignInfo | null;
+  broadcastStats?: BroadcastStatsData;
   qrImageDataUrl: string | null;
   events: Array<{
     ts: string;
@@ -144,24 +121,7 @@ export default function PrivateWhatsappQrPage() {
   const [syncModeInitialized, setSyncModeInitialized] = useState(false);
   const [purgeBusy, setPurgeBusy] = useState(false);
   const [purgeFeedback, setPurgeFeedback] = useState('');
-
-  // 1-by-1 Anti-Ban Public Broadcast to All Mobile Numbers
-  const [broadcastMessage, setBroadcastMessage] = useState('');
-  const [customBroadcastNumbers, setCustomBroadcastNumbers] = useState('');
-  const [broadcastContacts, setBroadcastContacts] = useState<Array<{
-    phone: string;
-    name: string;
-    source: string;
-    hasIncomingText?: boolean;
-    isSavedContact?: boolean;
-    priorityTier?: number;
-    priorityLabel?: string;
-  }>>([]);
-  const [showBroadcastList, setShowBroadcastList] = useState(false);
-  const [sendingBroadcast, setSendingBroadcast] = useState(false);
-  const [broadcastFeedback, setBroadcastFeedback] = useState('');
-  const [broadcastLanguageMode, setBroadcastLanguageMode] = useState<'auto_mix' | 'hindi' | 'hinglish' | 'casual_english' | 'proper_english'>('auto_mix');
-  const [broadcastStatusFilter, setBroadcastStatusFilter] = useState<'all' | 'sent' | 'queued' | 'not_sent'>('all');
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'live' | 'bulk'>('live');
 
   const fetchState = useCallback(async () => {
     try {
@@ -317,56 +277,6 @@ export default function PrivateWhatsappQrPage() {
       setTestOutput(data?.testResult || null);
     } finally {
       setTestingMl(false);
-    }
-  };
-
-  const handleLoadBroadcastNumbers = async () => {
-    try {
-      const res = await fetch('/api/local/whatsapp-qr', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'get_broadcast_numbers' }),
-      });
-      const data = await res.json();
-      if (data?.success && Array.isArray(data.contacts)) {
-        setBroadcastContacts(data.contacts);
-        setShowBroadcastList(true);
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleSendPublicBroadcast = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!broadcastMessage.trim()) return;
-    setSendingBroadcast(true);
-    setBroadcastFeedback('');
-    try {
-      const res = await fetch('/api/local/whatsapp-qr', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send_public_broadcast',
-          messageText: broadcastMessage.trim(),
-          customNumbers: customBroadcastNumbers.trim(),
-          languageMode: broadcastLanguageMode,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok && data?.success) {
-        setBroadcastFeedback(
-          data.botRunning === false
-            ? `✅ Queued ${data.queuedCount} numbers, ⚠️ par WhatsApp bot abhi RUNNING nahi hai — upar Connect/Start Bot chalane par hi yeh queue 1-by-1 send hogi.`
-            : `✅ Queued ${data.queuedCount} numbers for 1-by-1 Anti-Ban sending (typing keystroke-by-keystroke with 55–135s+ gaps in VPS background).`,
-        );
-        setBroadcastMessage('');
-        await fetchState();
-      } else {
-        setBroadcastFeedback(`⚠️ ${data?.error || 'Could not queue broadcast.'}`);
-      }
-    } finally {
-      setSendingBroadcast(false);
     }
   };
 
@@ -572,6 +482,70 @@ export default function PrivateWhatsappQrPage() {
           </div>
         </div>
 
+        {/* Workspace Tab Switcher: Live Bot & QR vs Dedicated Bulk Message & Live Log Tab */}
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 border border-slate-800 rounded-2xl p-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveWorkspaceTab('live')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition cursor-pointer ${
+                activeWorkspaceTab === 'live'
+                  ? 'bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-950/40'
+                  : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'
+              }`}
+            >
+              <Bot className="w-4 h-4" />
+              <span>Live Bot, QR &amp; Auto-Reply</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveWorkspaceTab('bulk')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition cursor-pointer ${
+                activeWorkspaceTab === 'bulk'
+                  ? 'bg-amber-400 text-slate-950 shadow-lg shadow-amber-950/40'
+                  : 'bg-slate-950 text-slate-200 hover:bg-slate-800 border border-slate-800'
+              }`}
+            >
+              <Megaphone className="w-4 h-4" />
+              <span>Bulk Message Studio &amp; Live Log</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-black ${
+                  activeWorkspaceTab === 'bulk'
+                    ? 'bg-slate-950/20 text-slate-950'
+                    : 'bg-slate-800 text-cyan-300'
+                }`}
+              >
+                {(waState?.broadcastGroupsCount ?? 0)} Groups + {(waState?.broadcastContactsCount ?? 0)} Numbers
+              </span>
+              {(waState?.pendingBroadcastCount ?? 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-mono font-black animate-pulse">
+                  {waState?.broadcastStats?.summary?.sent ?? 0}/{waState?.broadcastStats?.summary?.total ?? waState?.pendingBroadcastCount} LIVE
+                </span>
+              )}
+            </button>
+          </div>
+          <div className="px-3 text-[11px] font-mono text-slate-400">
+            {activeWorkspaceTab === 'bulk'
+              ? 'Groups First → Numbers • Anti-Ban Inbound Priority Active'
+              : 'Live WhatsApp Web Monitoring & ML Co-Pilot'}
+          </div>
+        </div>
+
+        {activeWorkspaceTab === 'bulk' ? (
+          <WhatsappBulkCampaignTab
+            botRunning={Boolean(waState?.botRunning)}
+            botStatus={status}
+            accountOwnerPhone={waState?.accountOwnerPhone}
+            accountOwnerName={waState?.accountOwnerName}
+            pendingBroadcastCount={waState?.pendingBroadcastCount ?? 0}
+            broadcastGroupsCount={waState?.broadcastGroupsCount ?? 0}
+            broadcastContactsCount={waState?.broadcastContactsCount ?? 0}
+            broadcastCampaign={waState?.broadcastCampaign}
+            broadcastStats={waState?.broadcastStats}
+            onRefreshState={fetchState}
+          />
+        ) : (
+        <>
         {/* STAGE A / B / C: WhatsApp Loading Screen OR QR Code OR Connected Control */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Left Panel (5 cols): Loading -> QR -> Connected Session */}
@@ -1070,243 +1044,6 @@ export default function PrivateWhatsappQrPage() {
 
           {/* Right Panel (7 cols): Logged-In Reply System, Silent Queue & Decision Feed */}
           <div className="lg:col-span-7 space-y-6">
-            {/* Public Message 1-by-1 Anti-Ban Broadcast Box */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <div>
-                  <h2 className="text-sm font-black text-white flex items-center gap-2">
-                    <Megaphone className="w-4 h-4 text-amber-400" />
-                    <span>Public Bulk Broadcast (All Saved &amp; Scraped Mobile Numbers · 1-by-1 Anti-Ban Typing)</span>
-                  </h2>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    Types keystroke-by-keystroke (55–135s+ gaps &amp; breaks) alongside live human/ML chat replies in VPS background — runs 24/7 even after closing this tab or shutting down your PC.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 text-[11px] font-mono">
-                  <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-cyan-300">
-                    <Users className="w-3 h-3 inline mr-1" />
-                    {waState?.broadcastContactsCount ?? 0} Numbers Found
-                  </span>
-                  {(waState?.pendingBroadcastCount ?? 0) > 0 && (
-                    <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300">
-                      {waState?.pendingBroadcastCount} Pending in Queue
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <form onSubmit={handleSendPublicBroadcast} className="space-y-3">
-                <textarea
-                  rows={3}
-                  value={broadcastMessage}
-                  onChange={(e) => setBroadcastMessage(e.target.value)}
-                  placeholder="यहाँ मैसेज लिखें — हर किसी को नाम, मोबाइल नंबर (आगे-पीछे स्पेसिंग) व Ollama से थोड़ा अलग-अलग टेक्स्ट बनकर (मूल बात वही रखते हुए) 5.5–14s टाइपिंग और एंटी-बैन डिले के साथ भेजा जाएगा। आप {name}, {phone}, {greeting}, {नमस्ते|हलो} भी लिख सकते हैं..."
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-amber-400"
-                />
-                <input
-                  type="text"
-                  value={customBroadcastNumbers}
-                  onChange={(e) => setCustomBroadcastNumbers(e.target.value)}
-                  placeholder="Optional extra mobile numbers (comma-separated, e.g. 9811XXXXXX, 9820XXXXXX)"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white outline-none focus:border-amber-400"
-                />
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-bold text-slate-400 mr-1">Language Style:</span>
-                  {(
-                    [
-                      ['auto_mix', 'Auto Mix (4 Languages)'],
-                      ['hindi', 'Hindi (हिंदी)'],
-                      ['hinglish', 'Hinglish'],
-                      ['casual_english', 'Casual English'],
-                      ['proper_english', 'Proper English'],
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => setBroadcastLanguageMode(val)}
-                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
-                        broadcastLanguageMode === val
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="submit"
-                    disabled={sendingBroadcast || !broadcastMessage.trim()}
-                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>{sendingBroadcast ? 'Queuing 1-by-1...' : 'Send Public Message (All Numbers 1-by-1)'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleLoadBroadcastNumbers}
-                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
-                  >
-                    {showBroadcastList ? `Hide Numbers (${broadcastContacts.length})` : 'Preview All Numbers'}
-                  </button>
-                  {(waState?.pendingBroadcastCount ?? 0) > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => handleBotAction('clear_broadcast_queue')}
-                      className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-300 cursor-pointer"
-                    >
-                      Clear Queue
-                    </button>
-                  )}
-                  {(waState?.broadcastStats?.summary.total ?? 0) > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => handleBotAction('clear_broadcast_log')}
-                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 cursor-pointer"
-                    >
-                      Reset Stats Log
-                    </button>
-                  )}
-                </div>
-                {broadcastFeedback && (
-                  <div className="p-2.5 rounded-xl bg-slate-950 border border-amber-500/30 text-xs text-amber-200">
-                    {broadcastFeedback}
-                  </div>
-                )}
-              </form>
-
-              {waState?.broadcastStats && (
-                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
-                      <button
-                        type="button"
-                        onClick={() => setBroadcastStatusFilter('all')}
-                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
-                          broadcastStatusFilter === 'all'
-                            ? 'bg-slate-700 border-slate-500 text-white'
-                            : 'bg-slate-900 border-slate-800 text-slate-400'
-                        }`}
-                      >
-                        All ({waState.broadcastStats.summary.total})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setBroadcastStatusFilter('sent')}
-                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
-                          broadcastStatusFilter === 'sent'
-                            ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
-                            : 'bg-emerald-950/30 border-emerald-900/60 text-emerald-400'
-                        }`}
-                      >
-                        Sent ✅ ({waState.broadcastStats.summary.sent})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setBroadcastStatusFilter('queued')}
-                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
-                          broadcastStatusFilter === 'queued'
-                            ? 'bg-amber-500/25 border-amber-400 text-amber-200'
-                            : 'bg-amber-950/30 border-amber-900/60 text-amber-400'
-                        }`}
-                      >
-                        Pending ⏳ ({waState.broadcastStats.summary.pending})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setBroadcastStatusFilter('not_sent')}
-                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
-                          broadcastStatusFilter === 'not_sent'
-                            ? 'bg-rose-500/25 border-rose-400 text-rose-200'
-                            : 'bg-rose-950/30 border-rose-900/60 text-rose-400'
-                        }`}
-                      >
-                        Not Sent ❌ ({waState.broadcastStats.summary.notSent})
-                      </button>
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-400">
-                      Anti-Ban Rate: {waState.broadcastStats.summary.sentLastHour}/{waState.broadcastStats.summary.hourlyCap} hr •{' '}
-                      {waState.broadcastStats.summary.sentToday}/{waState.broadcastStats.summary.dailyCap} day •{' '}
-                      Priority: 💬 Chatted → 📇 Saved → 📱 Other
-                    </div>
-                  </div>
-
-                  {waState.broadcastStats.rows.length > 0 && (
-                    <div className="max-h-56 overflow-y-auto divide-y divide-slate-800/80 text-[11px] font-mono">
-                      {waState.broadcastStats.rows
-                        .filter((row) => broadcastStatusFilter === 'all' || row.status === broadcastStatusFilter)
-                        .slice(0, 120)
-                        .map((row) => (
-                          <div key={row.jobId} className="py-1.5 space-y-1">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                                    row.status === 'sent'
-                                      ? 'bg-emerald-500/20 text-emerald-300'
-                                      : row.status === 'queued'
-                                      ? 'bg-amber-500/20 text-amber-300'
-                                      : 'bg-rose-500/20 text-rose-300'
-                                  }`}
-                                >
-                                  {row.status === 'sent' ? 'SENT' : row.status === 'queued' ? 'PENDING' : 'NOT SENT'}
-                                </span>
-                                <span className="text-white font-semibold truncate max-w-[160px]">{row.name}</span>
-                                <span className="text-cyan-300 shrink-0">+{row.phone}</span>
-                                <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 shrink-0">
-                                  {row.priorityTier === 1 ? '💬 Chatted' : row.priorityTier === 2 ? '📇 Saved' : '📱 DB'}
-                                </span>
-                                {row.languageStyle && (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300 shrink-0">
-                                    {row.languageStyle === 'hindi'
-                                      ? '🇮🇳 हिंदी'
-                                      : row.languageStyle === 'hinglish'
-                                        ? 'Hinglish'
-                                        : row.languageStyle === 'chinese'
-                                          ? '🇨🇳 中文'
-                                          : row.languageStyle === 'tamil'
-                                            ? '🇮🇳 தமிழ்'
-                                            : row.languageStyle === 'punjabi'
-                                              ? '🇮🇳 ਪੰਜਾਬੀ'
-                                              : row.languageStyle === 'proper_english'
-                                                ? '🎩 Proper EN'
-                                                : '😊 Casual EN'}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-slate-400 truncate max-w-xs" title={row.reason}>
-                                {row.reason}
-                              </div>
-                            </div>
-                            {row.messagePreview && (
-                              <div className="text-[10px] text-slate-500 truncate pl-2 border-l border-slate-800" title={row.messagePreview}>
-                                “{row.messagePreview}”
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {showBroadcastList && broadcastContacts.length > 0 && (
-                <div className="max-h-48 overflow-y-auto p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                  {broadcastContacts.slice(0, 120).map((c) => (
-                    <div key={c.phone} className="flex items-center justify-between px-2 py-1 rounded bg-slate-900 text-slate-300 gap-2">
-                      <span className="truncate">
-                        {c.priorityTier === 1 ? '💬 ' : c.priorityTier === 2 ? '📇 ' : '📱 '}
-                        {c.name}
-                      </span>
-                      <span className="text-cyan-300 shrink-0">+{c.phone}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
             {/* Manual Reply & Passive ML Teach Box */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between">
@@ -1550,6 +1287,8 @@ export default function PrivateWhatsappQrPage() {
         <div className="mt-6">
           <WhatsappLiveChatViewer />
         </div>
+        </>
+        )}
       </div>
     </div>
   );

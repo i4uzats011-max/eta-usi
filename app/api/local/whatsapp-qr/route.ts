@@ -28,7 +28,9 @@ const BOT_PID_PATH = path.join(DATA_DIR, 'whatsapp_bot.pid');
 const MANUAL_OUTBOX_PATH = path.join(DATA_DIR, 'whatsapp_manual_outbox.json');
 const NOTIFICATION_QUEUE_PATH = path.join(DATA_DIR, 'whatsapp_notification_queue.json');
 const KNOWN_CHATS_PATH = path.join(DATA_DIR, 'whatsapp_known_chats.json');
+const GROUP_INTEL_PATH = path.join(DATA_DIR, 'whatsapp_group_intelligence.json');
 const BROADCAST_LOG_PATH = path.join(DATA_DIR, 'whatsapp_broadcast_log.json');
+const BROADCAST_CAMPAIGN_PATH = path.join(DATA_DIR, 'whatsapp_broadcast_campaign.json');
 const BOT_STATE_PATH = path.join(DATA_DIR, 'whatsapp_bot_state.json');
 const SESSION_DIR = path.join(DATA_DIR, 'whatsapp_session');
 
@@ -54,19 +56,137 @@ function isNamedSavedLabel(rawName?: string): boolean {
 }
 
 export interface BroadcastContactItem {
+  targetKey: string;
+  targetType: 'group' | 'contact';
   phone: string;
+  groupJid?: string;
   chatKey: string;
   name: string;
   source: string;
   hasIncomingText: boolean;
   isSavedContact: boolean;
   preferredLang?: string;
-  priorityTier: 1 | 2 | 3;
+  priorityTier: 1 | 2 | 3 | 4;
   priorityLabel: string;
 }
 
-async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactItem[]> {
-  const map = new Map<string, Omit<BroadcastContactItem, 'priorityTier' | 'priorityLabel'>>();
+function getConnectedOwnerPhoneDigits(botState?: any, qrStatus?: any): string {
+  const raw = String(
+    qrStatus?.accountOwnerPhone || botState?.account_owner_phone || ''
+  ).replace(/\D/g, '');
+  return normalizeBroadcastPhone(raw) || raw;
+}
+
+function normalizeGroupDedupeKey(nameOrJid: string): string {
+  return String(nameOrJid || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function looksLikeGroupTitle(title: string): boolean {
+  const t = String(title || '').trim();
+  if (!t) return false;
+  if (/@g\.us$/i.test(t)) return true;
+  if (t.split('/').length >= 3) return true;
+  return /\b(?:group|grp|team|dispatch|dispach|cargo\s+system|marka|mark-)\b/i.test(t) || /\s&\s*u\.?s\.?\s*international/i.test(t);
+}
+
+async function collectAllWhatsappBroadcastTargets(ownerPhoneDigits = ''): Promise<{
+  groups: BroadcastContactItem[];
+  contacts: BroadcastContactItem[];
+  all: BroadcastContactItem[];
+}> {
+  const ownerLast10 = ownerPhoneDigits.length >= 10 ? ownerPhoneDigits.slice(-10) : '';
+  const botState = readJsonSafe<any>(BOT_STATE_PATH, {});
+  const groupIntel = readJsonSafe<any>(GROUP_INTEL_PATH, {});
+  const knownChats = readJsonSafe<any[]>(KNOWN_CHATS_PATH, []);
+
+  // 1. Collect ALL WhatsApp Groups (Priority Tier 1 — sent BEFORE numbers)
+  const groupMap = new Map<string, BroadcastContactItem>();
+  const upsertGroup = (opts: { groupJid?: string; name?: string; chatKey?: string; source?: string; hasIncomingText?: boolean }) => {
+    const rawName = String(opts.name || opts.chatKey || '').trim();
+    const rawJid = String(opts.groupJid || '').trim();
+    if (!rawName || /^whatsapp client$/i.test(rawName)) return;
+    if (/^\+?\d[\d\s\-().]{6,}$/.test(rawName) && !rawJid.endsWith('@g.us')) return;
+    const cleanName = rawName.endsWith('@g.us') ? rawName : rawName;
+    const dedupeKey = rawJid && rawJid.endsWith('@g.us')
+      ? rawJid.toLowerCase()
+      : `name:${normalizeGroupDedupeKey(cleanName)}`;
+    // Merge if same name already exists under another key
+    const nameKey = `name:${normalizeGroupDedupeKey(cleanName)}`;
+    let existing = groupMap.get(dedupeKey) || groupMap.get(nameKey);
+    if (!existing) {
+      for (const val of groupMap.values()) {
+        if (normalizeGroupDedupeKey(val.name) === normalizeGroupDedupeKey(cleanName)) {
+          existing = val;
+          break;
+        }
+      }
+    }
+    if (!existing) {
+      const targetKey = `grp:${rawJid || cleanName}`;
+      groupMap.set(dedupeKey, {
+        targetKey,
+        targetType: 'group',
+        phone: '',
+        groupJid: rawJid.endsWith('@g.us') ? rawJid : '',
+        chatKey: cleanName,
+        name: cleanName,
+        source: opts.source || 'whatsapp_group',
+        hasIncomingText: Boolean(opts.hasIncomingText),
+        isSavedContact: true,
+        preferredLang: '',
+        priorityTier: 1,
+        priorityLabel: 'Group Chat (1st)',
+      });
+    } else {
+      if (rawJid && rawJid.endsWith('@g.us') && !existing.groupJid) {
+        existing.groupJid = rawJid;
+      }
+      if (opts.hasIncomingText) existing.hasIncomingText = true;
+    }
+  };
+
+  if (groupIntel?.groups && typeof groupIntel.groups === 'object') {
+    for (const [jid, gObj] of Object.entries<any>(groupIntel.groups)) {
+      const gName = String(gObj?.groupName || gObj?.name || '').trim();
+      if (!gName || gName === jid) continue;
+      upsertGroup({
+        groupJid: String(gObj?.groupJid || jid),
+        name: gName,
+        chatKey: gName,
+        source: 'group_intelligence',
+        hasIncomingText: Number(gObj?.participantCount || 0) > 0,
+      });
+    }
+  }
+  if (botState?.known_group_chats && typeof botState.known_group_chats === 'object') {
+    for (const gName of Object.keys(botState.known_group_chats)) {
+      upsertGroup({
+        name: gName,
+        chatKey: gName,
+        source: 'known_group_chats',
+        hasIncomingText: true,
+      });
+    }
+  }
+  for (const kc of knownChats) {
+    const nm = String(kc?.name || kc?.chatKey || '').trim();
+    const hasPhone = Boolean(normalizeBroadcastPhone(kc?.phone || ''));
+    if (kc?.isGroup || (!hasPhone && nm && (looksLikeGroupTitle(nm) || kc?.groupJid))) {
+      upsertGroup({
+        groupJid: String(kc?.groupJid || ''),
+        name: nm,
+        chatKey: String(kc?.chatKey || nm),
+        source: 'whatsapp_sidebar_group',
+        hasIncomingText: true,
+      });
+    }
+  }
+
+  // 2. Collect Individual Mobile Numbers (Priority Tiers 2, 3, 4 — sent AFTER Groups)
+  const map = new Map<string, Omit<BroadcastContactItem, 'priorityTier' | 'priorityLabel' | 'targetKey' | 'targetType'>>();
   const upsertEntry = (
     rawPhone: string,
     opts: { name?: string; chatKey?: string; source?: string; hasIncomingText?: boolean; isSavedContact?: boolean; preferredLang?: string }
@@ -74,6 +194,8 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
     const phone = normalizeBroadcastPhone(rawPhone);
     if (!phone) return;
     const dedupeKey = phone.slice(-10);
+    // NEVER add the logged-in connected WhatsApp number itself as a broadcast target!
+    if (ownerLast10 && dedupeKey === ownerLast10) return;
     const cleanName = String(opts.name || '').trim();
     const isSaved = Boolean(opts.isSavedContact) || isNamedSavedLabel(cleanName);
     const existing = map.get(dedupeKey);
@@ -90,6 +212,10 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
     } else {
       if (opts.hasIncomingText) existing.hasIncomingText = true;
       if (opts.preferredLang && !existing.preferredLang) existing.preferredLang = opts.preferredLang;
+      // Preserve explicit international prefix from WhatsApp sidebar (e.g. +44 UK) over naive 91-fallback
+      if (opts.source === 'whatsapp_sidebar' && phone.length >= 11 && !phone.startsWith('91') && existing.phone.startsWith('91')) {
+        existing.phone = phone;
+      }
       if (isSaved) {
         existing.isSavedContact = true;
         if (!isNamedSavedLabel(existing.name) && cleanName) {
@@ -148,12 +274,12 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
     }
   }
 
-  const knownChats = readJsonSafe<any[]>(KNOWN_CHATS_PATH, []);
   for (const kc of knownChats) {
-    if (kc?.phone || kc?.chatKey) {
+    if (kc?.isGroup) continue;
+    if (kc?.phone) {
       const nm = String(kc.name || kc.chatKey || '').trim();
       const isSaved = kc?.isSavedContact !== undefined ? Boolean(kc.isSavedContact) : isNamedSavedLabel(nm);
-      upsertEntry(kc.phone || kc.chatKey, {
+      upsertEntry(kc.phone, {
         name: nm,
         chatKey: kc.chatKey || nm,
         source: 'whatsapp_sidebar',
@@ -163,44 +289,63 @@ async function collectAllWhatsappBroadcastContacts(): Promise<BroadcastContactIt
     }
   }
 
-  const ranked: BroadcastContactItem[] = Array.from(map.values()).map((c) => {
-    const priorityTier: 1 | 2 | 3 = c.hasIncomingText ? 1 : c.isSavedContact ? 2 : 3;
+  const groups = Array.from(groupMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+  const contacts: BroadcastContactItem[] = Array.from(map.values()).map((c) => {
+    const priorityTier: 2 | 3 | 4 = c.hasIncomingText ? 2 : c.isSavedContact ? 3 : 4;
     const priorityLabel =
-      priorityTier === 1 ? 'Chatted + Active' : priorityTier === 2 ? 'Saved Contact' : 'DB / Unsaved';
-    return { ...c, priorityTier, priorityLabel };
+      priorityTier === 2 ? 'Chatted + Active' : priorityTier === 3 ? 'Saved Contact' : 'DB / Other';
+    return {
+      ...c,
+      targetKey: `num:${c.phone.slice(-10)}`,
+      targetType: 'contact',
+      priorityTier,
+      priorityLabel,
+    };
   });
 
-  ranked.sort(
+  contacts.sort(
     (a, b) =>
       a.priorityTier - b.priorityTier ||
       Number(b.isSavedContact) - Number(a.isSavedContact) ||
       a.name.localeCompare(b.name)
   );
-  return ranked;
+  return { groups, contacts, all: [...groups, ...contacts] };
 }
 
-function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: any) {
+function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: any, campaign: any) {
   const rowMap = new Map<string, any>();
   for (const l of Array.isArray(logs) ? logs : []) {
     if (!l?.jobId) continue;
-    rowMap.set(String(l.jobId), l);
+    rowMap.set(String(l.jobId), {
+      ...l,
+      targetType: l.targetType === 'group' || (!l.phone && Number(l.priorityTier) === 1 && !String(l.jobId).includes('_num_')) ? 'group' : 'contact',
+      sentOrder: l.sentOrder ? Number(l.sentOrder) : null,
+      inboundPrioritized: Boolean(l.inboundPrioritized),
+    });
   }
   for (const j of Array.isArray(notifQueue) ? notifQueue : []) {
     if (j?.kind !== 'PUBLIC_BROADCAST') continue;
     const jId = String(j.jobId || `q_${j.phone || j.chatKey}_${j.queuedAt || ''}`);
     if (!rowMap.has(jId)) {
+      const isGrp = j?.targetType === 'group' || Boolean(j?.isGroup);
       rowMap.set(jId, {
         jobId: jId,
+        campaignId: j.campaignId || '',
+        targetType: isGrp ? 'group' : 'contact',
         name: j.name || j.chatKey || j.phone,
         phone: j.phone || '',
+        groupJid: j.groupJid || '',
         chatKey: j.chatKey || '',
-        priorityTier: Number(j.priorityTier || 3),
-        priorityLabel: j.priorityLabel || 'DB / Unsaved',
+        priorityTier: Number(j.priorityTier || (isGrp ? 1 : 4)),
+        priorityLabel: j.priorityLabel || (isGrp ? 'Group Chat (1st)' : 'DB / Other'),
         hasIncomingText: Boolean(j.hasIncomingText),
         isSavedContact: Boolean(j.isSavedContact),
-        messagePreview: String(j.messageText || '').slice(0, 120),
+        languageStyle: j.languageStyle || '',
+        messagePreview: String(j.messageText || '').slice(0, 140),
         status: 'queued',
-        reason: j.retries ? `Retry #${j.retries} scheduled` : 'Queued in VPS anti-ban background',
+        sentOrder: null,
+        inboundPrioritized: false,
+        reason: j.retries ? `Retry #${j.retries} scheduled` : (isGrp ? 'Queued (Stage 1: Group)' : 'Queued (Stage 2: Number)'),
         queuedAt: j.queuedAt || new Date().toISOString(),
         processedAt: null,
       });
@@ -210,17 +355,30 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
   const rows = Array.from(rowMap.values())
     .sort((a, b) => {
       const rankStatus = (s: string) => (s === 'sent' ? 0 : s === 'queued' ? 1 : 2);
-      return (
-        rankStatus(String(a.status)) - rankStatus(String(b.status)) ||
-        String(b.processedAt || b.queuedAt || '').localeCompare(String(a.processedAt || a.queuedAt || ''))
-      );
+      const stDiff = rankStatus(String(a.status)) - rankStatus(String(b.status));
+      if (stDiff !== 0) return stDiff;
+      if (a.status === 'sent' && b.status === 'sent') {
+        const ordA = Number(a.sentOrder || 0);
+        const ordB = Number(b.sentOrder || 0);
+        if (ordA !== ordB) return ordB - ordA; // Latest sent (#N, #N-1, ..., #1) on top!
+      }
+      if (a.status === 'queued' && b.status === 'queued') {
+        const tierDiff = Number(a.priorityTier || 4) - Number(b.priorityTier || 4);
+        if (tierDiff !== 0) return tierDiff;
+      }
+      return String(b.processedAt || b.queuedAt || '').localeCompare(String(a.processedAt || a.queuedAt || ''));
     })
-    .slice(0, 400);
+    .slice(0, 600);
 
   const nowSec = Date.now() / 1000;
   const bTs: number[] = Array.isArray(botState?.broadcast_timestamps)
     ? botState.broadcast_timestamps.map((t: any) => Number(t)).filter((t: number) => nowSec - t < 86400)
     : [];
+  const nextNotifTs = Number(botState?.next_notif_allowed_ts || 0);
+  const nextSendInSec = nextNotifTs > nowSec ? Math.ceil(nextNotifTs - nowSec) : 0;
+
+  const groupRows = rows.filter((r) => r.targetType === 'group');
+  const contactRows = rows.filter((r) => r.targetType !== 'group');
 
   return {
     summary: {
@@ -228,13 +386,22 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       sent: rows.filter((r) => r.status === 'sent').length,
       pending: rows.filter((r) => r.status === 'queued').length,
       notSent: rows.filter((r) => r.status === 'not_sent').length,
-      chattedFirstCount: rows.filter((r) => Number(r.priorityTier) === 1).length,
+      groupsTotal: groupRows.length,
+      groupsSent: groupRows.filter((r) => r.status === 'sent').length,
+      groupsPending: groupRows.filter((r) => r.status === 'queued').length,
+      contactsTotal: contactRows.length,
+      contactsSent: contactRows.filter((r) => r.status === 'sent').length,
+      contactsPending: contactRows.filter((r) => r.status === 'queued').length,
+      inboundPrioritizedSent: rows.filter((r) => r.status === 'sent' && r.inboundPrioritized).length,
+      chattedFirstCount: rows.filter((r) => Number(r.priorityTier) === 2).length,
       savedCount: rows.filter((r) => Boolean(r.isSavedContact)).length,
       sentLastHour: bTs.filter((t) => nowSec - t < 3600).length,
       sentToday: bTs.length,
       hourlyCap: 15,
       dailyCap: 75,
+      nextSendInSec,
     },
+    campaign: campaign && typeof campaign === 'object' ? campaign : null,
     rows,
   };
 }
@@ -490,11 +657,7 @@ export async function GET(req: NextRequest) {
   const notifQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
   const broadcastLogs = readJsonSafe<any[]>(BROADCAST_LOG_PATH, []);
   const botState = readJsonSafe<any>(BOT_STATE_PATH, {});
-  const pendingBroadcastCount = Array.isArray(notifQueue)
-    ? notifQueue.filter((j) => j?.kind === 'PUBLIC_BROADCAST').length
-    : 0;
-  const broadcastContacts = await collectAllWhatsappBroadcastContacts().catch(() => []);
-  const broadcastStats = buildBroadcastStatsPayload(notifQueue, broadcastLogs, botState);
+  const broadcastCampaign = readJsonSafe<any>(BROADCAST_CAMPAIGN_PATH, null);
   const qrStatus = readJsonSafe<any>(QR_STATUS_PATH, {
     status: 'stopped',
     detail: 'Click Load / Start WhatsApp QR to launch local Chromium session.',
@@ -505,6 +668,16 @@ export async function GET(req: NextRequest) {
     updatedAt: null,
     pid: 0,
   });
+  const ownerPhoneDigits = getConnectedOwnerPhoneDigits(botState, qrStatus);
+  const pendingBroadcastCount = Array.isArray(notifQueue)
+    ? notifQueue.filter((j) => j?.kind === 'PUBLIC_BROADCAST').length
+    : 0;
+  const broadcastTargets = await collectAllWhatsappBroadcastTargets(ownerPhoneDigits).catch(() => ({
+    groups: [] as BroadcastContactItem[],
+    contacts: [] as BroadcastContactItem[],
+    all: [] as BroadcastContactItem[],
+  }));
+  const broadcastStats = buildBroadcastStatsPayload(notifQueue, broadcastLogs, botState, broadcastCampaign);
 
   let pid = Number(qrStatus.pid || 0);
   if (!pid && fs.existsSync(BOT_PID_PATH)) {
@@ -565,7 +738,10 @@ export async function GET(req: NextRequest) {
     antiBanHumanBehaviorActive: true,
     pendingNotificationCount: Array.isArray(notifQueue) ? notifQueue.length : 0,
     pendingBroadcastCount,
-    broadcastContactsCount: broadcastContacts.length,
+    broadcastGroupsCount: broadcastTargets.groups.length,
+    broadcastContactsCount: broadcastTargets.contacts.length,
+    broadcastTotalTargetsCount: broadcastTargets.all.length,
+    broadcastCampaign,
     broadcastStats,
     qrImageDataUrl,
     events: Array.isArray(qrStatus.events) ? qrStatus.events : [],
@@ -614,11 +790,23 @@ export async function POST(req: NextRequest) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
 
     if (action === 'get_broadcast_numbers') {
-      const contacts = await collectAllWhatsappBroadcastContacts();
-      return NextResponse.json({ success: true, total: contacts.length, contacts });
+      const botState = readJsonSafe<any>(BOT_STATE_PATH, {});
+      const qrStatus = readJsonSafe<any>(QR_STATUS_PATH, {});
+      const ownerPhoneDigits = getConnectedOwnerPhoneDigits(botState, qrStatus);
+      const targets = await collectAllWhatsappBroadcastTargets(ownerPhoneDigits);
+      return NextResponse.json({
+        success: true,
+        total: targets.all.length,
+        groupsCount: targets.groups.length,
+        contactsCount: targets.contacts.length,
+        ownerPhone: ownerPhoneDigits,
+        groups: targets.groups,
+        contacts: targets.contacts,
+        all: targets.all,
+      });
     }
 
-    if (action === 'clear_broadcast_queue') {
+    if (action === 'clear_broadcast_queue' || action === 'revoke_broadcast_campaign') {
       const queue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
       const cleared = queue.filter((j) => j?.kind === 'PUBLIC_BROADCAST');
       const kept = queue.filter((j) => j?.kind !== 'PUBLIC_BROADCAST');
@@ -628,111 +816,198 @@ export async function POST(req: NextRequest) {
       const nowIso = new Date().toISOString();
       const updatedLogs = logs.map((row) =>
         row?.status === 'queued' && (clearedIds.size === 0 || clearedIds.has(String(row.jobId || '')))
-          ? { ...row, status: 'not_sent', reason: 'Cleared from queue by operator', processedAt: nowIso }
+          ? { ...row, status: 'not_sent', reason: 'Campaign revoked by operator', processedAt: nowIso }
           : row
       );
       writeJsonAtomic(BROADCAST_LOG_PATH, updatedLogs);
-      return NextResponse.json({ success: true, clearedCount: cleared.length, remainingCount: kept.length });
+      const prevCamp = readJsonSafe<any>(BROADCAST_CAMPAIGN_PATH, null);
+      if (prevCamp && typeof prevCamp === 'object') {
+        writeJsonAtomic(BROADCAST_CAMPAIGN_PATH, {
+          ...prevCamp,
+          status: 'revoked',
+          revokedAt: nowIso,
+          revokedBy: getAuthenticatedUser(req).username,
+        });
+      }
+      return NextResponse.json({ success: true, revoked: true, clearedCount: cleared.length, remainingCount: kept.length });
     }
 
     if (action === 'clear_broadcast_log') {
       writeJsonAtomic(BROADCAST_LOG_PATH, []);
+      const prevCamp = readJsonSafe<any>(BROADCAST_CAMPAIGN_PATH, null);
+      const queue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
+      const hasPending = queue.some((j) => j?.kind === 'PUBLIC_BROADCAST');
+      if (prevCamp && !hasPending) {
+        writeJsonAtomic(BROADCAST_CAMPAIGN_PATH, {
+          ...prevCamp,
+          status: prevCamp.status === 'active' ? 'completed' : prevCamp.status,
+          completedAt: prevCamp.completedAt || new Date().toISOString(),
+        });
+      }
       return NextResponse.json({ success: true });
     }
 
     if (action === 'send_public_broadcast') {
       const messageText = String(body?.messageText || '').trim();
       if (!messageText) {
-        return NextResponse.json({ error: 'Public broadcast message text is required.' }, { status: 400 });
+        return NextResponse.json({ error: 'Bulk message text is required.' }, { status: 400 });
       }
-      const allContacts = await collectAllWhatsappBroadcastContacts();
+      const botState = readJsonSafe<any>(BOT_STATE_PATH, {});
+      const qrStatus = readJsonSafe<any>(QR_STATUS_PATH, {});
+      const ownerPhoneDigits = getConnectedOwnerPhoneDigits(botState, qrStatus);
+      const ownerLast10 = ownerPhoneDigits.length >= 10 ? ownerPhoneDigits.slice(-10) : '';
+      const targets = await collectAllWhatsappBroadcastTargets(ownerPhoneDigits);
       const customRaw = String(body?.customNumbers || '');
-      const selectedPhones: string[] = Array.isArray(body?.selectedPhones)
-        ? body.selectedPhones.map((p: any) => normalizeBroadcastPhone(String(p))).filter(Boolean)
-        : [];
+      const includeGroups = body?.includeGroups !== false;
+      const includeContacts = body?.includeContacts !== false;
+      const prioritizeInboundReplies = body?.prioritizeInboundReplies !== false;
+      const useExplicitSelection = Boolean(body?.useSelection);
 
-      const finalMap = new Map<string, BroadcastContactItem>();
-      if (selectedPhones.length > 0) {
-        for (const sp of selectedPhones) {
-          const found = allContacts.find((c) => c.phone.slice(-10) === sp.slice(-10));
-          finalMap.set(sp.slice(-10), {
-            phone: sp,
-            chatKey: found?.chatKey || sp,
-            name: found?.name || sp,
-            source: found?.source || 'selected',
-            hasIncomingText: Boolean(found?.hasIncomingText),
-            isSavedContact: Boolean(found?.isSavedContact),
-            priorityTier: found?.priorityTier || 3,
-            priorityLabel: found?.priorityLabel || 'DB / Unsaved',
-          });
-        }
-      } else {
-        for (const c of allContacts) {
-          finalMap.set(c.phone.slice(-10), c);
+      const selectedGroupKeys = new Set<string>(
+        Array.isArray(body?.selectedGroupKeys) ? body.selectedGroupKeys.map((k: any) => String(k).trim()) : []
+      );
+      const selectedPhones10 = new Set<string>(
+        Array.isArray(body?.selectedPhones)
+          ? body.selectedPhones
+              .map((p: any) => normalizeBroadcastPhone(String(p)))
+              .filter(Boolean)
+              .map((p: string) => p.slice(-10))
+          : []
+      );
+
+      const selectedList: BroadcastContactItem[] = [];
+      const seenTargetKeys = new Set<string>();
+
+      if (includeGroups) {
+        for (const g of targets.groups) {
+          if (useExplicitSelection && !selectedGroupKeys.has(g.targetKey) && !selectedGroupKeys.has(g.chatKey)) {
+            continue;
+          }
+          const gk = normalizeGroupDedupeKey(g.groupJid || g.chatKey);
+          if (!seenTargetKeys.has(`grp:${gk}`)) {
+            seenTargetKeys.add(`grp:${gk}`);
+            selectedList.push(g);
+          }
         }
       }
+
+      if (includeContacts) {
+        if (useExplicitSelection) {
+          for (const sp10 of selectedPhones10) {
+            if (ownerLast10 && sp10 === ownerLast10) continue;
+            if (seenTargetKeys.has(`num:${sp10}`)) continue;
+            const found = targets.contacts.find((c) => c.phone.slice(-10) === sp10);
+            if (found) {
+              seenTargetKeys.add(`num:${sp10}`);
+              selectedList.push(found);
+            }
+          }
+        } else if (selectedPhones10.size > 0) {
+          for (const sp10 of selectedPhones10) {
+            if (ownerLast10 && sp10 === ownerLast10) continue;
+            if (seenTargetKeys.has(`num:${sp10}`)) continue;
+            const found = targets.contacts.find((c) => c.phone.slice(-10) === sp10);
+            selectedList.push(
+              found || {
+                targetKey: `num:${sp10}`,
+                targetType: 'contact',
+                phone: `91${sp10}`,
+                chatKey: `91${sp10}`,
+                name: `+91 ${sp10}`,
+                source: 'selected',
+                hasIncomingText: false,
+                isSavedContact: false,
+                priorityTier: 4,
+                priorityLabel: 'DB / Other',
+              }
+            );
+            seenTargetKeys.add(`num:${sp10}`);
+          }
+        } else {
+          for (const c of targets.contacts) {
+            const p10 = c.phone.slice(-10);
+            if (ownerLast10 && p10 === ownerLast10) continue;
+            if (!seenTargetKeys.has(`num:${p10}`)) {
+              seenTargetKeys.add(`num:${p10}`);
+              selectedList.push(c);
+            }
+          }
+        }
+      }
+
       for (const tok of customRaw.split(/[\s,;\n]+/)) {
         const p = normalizeBroadcastPhone(tok);
-        if (p && !finalMap.has(p.slice(-10))) {
-          finalMap.set(p.slice(-10), {
+        const p10 = p ? p.slice(-10) : '';
+        if (p && p10 && (!ownerLast10 || p10 !== ownerLast10) && !seenTargetKeys.has(`num:${p10}`)) {
+          seenTargetKeys.add(`num:${p10}`);
+          selectedList.push({
+            targetKey: `num:${p10}`,
+            targetType: 'contact',
             phone: p,
             chatKey: p,
-            name: p,
+            name: `+${p}`,
             source: 'custom',
             hasIncomingText: false,
             isSavedContact: false,
-            priorityTier: 3,
+            priorityTier: 4,
             priorityLabel: 'Custom Number',
           });
         }
       }
 
-      if (finalMap.size === 0) {
-        return NextResponse.json({ error: 'No valid mobile numbers found to broadcast.' }, { status: 400 });
+      if (selectedList.length === 0) {
+        return NextResponse.json({ error: 'Kam se kam 1 group ya mobile number select karein.' }, { status: 400 });
       }
 
-      // Enforce strict sending priority: 1. Prior Incoming Chat History, 2. Saved Contact Names, 3. Unsaved/DB Numbers
-      const sortedRecipients = Array.from(finalMap.values()).sort(
+      // STRICT ORDER: Stage 1 = ALL WhatsApp Groups (Tier 1), Stage 2 = Individual Numbers (Tier 2 Chatted -> Tier 3 Saved -> Tier 4 DB/Custom)
+      const sortedRecipients = selectedList.sort(
         (a, b) =>
+          (a.targetType === 'group' ? 0 : 1) - (b.targetType === 'group' ? 0 : 1) ||
           a.priorityTier - b.priorityTier ||
           Number(b.isSavedContact) - Number(a.isSavedContact) ||
           a.name.localeCompare(b.name)
       );
 
-      const existingQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []);
-      const existingLogs = readJsonSafe<any[]>(BROADCAST_LOG_PATH, []);
-      const existingKeys = new Set(
-        existingQueue
-          .filter((j) => j?.kind === 'PUBLIC_BROADCAST' && (j?.templateText || j?.messageText) === messageText)
-          .map((j) => String(j.phone || '').slice(-10)),
+      // Replace any stale previous broadcast queue cleanly when starting a new campaign
+      const existingQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []).filter(
+        (j) => j?.kind !== 'PUBLIC_BROADCAST'
       );
+      const existingLogs = readJsonSafe<any[]>(BROADCAST_LOG_PATH, []);
       const nowSec = Math.floor(Date.now() / 1000);
       const nowIso = new Date().toISOString();
+      const campaignId = `camp_${nowSec}`;
       let queuedCount = 0;
+      let groupsQueued = 0;
+      let contactsQueued = 0;
       let offsetSec = 0;
       const queuedBy = getAuthenticatedUser(req).username;
+      const rawLangMode = String(body?.languageMode || 'auto_mix').trim().toLowerCase();
+      const languageMode: BroadcastLanguageMode =
+        rawLangMode === 'hindi' ||
+        rawLangMode === 'hinglish' ||
+        rawLangMode === 'casual_english' ||
+        rawLangMode === 'proper_english' ||
+        rawLangMode === 'chinese' ||
+        rawLangMode === 'tamil' ||
+        rawLangMode === 'punjabi'
+          ? rawLangMode
+          : 'auto_mix';
 
+      const newCampaignLogs: any[] = [];
       for (const item of sortedRecipients) {
-        const k10 = item.phone.slice(-10);
-        if (existingKeys.has(k10)) continue;
-        const jobId = `bc_${nowSec}_${queuedCount}_${k10}`;
-        const rawLangMode = String(body?.languageMode || 'auto_mix').trim().toLowerCase();
-        const languageMode: BroadcastLanguageMode =
-          rawLangMode === 'hindi' ||
-          rawLangMode === 'hinglish' ||
-          rawLangMode === 'casual_english' ||
-          rawLangMode === 'proper_english' ||
-          rawLangMode === 'chinese' ||
-          rawLangMode === 'tamil' ||
-          rawLangMode === 'punjabi'
-            ? rawLangMode
-            : 'auto_mix';
+        const isGroup = item.targetType === 'group';
+        const safeIdSlug = isGroup
+          ? `grp_${queuedCount}`
+          : `num_${item.phone.slice(-10)}`;
+        const jobId = `bc_${nowSec}_${queuedCount}_${safeIdSlug}`;
         const personalized = personalizeBroadcastWithStyle(
           messageText,
           {
             name: item.name,
             phone: item.phone,
+            contactRefPhone: ownerPhoneDigits,
             chatKey: item.chatKey,
+            isGroup,
             hasIncomingText: item.hasIncomingText,
             isSavedContact: item.isSavedContact,
             preferredLang: item.preferredLang,
@@ -742,17 +1017,25 @@ export async function POST(req: NextRequest) {
         );
         const job = {
           jobId,
+          campaignId,
           kind: 'PUBLIC_BROADCAST',
           source: 'PUBLIC_BROADCAST_1BY1',
+          targetType: item.targetType,
+          isGroup,
+          allowGroupBroadcast: isGroup,
+          groupJid: item.groupJid || '',
           partyVerified100Pct: true,
           chatKey: item.chatKey,
           phone: item.phone,
+          contactRefPhone: ownerPhoneDigits,
+          usesOwnerContactRef: true,
           name: item.name,
           priorityTier: item.priorityTier,
           priorityLabel: item.priorityLabel,
           hasIncomingText: item.hasIncomingText,
           isSavedContact: item.isSavedContact,
           preferredLang: item.preferredLang || '',
+          languageMode,
           languageStyle: personalized.languageStyle,
           templateText: messageText,
           messageText: personalized.messageText,
@@ -763,10 +1046,13 @@ export async function POST(req: NextRequest) {
           queuedAt: nowIso,
         };
         existingQueue.push(job);
-        existingLogs.unshift({
+        newCampaignLogs.push({
           jobId,
+          campaignId,
+          targetType: item.targetType,
           name: item.name,
           phone: item.phone,
+          groupJid: item.groupJid || '',
           chatKey: item.chatKey,
           priorityTier: item.priorityTier,
           priorityLabel: item.priorityLabel,
@@ -775,20 +1061,54 @@ export async function POST(req: NextRequest) {
           isSavedContact: item.isSavedContact,
           messagePreview: personalized.messageText.slice(0, 140),
           status: 'queued',
-          reason: 'Queued in VPS anti-ban background (Personalized)',
+          sentOrder: null,
+          inboundPrioritized: false,
+          reason: isGroup ? 'Queued (Stage 1: Group)' : 'Queued (Stage 2: Number)',
           queuedAt: nowIso,
           processedAt: null,
         });
         queuedCount++;
-        // Anti-Ban Human Stagger: 55-115s + periodic breaks handled in Python daemon
-        offsetSec += 55 + Math.floor(Math.random() * 60);
+        if (isGroup) groupsQueued++;
+        else contactsQueued++;
+        // Anti-Ban Human Stagger: 55-125s + periodic breaks handled in Python daemon
+        offsetSec += 55 + Math.floor(Math.random() * 70);
       }
 
+      // Mark any leftover queued rows from older campaigns as replaced
+      const prevLogsMarked = existingLogs
+        .map((row) =>
+          row?.status === 'queued'
+            ? { ...row, status: 'not_sent', reason: 'Replaced by new campaign', processedAt: nowIso }
+            : row
+        )
+        .slice(0, 400);
+
       writeJsonAtomic(NOTIFICATION_QUEUE_PATH, existingQueue);
-      writeJsonAtomic(BROADCAST_LOG_PATH, existingLogs.slice(0, 500));
+      writeJsonAtomic(BROADCAST_LOG_PATH, [...newCampaignLogs, ...prevLogsMarked].slice(0, 1500));
+      writeJsonAtomic(BROADCAST_CAMPAIGN_PATH, {
+        campaignId,
+        status: 'active',
+        templateText: messageText,
+        languageMode,
+        contactRefPhone: ownerPhoneDigits,
+        includeGroups,
+        includeContacts,
+        prioritizeInboundReplies,
+        totalQueued: queuedCount,
+        groupsTotal: groupsQueued,
+        contactsTotal: contactsQueued,
+        createdBy: queuedBy,
+        createdAt: nowIso,
+        revokedAt: null,
+        completedAt: null,
+      });
+
       return NextResponse.json({
         success: true,
+        campaignId,
         queuedCount,
+        groupsQueued,
+        contactsQueued,
         totalRecipients: sortedRecipients.length,
         totalQueueLength: existingQueue.length,
         botRunning: isAnyBotRunning(),

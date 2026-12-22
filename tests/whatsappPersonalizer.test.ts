@@ -12,17 +12,18 @@ import {
   resolveWhatsappLanguageWithHistory,
 } from '../lib/whatsappVectorMlModel';
 
-test('personalizeBroadcastTemplate creates distinct customized messages across 7 languages while keeping facts verbatim', () => {
+test('personalizeBroadcastTemplate creates distinct customized messages across 7 languages using connected contactRefPhone', () => {
   const tpl = 'Your shipment #261215042 (USSI-385) ETA update is ready. Track 24/7 at https://easyaccountindia.tech/track/trk_abc123';
+  const connectedOwnerPhone = '918826383313';
   const contacts = [
-    { name: 'Ramesh Kumar', phone: '919811012345', preferredLang: 'hindi' },
-    { name: 'Suresh Traders', phone: '919820054321', preferredLang: 'hinglish' },
-    { name: 'Anita Textiles', phone: '919811199999', preferredLang: 'english' },
-    { name: 'Chen Wei', phone: '8613800138000', preferredLang: 'chinese' },
-    { name: 'Karthik Exports', phone: '919444011223', preferredLang: 'tamil' },
-    { name: 'Harpreet Singh', phone: '919814099887', preferredLang: 'punjabi' },
-    { name: '919999888877', phone: '919999888877', preferredLang: 'english' },
-    { name: 'Vikram Exports', phone: '919711223344' },
+    { name: 'Ramesh Kumar', phone: '919811012345', contactRefPhone: connectedOwnerPhone, preferredLang: 'hindi' },
+    { name: 'Suresh Traders', phone: '919820054321', contactRefPhone: connectedOwnerPhone, preferredLang: 'hinglish' },
+    { name: 'Anita Textiles', phone: '919811199999', contactRefPhone: connectedOwnerPhone, preferredLang: 'english' },
+    { name: 'Chen Wei', phone: '8613800138000', contactRefPhone: connectedOwnerPhone, preferredLang: 'chinese' },
+    { name: 'Karthik Exports', phone: '919444011223', contactRefPhone: connectedOwnerPhone, preferredLang: 'tamil' },
+    { name: 'Harpreet Singh', phone: '919814099887', contactRefPhone: connectedOwnerPhone, preferredLang: 'punjabi' },
+    { name: '919999888877', phone: '919999888877', contactRefPhone: connectedOwnerPhone, preferredLang: 'english' },
+    { name: 'shahabuddin Bhaiya', phone: '919266120876', contactRefPhone: connectedOwnerPhone },
   ];
 
   const generated = contacts.map((c, idx) => personalizeBroadcastTemplate(tpl, c, idx));
@@ -35,18 +36,30 @@ test('personalizeBroadcastTemplate creates distinct customized messages across 7
     assert.match(out, /261215042/);
     assert.match(out, /USSI-385/);
     assert.match(out, /https:\/\/easyaccountindia\.tech\/track\/trk_abc123/);
-    const last5 = contacts[i].phone.slice(-5);
-    assert.ok(out.includes(last5), `Expected recipient last 5 digits in message ${i}`);
+    const outDigits = out.replace(/\D/g, '');
+    assert.ok(outDigits.includes('88263') || outDigits.includes('8826'), `Expected connected WhatsApp contact ref in message ${i}`);
+    assert.ok(!outDigits.includes('9266120876'), `Recipient personal number 9266120876 must NEVER appear in message text ${i}`);
   }
 
+  // Group personalization never emits empty () or personal Sir/phone tags
+  const grpMsg = personalizeBroadcastWithStyle(
+    'Dispatch update 261215042 ready',
+    { name: 'Mark-RHL (RAMA MOTORS)', isGroup: true, contactRefPhone: connectedOwnerPhone },
+    0,
+    'hinglish'
+  );
+  assert.match(grpMsg.messageText, /Mark-RHL \(RAMA MOTORS\)/);
+  assert.doesNotMatch(grpMsg.messageText, /\(\s*\)/);
+  assert.ok(grpMsg.messageText.replace(/\D/g, '').includes('88263'));
+
   // Verify Hindi, Hinglish, Casual English, Proper English, Chinese, Tamil, Punjabi all honor their style
-  const stHindi = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345' }, 0, 'hindi');
-  const stHinglish = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345' }, 1, 'hinglish');
-  const stCasual = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345' }, 2, 'casual_english');
-  const stProper = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345' }, 3, 'proper_english');
-  const stChinese = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Chen', phone: '8613800138000', preferredLang: 'chinese' }, 4, 'auto_mix');
-  const stTamil = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Karthik', phone: '919444011223', preferredLang: 'tamil' }, 5, 'auto_mix');
-  const stPunjabi = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Harpreet', phone: '919814099887', preferredLang: 'punjabi' }, 6, 'auto_mix');
+  const stHindi = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345', contactRefPhone: connectedOwnerPhone }, 0, 'hindi');
+  const stHinglish = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345', contactRefPhone: connectedOwnerPhone }, 1, 'hinglish');
+  const stCasual = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345', contactRefPhone: connectedOwnerPhone }, 2, 'casual_english');
+  const stProper = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Ramesh', phone: '919811012345', contactRefPhone: connectedOwnerPhone }, 3, 'proper_english');
+  const stChinese = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Chen', phone: '8613800138000', contactRefPhone: connectedOwnerPhone, preferredLang: 'chinese' }, 4, 'auto_mix');
+  const stTamil = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Karthik', phone: '919444011223', contactRefPhone: connectedOwnerPhone, preferredLang: 'tamil' }, 5, 'auto_mix');
+  const stPunjabi = personalizeBroadcastWithStyle('Shipment 261215042 dispatched', { name: 'Harpreet', phone: '919814099887', contactRefPhone: connectedOwnerPhone, preferredLang: 'punjabi' }, 6, 'auto_mix');
 
   assert.equal(stHindi.languageStyle, 'hindi');
   assert.equal(stHinglish.languageStyle, 'hinglish');
@@ -80,19 +93,24 @@ test('personalizeBroadcastTemplate creates distinct customized messages across 7
 test('personalizeBroadcastTemplate expands placeholders and spintax cleanly', () => {
   const msg = personalizeBroadcastTemplate(
     '{नमस्ते|हलो} {name}, आपकी रसीद 26122001234 का नंबर {phone} पर लिंक है। {company}',
-    { name: 'Arjun', phone: '919811001122' },
+    { name: 'Arjun', phone: '919811001122', contactRefPhone: '918826383313' },
     1,
     'hindi'
   );
   assert.match(msg, /Arjun/);
   assert.match(msg, /26122001234/);
-  assert.match(msg, /98110/);
+  assert.ok(msg.replace(/\D/g, '').includes('88263'));
   assert.match(msg, /यूएस इंटरनेशनल लॉजिस्टिक्स/);
   assert.doesNotMatch(msg, /\{name\}|\{phone\}|\|/);
 
-  const spaced0 = formatBroadcastPhoneWithSpacing('919811012345', 0);
-  const spaced1 = formatBroadcastPhoneWithSpacing('919811012345', 1);
+  const spaced0 = formatBroadcastPhoneWithSpacing('918826383313', 0);
+  const spaced1 = formatBroadcastPhoneWithSpacing('918826383313', 1);
+  const spaced2 = formatBroadcastPhoneWithSpacing('918826383313', 2);
   assert.notEqual(spaced0, spaced1);
+  assert.notEqual(spaced1, spaced2);
+  assert.match(spaced0, /^\+91\s/);
+  assert.match(spaced1, /^91\s/);
+  assert.match(spaced2, /^\+/);
 });
 
 test('resolveWhatsappLanguageWithHistory detects Chinese, Hindi, English, Hinglish, Tamil, and Punjabi from message + history', () => {

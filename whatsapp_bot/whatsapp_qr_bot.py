@@ -40,6 +40,7 @@ MANUAL_OUTBOX_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_manual_outbox.json")
 NOTIFICATION_QUEUE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_notification_queue.json")
 KNOWN_CHATS_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_known_chats.json")
 BROADCAST_LOG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_log.json")
+BROADCAST_CAMPAIGN_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_campaign.json")
 ANTI_BAN_HOURLY_CAP = 45
 ANTI_BAN_DAILY_CAP = 300
 ANTI_BAN_BROADCAST_HOURLY_CAP = 15
@@ -96,7 +97,40 @@ def _write_json_atomic(path: str, payload: Any) -> None:
     os.replace(tmp_path, path)
 
 
-def _upsert_broadcast_log(job: Dict[str, Any], status: str, reason: str) -> None:
+def _load_active_broadcast_campaign() -> Optional[Dict[str, Any]]:
+    if not os.path.exists(BROADCAST_CAMPAIGN_PATH):
+        return None
+    try:
+        data = json.load(open(BROADCAST_CAMPAIGN_PATH, "r", encoding="utf-8"))
+        if isinstance(data, dict) and data.get("status") == "active" and str(data.get("templateText") or "").strip():
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _mark_campaign_completed_if_done(queue: List[Dict[str, Any]]) -> None:
+    try:
+        if not os.path.exists(BROADCAST_CAMPAIGN_PATH):
+            return
+        camp = json.load(open(BROADCAST_CAMPAIGN_PATH, "r", encoding="utf-8"))
+        if not isinstance(camp, dict) or camp.get("status") != "active":
+            return
+        has_pending = any(str(j.get("kind") or "") == "PUBLIC_BROADCAST" for j in queue)
+        if not has_pending:
+            camp["status"] = "completed"
+            camp["completedAt"] = datetime.now(timezone.utc).isoformat()
+            _write_json_atomic(BROADCAST_CAMPAIGN_PATH, camp)
+    except Exception:
+        pass
+
+
+def _upsert_broadcast_log(
+    job: Dict[str, Any],
+    status: str,
+    reason: str,
+    inbound_prioritized: bool = False,
+) -> Optional[int]:
     try:
         logs: List[Dict[str, Any]] = []
         if os.path.exists(BROADCAST_LOG_PATH):
@@ -107,23 +141,48 @@ def _upsert_broadcast_log(job: Dict[str, Any], status: str, reason: str) -> None
             except Exception:
                 logs = []
         job_id = str(job.get("jobId") or "")
-        phone = str(job.get("phone") or "").strip()
+        campaign_id = str(job.get("campaignId") or "")
+        is_group = str(job.get("targetType") or "") == "group" or bool(job.get("isGroup"))
+        phone = "" if is_group else str(job.get("phone") or "").strip()
         clean_digits = re.sub(r"\D", "", phone)[-10:]
         name = str(job.get("name") or job.get("chatKey") or phone or "Unknown").strip()
         now_iso = datetime.now(timezone.utc).isoformat()
+
+        sent_order: Optional[int] = None
+        if status == "sent":
+            existing_sent = [
+                int(r.get("sentOrder") or 0)
+                for r in logs
+                if r.get("status") == "sent" and (not campaign_id or str(r.get("campaignId") or "") == campaign_id)
+            ]
+            # If this exact jobId already got a sentOrder, preserve it; otherwise assign sequential #1, #2, #3...
+            cur_row = next((r for r in logs if job_id and str(r.get("jobId") or "") == job_id), None)
+            if cur_row and cur_row.get("sentOrder"):
+                sent_order = int(cur_row["sentOrder"])
+            else:
+                sent_order = (max(existing_sent) if existing_sent else 0) + 1
+
         entry = {
-            "jobId": job_id or f"bc_{int(time.time())}_{clean_digits}",
+            "jobId": job_id or f"bc_{int(time.time())}_{'grp' if is_group else clean_digits}",
+            "campaignId": campaign_id,
+            "targetType": "group" if is_group else "contact",
             "name": name,
             "phone": phone,
+            "groupJid": str(job.get("groupJid") or ""),
             "chatKey": str(job.get("chatKey") or name),
-            "priorityTier": int(job.get("priorityTier") or 3),
-            "priorityLabel": str(job.get("priorityLabel") or ("Chatted + Active" if int(job.get("priorityTier") or 3) == 1 else "Saved Contact" if int(job.get("priorityTier") or 3) == 2 else "DB / Other")),
+            "priorityTier": int(job.get("priorityTier") or (1 if is_group else 4)),
+            "priorityLabel": str(
+                job.get("priorityLabel")
+                or ("Group Chat (1st)" if is_group else "Chatted + Active" if int(job.get("priorityTier") or 4) == 2 else "Saved Contact" if int(job.get("priorityTier") or 4) == 3 else "DB / Other")
+            ),
             "hasIncomingText": bool(job.get("hasIncomingText")),
             "isSavedContact": bool(job.get("isSavedContact")),
             "languageStyle": str(job.get("languageStyle") or ""),
             "preferredLang": str(job.get("preferredLang") or ""),
-            "messagePreview": str(job.get("messageText") or "")[:120],
+            "messagePreview": str(job.get("messageText") or "")[:140],
             "status": status,
+            "sentOrder": sent_order,
+            "inboundPrioritized": bool(inbound_prioritized or job.get("inboundPrioritized")),
             "reason": reason[:160],
             "queuedAt": str(job.get("queuedAt") or now_iso),
             "processedAt": now_iso,
@@ -137,9 +196,10 @@ def _upsert_broadcast_log(job: Dict[str, Any], status: str, reason: str) -> None
                     break
         if not updated:
             logs.insert(0, entry)
-        _write_json_atomic(BROADCAST_LOG_PATH, logs[:500])
+        _write_json_atomic(BROADCAST_LOG_PATH, logs[:1500])
+        return sent_order
     except Exception:
-        pass
+        return None
 
 
 CORE_BROADCAST_STYLES = ("hindi", "hinglish", "casual_english", "proper_english")
@@ -256,8 +316,32 @@ def _is_ollama_reachable(ollama_url: str) -> bool:
     return ok
 
 
-def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> str:
-    """Uses Local Ollama (gemma2:2b) + 7-language history-aware rotation + safe spacing/name/phone variation while keeping facts 100% intact."""
+def _format_owner_contact_ref(raw_owner_phone: str, seed_num: int) -> str:
+    """Formats connected WhatsApp number with varied +91, 91, +, and spacing so anti-spam filters cannot fingerprint it."""
+    digits = re.sub(r"\D", "", str(raw_owner_phone or ""))
+    if not digits:
+        return ""
+    last10 = digits[-10:] if len(digits) >= 10 else digits
+    cc_num = digits[:-10] if len(digits) > 10 else "91"
+    p5a, p5b = (last10[:5], last10[5:]) if len(last10) == 10 else (last10, "")
+    p4a, p3b, p3c = (last10[:4], last10[4:7], last10[7:]) if len(last10) == 10 else (last10, "", "")
+    variants = [
+        f"+{cc_num} {p5a} {p5b}" if p5b else f"+{digits}",
+        f"{cc_num} {p5a} {p5b}" if p5b else digits,
+        f"+{p5a} {p5b}" if p5b else f"+{digits}",
+        f"+{cc_num}-{p5a}-{p5b}" if p5b else f"+{digits}",
+        f"{cc_num}-{p4a} {p3b} {p3c}" if p3c else digits,
+        f"+{cc_num} {p4a} {p3b}{p3c}" if p3c else f"+{digits}",
+        f"+ {cc_num} {p5a}  {p5b}" if p5b else f"+ {digits}",
+        f"{p5a} {p5b}" if p5b else digits,
+        f"+{cc_num} {p4a} {p3b} {p3c}" if p3c else f"+{digits}",
+        f"{cc_num} {last10}",
+    ]
+    return variants[abs(seed_num) % len(variants)].strip()
+
+
+def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int, owner_phone: str = "") -> str:
+    """Uses Local Ollama + 7-language history-aware rotation + connected WhatsApp Contact Reference with varied spacing while keeping facts 100% intact."""
     base_tpl = str(job.get("templateText") or job.get("messageText") or "").strip()
     pre_msg = str(job.get("messageText") or base_tpl).strip()
     if not base_tpl:
@@ -266,28 +350,27 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
     style = _resolve_broadcast_language_style(job, seed_num)
     job["languageStyle"] = style
 
-    phone = re.sub(r"\D", "", str(job.get("phone") or ""))
+    is_group = str(job.get("targetType") or "") == "group" or bool(job.get("isGroup"))
+    # Contact Reference ALWAYS uses the connected WhatsApp number (never recipient phone or 9266120876)
+    owner_digits = re.sub(r"\D", "", str(owner_phone or job.get("contactRefPhone") or ""))
+    if owner_digits.endswith("9266120876") and not str(owner_phone or "").strip():
+        owner_digits = ""
+    spaced_phone = _format_owner_contact_ref(owner_digits, seed_num) if owner_digits else ""
+    last10 = owner_digits[-10:] if len(owner_digits) >= 10 else owner_digits
+    p1 = last10[:5] if len(last10) == 10 else last10
+
     name_raw = str(job.get("name") or job.get("chatKey") or "").strip()
-    is_named = bool(name_raw) and not re.match(r"^\+?\d[\d\s\-().]{6,}$", name_raw)
-    last10 = phone[-10:] if len(phone) >= 10 else phone
-    p1, p2 = (last10[:5], last10[5:]) if len(last10) == 10 else (last10, "")
-    spaced_phone_variants = [
-        f" +91 {p1} {p2} " if p2 else f" {phone} ",
-        f"+91-{p1}-{p2}" if p2 else phone,
-        f"({last10})" if last10 else "",
-        f"{p1}  {p2}" if p2 else last10,
-    ]
-    spaced_phone = spaced_phone_variants[seed_num % len(spaced_phone_variants)] if last10 else ""
+    is_named = bool(name_raw) and not re.match(r"^\+?\d[\d\s\-().]{6,}$", name_raw) and "@g.us" not in name_raw.lower()
     unnamed_map = {
-        "hindi": "सर",
-        "hinglish": "Sir",
-        "casual_english": "Sir",
-        "proper_english": "Valued Client",
-        "chinese": "先生/女士",
-        "tamil": "சார்",
-        "punjabi": "ਜੀ",
+        "hindi": "सभी सदस्य" if is_group else "सर",
+        "hinglish": "Team" if is_group else "Sir",
+        "casual_english": "Everyone" if is_group else "Sir",
+        "proper_english": "Team Members" if is_group else "Valued Client",
+        "chinese": "各位" if is_group else "先生/女士",
+        "tamil": "அனைவருக்கும்" if is_group else "சார்",
+        "punjabi": "ਸਭ ਨੂੰ" if is_group else "ਜੀ",
     }
-    display_name = name_raw if is_named else unnamed_map.get(style, "Sir")
+    display_name = name_raw if is_named else unnamed_map.get(style, "Team" if is_group else "Sir")
 
     # Mix Devanagari Namaskar/हलो and Roman Namaskar/Hello naturally across recipients
     gap = "\n\n" if seed_num % 2 == 0 else "\n"
@@ -310,14 +393,22 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
         "tamil": "நன்றி — US International Logistics",
         "punjabi": "ਧੰਨਵਾਦ — US International Logistics",
     }
-    if job.get("wasPersonalized") and str(job.get("languageStyle") or "") == style and pre_msg:
+    ref_line = f"Contact Ref: {spaced_phone}" if spaced_phone else ""
+    if job.get("wasPersonalized") and job.get("usesOwnerContactRef") and str(job.get("languageStyle") or "") == style and pre_msg:
         fallback_msg = pre_msg
+    elif is_group:
+        if seed_num % 3 == 0:
+            fallback_msg = f"{greet} टीम ({display_name}),{gap}{base_tpl}{gap}{ref_line + ' • ' if ref_line else ''}{signoff_map[style]}"
+        elif seed_num % 3 == 1:
+            fallback_msg = f"{greet} everyone — {display_name}:{gap}{base_tpl}{gap}[ {ref_line or signoff_map[style]} ]"
+        else:
+            fallback_msg = f"{base_tpl}{gap}{greet} {display_name}{' | ' + ref_line if ref_line else ''}\n{signoff_map[style]}"
     elif seed_num % 3 == 0:
-        fallback_msg = f"{greet}  {display_name} ({spaced_phone.strip()}),{gap}{base_tpl}{gap}{signoff_map[style]}"
+        fallback_msg = f"{greet} {display_name},{gap}{base_tpl}{gap}{ref_line + ' • ' if ref_line else ''}{signoff_map[style]}"
     elif seed_num % 3 == 1:
-        fallback_msg = f"{greet} {display_name},{gap}{base_tpl}{gap}[ {display_name} •{spaced_phone} ]"
+        fallback_msg = f"{greet} {display_name},{gap}{base_tpl}{gap}[ {ref_line or signoff_map[style]} ]"
     else:
-        fallback_msg = f"{base_tpl}{gap}{greet} {display_name} | Ref:{spaced_phone}\n{signoff_map[style]}"
+        fallback_msg = f"{base_tpl}{gap}{greet} {display_name}{' | ' + ref_line if ref_line else ''}\n{signoff_map[style]}"
 
     ollama_url = str(os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
     if not _is_ollama_reachable(ollama_url):
@@ -329,9 +420,19 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
         or "gemma4:e4b"
     ).strip()
     try:
+        ref_instr = (
+            f"Include Contact Reference '{spaced_phone}' naturally at the bottom/sign-off (never use any personal recipient phone number). "
+            if spaced_phone
+            else "Do NOT invent any phone numbers. "
+        )
+        audience_instr = (
+            f"Address WhatsApp group '{display_name}' politely as a group/team."
+            if is_group
+            else f"Address recipient '{display_name}' politely."
+        )
         sys_prompt = (
             f"Target style: {_STYLE_LABELS[style]}. {_STYLE_PROMPTS[style]} "
-            f"Address recipient '{display_name}' and weave in mobile reference '{spaced_phone.strip()}' naturally with subtle top/bottom spacing variance. "
+            f"{audience_instr} {ref_instr}"
             "STRICT RULES: 1) Preserve the EXACT meaning plus EVERY digit sequence (0-9), receipt/tracking code, date, price, and URL 100% verbatim in ASCII digits/characters. "
             "2) Return ONLY the ready-to-send WhatsApp message in the target style, with ZERO preamble, notes, quotes, or markdown fences."
         )
@@ -370,13 +471,13 @@ def _personalize_broadcast_before_send(job: Dict[str, Any], seed_num: int) -> st
                 and not ai_txt.lower().startswith(("here is", "sure,", "certainly", "note:", "please note"))
                 and "this response adheres" not in ai_txt.lower()
                 and "```" not in ai_txt
+                and "9266120876" not in re.sub(r"\D", "", ai_txt)
                 and _preserves_broadcast_facts(base_tpl, ai_txt)
             ):
-                if spaced_phone.strip() and last10 and not any(seg in ai_txt for seg in (last10, p1) if seg):
-                    phone_line = spaced_phone.strip() if spaced_phone.strip().startswith("(") else f"({spaced_phone.strip()})"
-                    ai_txt = f"{ai_txt}\n{phone_line}" if seed_num % 2 == 0 else f"Ref:{spaced_phone}\n{ai_txt}"
+                if spaced_phone and last10 and not any(seg in re.sub(r"\D", "", ai_txt) for seg in (last10, p1) if seg):
+                    ai_txt = f"{ai_txt}\nContact Ref: {spaced_phone}" if seed_num % 2 == 0 else f"Contact: {spaced_phone}\n{ai_txt}"
                 if is_named and display_name.lower() not in ai_txt.lower():
-                    ai_txt = f"{greet}  {display_name} ,{gap}{ai_txt}"
+                    ai_txt = f"{greet} {display_name},{gap}{ai_txt}"
                 return ai_txt
     except Exception:
         pass
@@ -1257,7 +1358,7 @@ def _clear_search_filter(page: Any) -> None:
         pass
 
 
-def _open_chat_by_name(page: Any, chat_name: str) -> bool:
+def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] = None) -> bool:
     try:
         search_box = None
         for s_sel in (
@@ -1270,15 +1371,50 @@ def _open_chat_by_name(page: Any, chat_name: str) -> bool:
                 search_box = loc
                 break
         if search_box is not None:
+            want_norm = re.sub(r"\s+", " ", str(chat_name or "").strip().lower())
             search_box.click()
             page.keyboard.press("Control+A")
             page.keyboard.press("Backspace")
-            page.keyboard.type(chat_name[:40], delay=35)
-            time.sleep(1.5)
-            first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
-            if first_row.count() > 0:
-                first_row.click()
-                time.sleep(1.0)
+            page.keyboard.type(str(chat_name or "")[:45], delay=35)
+            time.sleep(1.6)
+            rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
+            cnt = min(10, rows.count())
+            best_row = None
+            best_score = -1
+            for idx in range(cnt):
+                try:
+                    row = rows.nth(idx)
+                    sp = row.locator("span[title]").first
+                    if sp.count() == 0:
+                        continue
+                    r_title = re.sub(r"\s+", " ", (sp.get_attribute("title") or sp.inner_text() or "").strip().lower())
+                    if not r_title:
+                        continue
+                    is_grp_row = row.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() > 0
+                    if expect_group is True and not is_grp_row and r_title != want_norm:
+                        continue
+                    score = 0
+                    if r_title == want_norm:
+                        score += 100
+                    elif want_norm and want_norm in r_title:
+                        score += 40
+                    elif r_title in want_norm:
+                        score += 20
+                    if expect_group is True and is_grp_row:
+                        score += 50
+                    elif expect_group is False and not is_grp_row:
+                        score += 50
+                    elif expect_group is False and is_grp_row:
+                        score -= 80
+                    if score > best_score:
+                        best_score = score
+                        best_row = row
+                except Exception:
+                    continue
+            target_row = best_row if best_row is not None else (rows.first if cnt > 0 and expect_group is None else None)
+            if target_row is not None and target_row.count() > 0:
+                target_row.click()
+                time.sleep(1.1)
                 return True
     except Exception:
         pass
@@ -1875,8 +2011,14 @@ def _sync_indexeddb_group_intelligence(page: Any, owner_phone: str = "") -> None
                         name: cInfo.name || '',
                       });
                     }
-                    if (parts.length > 0) {
+                    if (parts.length > 0 || (gName && gName !== gid)) {
                       outGroups.push({ groupJid: gid, groupName: gName, participants: parts });
+                    }
+                  }
+                  // Also include any @g.us group chats from IndexedDB chat/group-metadata even if participants list wasn't cached yet
+                  for (const [cid, cname] of chatNameMap.entries()) {
+                    if (cid.endsWith('@g.us') && !groupPartMap.has(cid) && cname && cname !== cid) {
+                      outGroups.push({ groupJid: cid, groupName: cname, participants: [] });
                     }
                   }
                   if (outGroups.length > 0) break;
@@ -2833,8 +2975,13 @@ def _handle_open_chat_if_needed(
                     })
                 except Exception:
                     pass
+            sent_group_bc = False
+            if not baseline_only and trailing_items:
+                sent_group_bc = _maybe_send_inbound_priority_broadcast(
+                    page, state, events, chat_title=header_title, phone="", is_group=True
+                )
             _save_bot_state(state)
-            return False
+            return sent_group_bc
 
         sender_phone = _extract_open_chat_phone(page, all_bubbles, header_title, state)
         if sender_phone and header_title and not is_group_chat:
@@ -3096,6 +3243,16 @@ def _handle_open_chat_if_needed(
             break
 
     if handled_any:
+        if not baseline_only and trailing_items:
+            _maybe_send_inbound_priority_broadcast(
+                page,
+                state,
+                events,
+                chat_title=last_handled_title or _extract_open_chat_title(page),
+                phone=sender_phone,
+                is_group=False,
+                target_bubble=trailing_items[-1],
+            )
         coord_target = last_handled_title or _extract_open_chat_title(page)
         if needs_coordinator_unread and coord_target and not baseline_only:
             marked_ok, locked_row_norm = _mark_chat_unread_in_sidebar(page, coord_target)
@@ -3433,15 +3590,20 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                     if not title:
                         continue
                     row_txt = (row_el.inner_text() or "").strip()
-                    m_phone = re.search(r"(\+?\d[\d\s\-]{8,15}\d)", f"{title} {row_txt}")
-                    raw_digits = re.sub(r"\D", "", m_phone.group(1) if m_phone else title)
-                    phone = _normalize_wa_digits(raw_digits) if len(raw_digits) >= 10 else ""
+                    is_grp_row = row_el.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() > 0
+                    if is_grp_row:
+                        phone = ""
+                    else:
+                        m_phone = re.search(r"(\+?\d[\d\s\-]{8,15}\d)", f"{title} {row_txt}")
+                        raw_digits = re.sub(r"\D", "", m_phone.group(1) if m_phone else title)
+                        phone = _normalize_wa_digits(raw_digits) if len(raw_digits) >= 10 else ""
                     entry_key = f"{owner_phone or ''}:{title}"
                     if entry_key not in seen:
                         new_contacts.append({
                             "chatKey": title,
                             "senderName": title,
                             "phoneNumber": phone,
+                            "isGroupChat": is_grp_row,
                             "messageText": re.sub(r"\s+", " ", row_txt)[:220] or f"WhatsApp Contact: {title}",
                             "messageType": "chat_history_sync",
                         })
@@ -3449,6 +3611,7 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                         "chatKey": title,
                         "phone": phone,
                         "name": title,
+                        "isGroup": is_grp_row,
                         "isSavedContact": not bool(re.match(r"^\+?\d[\d\s\-().]+$", title)),
                         "accountOwnerPhone": owner_phone,
                         "source": "whatsapp_sidebar",
@@ -3494,19 +3657,256 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
         pass
 
 
-def _open_chat_by_phone_or_name(page: Any, target_chat: str, target_phone: str) -> tuple[bool, str]:
-    """Opens a WhatsApp chat via sidebar search first, falling back to /send?phone= for unsaved numbers."""
+def _normalize_target_match_keys(chat_title: str = "", phone: str = "", is_group: bool = False) -> List[str]:
+    keys: List[str] = []
+    if not is_group:
+        d = re.sub(r"\D", "", str(phone or ""))
+        if len(d) >= 10:
+            keys.append(f"num:{d[-10:]}")
+    t = re.sub(r"\s+", " ", str(chat_title or "").strip().lower())
+    if t and not re.match(r"^\+?\d[\d\s\-().]{6,}$", t):
+        keys.append(f"{'grp' if is_group else 'chat'}:{t}")
+    return keys
+
+
+def _is_target_handled_in_campaign(
+    campaign_id: str,
+    chat_title: str,
+    phone: str,
+    is_group: bool,
+    state: Dict[str, Any],
+) -> bool:
+    keys = _normalize_target_match_keys(chat_title, phone, is_group)
+    if not keys:
+        return True
+    handled_map = state.get("broadcast_campaign_handled", {}).get(campaign_id, {})
+    if any(k in handled_map for k in keys):
+        return True
+    if os.path.exists(BROADCAST_LOG_PATH):
+        try:
+            logs = json.load(open(BROADCAST_LOG_PATH, "r", encoding="utf-8"))
+            if isinstance(logs, list):
+                p10 = re.sub(r"\D", "", str(phone or ""))[-10:]
+                t_norm = re.sub(r"\s+", " ", str(chat_title or "").strip().lower())
+                for r in logs:
+                    if campaign_id and str(r.get("campaignId") or "") != campaign_id:
+                        continue
+                    if r.get("status") not in ("sent", "not_sent"):
+                        continue
+                    r_p10 = re.sub(r"\D", "", str(r.get("phone") or ""))[-10:]
+                    r_name = re.sub(r"\s+", " ", str(r.get("name") or r.get("chatKey") or "").strip().lower())
+                    if not is_group and p10 and r_p10 == p10:
+                        return True
+                    if t_norm and r_name == t_norm:
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _mark_target_handled_in_campaign(
+    campaign_id: str,
+    chat_title: str,
+    phone: str,
+    is_group: bool,
+    state: Dict[str, Any],
+) -> None:
+    if not campaign_id:
+        return
+    all_handled = state.setdefault("broadcast_campaign_handled", {})
+    # Keep only last 3 campaigns to keep state compact
+    if len(all_handled) > 3:
+        for old_k in list(all_handled.keys())[:-2]:
+            all_handled.pop(old_k, None)
+    camp_map = all_handled.setdefault(campaign_id, {})
+    now_t = time.time()
+    for k in _normalize_target_match_keys(chat_title, phone, is_group):
+        camp_map[k] = now_t
+
+
+def _unread_row_needs_inbound_broadcast(
+    row_title: str,
+    pre_phone: str,
+    is_group_row: bool,
+    state: Dict[str, Any],
+) -> bool:
+    camp = _load_active_broadcast_campaign()
+    if not camp or not camp.get("prioritizeInboundReplies", True):
+        return False
+    if is_group_row and not camp.get("includeGroups", True):
+        return False
+    if not is_group_row and not camp.get("includeContacts", True):
+        return False
+    owner_10 = re.sub(r"\D", "", str(state.get("account_owner_phone") or ""))[-10:]
+    p10 = re.sub(r"\D", "", str(pre_phone or ""))[-10:]
+    if owner_10 and p10 == owner_10:
+        return False
+    if not row_title and not p10:
+        return False
+    return not _is_target_handled_in_campaign(str(camp.get("campaignId") or ""), row_title, pre_phone, is_group_row, state)
+
+
+def _maybe_send_inbound_priority_broadcast(
+    page: Any,
+    state: Dict[str, Any],
+    events: List[Dict[str, Any]],
+    chat_title: str,
+    phone: str = "",
+    is_group: bool = False,
+    target_bubble: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Anti-Ban Inbound Priority: Whenever a contact or group texts us during an active
+    bulk campaign, send their pending campaign message FIRST (as a reply!) and mark them
+    sent so we never duplicate-send them later.
+    """
+    camp = _load_active_broadcast_campaign()
+    if not camp or not camp.get("prioritizeInboundReplies", True):
+        return False
+    if is_group and not camp.get("includeGroups", True):
+        return False
+    if not is_group and not camp.get("includeContacts", True):
+        return False
+    campaign_id = str(camp.get("campaignId") or "")
+    owner_phone = str(state.get("account_owner_phone") or "")
+    owner_10 = re.sub(r"\D", "", owner_phone)[-10:]
+    clean_p = re.sub(r"\D", "", str(phone or ""))
+    p10 = clean_p[-10:] if len(clean_p) >= 10 else ""
+    if owner_10 and p10 == owner_10:
+        return False
+    if _is_target_handled_in_campaign(campaign_id, chat_title, clean_p, is_group, state):
+        return False
+    if not _can_send_under_antiban_quota(state):
+        return False
+
+    # Match and pop any pending job for this recipient from NOTIFICATION_QUEUE_PATH
+    queue: List[Dict[str, Any]] = []
+    matched_job: Optional[Dict[str, Any]] = None
+    matched_idx = -1
+    if os.path.exists(NOTIFICATION_QUEUE_PATH):
+        try:
+            loaded_q = json.load(open(NOTIFICATION_QUEUE_PATH, "r", encoding="utf-8"))
+            if isinstance(loaded_q, list):
+                queue = loaded_q
+                t_norm = re.sub(r"\s+", " ", str(chat_title or "").strip().lower())
+                for idx, jb in enumerate(queue):
+                    if str(jb.get("kind") or "") != "PUBLIC_BROADCAST":
+                        continue
+                    if campaign_id and jb.get("campaignId") and str(jb.get("campaignId")) != campaign_id:
+                        continue
+                    jb_p10 = re.sub(r"\D", "", str(jb.get("phone") or ""))[-10:]
+                    jb_name = re.sub(r"\s+", " ", str(jb.get("name") or jb.get("chatKey") or "").strip().lower())
+                    if (not is_group and p10 and jb_p10 == p10) or (t_norm and jb_name == t_norm):
+                        matched_job = jb
+                        matched_idx = idx
+                        break
+        except Exception:
+            queue = []
+
+    if matched_job is None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        matched_job = {
+            "jobId": f"bc_inb_{int(time.time())}_{'grp' if is_group else (p10 or 'chat')}",
+            "campaignId": campaign_id,
+            "kind": "PUBLIC_BROADCAST",
+            "source": "INBOUND_PRIORITY_REPLY",
+            "targetType": "group" if is_group else "contact",
+            "isGroup": is_group,
+            "allowGroupBroadcast": is_group,
+            "partyVerified100Pct": True,
+            "chatKey": chat_title or clean_p,
+            "phone": "" if is_group else (clean_p or ""),
+            "contactRefPhone": owner_phone or str(camp.get("contactRefPhone") or ""),
+            "usesOwnerContactRef": True,
+            "name": chat_title or clean_p,
+            "priorityTier": 1 if is_group else 2,
+            "priorityLabel": "Group Chat (1st)" if is_group else "Chatted + Active",
+            "hasIncomingText": True,
+            "isSavedContact": not bool(re.match(r"^\+?\d[\d\s\-().]{6,}$", chat_title or "")),
+            "languageMode": str(camp.get("languageMode") or "auto_mix"),
+            "templateText": str(camp.get("templateText") or "").strip(),
+            "messageText": str(camp.get("templateText") or "").strip(),
+            "wasPersonalized": False,
+            "inboundPrioritized": True,
+            "queuedAt": now_iso,
+        }
+
+    # Verify composer is writable (e.g. skip admin-only announcement groups cleanly)
+    if _locate_message_composer(page) is None:
+        if matched_idx >= 0:
+            queue.pop(matched_idx)
+            _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
+        _upsert_broadcast_log(matched_job, "not_sent", "Admin-only / read-only chat (cannot send)", inbound_prioritized=True)
+        _mark_target_handled_in_campaign(campaign_id, chat_title, clean_p, is_group, state)
+        _mark_campaign_completed_if_done(queue)
+        _save_bot_state(state)
+        return False
+
+    time.sleep(random.uniform(2.2, 4.8))
+    msg_text = _personalize_broadcast_before_send(matched_job, int(time.time()) + len(events), owner_phone=owner_phone)
+    matched_job["messageText"] = msg_text
+    matched_job["usesOwnerContactRef"] = True
+    matched_job["inboundPrioritized"] = True
+
+    type_started = time.time()
+    sent_ok = _human_type_and_send(page, msg_text, slow_human_typing=True, target_bubble=None if is_group else target_bubble)
+    if not sent_ok:
+        return False
+
+    typing_elapsed = max(0.0, time.time() - type_started)
+    if matched_idx >= 0:
+        queue.pop(matched_idx)
+        _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
+
+    sent_ord = _upsert_broadcast_log(
+        matched_job,
+        "sent",
+        f"⚡ Inbound Priority — texted first, replied ({typing_elapsed:.1f}s)",
+        inbound_prioritized=True,
+    )
+    _record_sent_timestamp(state)
+    _mark_target_handled_in_campaign(campaign_id, chat_title, clean_p, is_group, state)
+    _mark_campaign_completed_if_done(queue)
+
+    ord_lbl = f"#{sent_ord} " if sent_ord else ""
+    events = _append_event(
+        events,
+        "PUBLIC_BROADCAST",
+        chat_title or clean_p,
+        f"⚡ {ord_lbl}Inbound Priority -> {chat_title or clean_p}",
+        msg_text,
+        1.0,
+        "INBOUND_PRIORITY_REPLY",
+    )
+    _save_bot_state(state)
+    _write_qr_status(
+        "connected",
+        "Connected · Live Reply & Inbound-Priority Bulk Campaign Active",
+        events=events,
+        pending_human=state.get("pending_human"),
+        account_owner_phone=owner_phone,
+    )
+    print(f"[INBOUND PRIORITY BROADCAST {ord_lbl}SENT] {chat_title or clean_p}", flush=True)
+    return True
+
+
+def _open_chat_by_phone_or_name(page: Any, target_chat: str, target_phone: str, is_group: bool = False) -> tuple[bool, str]:
+    """Opens a WhatsApp group by name or personal chat via sidebar search / /send?phone=."""
     _dismiss_whatsapp_modals(page)
-    if target_chat and not target_chat.isdigit() and _open_chat_by_name(page, target_chat):
+    if is_group:
+        if target_chat and _open_chat_by_name(page, target_chat, expect_group=True):
+            return True, "sidebar_group"
+        return False, "not_found"
+    if target_chat and not target_chat.isdigit() and _open_chat_by_name(page, target_chat, expect_group=False):
         return True, "sidebar_name"
     clean_digits = re.sub(r"\D", "", str(target_phone or ""))
     if clean_digits and len(clean_digits) < 10:
         return False, "invalid_phone"
     wa_digits = _normalize_wa_digits(clean_digits) if clean_digits else ""
     if clean_digits and len(clean_digits) >= 10:
-        if _open_chat_by_name(page, clean_digits[-10:]):
+        if _open_chat_by_name(page, clean_digits[-10:], expect_group=False):
             return True, "sidebar_phone"
-        if wa_digits and _open_chat_by_name(page, f"+{wa_digits}"):
+        if wa_digits and _open_chat_by_name(page, f"+{wa_digits}", expect_group=False):
             return True, "sidebar_intl_phone"
         try:
             page.goto(f"https://web.whatsapp.com/send?phone={wa_digits}", wait_until="domcontentloaded")
@@ -3533,7 +3933,7 @@ def _open_chat_by_phone_or_name(page: Any, target_chat: str, target_phone: str) 
 
 
 def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
-    """Drains 100%-Party-Matched Sales Notifications & Public 1-by-1 Broadcasts using variable human anti-ban delays."""
+    """Drains 100%-Party-Matched Sales Notifications & Public 1-by-1 Broadcasts (Groups First, then Numbers) with variable human anti-ban delays."""
     if not os.path.exists(NOTIFICATION_QUEUE_PATH):
         return
     now = time.time()
@@ -3542,6 +3942,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
     try:
         queue = json.load(open(NOTIFICATION_QUEUE_PATH, "r", encoding="utf-8"))
         if not isinstance(queue, list) or len(queue) == 0:
+            _mark_campaign_completed_if_done([])
             return
     except Exception:
         return
@@ -3549,15 +3950,17 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
     processed_idx = -1
     queue_mutated = False
     owner_phone = str(state.get("account_owner_phone") or "")
+    owner_10 = re.sub(r"\D", "", owner_phone)[-10:]
 
-    # Prioritize ready jobs: transactional first, then Chatted-with History (Tier 1), Saved Contacts (Tier 2), others (Tier 3)
+    # Prioritize ready jobs: transactional first, then Broadcast Stage 1 (Groups = Tier 1), Stage 2 (Chatted = 2, Saved = 3, DB/Other = 4)
     candidate_indices = [
         idx for idx, jb in enumerate(queue)
         if jb.get("partyVerified100Pct") and float(jb.get("notBeforeTs", 0)) <= now
     ]
     candidate_indices.sort(
         key=lambda idx: (
-            0 if str(queue[idx].get("kind") or "") != "PUBLIC_BROADCAST" else int(queue[idx].get("priorityTier") or 3),
+            0 if str(queue[idx].get("kind") or "") != "PUBLIC_BROADCAST"
+            else (1 if (queue[idx].get("targetType") == "group" or queue[idx].get("isGroup")) else max(2, int(queue[idx].get("priorityTier") or 4))),
             float(queue[idx].get("notBeforeTs", 0)),
         )
     )
@@ -3570,33 +3973,50 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
             continue
         if not is_broadcast and not _can_send_under_antiban_quota(state):
             continue
+
+        campaign_id = str(job.get("campaignId") or "")
         target_chat = str(job.get("chatKey") or "").strip()
         target_phone = re.sub(r"\D", "", str(job.get("phone") or job.get("verifiedPhone") or ""))
         msg_text = str(job.get("messageText") or "").strip()
         job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
-        # STRICT POLICY: Never send machine notifications/broadcasts to groups or entries without a 10+ digit personal phone
-        is_group_target = (
-            len(target_phone) < 10
-            or "@g.us" in target_chat.lower()
-            or target_chat in state.get("known_group_chats", {})
-            or target_chat.count("/") >= 2
-            or bool(re.search(r"\b(group|team|dispatch|dispach|cargo\s+system)\b", target_chat, re.I))
-        )
-        if is_group_target:
-            if is_broadcast:
-                _upsert_broadcast_log(job, "not_sent", "Skipped (group or missing personal phone)")
+        is_group_broadcast = is_broadcast and (str(job.get("targetType") or "") == "group" or bool(job.get("isGroup")))
+
+        # Skip owner's own connected phone & duplicate-check active campaign
+        if is_broadcast and not is_group_broadcast and owner_10 and target_phone[-10:] == owner_10:
+            _upsert_broadcast_log(job, "not_sent", "Skipped (connected WhatsApp owner number)")
             processed_idx = i
             break
+        if is_broadcast and campaign_id and _is_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state):
+            processed_idx = i
+            break
+
+        # STRICT POLICY: Non-broadcast transactional notifications (rates/bills) NEVER go to groups; contact broadcasts require 10+ digit personal phone
+        if not is_group_broadcast:
+            is_group_target = (
+                len(target_phone) < 10
+                or "@g.us" in target_chat.lower()
+                or target_chat in state.get("known_group_chats", {})
+                or target_chat.count("/") >= 2
+                or bool(re.search(r"\b(group|team|dispatch|dispach|cargo\s+system)\b", target_chat, re.I))
+            )
+            if is_group_target:
+                if is_broadcast:
+                    _upsert_broadcast_log(job, "not_sent", "Skipped (missing 10-digit personal phone)")
+                processed_idx = i
+                break
+
         if not msg_text:
             if is_broadcast:
                 _upsert_broadcast_log(job, "not_sent", "Skipped (empty message text)")
             processed_idx = i
             break
 
-        chat_opened, open_reason = _open_chat_by_phone_or_name(page, target_chat, target_phone)
+        chat_opened, open_reason = _open_chat_by_phone_or_name(page, target_chat, target_phone, is_group=is_group_broadcast)
         if not chat_opened and open_reason in ("invalid_phone", "not_on_whatsapp", "not_found"):
             if is_broadcast:
                 _upsert_broadcast_log(job, "not_sent", f"Skipped ({open_reason})")
+                if campaign_id:
+                    _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
             events = _append_event(
                 events,
                 "BROADCAST_SKIPPED",
@@ -3615,7 +4035,25 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         type_started = time.time()
         if chat_opened:
             pre_send_q_title = _extract_open_chat_title(page)
-            if _is_open_chat_group(page, _list_chat_bubbles_with_direction(page), pre_send_q_title):
+            opened_is_group = _is_open_chat_group(page, _list_chat_bubbles_with_direction(page), pre_send_q_title)
+            if is_group_broadcast:
+                if not opened_is_group:
+                    _upsert_broadcast_log(job, "not_sent", f"Skipped (opened chat '{pre_send_q_title}' is not a group)")
+                    if campaign_id:
+                        _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, True, state)
+                    processed_idx = i
+                    state["next_notif_allowed_ts"] = time.time() + random.uniform(5.0, 10.0)
+                    _save_bot_state(state)
+                    break
+                if _locate_message_composer(page) is None:
+                    _upsert_broadcast_log(job, "not_sent", "Skipped (admin-only / read-only group)")
+                    if campaign_id:
+                        _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, True, state)
+                    processed_idx = i
+                    state["next_notif_allowed_ts"] = time.time() + random.uniform(4.0, 8.0)
+                    _save_bot_state(state)
+                    break
+            elif opened_is_group:
                 if pre_send_q_title:
                     state.setdefault("known_group_chats", {})[pre_send_q_title] = time.time()
                 if is_broadcast:
@@ -3624,21 +4062,26 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 _save_bot_state(state)
                 print(f"[PRE-SEND QUEUE GROUP BLOCK] Aborted send to '{pre_send_q_title}'", flush=True)
                 break
+
             if is_broadcast:
-                msg_text = _personalize_broadcast_before_send(job, int(time.time()) + i)
+                msg_text = _personalize_broadcast_before_send(job, int(time.time()) + i, owner_phone=owner_phone)
                 job["messageText"] = msg_text
+                job["usesOwnerContactRef"] = True
             time.sleep(random.uniform(2.0, 4.2))
             sent_ok = _human_type_and_send(page, msg_text, slow_human_typing=is_broadcast)
 
         if chat_opened and sent_ok:
             typing_elapsed = max(0.0, time.time() - type_started)
+            sent_ord = None
             if is_broadcast:
                 _record_broadcast_timestamp(state)
-                _upsert_broadcast_log(
+                sent_ord = _upsert_broadcast_log(
                     job,
                     "sent",
-                    f"Sent via {open_reason} (typing {typing_elapsed:.1f}s)",
+                    f"Sent via {open_reason} ({'Group' if is_group_broadcast else 'Number'} • typing {typing_elapsed:.1f}s)",
                 )
+                if campaign_id:
+                    _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
             _record_sent_timestamp(state)
             state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
             event_kind = (
@@ -3648,8 +4091,9 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 if job_source == "ACCOUNTING_AUTOMATION"
                 else "PARTY_RATE_NOTIFIED"
             )
+            ord_lbl = f"#{sent_ord} " if sent_ord else ""
             event_label = (
-                f"Public Broadcast -> {target_phone or target_chat}"
+                f"{ord_lbl}Bulk {'Group' if is_group_broadcast else 'Number'} -> {target_chat or target_phone}"
                 if is_broadcast
                 else f"Accounting ({job_kind}) -> {target_phone or target_chat}"
                 if job_source == "ACCOUNTING_AUTOMATION"
@@ -3679,6 +4123,8 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
             if retries >= 2:
                 if is_broadcast:
                     _upsert_broadcast_log(job, "not_sent", f"Failed after {retries} attempts ({open_reason or 'send_failed'})")
+                    if campaign_id:
+                        _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
                 events = _append_event(
                     events,
                     "BROADCAST_SKIPPED",
@@ -3702,6 +4148,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
     if processed_idx >= 0:
         queue.pop(processed_idx)
         _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
+        _mark_campaign_completed_if_done(queue)
     elif queue_mutated:
         _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
 
@@ -3930,7 +4377,8 @@ def run_whatsapp_qr_bot() -> None:
                         '#pane-side span[data-icon="unread-count"], '
                         '#pane-side [data-testid="icon-unread-count"]'
                     )
-                    if not did_handle_open and cfg["mlModeEnabled"] and _can_send_under_antiban_quota(state):
+                    active_camp_now = _load_active_broadcast_campaign()
+                    if not did_handle_open and (cfg["mlModeEnabled"] or active_camp_now is not None) and _can_send_under_antiban_quota(state):
                         vip_phones_10 = _load_vip_full_access_phones_10()
 
                         def _is_vip_preview_row(row_txt: str) -> bool:
@@ -3974,9 +4422,6 @@ def run_whatsapp_qr_bot() -> None:
                             row_sig_k = hashlib.sha256((row_preview_txt[:80] or f"badge_{b_idx}").encode("utf-8")).hexdigest()[:16]
                             if float(skipped_unread_map.get(row_sig_k, 0)) > now_unread_ts:
                                 continue
-                            if not _preview_safe_to_open(row_preview_txt):
-                                skipped_unread_map[row_sig_k] = now_unread_ts + 90.0
-                                continue
 
                             # ZERO-OPEN PRE-CHECK: For single plain-text unread chats (non-VIP, non-media, non-truncated),
                             # test the sidebar preview BEFORE clicking so unanswerable chats NEVER get marked Read!
@@ -3998,16 +4443,12 @@ def run_whatsapp_qr_bot() -> None:
                                         }"""
                                     )
                                 )
-                                if (
+                                is_group_pre = bool(
                                     has_group_icon
                                     or has_sidebar_sender_prefix
                                     or (row_title_pre and row_title_pre in state.get("known_group_chats", {}))
                                     or (row_title_pre and re.search(r"\b(group|team|dispatch|dispach|cargo\s+system)\b", row_title_pre, re.I))
-                                ):
-                                    if row_title_pre:
-                                        state.setdefault("known_group_chats", {})[row_title_pre] = now_unread_ts
-                                    skipped_unread_map[row_sig_k] = now_unread_ts + 300.0
-                                    continue
+                                )
                                 badge_txt = re.sub(r"\D", "", (badge.inner_text() or "").strip())
                                 unread_num = int(badge_txt) if badge_txt.isdigit() else 1
                                 pre_phone = ""
@@ -4019,10 +4460,22 @@ def run_whatsapp_qr_bot() -> None:
                                 if not pre_phone:
                                     pre_phone = str(state.get("resolved_chat_phones", {}).get(row_title_pre) or "")
 
-                                # Only pre-skip without opening when phone is KNOWN & non-VIP AND message is long enough to judge standalone
-                                # (Saved contacts with unresolved phone + short follow-ups like 'H2A'/'ECG'/'rate?' always open so VIP Contact Info resolves!)
+                                needs_inbound_bc = _unread_row_needs_inbound_broadcast(row_title_pre, pre_phone, is_group_pre, state)
+                                if is_group_pre:
+                                    if row_title_pre:
+                                        state.setdefault("known_group_chats", {})[row_title_pre] = now_unread_ts
+                                    if not needs_inbound_bc:
+                                        skipped_unread_map[row_sig_k] = now_unread_ts + 300.0
+                                        continue
+                                elif not _preview_safe_to_open(row_preview_txt) and not needs_inbound_bc:
+                                    skipped_unread_map[row_sig_k] = now_unread_ts + 90.0
+                                    continue
+
+                                # Only pre-skip without opening when phone is KNOWN & non-VIP AND no active inbound broadcast is owed
                                 if (
-                                    row_title_pre
+                                    not is_group_pre
+                                    and not needs_inbound_bc
+                                    and row_title_pre
                                     and preview_msg_pre
                                     and len(preview_msg_pre) >= 16
                                     and unread_num <= 1
@@ -4089,21 +4542,30 @@ def run_whatsapp_qr_bot() -> None:
                             first_row = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]').first
                             row_sig = ""
                             has_out_icon = False
+                            top_title_pre = ""
+                            top_is_grp = False
+                            top_phone_pre = ""
                             if first_row.count() > 0:
                                 try:
                                     row_sig = re.sub(r"\s+", " ", (first_row.inner_text() or "").strip())[:100]
                                     has_out_icon = first_row.locator('[data-icon*="check"]').count() > 0
+                                    top_title_pre, _, _ = _extract_sidebar_row_parts(first_row, first_row.inner_text() or "")
+                                    top_is_grp = bool(
+                                        first_row.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() > 0
+                                        or any(g.lower() in row_sig.lower() for g in state.get("known_group_chats", {}).keys() if g)
+                                    )
+                                    top_phone_pre = str(state.get("resolved_chat_phones", {}).get(top_title_pre) or "")
                                 except Exception:
                                     row_sig = ""
+                            top_needs_bc = bool(top_title_pre) and _unread_row_needs_inbound_broadcast(top_title_pre, top_phone_pre, top_is_grp, state)
                             if (
                                 row_sig
                                 and row_sig != last_top_row_sig
                                 and not has_out_icon
                                 and first_row.count() > 0
-                                and first_row.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() == 0
-                                and not any(g.lower() in row_sig.lower() for g in state.get("known_group_chats", {}).keys() if g)
+                                and (not top_is_grp or top_needs_bc)
                                 and not _is_row_locked_for_coordinator(row_sig, state, now_unread_ts)
-                                and _preview_safe_to_open(row_sig)
+                                and (_preview_safe_to_open(row_sig) or top_needs_bc)
                             ):
                                 first_row.click()
                                 last_top_row_sig = row_sig
