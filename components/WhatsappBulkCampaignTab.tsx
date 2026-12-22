@@ -55,6 +55,14 @@ export interface BroadcastCampaignInfo {
   skipGroupMembers?: boolean;
   coveredMembersCount?: number;
   allMembersCoveredGroupsCount?: number;
+  optimizationPlan?: {
+    totalUniqueReachablePhones?: number;
+    activeGroupsNeededCount?: number;
+    redundantGroupsSkippableCount?: number;
+    contactsCoveredViaGroupsCount?: number;
+    directOnlyContactsCount?: number;
+    estimatedMessagesSaved?: number;
+  };
   totalQueued?: number;
   groupsTotal?: number;
   contactsTotal?: number;
@@ -98,6 +106,12 @@ export interface BroadcastStatsData {
     coveredViaGroupCount?: number;
     allMembersCoveredGroupsCount?: number;
     coveredMembersCount?: number;
+    totalMembersCount?: number;
+    reachedMembersCount?: number;
+    unreachedMembersCount?: number;
+    reachedViaGroupsCount?: number;
+    reachedDirectCount?: number;
+    reachedPct?: number;
     groupsTotal?: number;
     groupsSent?: number;
     groupsPending?: number;
@@ -109,6 +123,8 @@ export interface BroadcastStatsData {
     savedCount: number;
     sentLastHour: number;
     sentToday: number;
+    sentTodayGroups?: number;
+    sentTodayContacts?: number;
     hourlyCap: number;
     dailyCap: number;
     nextSendInSec?: number;
@@ -203,6 +219,7 @@ export default function WhatsappBulkCampaignTab({
   // Campaign Control & Live Log State
   const [submitting, setSubmitting] = useState(false);
   const [revoking, setRevoking] = useState(false);
+  const [upgrading, setUpgrading] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'sent' | 'queued' | 'inbound' | 'covered_group' | 'not_sent'>('all');
   const [logSearch, setLogSearch] = useState('');
@@ -527,6 +544,30 @@ export default function WhatsappBulkCampaignTab({
     }
   };
 
+  const handleUpgradeActiveCampaign = async () => {
+    setUpgrading(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/local/whatsapp-qr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'upgrade_active_campaign_with_optimizer', includeGroups: true }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setFeedback({
+          kind: 'ok',
+          text: `⚡ Active Campaign par ML Set-Cover Optimizer lagu ho gaya! ${data.groupsQueued} Groups + ${data.contactsQueued} remaining Numbers queued (${data.preservedAlreadySent} already-sent preserved — 0 duplicates).`,
+        });
+        await onRefreshState();
+      } else {
+        setFeedback({ kind: 'err', text: `❌ ${data?.error || 'Active campaign upgrade nahi ho saka.'}` });
+      }
+    } finally {
+      setUpgrading(false);
+    }
+  };
+
   const handleResetLog = async () => {
     await fetch('/api/local/whatsapp-qr', {
       method: 'POST',
@@ -625,6 +666,17 @@ export default function WhatsappBulkCampaignTab({
                 {accountOwnerName ? ` (${accountOwnerName})` : ''}
               </span>
             </div>
+            {isCampaignRunning && (!activeCamp?.optimizationPlan || (summary?.groupsTotal ?? 0) === 0) && (
+              <button
+                type="button"
+                disabled={upgrading}
+                onClick={handleUpgradeActiveCampaign}
+                className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-lg shadow-indigo-950/40 disabled:opacity-50"
+              >
+                {upgrading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>Apply ML Optimizer to Active Queue</span>
+              </button>
+            )}
             {isCampaignRunning && (
               <button
                 type="button"
@@ -636,6 +688,44 @@ export default function WhatsappBulkCampaignTab({
                 <span>Revoke / Stop Campaign ({pendingBroadcastCount} Left)</span>
               </button>
             )}
+          </div>
+        </div>
+
+        {/* Live Individual Reach & Today Delivery Telemetry Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-slate-800/80 text-[11px] font-mono">
+          <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+            <div className="text-[10px] text-slate-400">TOTAL UNIQUE MEMBERS</div>
+            <div className="text-base font-black text-white">
+              {(summary?.totalMembersCount ?? 0).toLocaleString()}
+            </div>
+            <div className="text-[10px] text-slate-400">Individual people in campaign</div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-950 border border-emerald-500/30">
+            <div className="text-[10px] text-emerald-300">✓ REACHED MEMBERS ({summary?.reachedPct ?? 0}%)</div>
+            <div className="text-base font-black text-emerald-400">
+              {(summary?.reachedMembersCount ?? 0).toLocaleString()}
+            </div>
+            <div className="text-[10px] text-emerald-300/80">
+              {summary?.reachedViaGroupsCount ?? 0} via Grps · {summary?.reachedDirectCount ?? 0} Direct
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-950 border border-amber-500/30">
+            <div className="text-[10px] text-amber-300">⏳ UNREACHED MEMBERS</div>
+            <div className="text-base font-black text-amber-300">
+              {(summary?.unreachedMembersCount ?? 0).toLocaleString()}
+            </div>
+            <div className="text-[10px] text-amber-200/75">
+              Abhi message jaana baaki hai
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-950 border border-cyan-500/30">
+            <div className="text-[10px] text-cyan-300">TODAY SENT BREAKDOWN</div>
+            <div className="text-base font-black text-cyan-300">
+              {summary?.sentToday ?? 0} <span className="text-[10px] text-slate-400 font-normal">/ {summary?.dailyCap ?? 75} cap</span>
+            </div>
+            <div className="text-[10px] text-slate-300">
+              {summary?.sentTodayGroups ?? 0} Grps · {summary?.sentTodayContacts ?? 0} Indiv · {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 15} hr
+            </div>
           </div>
         </div>
 
@@ -1226,6 +1316,19 @@ export default function WhatsappBulkCampaignTab({
 
             {/* Stage & Safety Counters */}
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono">
+              <div className="p-2 rounded-lg bg-slate-900 border border-emerald-500/30 col-span-2 sm:col-span-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-slate-400 text-[10px] mr-2">UNIQUE MEMBER REACH:</span>
+                  <strong className="text-white">{summary?.totalMembersCount ?? 0} Total</strong>
+                  <span className="mx-1.5 text-slate-600">·</span>
+                  <strong className="text-emerald-400">{summary?.reachedMembersCount ?? 0} Reached ({summary?.reachedPct ?? 0}%)</strong>
+                  <span className="mx-1.5 text-slate-600">·</span>
+                  <strong className="text-amber-300">{summary?.unreachedMembersCount ?? 0} Unreached</strong>
+                </div>
+                <div className="text-[10px] text-slate-300">
+                  {summary?.reachedViaGroupsCount ?? 0} via Groups · {summary?.reachedDirectCount ?? 0} Direct Personal
+                </div>
+              </div>
               <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
                 <div className="text-slate-400 text-[10px]">STAGE 1 · GROUPS</div>
                 <div className="font-black text-cyan-300">
