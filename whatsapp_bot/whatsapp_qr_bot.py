@@ -3684,21 +3684,42 @@ def _should_skip_group_members_in_campaign() -> bool:
     return bool(camp.get("skipGroupMembers", True))
 
 
-def _collect_group_member_phones(
+def _collect_group_member_details(
     page: Any,
     group_jid: str = "",
     group_name: str = "",
     bubbles: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, str]:
-    """Collects {phone10: displayName} of all members inside a sent WhatsApp group from group intel JSON, IndexedDB, and chat bubbles."""
+    owner_10: str = "",
+) -> Dict[str, Any]:
+    """
+    Collects {phone10: displayName} of all non-owner members inside a WhatsApp group
+    along with unresolved participant count so we only consider a group '100% covered'
+    when every non-owner member's phone number is known and already messaged.
+    """
     members: Dict[str, str] = {}
     want_jid = str(group_jid or "").strip().lower()
     want_name = re.sub(r"\s+", " ", str(group_name or "").strip().lower())
+    own10 = re.sub(r"\D", "", str(owner_10 or ""))[-10:]
+    disk_expected_count = 0
+    disk_owner_seen = False
 
     # 1. Read synced group intelligence roster on disk
     if os.path.exists(GROUP_INTEL_PATH):
         try:
             intel = json.load(open(GROUP_INTEL_PATH, "r", encoding="utf-8"))
+            groups_meta = intel.get("groups") or {}
+            if isinstance(groups_meta, dict):
+                for gj, ginfo in groups_meta.items():
+                    if not isinstance(ginfo, dict):
+                        continue
+                    g_nm = re.sub(r"\s+", " ", str(ginfo.get("groupName") or ginfo.get("name") or "").strip().lower())
+                    if (want_jid and str(gj).strip().lower() == want_jid) or (want_name and g_nm == want_name):
+                        try:
+                            cnt_val = int(ginfo.get("participantCount") or ginfo.get("memberCount") or ginfo.get("size") or 0)
+                            if cnt_val > disk_expected_count:
+                                disk_expected_count = cnt_val
+                        except Exception:
+                            pass
             parts = intel.get("participants") or {}
             if isinstance(parts, dict):
                 for p in parts.values():
@@ -3708,18 +3729,25 @@ def _collect_group_member_phones(
                     g_jids = [str(x).strip().lower() for x in (p.get("groupJids") or [])]
                     g_names = [re.sub(r"\s+", " ", str(x).strip().lower()) for x in (p.get("groupNames") or [])]
                     if (want_jid and want_jid in g_jids) or (want_name and want_name in g_names):
+                        if own10 and p10 == own10:
+                            disk_owner_seen = True
+                            continue
                         members[p10] = str(p.get("displayName") or p10)
         except Exception:
             pass
 
-    # 2. Live IndexedDB fallback in case group roster wasn't synced to disk yet
+    idb_checked = False
+    idb_unresolved_count = 0
+    idb_total_raw = 0
+
+    # 2. Live IndexedDB fallback/verification (also resolves @lid participants where phoneNumber is stored)
     if page is not None and (want_jid or want_name):
         try:
-            idb_members = page.evaluate(
-                """async ({ wantJid, wantName }) => {
-                  const found = [];
+            idb_res = page.evaluate(
+                """async ({ wantJid, wantName, own10 }) => {
+                  const res = { checked: false, found: [], unresolved: 0, totalRaw: 0 };
                   try {
-                    if (typeof indexedDB === 'undefined') return found;
+                    if (typeof indexedDB === 'undefined') return res;
                     for (const dbName of ['model-storage', 'wawc']) {
                       const db = await new Promise((resolve) => {
                         try {
@@ -3735,19 +3763,19 @@ def _collect_group_member_phones(
                       }
                       const readAll = async (storeName, limitN = 2500) => {
                         if (!db.objectStoreNames.contains(storeName)) return [];
-                        return await new Promise((res) => {
+                        return await new Promise((resolve) => {
                           const rows = [];
                           try {
                             const tx = db.transaction(storeName, 'readonly');
                             const cur = tx.objectStore(storeName).openCursor();
                             cur.onsuccess = (ev) => {
                               const c = ev.target.result;
-                              if (!c || rows.length >= limitN) return res(rows);
+                              if (!c || rows.length >= limitN) return resolve(rows);
                               rows.push(c.value);
                               c.continue();
                             };
-                            cur.onerror = () => res(rows);
-                          } catch { res(rows); }
+                            cur.onerror = () => resolve(rows);
+                          } catch { resolve(rows); }
                         });
                       };
                       const [chats, metas, contacts, participantsRows] = await Promise.all([
@@ -3772,20 +3800,33 @@ def _collect_group_member_phones(
                       }
                       if (targetJids.size === 0) continue;
 
+                      res.checked = true;
                       const contactMap = new Map();
                       for (const c of contacts) {
                         const idRaw = String(c?.id?._serialized || c?.id || '').trim();
                         if (!idRaw) continue;
                         const pnRaw = String(c?.phoneNumber?._serialized || c?.phoneNumber || (idRaw.endsWith('@c.us') || idRaw.endsWith('@s.whatsapp.net') ? idRaw : '')).replace(/@.*/, '');
                         const nm = String(c?.name || c?.shortName || c?.pushname || '').trim();
-                        contactMap.set(idRaw, { phone: pnRaw, name: nm });
+                        contactMap.set(idRaw, { phone: pnRaw, name: nm, isMe: Boolean(c?.isMe) });
                       }
+                      const seenPids = new Set();
+                      const resolvedMap = new Map();
+                      const unresolvedPids = new Set();
                       const addPart = (pRaw) => {
                         const pid = String(pRaw?.id?._serialized || pRaw?.id || pRaw?._serialized || pRaw || '').trim();
-                        if (!pid) return;
+                        if (!pid || seenPids.has(pid)) return;
+                        seenPids.add(pid);
                         const info = contactMap.get(pid) || {};
-                        const digits = String(info.phone || (pid.endsWith('@c.us') ? pid.replace(/@.*/, '') : '')).replace(/\\D/g, '');
-                        if (digits.length >= 10) found.push({ phone10: digits.slice(-10), name: info.name || digits.slice(-10) });
+                        const directPn = String(pRaw?.phoneNumber?._serialized || pRaw?.phoneNumber || '').replace(/@.*/, '');
+                        const fallbackJid = (pid.endsWith('@c.us') || pid.endsWith('@s.whatsapp.net')) ? pid.replace(/@.*/, '') : '';
+                        const digits = String(info.phone || directPn || fallbackJid).replace(/\\D/g, '');
+                        const p10 = digits.length >= 10 ? digits.slice(-10) : '';
+                        if (info.isMe || (own10 && p10 === own10)) return;
+                        if (p10) {
+                          resolvedMap.set(p10, info.name || p10);
+                        } else {
+                          unresolvedPids.add(pid);
+                        }
                       };
                       for (const pr of participantsRows) {
                         const gid = String(pr?.groupId?._serialized || pr?.groupId || pr?.id?._serialized || pr?.id || '').trim().toLowerCase();
@@ -3799,17 +3840,26 @@ def _collect_group_member_phones(
                           for (const p of (Array.isArray(gm?.participants) ? gm.participants : [])) addPart(p);
                         }
                       }
-                      if (found.length > 0) break;
+                      for (const [phone10, name] of resolvedMap.entries()) {
+                        res.found.push({ phone10, name });
+                      }
+                      res.unresolved = unresolvedPids.size;
+                      res.totalRaw = seenPids.size;
+                      if (res.found.length > 0 || res.unresolved > 0) break;
                     }
                   } catch {}
-                  return found;
+                  return res;
                 }""",
-                {"wantJid": want_jid, "wantName": want_name},
+                {"wantJid": want_jid, "wantName": want_name, "own10": own10},
             )
-            for item in (idb_members or []):
-                p10 = re.sub(r"\D", "", str(item.get("phone10") or ""))[-10:]
-                if len(p10) == 10 and p10 not in members:
-                    members[p10] = str(item.get("name") or p10)
+            if isinstance(idb_res, dict) and idb_res.get("checked"):
+                idb_checked = True
+                idb_unresolved_count = int(idb_res.get("unresolved") or 0)
+                idb_total_raw = int(idb_res.get("totalRaw") or 0)
+                for item in (idb_res.get("found") or []):
+                    p10 = re.sub(r"\D", "", str(item.get("phone10") or ""))[-10:]
+                    if len(p10) == 10 and (not own10 or p10 != own10) and p10 not in members:
+                        members[p10] = str(item.get("name") or p10)
         except Exception:
             pass
 
@@ -3818,10 +3868,175 @@ def _collect_group_member_phones(
         cand = re.sub(r"\D", "", str(b.get("senderPhone") or ""))
         if len(cand) >= 10:
             p10 = cand[-10:]
+            if own10 and p10 == own10:
+                continue
             if p10 not in members:
                 members[p10] = p10
 
-    return members
+    unresolved_count = idb_unresolved_count if idb_checked else max(0, disk_expected_count - len(members) - (1 if disk_owner_seen else 0))
+    total_participants = max(len(members) + unresolved_count, idb_total_raw, disk_expected_count)
+    return {
+        "members": members,
+        "unresolved_count": unresolved_count,
+        "total_participants": total_participants,
+        "idb_checked": idb_checked,
+    }
+
+
+def _collect_group_member_phones(
+    page: Any,
+    group_jid: str = "",
+    group_name: str = "",
+    bubbles: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Collects {phone10: displayName} of all members inside a sent WhatsApp group from group intel JSON, IndexedDB, and chat bubbles."""
+    return _collect_group_member_details(page, group_jid=group_jid, group_name=group_name, bubbles=bubbles).get("members", {})
+
+
+def _record_direct_sent_phone_for_campaign(
+    campaign_id: str,
+    phone: str,
+    chat_title: str,
+    state: Dict[str, Any],
+) -> None:
+    if not campaign_id:
+        return
+    p10 = re.sub(r"\D", "", str(phone or ""))[-10:]
+    if len(p10) != 10:
+        return
+    all_sent = state.setdefault("broadcast_campaign_sent_phones", {})
+    if len(all_sent) > 3:
+        for old_k in list(all_sent.keys())[:-2]:
+            all_sent.pop(old_k, None)
+    sent_map = all_sent.setdefault(campaign_id, {})
+    sent_map[p10] = {
+        "name": str(chat_title or p10),
+        "sentAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _get_campaign_covered_or_sent_phones(campaign_id: str, state: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Returns {phone10: sourceLabel} for EVERY 10-digit number that has already received
+    the campaign broadcast — either directly (inbound priority / Stage 2 personal send)
+    or inside an earlier sent WhatsApp Group.
+    """
+    covered: Dict[str, str] = {}
+    if not campaign_id:
+        return covered
+
+    cov_map = state.get("broadcast_group_covered_members", {}).get(campaign_id, {})
+    if isinstance(cov_map, dict):
+        for p10, info in cov_map.items():
+            d10 = re.sub(r"\D", "", str(p10 or ""))[-10:]
+            if len(d10) == 10:
+                grp_nm = str((info or {}).get("groupName") or "Earlier Group") if isinstance(info, dict) else "Earlier Group"
+                covered[d10] = f"Group: {grp_nm}"
+
+    sent_map = state.get("broadcast_campaign_sent_phones", {}).get(campaign_id, {})
+    if isinstance(sent_map, dict):
+        for p10, info in sent_map.items():
+            d10 = re.sub(r"\D", "", str(p10 or ""))[-10:]
+            if len(d10) == 10 and d10 not in covered:
+                nm = str((info or {}).get("name") or d10) if isinstance(info, dict) else d10
+                covered[d10] = f"Direct: {nm}"
+
+    if os.path.exists(BROADCAST_LOG_PATH):
+        try:
+            logs = json.load(open(BROADCAST_LOG_PATH, "r", encoding="utf-8"))
+            if isinstance(logs, list):
+                for r in logs:
+                    if str(r.get("campaignId") or "") != campaign_id:
+                        continue
+                    if r.get("status") != "sent":
+                        continue
+                    if str(r.get("targetType") or "") == "group" or bool(r.get("isGroup")):
+                        continue
+                    r_p10 = re.sub(r"\D", "", str(r.get("phone") or ""))[-10:]
+                    if len(r_p10) == 10 and r_p10 not in covered:
+                        covered[r_p10] = f"Direct: {r.get('name') or r_p10}"
+        except Exception:
+            pass
+
+    return covered
+
+
+def _check_group_all_members_covered(
+    page: Any,
+    state: Dict[str, Any],
+    campaign_id: str,
+    group_jid: str = "",
+    group_name: str = "",
+    bubbles: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[bool, int, int, str]:
+    """
+    Checks whether ALL confirmed non-owner members inside a WhatsApp group have ALREADY received
+    this campaign's broadcast (either directly or via earlier sent groups).
+    Returns (all_covered, member_count, unresolved_count, source_summary).
+    Only returns True when len(members) > 0 AND unresolved_count == 0 AND missing == 0.
+    """
+    if not campaign_id or not _should_skip_group_members_in_campaign():
+        return False, 0, 0, ""
+    owner_10 = re.sub(r"\D", "", str(state.get("account_owner_phone") or ""))[-10:]
+    details = _collect_group_member_details(
+        page,
+        group_jid=group_jid,
+        group_name=group_name,
+        bubbles=bubbles,
+        owner_10=owner_10,
+    )
+    members = details.get("members") or {}
+    unresolved_count = int(details.get("unresolved_count") or 0)
+    if len(members) == 0 or unresolved_count > 0:
+        return False, len(members), unresolved_count, ""
+
+    covered_phones = _get_campaign_covered_or_sent_phones(campaign_id, state)
+    uncovered = [p10 for p10 in members if p10 not in covered_phones]
+    if uncovered:
+        return False, len(members), 0, ""
+
+    # Every resolved non-owner member in the group is already covered!
+    seen_sources: List[str] = []
+    for p10 in members:
+        src = covered_phones.get(p10, "")
+        if src and src not in seen_sources:
+            seen_sources.append(src)
+    src_summary = ", ".join(seen_sources[:3])
+    if len(seen_sources) > 3:
+        src_summary += f" (+{len(seen_sources) - 3} more)"
+    return True, len(members), 0, (src_summary or f"All {len(members)} members already sent")
+
+
+def _record_skip_all_members_covered_group(
+    job: Dict[str, Any],
+    state: Dict[str, Any],
+    events: List[Dict[str, Any]],
+    campaign_id: str,
+    group_name: str,
+    member_count: int,
+    src_summary: str,
+    inbound_prioritized: bool = False,
+) -> List[Dict[str, Any]]:
+    _upsert_broadcast_log(
+        job,
+        "not_sent",
+        f"Skipped — all {member_count} member(s) already received message ({src_summary})",
+        inbound_prioritized=inbound_prioritized,
+        covered_by_group=src_summary,
+        skip_category="all_members_covered",
+    )
+    _mark_target_handled_in_campaign(campaign_id, group_name, "", True, state)
+    events = _append_event(
+        events,
+        "GROUP_ALL_MEMBERS_COVERED",
+        group_name,
+        f"Skipped redundant Group '{group_name}' ({member_count} members already covered)",
+        src_summary,
+        1.0,
+        "GROUP_DEDUP_OPTIMIZER",
+    )
+    print(f"[GROUP ALL-COVERED SKIP] '{group_name}': all {member_count} members already received broadcast ({src_summary})", flush=True)
+    return events
 
 
 def _record_sent_group_coverage_and_dedupe_queue(
@@ -4082,6 +4297,33 @@ def _maybe_send_inbound_priority_broadcast(
             "queuedAt": now_iso,
         }
 
+    # If this is a Group chat, verify whether ALL resolved non-owner members already received this broadcast
+    if is_group and campaign_id:
+        all_cov, m_cnt, _unres, src_sum = _check_group_all_members_covered(
+            page,
+            state,
+            campaign_id=campaign_id,
+            group_jid=str(matched_job.get("groupJid") or ""),
+            group_name=chat_title or str(matched_job.get("name") or ""),
+        )
+        if all_cov:
+            if matched_idx >= 0:
+                queue.pop(matched_idx)
+                _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
+            events = _record_skip_all_members_covered_group(
+                matched_job,
+                state,
+                events,
+                campaign_id=campaign_id,
+                group_name=chat_title or str(matched_job.get("name") or ""),
+                member_count=m_cnt,
+                src_summary=src_sum,
+                inbound_prioritized=True,
+            )
+            _mark_campaign_completed_if_done(queue)
+            _save_bot_state(state)
+            return False
+
     # Verify composer is writable (e.g. skip admin-only announcement groups cleanly)
     if _locate_message_composer(page) is None:
         if matched_idx >= 0:
@@ -4117,6 +4359,8 @@ def _maybe_send_inbound_priority_broadcast(
     )
     _record_sent_timestamp(state)
     _mark_target_handled_in_campaign(campaign_id, chat_title, clean_p, is_group, state)
+    if not is_group and campaign_id:
+        _record_direct_sent_phone_for_campaign(campaign_id, clean_p, chat_title, state)
     if is_group and campaign_id:
         open_bubbles = _list_chat_bubbles_with_direction(page)
         _record_sent_group_coverage_and_dedupe_queue(
@@ -4195,8 +4439,96 @@ def _open_chat_by_phone_or_name(page: Any, target_chat: str, target_phone: str, 
     return False, "not_found"
 
 
+def _build_group_intel_phone_index(owner_10: str = "") -> Dict[str, Set[str]]:
+    """Builds a fast lookup map from group JID or normalized groupName -> set of non-owner 10-digit phones."""
+    index: Dict[str, Set[str]] = {}
+    own10 = re.sub(r"\D", "", str(owner_10 or ""))[-10:]
+    if not os.path.exists(GROUP_INTEL_PATH):
+        return index
+    try:
+        intel = json.load(open(GROUP_INTEL_PATH, "r", encoding="utf-8"))
+        parts = intel.get("participants") or {}
+        if isinstance(parts, dict):
+            for p in parts.values():
+                p10 = re.sub(r"\D", "", str(p.get("phone10") or ""))[-10:]
+                if len(p10) != 10 or (own10 and p10 == own10):
+                    continue
+                for gj in (p.get("groupJids") or []):
+                    jk = str(gj).strip().lower()
+                    if jk:
+                        index.setdefault(jk, set()).add(p10)
+                for gn in (p.get("groupNames") or []):
+                    nk = f"name:{re.sub(r'\\s+', ' ', str(gn).strip().lower())}"
+                    if len(nk) > 5:
+                        index.setdefault(nk, set()).add(p10)
+    except Exception:
+        pass
+    return index
+
+
+def _dynamic_setcover_sort_candidates(
+    queue: List[Dict[str, Any]],
+    candidate_indices: List[int],
+    state: Dict[str, Any],
+    owner_10: str = "",
+) -> List[int]:
+    """
+    ML Set-Cover Priority Ranking at dispatch time:
+    Re-scores all remaining queued Stage-1 Groups against live covered/sent phones so
+    superset groups covering the most UNREACHED members (and unreached Stage-2 contacts)
+    always dispatch before subset groups; subset groups with 0 remaining unreached members
+    automatically evaluate and skip without redundant messages.
+    """
+    camp = _load_active_broadcast_campaign()
+    active_cid = str((camp or {}).get("campaignId") or "")
+    covered_phones = set(_get_campaign_covered_or_sent_phones(active_cid, state).keys()) if active_cid else set()
+    grp_index = _build_group_intel_phone_index(owner_10)
+
+    stage2_contacts: Set[str] = set()
+    for jb in queue:
+        if str(jb.get("kind") or "") == "PUBLIC_BROADCAST" and str(jb.get("targetType") or "") != "group" and not jb.get("isGroup"):
+            p10 = re.sub(r"\D", "", str(jb.get("phone") or ""))[-10:]
+            if len(p10) == 10:
+                stage2_contacts.add(p10)
+
+    def _sort_key(idx: int) -> Tuple[int, int, int, int, float]:
+        jb = queue[idx]
+        if str(jb.get("kind") or "") != "PUBLIC_BROADCAST":
+            return (0, 0, 0, 0, float(jb.get("notBeforeTs", 0)))
+        is_grp = str(jb.get("targetType") or "") == "group" or bool(jb.get("isGroup"))
+        if not is_grp:
+            return (2, max(2, int(jb.get("priorityTier") or 4)), 0, 0, float(jb.get("notBeforeTs", 0)))
+
+        # Compute live unreached members for this group
+        gj = str(jb.get("groupJid") or "").strip().lower()
+        gn = re.sub(r"\s+", " ", str(jb.get("name") or jb.get("chatKey") or "").strip().lower())
+        known_set: Set[str] = set()
+        if gj and gj in grp_index:
+            known_set.update(grp_index[gj])
+        if gn and f"name:{gn}" in grp_index:
+            known_set.update(grp_index[f"name:{gn}"])
+        for raw_p in (jb.get("memberPhones10") or []):
+            p10 = re.sub(r"\D", "", str(raw_p or ""))[-10:]
+            if len(p10) == 10 and (not owner_10 or p10 != owner_10):
+                known_set.add(p10)
+
+        if not known_set:
+            # Unknown roster -> rank after known high-gain supersets, never skip
+            return (1, 1, 0, int(jb.get("coverRank") or 999999), float(jb.get("notBeforeTs", 0)))
+
+        unreached = [p for p in known_set if p not in covered_phones]
+        unreached_s2 = [p for p in unreached if p in stage2_contacts]
+        if len(unreached) > 0:
+            # Highest gain (most unreached members + most rescued Stage-2 contacts) runs FIRST!
+            return (1, 0, -(len(unreached) * 100 + len(unreached_s2) * 25 + len(known_set)), int(jb.get("coverRank") or 999999), float(jb.get("notBeforeTs", 0)))
+        # Known roster shows 0 unreached -> evaluate immediately to verify & retire as ALL MEMBERS COVERED
+        return (1, 2, 0, int(jb.get("coverRank") or 999999), float(jb.get("notBeforeTs", 0)))
+
+    return sorted(candidate_indices, key=_sort_key)
+
+
 def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
-    """Drains 100%-Party-Matched Sales Notifications & Public 1-by-1 Broadcasts (Groups First, then Numbers) with variable human anti-ban delays."""
+    """Drains 100%-Party-Matched Sales Notifications & Public 1-by-1 Broadcasts (Dynamic Set-Cover Groups First, then Non-Group Numbers) with variable human anti-ban delays."""
     if not os.path.exists(NOTIFICATION_QUEUE_PATH):
         return
     now = time.time()
@@ -4215,18 +4547,12 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
     owner_phone = str(state.get("account_owner_phone") or "")
     owner_10 = re.sub(r"\D", "", owner_phone)[-10:]
 
-    # Prioritize ready jobs: transactional first, then Broadcast Stage 1 (Groups = Tier 1), Stage 2 (Chatted = 2, Saved = 3, DB/Other = 4)
+    # Prioritize ready jobs: transactional first, then Broadcast Stage 1 (Dynamic Set-Cover Groups), Stage 2 (Chatted = 2, Saved = 3, DB/Other = 4)
     candidate_indices = [
         idx for idx, jb in enumerate(queue)
         if jb.get("partyVerified100Pct") and float(jb.get("notBeforeTs", 0)) <= now
     ]
-    candidate_indices.sort(
-        key=lambda idx: (
-            0 if str(queue[idx].get("kind") or "") != "PUBLIC_BROADCAST"
-            else (1 if (queue[idx].get("targetType") == "group" or queue[idx].get("isGroup")) else max(2, int(queue[idx].get("priorityTier") or 4))),
-            float(queue[idx].get("notBeforeTs", 0)),
-        )
-    )
+    candidate_indices = _dynamic_setcover_sort_candidates(queue, candidate_indices, state, owner_10=owner_10)
 
     for i in candidate_indices:
         job = queue[i]
@@ -4252,6 +4578,27 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         if is_broadcast and campaign_id and _is_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state, include_group_cov=False):
             processed_idx = i
             break
+        if is_broadcast and is_group_broadcast and campaign_id:
+            all_cov, m_cnt, _unres, src_sum = _check_group_all_members_covered(
+                page,
+                state,
+                campaign_id=campaign_id,
+                group_jid=str(job.get("groupJid") or ""),
+                group_name=target_chat or str(job.get("name") or ""),
+            )
+            if all_cov:
+                events = _record_skip_all_members_covered_group(
+                    job,
+                    state,
+                    events,
+                    campaign_id=campaign_id,
+                    group_name=target_chat or str(job.get("name") or ""),
+                    member_count=m_cnt,
+                    src_summary=src_sum,
+                )
+                processed_idx = i
+                _save_bot_state(state)
+                break
         if is_broadcast and not is_group_broadcast and campaign_id and _should_skip_group_members_in_campaign():
             t_p10 = target_phone[-10:] if len(target_phone) >= 10 else ""
             cov_info = state.get("broadcast_group_covered_members", {}).get(campaign_id, {}).get(t_p10) if t_p10 else None
@@ -4295,6 +4642,8 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 _upsert_broadcast_log(job, "not_sent", f"Skipped ({open_reason})")
                 if campaign_id:
                     _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
+                    if not is_group_broadcast:
+                        _record_direct_sent_phone_for_campaign(campaign_id, target_phone, target_chat or str(job.get("name") or ""), state)
             events = _append_event(
                 events,
                 "BROADCAST_SKIPPED",
@@ -4331,6 +4680,29 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                     state["next_notif_allowed_ts"] = time.time() + random.uniform(4.0, 8.0)
                     _save_bot_state(state)
                     break
+                if is_broadcast and campaign_id:
+                    open_bubbles_pre = _list_chat_bubbles_with_direction(page)
+                    all_cov, m_cnt, _unres, src_sum = _check_group_all_members_covered(
+                        page,
+                        state,
+                        campaign_id=campaign_id,
+                        group_jid=str(job.get("groupJid") or ""),
+                        group_name=pre_send_q_title or target_chat or str(job.get("name") or ""),
+                        bubbles=open_bubbles_pre,
+                    )
+                    if all_cov:
+                        events = _record_skip_all_members_covered_group(
+                            job,
+                            state,
+                            events,
+                            campaign_id=campaign_id,
+                            group_name=pre_send_q_title or target_chat or str(job.get("name") or ""),
+                            member_count=m_cnt,
+                            src_summary=src_sum,
+                        )
+                        processed_idx = i
+                        _save_bot_state(state)
+                        break
             elif opened_is_group:
                 if pre_send_q_title:
                     state.setdefault("known_group_chats", {})[pre_send_q_title] = time.time()
@@ -4360,6 +4732,8 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 )
                 if campaign_id:
                     _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
+                    if not is_group_broadcast:
+                        _record_direct_sent_phone_for_campaign(campaign_id, target_phone, target_chat or str(job.get("name") or ""), state)
             _record_sent_timestamp(state)
             state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
             event_kind = (

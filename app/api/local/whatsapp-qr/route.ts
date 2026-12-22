@@ -16,6 +16,10 @@ import {
   personalizeBroadcastWithStyle,
   type BroadcastLanguageMode,
 } from '@/lib/whatsappBroadcastPersonalizer';
+import {
+  optimizeBroadcastCoveragePlan,
+  type BroadcastCoveragePlan,
+} from '@/lib/whatsappBroadcastOptimizer';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -61,6 +65,9 @@ export interface BroadcastContactItem {
   phone: string;
   groupJid?: string;
   groupNames?: string[];
+  memberPhones10?: string[];
+  memberCount?: number;
+  unresolvedCount?: number;
   chatKey: string;
   name: string;
   source: string;
@@ -291,18 +298,73 @@ async function collectAllWhatsappBroadcastTargets(ownerPhoneDigits = ''): Promis
   }
 
   const groupMemberPhoneMap = new Map<string, string[]>();
+  const membersByGroupJid = new Map<string, Set<string>>();
+  const membersByGroupName = new Map<string, Set<string>>();
+  const ownerInGroupJid = new Set<string>();
+  const ownerInGroupName = new Set<string>();
   if (groupIntel?.participants && typeof groupIntel.participants === 'object') {
     for (const pObj of Object.values<any>(groupIntel.participants)) {
       const p10 = String(pObj?.phone10 || '').replace(/\D/g, '').slice(-10);
+      const gJids = Array.isArray(pObj?.groupJids) ? pObj.groupJids.map((j: any) => String(j).trim().toLowerCase()).filter(Boolean) : [];
       const gNames = Array.isArray(pObj?.groupNames) ? pObj.groupNames.map((n: any) => String(n).trim()).filter(Boolean) : [];
-      if (p10.length === 10 && gNames.length > 0) {
-        const prev = groupMemberPhoneMap.get(p10) || [];
-        groupMemberPhoneMap.set(p10, Array.from(new Set([...prev, ...gNames])));
+      if (p10.length === 10 && ownerLast10 && p10 === ownerLast10) {
+        for (const gj of gJids) ownerInGroupJid.add(gj);
+        for (const gn of gNames) ownerInGroupName.add(normalizeGroupDedupeKey(gn));
+        continue;
+      }
+      if (p10.length === 10) {
+        for (const gj of gJids) {
+          if (!membersByGroupJid.has(gj)) membersByGroupJid.set(gj, new Set());
+          membersByGroupJid.get(gj)!.add(p10);
+        }
+        for (const gn of gNames) {
+          const gnk = normalizeGroupDedupeKey(gn);
+          if (!membersByGroupName.has(gnk)) membersByGroupName.set(gnk, new Set());
+          membersByGroupName.get(gnk)!.add(p10);
+        }
+        if (gNames.length > 0) {
+          const prev = groupMemberPhoneMap.get(p10) || [];
+          groupMemberPhoneMap.set(p10, Array.from(new Set([...prev, ...gNames])));
+        }
       }
     }
   }
 
-  const groups = Array.from(groupMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+  const groupMetaCountMap = new Map<string, number>();
+  if (groupIntel?.groups && typeof groupIntel.groups === 'object') {
+    for (const [jid, gObj] of Object.entries<any>(groupIntel.groups)) {
+      const cnt = Number(gObj?.participantCount || gObj?.memberCount || gObj?.size || 0);
+      if (cnt > 0) {
+        if (jid) groupMetaCountMap.set(String(jid).trim().toLowerCase(), cnt);
+        const gn = normalizeGroupDedupeKey(String(gObj?.groupName || gObj?.name || ''));
+        if (gn) groupMetaCountMap.set(`name:${gn}`, cnt);
+      }
+    }
+  }
+
+  const groups = Array.from(groupMap.values())
+    .map((g) => {
+      const jidKey = String(g.groupJid || '').trim().toLowerCase();
+      const nameKey = normalizeGroupDedupeKey(g.name);
+      const mergedPhones = new Set<string>();
+      if (jidKey && membersByGroupJid.has(jidKey)) {
+        for (const p of membersByGroupJid.get(jidKey)!) mergedPhones.add(p);
+      }
+      if (nameKey && membersByGroupName.has(nameKey)) {
+        for (const p of membersByGroupName.get(nameKey)!) mergedPhones.add(p);
+      }
+      const memberPhones10 = Array.from(mergedPhones);
+      const metaCnt = groupMetaCountMap.get(jidKey) || groupMetaCountMap.get(`name:${nameKey}`) || 0;
+      const ownerSeen = (jidKey && ownerInGroupJid.has(jidKey)) || (nameKey && ownerInGroupName.has(nameKey));
+      const unresolvedCount = metaCnt > 0 ? Math.max(0, metaCnt - memberPhones10.length - (ownerSeen ? 1 : 0)) : 0;
+      return {
+        ...g,
+        memberPhones10,
+        memberCount: Math.max(memberPhones10.length, metaCnt),
+        unresolvedCount,
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
   const contacts: BroadcastContactItem[] = Array.from(map.values()).map((c) => {
     const priorityTier: 2 | 3 | 4 = c.hasIncomingText ? 2 : c.isSavedContact ? 3 : 4;
     const priorityLabel =
@@ -411,7 +473,12 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
   const groupRows = rows.filter((r) => r.targetType === 'group');
   const contactRows = rows.filter((r) => r.targetType !== 'group');
   const coveredViaGroupRows = rows.filter(
-    (r) => r.skipCategory === 'covered_by_group' || Boolean(r.coveredByGroup)
+    (r) =>
+      r.skipCategory === 'covered_by_group' ||
+      (r.skipCategory !== 'all_members_covered' && Boolean(r.coveredByGroup))
+  );
+  const allMembersCoveredGroupsRows = rows.filter(
+    (r) => r.skipCategory === 'all_members_covered'
   );
 
   return {
@@ -421,6 +488,7 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       pending: rows.filter((r) => r.status === 'queued').length,
       notSent: rows.filter((r) => r.status === 'not_sent').length,
       coveredViaGroupCount: coveredViaGroupRows.length,
+      allMembersCoveredGroupsCount: allMembersCoveredGroupsRows.length,
       coveredMembersCount: Number(campaign?.coveredMembersCount || 0),
       groupsTotal: groupRows.length,
       groupsSent: groupRows.filter((r) => r.status === 'sent').length,
@@ -996,14 +1064,28 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Kam se kam 1 group ya mobile number select karein.' }, { status: 400 });
       }
 
-      // STRICT ORDER: Stage 1 = ALL WhatsApp Groups (Tier 1), Stage 2 = Individual Numbers (Tier 2 Chatted -> Tier 3 Saved -> Tier 4 DB/Custom)
-      const sortedRecipients = selectedList.sort(
-        (a, b) =>
-          (a.targetType === 'group' ? 0 : 1) - (b.targetType === 'group' ? 0 : 1) ||
-          a.priorityTier - b.priorityTier ||
-          Number(b.isSavedContact) - Number(a.isSavedContact) ||
-          a.name.localeCompare(b.name)
-      );
+      // ML Set-Cover & Zero-Omission Model:
+      // Stage 1 = WhatsApp Groups ranked by maximum unreached-member gain (superset {A,B,C} before subset {A,B})
+      // Stage 2 = Individual Numbers (Tier 2 Chatted -> Tier 3 Saved -> Tier 4 DB/Custom) preserved as safety fallback
+      const selectedGroupsOnly = selectedList.filter((x) => x.targetType === 'group');
+      const selectedContactsOnly = selectedList.filter((x) => x.targetType !== 'group');
+      const coveragePlan: BroadcastCoveragePlan<BroadcastContactItem, BroadcastContactItem> =
+        optimizeBroadcastCoveragePlan({
+          groups: selectedGroupsOnly,
+          contacts: selectedContactsOnly,
+          skipGroupMembers,
+        });
+      const groupRankMap = new Map<string, { coverRank: number; expectedNewMembers: number }>();
+      for (const rg of coveragePlan.orderedGroups) {
+        groupRankMap.set(rg.group.targetKey, {
+          coverRank: rg.coverRank,
+          expectedNewMembers: rg.newMembersCovered,
+        });
+      }
+      const sortedRecipients: BroadcastContactItem[] = [
+        ...coveragePlan.orderedGroups.map((rg) => rg.group),
+        ...coveragePlan.orderedContacts,
+      ];
 
       // Replace any stale previous broadcast queue cleanly when starting a new campaign
       const existingQueue = readJsonSafe<any[]>(NOTIFICATION_QUEUE_PATH, []).filter(
@@ -1033,6 +1115,7 @@ export async function POST(req: NextRequest) {
       const newCampaignLogs: any[] = [];
       for (const item of sortedRecipients) {
         const isGroup = item.targetType === 'group';
+        const rankInfo = isGroup ? groupRankMap.get(item.targetKey) : undefined;
         const safeIdSlug = isGroup
           ? `grp_${queuedCount}`
           : `num_${item.phone.slice(-10)}`;
@@ -1061,6 +1144,10 @@ export async function POST(req: NextRequest) {
           isGroup,
           allowGroupBroadcast: isGroup,
           groupJid: item.groupJid || '',
+          memberPhones10: isGroup ? (item.memberPhones10 || []) : undefined,
+          unresolvedCount: isGroup ? Number(item.unresolvedCount || 0) : undefined,
+          coverRank: rankInfo?.coverRank ?? null,
+          expectedNewMembers: rankInfo?.expectedNewMembers ?? null,
           partyVerified100Pct: true,
           chatKey: item.chatKey,
           phone: item.phone,
@@ -1077,7 +1164,7 @@ export async function POST(req: NextRequest) {
           templateText: messageText,
           messageText: personalized.messageText,
           wasPersonalized: true,
-          notBeforeTs: nowSec + offsetSec,
+          notBeforeTs: nowSec,
           retries: 0,
           queuedBy,
           queuedAt: nowIso,
@@ -1107,8 +1194,6 @@ export async function POST(req: NextRequest) {
         queuedCount++;
         if (isGroup) groupsQueued++;
         else contactsQueued++;
-        // Anti-Ban Human Stagger: 55-125s + periodic breaks handled in Python daemon
-        offsetSec += 55 + Math.floor(Math.random() * 70);
       }
 
       // Mark any leftover queued rows from older campaigns as replaced
@@ -1133,6 +1218,7 @@ export async function POST(req: NextRequest) {
         prioritizeInboundReplies,
         skipGroupMembers,
         coveredMembersCount: 0,
+        optimizationPlan: coveragePlan.stats,
         totalQueued: queuedCount,
         groupsTotal: groupsQueued,
         contactsTotal: contactsQueued,
@@ -1148,6 +1234,7 @@ export async function POST(req: NextRequest) {
         queuedCount,
         groupsQueued,
         contactsQueued,
+        optimizationPlan: coveragePlan.stats,
         totalRecipients: sortedRecipients.length,
         totalQueueLength: existingQueue.length,
         botRunning: isAnyBotRunning(),
