@@ -34,6 +34,7 @@ export interface BroadcastTargetItem {
   hasIncomingText?: boolean;
   isSavedContact?: boolean;
   preferredLang?: string;
+  groupNames?: string[];
   priorityTier: number;
   priorityLabel: string;
 }
@@ -47,6 +48,8 @@ export interface BroadcastCampaignInfo {
   includeGroups?: boolean;
   includeContacts?: boolean;
   prioritizeInboundReplies?: boolean;
+  skipGroupMembers?: boolean;
+  coveredMembersCount?: number;
   totalQueued?: number;
   groupsTotal?: number;
   contactsTotal?: number;
@@ -74,6 +77,8 @@ export interface BroadcastStatsRow {
   status: 'sent' | 'queued' | 'not_sent';
   sentOrder?: number | null;
   inboundPrioritized?: boolean;
+  coveredByGroup?: string;
+  skipCategory?: string;
   reason: string;
   queuedAt: string;
   processedAt: string | null;
@@ -85,6 +90,8 @@ export interface BroadcastStatsData {
     sent: number;
     pending: number;
     notSent: number;
+    coveredViaGroupCount?: number;
+    coveredMembersCount?: number;
     groupsTotal?: number;
     groupsSent?: number;
     groupsPending?: number;
@@ -182,6 +189,7 @@ export default function WhatsappBulkCampaignTab({
   const [includeGroups, setIncludeGroups] = useState(true);
   const [includeContacts, setIncludeContacts] = useState(true);
   const [prioritizeInboundReplies, setPrioritizeInboundReplies] = useState(true);
+  const [skipGroupMembers, setSkipGroupMembers] = useState(true);
   const [messageText, setMessageText] = useState('');
   const [languageMode, setLanguageMode] = useState<'auto_mix' | 'hindi' | 'hinglish' | 'casual_english' | 'proper_english'>('auto_mix');
   const [showSamplePreview, setShowSamplePreview] = useState(false);
@@ -190,7 +198,7 @@ export default function WhatsappBulkCampaignTab({
   const [submitting, setSubmitting] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
-  const [logFilter, setLogFilter] = useState<'all' | 'sent' | 'queued' | 'inbound' | 'not_sent'>('all');
+  const [logFilter, setLogFilter] = useState<'all' | 'sent' | 'queued' | 'inbound' | 'covered_group' | 'not_sent'>('all');
   const [logSearch, setLogSearch] = useState('');
 
   const loadAllTargets = useCallback(async (selectAllOnLoad = false) => {
@@ -441,6 +449,7 @@ export default function WhatsappBulkCampaignTab({
           includeGroups,
           includeContacts,
           prioritizeInboundReplies,
+          skipGroupMembers,
           selectedGroupKeys: chosenGroupKeys,
           selectedPhones: chosenPhones,
           customNumbers: customNumberInput.trim(),
@@ -448,12 +457,15 @@ export default function WhatsappBulkCampaignTab({
       });
       const data = await res.json();
       if (res.ok && data?.success) {
+        const dedupNote = skipGroupMembers
+          ? ' Group mein bhejne ke baad uske members ko personal msg automatically skip ho jayega.'
+          : '';
         setFeedback({
           kind: data.botRunning === false ? 'warn' : 'ok',
           text:
             data.botRunning === false
-              ? `✅ Campaign Queue ready (${data.groupsQueued} Groups + ${data.contactsQueued} Numbers). ⚠️ Bot abhi stopped hai — "Live Bot & QR" tab se Connect karne par hi 1-by-1 sending shuru hogi.`
-              : `✅ Campaign Start ho gaya! Pehle ${data.groupsQueued} Groups mein jayega, phir ${data.contactsQueued} Numbers par (Anti-Ban delay & Inbound Priority active hai — jab tak Revoke na karein background mein chalta rahega).`,
+              ? `✅ Campaign Queue ready (${data.groupsQueued} Groups + ${data.contactsQueued} Numbers).${dedupNote} ⚠️ Bot abhi stopped hai — "Live Bot & QR" tab se Connect karne par hi 1-by-1 sending shuru hogi.`
+              : `✅ Campaign Start ho gaya! Pehle ${data.groupsQueued} Groups mein jayega, phir ${data.contactsQueued} Numbers par.${dedupNote} (Anti-Ban delay & Inbound Priority active hai — jab tak Revoke na karein background mein chalta rahega).`,
         });
         setCustomNumberInput('');
         await onRefreshState();
@@ -501,7 +513,11 @@ export default function WhatsappBulkCampaignTab({
   const isCampaignRunning = activeCamp?.status === 'active' || pendingBroadcastCount > 0;
   const totalInLog = summary?.total ?? 0;
   const sentCount = summary?.sent ?? 0;
-  const pctDone = totalInLog > 0 ? Math.min(100, Math.round((sentCount / totalInLog) * 100)) : 0;
+  const coveredViaGroupCount =
+    summary?.coveredViaGroupCount ??
+    (broadcastStats?.rows || []).filter((r) => r.skipCategory === 'covered_by_group').length;
+  const handledCount = Math.min(totalInLog, sentCount + coveredViaGroupCount);
+  const pctDone = totalInLog > 0 ? Math.min(100, Math.round((handledCount / totalInLog) * 100)) : 0;
 
   const filteredLogRows = useMemo(() => {
     const rows = broadcastStats?.rows || [];
@@ -509,13 +525,15 @@ export default function WhatsappBulkCampaignTab({
     return rows.filter((row) => {
       if (logFilter === 'sent' && row.status !== 'sent') return false;
       if (logFilter === 'queued' && row.status !== 'queued') return false;
+      if (logFilter === 'covered_group' && row.skipCategory !== 'covered_by_group') return false;
       if (logFilter === 'not_sent' && row.status !== 'not_sent') return false;
       if (logFilter === 'inbound' && !row.inboundPrioritized) return false;
       if (!q) return true;
       return (
         row.name.toLowerCase().includes(q) ||
         row.phone.toLowerCase().includes(q) ||
-        row.reason.toLowerCase().includes(q)
+        row.reason.toLowerCase().includes(q) ||
+        (row.coveredByGroup || '').toLowerCase().includes(q)
       );
     });
   }, [broadcastStats?.rows, logFilter, logSearch]);
@@ -588,9 +606,9 @@ export default function WhatsappBulkCampaignTab({
           <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 flex items-start gap-2">
             <Layers className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
             <div>
-              <div className="font-bold text-cyan-300">Order: 1st Groups → 2nd Numbers</div>
+              <div className="font-bold text-cyan-300">Order: 1st Groups → Dedup Members → 2nd Non-Group Numbers</div>
               <div className="text-slate-400">
-                Pehle saare Groups ({groupsList.length || broadcastGroupsCount}), phir Active/Saved/Other Numbers ({contactsList.length || broadcastContactsCount}).
+                Pehle saare Groups ({groupsList.length || broadcastGroupsCount}), phir group members ki list banakar unko skip kar ke sirf non-group Numbers ({contactsList.length || broadcastContactsCount}) ko bhejega.
               </div>
             </div>
           </div>
@@ -647,8 +665,8 @@ export default function WhatsappBulkCampaignTab({
               </button>
             </div>
 
-            {/* Stage & Inbound Priority Toggles */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            {/* Stage, Group Dedup & Inbound Priority Toggles */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
               <label
                 className={`p-2.5 rounded-xl border cursor-pointer flex items-center gap-2 transition ${
                   includeGroups
@@ -703,6 +721,25 @@ export default function WhatsappBulkCampaignTab({
                 <div className="min-w-0">
                   <div className="font-black text-[11px]">⚡ Inbound Text First</div>
                   <div className="text-[10px] opacity-80">Jo msg kare, pehle reply</div>
+                </div>
+              </label>
+
+              <label
+                className={`p-2.5 rounded-xl border cursor-pointer flex items-center gap-2 transition ${
+                  skipGroupMembers
+                    ? 'bg-indigo-500/10 border-indigo-500/40 text-indigo-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={skipGroupMembers}
+                  onChange={(e) => setSkipGroupMembers(e.target.checked)}
+                  className="w-4 h-4 accent-indigo-400 cursor-pointer"
+                />
+                <div className="min-w-0">
+                  <div className="font-black text-[11px]">👥 Skip Group Members</div>
+                  <div className="text-[10px] opacity-80">Group mein gaya toh personal skip</div>
                 </div>
               </label>
             </div>
@@ -846,6 +883,14 @@ export default function WhatsappBulkCampaignTab({
                           {isGrp ? 'GROUP (1st)' : item.priorityTier === 2 ? 'CHATTED' : item.priorityTier === 3 ? 'SAVED' : 'NUMBER'}
                         </span>
                         <span className="font-semibold text-white truncate">{item.name}</span>
+                        {!isGrp && item.groupNames && item.groupNames.length > 0 && (
+                          <span
+                            className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-semibold shrink-0"
+                            title={`Member of: ${item.groupNames.join(', ')}`}
+                          >
+                            In {item.groupNames.length} Group{item.groupNames.length > 1 ? 's' : ''}
+                          </span>
+                        )}
                       </div>
                       <span className="font-mono text-[11px] text-slate-400 shrink-0">
                         {isGrp ? 'Group Chat' : `+${item.phone}`}
@@ -1051,10 +1096,15 @@ export default function WhatsappBulkCampaignTab({
             <div className="flex items-baseline justify-between gap-2">
               <div>
                 <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  Messages Delivered
+                  Messages Delivered {coveredViaGroupCount > 0 ? '& Covered' : ''}
                 </div>
                 <div className="text-2xl font-black text-white font-mono">
                   <span className="text-emerald-400">{sentCount}</span>
+                  {coveredViaGroupCount > 0 && (
+                    <span className="text-indigo-300 text-sm font-bold ml-1.5">
+                      (+{coveredViaGroupCount} in group)
+                    </span>
+                  )}
                   <span className="text-slate-500 text-base"> / {totalInLog}</span>
                 </div>
               </div>
@@ -1079,7 +1129,7 @@ export default function WhatsappBulkCampaignTab({
             </div>
 
             {/* Stage & Safety Counters */}
-            <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono">
               <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
                 <div className="text-slate-400 text-[10px]">STAGE 1 · GROUPS</div>
                 <div className="font-black text-cyan-300">
@@ -1092,13 +1142,19 @@ export default function WhatsappBulkCampaignTab({
                   {summary?.contactsSent ?? 0} / {summary?.contactsTotal ?? 0} sent
                 </div>
               </div>
+              <div className="p-2 rounded-lg bg-slate-900 border border-indigo-500/30">
+                <div className="text-indigo-300 text-[10px]">👥 COVERED IN GROUP</div>
+                <div className="font-black text-indigo-200">
+                  {coveredViaGroupCount} skipped · {summary?.coveredMembersCount ?? 0} members
+                </div>
+              </div>
               <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
                 <div className="text-slate-400 text-[10px]">⚡ INBOUND FIRST</div>
                 <div className="font-black text-amber-300">
                   {summary?.inboundPrioritizedSent ?? 0} replied
                 </div>
               </div>
-              <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
+              <div className="p-2 rounded-lg bg-slate-900 border border-slate-800 col-span-2 sm:col-span-2">
                 <div className="text-slate-400 text-[10px]">ANTI-BAN QUOTA</div>
                 <div className="font-black text-slate-200">
                   {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 15} hr · {summary?.sentToday ?? 0}/{summary?.dailyCap ?? 75} day
@@ -1156,6 +1212,17 @@ export default function WhatsappBulkCampaignTab({
               </button>
               <button
                 type="button"
+                onClick={() => setLogFilter('covered_group')}
+                className={`px-2 py-1 rounded-lg border cursor-pointer ${
+                  logFilter === 'covered_group'
+                    ? 'bg-indigo-500/25 border-indigo-400 text-indigo-200'
+                    : 'bg-indigo-950/30 border-indigo-900/60 text-indigo-300'
+                }`}
+              >
+                👥 In Group ({coveredViaGroupCount})
+              </button>
+              <button
+                type="button"
                 onClick={() => setLogFilter('not_sent')}
                 className={`px-2 py-1 rounded-lg border cursor-pointer ${
                   logFilter === 'not_sent'
@@ -1191,6 +1258,7 @@ export default function WhatsappBulkCampaignTab({
               filteredLogRows.slice(0, 200).map((row) => {
                 const isSent = row.status === 'sent';
                 const isQueued = row.status === 'queued';
+                const isCoveredInGroup = !isSent && !isQueued && row.skipCategory === 'covered_by_group';
                 const isGrp = row.targetType === 'group';
                 return (
                   <div
@@ -1200,11 +1268,13 @@ export default function WhatsappBulkCampaignTab({
                         ? 'bg-emerald-500/10 border-emerald-500/30'
                         : isQueued
                         ? 'bg-slate-950 border-slate-800'
+                        : isCoveredInGroup
+                        ? 'bg-indigo-500/10 border-indigo-500/35'
                         : 'bg-rose-500/10 border-rose-500/25'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                         {isSent ? (
                           <span className="px-2 py-0.5 rounded-md bg-emerald-500 text-slate-950 font-black font-mono text-[10px] shrink-0">
                             {row.sentOrder ? `#${row.sentOrder} SENT ✓` : 'SENT ✓'}
@@ -1212,6 +1282,10 @@ export default function WhatsappBulkCampaignTab({
                         ) : isQueued ? (
                           <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-300 font-black font-mono text-[10px] shrink-0">
                             PENDING ⏳
+                          </span>
+                        ) : isCoveredInGroup ? (
+                          <span className="px-2 py-0.5 rounded-md bg-indigo-500/25 border border-indigo-400/50 text-indigo-200 font-black font-mono text-[10px] shrink-0 inline-flex items-center gap-1">
+                            <Users className="w-3 h-3" /> COVERED IN GROUP ✓
                           </span>
                         ) : (
                           <span className="px-2 py-0.5 rounded-md bg-rose-500/20 border border-rose-500/40 text-rose-300 font-black font-mono text-[10px] shrink-0 inline-flex items-center gap-1">
@@ -1232,6 +1306,11 @@ export default function WhatsappBulkCampaignTab({
                             ⚡ TEXTED FIRST
                           </span>
                         )}
+                        {row.coveredByGroup && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-[10px] font-semibold shrink-0">
+                            Group: {row.coveredByGroup}
+                          </span>
+                        )}
                       </div>
                       <span className="text-[10px] font-mono text-slate-400 shrink-0">
                         {formatIstTime(row.processedAt || row.queuedAt)}
@@ -1245,7 +1324,9 @@ export default function WhatsappBulkCampaignTab({
                       )}
                     </div>
 
-                    <div className="text-[11px] text-slate-300">{row.reason}</div>
+                    <div className={`text-[11px] ${isCoveredInGroup ? 'text-indigo-200' : 'text-slate-300'}`}>
+                      {row.reason}
+                    </div>
 
                     {row.messagePreview && (
                       <div

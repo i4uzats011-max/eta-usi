@@ -60,6 +60,7 @@ export interface BroadcastContactItem {
   targetType: 'group' | 'contact';
   phone: string;
   groupJid?: string;
+  groupNames?: string[];
   chatKey: string;
   name: string;
   source: string;
@@ -289,15 +290,29 @@ async function collectAllWhatsappBroadcastTargets(ownerPhoneDigits = ''): Promis
     }
   }
 
+  const groupMemberPhoneMap = new Map<string, string[]>();
+  if (groupIntel?.participants && typeof groupIntel.participants === 'object') {
+    for (const pObj of Object.values<any>(groupIntel.participants)) {
+      const p10 = String(pObj?.phone10 || '').replace(/\D/g, '').slice(-10);
+      const gNames = Array.isArray(pObj?.groupNames) ? pObj.groupNames.map((n: any) => String(n).trim()).filter(Boolean) : [];
+      if (p10.length === 10 && gNames.length > 0) {
+        const prev = groupMemberPhoneMap.get(p10) || [];
+        groupMemberPhoneMap.set(p10, Array.from(new Set([...prev, ...gNames])));
+      }
+    }
+  }
+
   const groups = Array.from(groupMap.values()).sort((a, b) => a.name.localeCompare(b.name));
   const contacts: BroadcastContactItem[] = Array.from(map.values()).map((c) => {
     const priorityTier: 2 | 3 | 4 = c.hasIncomingText ? 2 : c.isSavedContact ? 3 : 4;
     const priorityLabel =
       priorityTier === 2 ? 'Chatted + Active' : priorityTier === 3 ? 'Saved Contact' : 'DB / Other';
+    const memberOfGroups = groupMemberPhoneMap.get(c.phone.slice(-10)) || [];
     return {
       ...c,
       targetKey: `num:${c.phone.slice(-10)}`,
       targetType: 'contact',
+      groupNames: memberOfGroups,
       priorityTier,
       priorityLabel,
     };
@@ -321,6 +336,8 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       targetType: l.targetType === 'group' || (!l.phone && Number(l.priorityTier) === 1 && !String(l.jobId).includes('_num_')) ? 'group' : 'contact',
       sentOrder: l.sentOrder ? Number(l.sentOrder) : null,
       inboundPrioritized: Boolean(l.inboundPrioritized),
+      coveredByGroup: String(l.coveredByGroup || ''),
+      skipCategory: String(l.skipCategory || (l.coveredByGroup ? 'covered_by_group' : '')),
     });
   }
   for (const j of Array.isArray(notifQueue) ? notifQueue : []) {
@@ -345,10 +362,24 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
         status: 'queued',
         sentOrder: null,
         inboundPrioritized: false,
+        coveredByGroup: '',
+        skipCategory: '',
         reason: j.retries ? `Retry #${j.retries} scheduled` : (isGrp ? 'Queued (Stage 1: Group)' : 'Queued (Stage 2: Number)'),
         queuedAt: j.queuedAt || new Date().toISOString(),
         processedAt: null,
       });
+    }
+  }
+
+  // Assign chronological sentOrder (1, 2, 3...) to any legacy sent rows lacking sentOrder
+  const sentChrono = Array.from(rowMap.values())
+    .filter((r) => r.status === 'sent')
+    .sort((a, b) => String(a.processedAt || a.queuedAt || '').localeCompare(String(b.processedAt || b.queuedAt || '')));
+  let maxAssignedOrder = sentChrono.reduce((acc, r) => Math.max(acc, Number(r.sentOrder || 0)), 0);
+  for (const r of sentChrono) {
+    if (!r.sentOrder) {
+      maxAssignedOrder += 1;
+      r.sentOrder = maxAssignedOrder;
     }
   }
 
@@ -368,7 +399,7 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       }
       return String(b.processedAt || b.queuedAt || '').localeCompare(String(a.processedAt || a.queuedAt || ''));
     })
-    .slice(0, 600);
+    .slice(0, 800);
 
   const nowSec = Date.now() / 1000;
   const bTs: number[] = Array.isArray(botState?.broadcast_timestamps)
@@ -379,6 +410,9 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
 
   const groupRows = rows.filter((r) => r.targetType === 'group');
   const contactRows = rows.filter((r) => r.targetType !== 'group');
+  const coveredViaGroupRows = rows.filter(
+    (r) => r.skipCategory === 'covered_by_group' || Boolean(r.coveredByGroup)
+  );
 
   return {
     summary: {
@@ -386,6 +420,8 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       sent: rows.filter((r) => r.status === 'sent').length,
       pending: rows.filter((r) => r.status === 'queued').length,
       notSent: rows.filter((r) => r.status === 'not_sent').length,
+      coveredViaGroupCount: coveredViaGroupRows.length,
+      coveredMembersCount: Number(campaign?.coveredMembersCount || 0),
       groupsTotal: groupRows.length,
       groupsSent: groupRows.filter((r) => r.status === 'sent').length,
       groupsPending: groupRows.filter((r) => r.status === 'queued').length,
@@ -861,6 +897,7 @@ export async function POST(req: NextRequest) {
       const includeGroups = body?.includeGroups !== false;
       const includeContacts = body?.includeContacts !== false;
       const prioritizeInboundReplies = body?.prioritizeInboundReplies !== false;
+      const skipGroupMembers = body?.skipGroupMembers !== false;
       const useExplicitSelection = Boolean(body?.useSelection);
 
       const selectedGroupKeys = new Set<string>(
@@ -1094,6 +1131,8 @@ export async function POST(req: NextRequest) {
         includeGroups,
         includeContacts,
         prioritizeInboundReplies,
+        skipGroupMembers,
+        coveredMembersCount: 0,
         totalQueued: queuedCount,
         groupsTotal: groupsQueued,
         contactsTotal: contactsQueued,

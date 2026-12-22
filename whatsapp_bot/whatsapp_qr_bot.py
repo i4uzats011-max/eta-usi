@@ -39,6 +39,7 @@ BOT_PID_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_bot.pid")
 MANUAL_OUTBOX_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_manual_outbox.json")
 NOTIFICATION_QUEUE_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_notification_queue.json")
 KNOWN_CHATS_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_known_chats.json")
+GROUP_INTEL_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_group_intelligence.json")
 BROADCAST_LOG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_log.json")
 BROADCAST_CAMPAIGN_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_campaign.json")
 ANTI_BAN_HOURLY_CAP = 45
@@ -130,6 +131,8 @@ def _upsert_broadcast_log(
     status: str,
     reason: str,
     inbound_prioritized: bool = False,
+    covered_by_group: str = "",
+    skip_category: str = "",
 ) -> Optional[int]:
     try:
         logs: List[Dict[str, Any]] = []
@@ -183,6 +186,8 @@ def _upsert_broadcast_log(
             "status": status,
             "sentOrder": sent_order,
             "inboundPrioritized": bool(inbound_prioritized or job.get("inboundPrioritized")),
+            "coveredByGroup": str(covered_by_group or job.get("coveredByGroup") or ""),
+            "skipCategory": str(skip_category or job.get("skipCategory") or ("covered_by_group" if covered_by_group else "")),
             "reason": reason[:160],
             "queuedAt": str(job.get("queuedAt") or now_iso),
             "processedAt": now_iso,
@@ -2031,7 +2036,7 @@ def _sync_indexeddb_group_intelligence(page: Any, owner_phone: str = "") -> None
             _call_local_whatsapp_ml({
                 "action": "sync_group_intelligence",
                 "accountOwnerPhone": owner_phone,
-                "groups": payload[:250],
+                "groups": payload[:1000],
             })
             print(f"[GROUP INTEL SYNC] Synced {len(payload)} group rosters to >4-group staff approval queue.", flush=True)
     except Exception:
@@ -3669,6 +3674,239 @@ def _normalize_target_match_keys(chat_title: str = "", phone: str = "", is_group
     return keys
 
 
+def _should_skip_group_members_in_campaign() -> bool:
+    camp = _load_active_broadcast_campaign()
+    if camp is None:
+        return True
+    return bool(camp.get("skipGroupMembers", True))
+
+
+def _collect_group_member_phones(
+    page: Any,
+    group_jid: str = "",
+    group_name: str = "",
+    bubbles: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Collects {phone10: displayName} of all members inside a sent WhatsApp group from group intel JSON, IndexedDB, and chat bubbles."""
+    members: Dict[str, str] = {}
+    want_jid = str(group_jid or "").strip().lower()
+    want_name = re.sub(r"\s+", " ", str(group_name or "").strip().lower())
+
+    # 1. Read synced group intelligence roster on disk
+    if os.path.exists(GROUP_INTEL_PATH):
+        try:
+            intel = json.load(open(GROUP_INTEL_PATH, "r", encoding="utf-8"))
+            parts = intel.get("participants") or {}
+            if isinstance(parts, dict):
+                for p in parts.values():
+                    p10 = re.sub(r"\D", "", str(p.get("phone10") or ""))[-10:]
+                    if len(p10) != 10:
+                        continue
+                    g_jids = [str(x).strip().lower() for x in (p.get("groupJids") or [])]
+                    g_names = [re.sub(r"\s+", " ", str(x).strip().lower()) for x in (p.get("groupNames") or [])]
+                    if (want_jid and want_jid in g_jids) or (want_name and want_name in g_names):
+                        members[p10] = str(p.get("displayName") or p10)
+        except Exception:
+            pass
+
+    # 2. Live IndexedDB fallback in case group roster wasn't synced to disk yet
+    if page is not None and (want_jid or want_name):
+        try:
+            idb_members = page.evaluate(
+                """async ({ wantJid, wantName }) => {
+                  const found = [];
+                  try {
+                    if (typeof indexedDB === 'undefined') return found;
+                    for (const dbName of ['model-storage', 'wawc']) {
+                      const db = await new Promise((resolve) => {
+                        try {
+                          const req = indexedDB.open(dbName);
+                          req.onsuccess = () => resolve(req.result);
+                          req.onerror = () => resolve(null);
+                          setTimeout(() => resolve(null), 700);
+                        } catch { resolve(null); }
+                      });
+                      if (!db || !db.objectStoreNames) {
+                        try { if (db) db.close(); } catch {}
+                        continue;
+                      }
+                      const readAll = async (storeName, limitN = 2500) => {
+                        if (!db.objectStoreNames.contains(storeName)) return [];
+                        return await new Promise((res) => {
+                          const rows = [];
+                          try {
+                            const tx = db.transaction(storeName, 'readonly');
+                            const cur = tx.objectStore(storeName).openCursor();
+                            cur.onsuccess = (ev) => {
+                              const c = ev.target.result;
+                              if (!c || rows.length >= limitN) return res(rows);
+                              rows.push(c.value);
+                              c.continue();
+                            };
+                            cur.onerror = () => res(rows);
+                          } catch { res(rows); }
+                        });
+                      };
+                      const [chats, metas, contacts, participantsRows] = await Promise.all([
+                        readAll('chat', 1500),
+                        readAll('group-metadata', 1000),
+                        readAll('contact', 4000),
+                        readAll('participant', 1200),
+                      ]);
+                      try { db.close(); } catch {}
+
+                      const targetJids = new Set();
+                      if (wantJid) targetJids.add(wantJid);
+                      for (const ch of chats) {
+                        const cid = String(ch?.id?._serialized || ch?.id || '').trim().toLowerCase();
+                        const nm = String(ch?.name || ch?.formattedTitle || ch?.subject || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                        if (cid.endsWith('@g.us') && wantName && nm === wantName) targetJids.add(cid);
+                      }
+                      for (const gm of metas) {
+                        const gid = String(gm?.id?._serialized || gm?.id || '').trim().toLowerCase();
+                        const subj = String(gm?.subject || gm?.name || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                        if (gid.endsWith('@g.us') && wantName && subj === wantName) targetJids.add(gid);
+                      }
+                      if (targetJids.size === 0) continue;
+
+                      const contactMap = new Map();
+                      for (const c of contacts) {
+                        const idRaw = String(c?.id?._serialized || c?.id || '').trim();
+                        if (!idRaw) continue;
+                        const pnRaw = String(c?.phoneNumber?._serialized || c?.phoneNumber || (idRaw.endsWith('@c.us') || idRaw.endsWith('@s.whatsapp.net') ? idRaw : '')).replace(/@.*/, '');
+                        const nm = String(c?.name || c?.shortName || c?.pushname || '').trim();
+                        contactMap.set(idRaw, { phone: pnRaw, name: nm });
+                      }
+                      const addPart = (pRaw) => {
+                        const pid = String(pRaw?.id?._serialized || pRaw?.id || pRaw?._serialized || pRaw || '').trim();
+                        if (!pid) return;
+                        const info = contactMap.get(pid) || {};
+                        const digits = String(info.phone || (pid.endsWith('@c.us') ? pid.replace(/@.*/, '') : '')).replace(/\\D/g, '');
+                        if (digits.length >= 10) found.push({ phone10: digits.slice(-10), name: info.name || digits.slice(-10) });
+                      };
+                      for (const pr of participantsRows) {
+                        const gid = String(pr?.groupId?._serialized || pr?.groupId || pr?.id?._serialized || pr?.id || '').trim().toLowerCase();
+                        if (targetJids.has(gid)) {
+                          for (const p of (Array.isArray(pr?.participants) ? pr.participants : [])) addPart(p);
+                        }
+                      }
+                      for (const gm of metas) {
+                        const gid = String(gm?.id?._serialized || gm?.id || '').trim().toLowerCase();
+                        if (targetJids.has(gid)) {
+                          for (const p of (Array.isArray(gm?.participants) ? gm.participants : [])) addPart(p);
+                        }
+                      }
+                      if (found.length > 0) break;
+                    }
+                  } catch {}
+                  return found;
+                }""",
+                {"wantJid": want_jid, "wantName": want_name},
+            )
+            for item in (idb_members or []):
+                p10 = re.sub(r"\D", "", str(item.get("phone10") or ""))[-10:]
+                if len(p10) == 10 and p10 not in members:
+                    members[p10] = str(item.get("name") or p10)
+        except Exception:
+            pass
+
+    # 3. Also inspect visible chat bubble senders
+    for b in (bubbles or []):
+        cand = re.sub(r"\D", "", str(b.get("senderPhone") or ""))
+        if len(cand) >= 10:
+            p10 = cand[-10:]
+            if p10 not in members:
+                members[p10] = p10
+
+    return members
+
+
+def _record_sent_group_coverage_and_dedupe_queue(
+    page: Any,
+    state: Dict[str, Any],
+    events: List[Dict[str, Any]],
+    campaign_id: str,
+    group_jid: str,
+    group_name: str,
+    queue: List[Dict[str, Any]],
+    bubbles: Optional[List[Dict[str, Any]]] = None,
+) -> int:
+    """
+    After a Group receives the bulk message, records all its members and skips any pending
+    individual personal messages in the campaign queue for those members so no duplicate goes out.
+    """
+    if not campaign_id or not _should_skip_group_members_in_campaign():
+        return 0
+    members = _collect_group_member_phones(page, group_jid=group_jid, group_name=group_name, bubbles=bubbles)
+    if not members:
+        return 0
+
+    all_cov = state.setdefault("broadcast_group_covered_members", {})
+    if len(all_cov) > 3:
+        for old_k in list(all_cov.keys())[:-2]:
+            all_cov.pop(old_k, None)
+    cov_map = all_cov.setdefault(campaign_id, {})
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for p10, m_name in members.items():
+        if p10 not in cov_map:
+            cov_map[p10] = {
+                "groupName": group_name,
+                "groupJid": group_jid,
+                "memberName": m_name,
+                "coveredAt": now_iso,
+            }
+
+    # Update campaign coveredMembersCount
+    try:
+        if os.path.exists(BROADCAST_CAMPAIGN_PATH):
+            camp = json.load(open(BROADCAST_CAMPAIGN_PATH, "r", encoding="utf-8"))
+            if isinstance(camp, dict) and str(camp.get("campaignId") or "") == campaign_id:
+                camp["coveredMembersCount"] = len(cov_map)
+                _write_json_atomic(BROADCAST_CAMPAIGN_PATH, camp)
+    except Exception:
+        pass
+
+    # Sweep pending personal jobs in queue whose 10-digit mobile is covered by this sent group
+    skipped_count = 0
+    kept_queue: List[Dict[str, Any]] = []
+    for jb in queue:
+        if (
+            str(jb.get("kind") or "") == "PUBLIC_BROADCAST"
+            and str(jb.get("campaignId") or "") == campaign_id
+            and str(jb.get("targetType") or "") != "group"
+            and not jb.get("isGroup")
+        ):
+            jb_p10 = re.sub(r"\D", "", str(jb.get("phone") or ""))[-10:]
+            if jb_p10 and jb_p10 in cov_map:
+                cov_grp = str(cov_map[jb_p10].get("groupName") or group_name)
+                _upsert_broadcast_log(
+                    jb,
+                    "not_sent",
+                    f"Covered in Group '{cov_grp}' — personal send skipped",
+                    covered_by_group=cov_grp,
+                    skip_category="covered_by_group",
+                )
+                _mark_target_handled_in_campaign(campaign_id, str(jb.get("chatKey") or ""), jb_p10, False, state)
+                skipped_count += 1
+                continue
+        kept_queue.append(jb)
+
+    if skipped_count > 0:
+        queue[:] = kept_queue
+        _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
+        events = _append_event(
+            events,
+            "GROUP_MEMBERS_DEDUPED",
+            group_name or group_jid,
+            f"Skipped {skipped_count} personal send(s) — already in Group '{group_name}'",
+            f"Covered {len(members)} group members ({len(cov_map)} total in campaign)",
+            1.0,
+            "GROUP_DEDUP_OPTIMIZER",
+        )
+        print(f"[GROUP DEDUP] '{group_name}': {len(members)} members tracked, skipped {skipped_count} duplicate personal queue jobs", flush=True)
+    return skipped_count
+
+
 def _is_target_handled_in_campaign(
     campaign_id: str,
     chat_title: str,
@@ -3679,6 +3917,11 @@ def _is_target_handled_in_campaign(
     keys = _normalize_target_match_keys(chat_title, phone, is_group)
     if not keys:
         return True
+    p10 = re.sub(r"\D", "", str(phone or ""))[-10:]
+    if not is_group and len(p10) == 10 and _should_skip_group_members_in_campaign():
+        cov_map = state.get("broadcast_group_covered_members", {}).get(campaign_id, {})
+        if p10 in cov_map:
+            return True
     handled_map = state.get("broadcast_campaign_handled", {}).get(campaign_id, {})
     if any(k in handled_map for k in keys):
         return True
@@ -3686,7 +3929,6 @@ def _is_target_handled_in_campaign(
         try:
             logs = json.load(open(BROADCAST_LOG_PATH, "r", encoding="utf-8"))
             if isinstance(logs, list):
-                p10 = re.sub(r"\D", "", str(phone or ""))[-10:]
                 t_norm = re.sub(r"\s+", " ", str(chat_title or "").strip().lower())
                 for r in logs:
                     if campaign_id and str(r.get("campaignId") or "") != campaign_id:
@@ -3866,6 +4108,18 @@ def _maybe_send_inbound_priority_broadcast(
     )
     _record_sent_timestamp(state)
     _mark_target_handled_in_campaign(campaign_id, chat_title, clean_p, is_group, state)
+    if is_group and campaign_id:
+        open_bubbles = _list_chat_bubbles_with_direction(page)
+        _record_sent_group_coverage_and_dedupe_queue(
+            page,
+            state,
+            events,
+            campaign_id=campaign_id,
+            group_jid=str(matched_job.get("groupJid") or ""),
+            group_name=chat_title or str(matched_job.get("name") or ""),
+            queue=queue,
+            bubbles=open_bubbles,
+        )
     _mark_campaign_completed_if_done(queue)
 
     ord_lbl = f"#{sent_ord} " if sent_ord else ""
@@ -3981,11 +4235,26 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         job_source = str(job.get("source") or "SALES_HEAD_100PCT_PARTY_MATCH")
         is_group_broadcast = is_broadcast and (str(job.get("targetType") or "") == "group" or bool(job.get("isGroup")))
 
-        # Skip owner's own connected phone & duplicate-check active campaign
+        # Skip owner's own connected phone, group-covered members, & already-handled targets
         if is_broadcast and not is_group_broadcast and owner_10 and target_phone[-10:] == owner_10:
             _upsert_broadcast_log(job, "not_sent", "Skipped (connected WhatsApp owner number)")
             processed_idx = i
             break
+        if is_broadcast and not is_group_broadcast and campaign_id and _should_skip_group_members_in_campaign():
+            t_p10 = target_phone[-10:] if len(target_phone) >= 10 else ""
+            cov_info = state.get("broadcast_group_covered_members", {}).get(campaign_id, {}).get(t_p10) if t_p10 else None
+            if cov_info:
+                cov_grp = str(cov_info.get("groupName") or "WhatsApp Group")
+                _upsert_broadcast_log(
+                    job,
+                    "not_sent",
+                    f"Covered in Group '{cov_grp}' — personal send skipped",
+                    covered_by_group=cov_grp,
+                    skip_category="covered_by_group",
+                )
+                _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, False, state)
+                processed_idx = i
+                break
         if is_broadcast and campaign_id and _is_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state):
             processed_idx = i
             break
@@ -4109,6 +4378,22 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 job_source,
             )
             processed_idx = i
+            if is_broadcast and is_group_broadcast and campaign_id:
+                queue.pop(processed_idx)
+                processed_idx = -1
+                open_bubbles = _list_chat_bubbles_with_direction(page)
+                _record_sent_group_coverage_and_dedupe_queue(
+                    page,
+                    state,
+                    events,
+                    campaign_id=campaign_id,
+                    group_jid=str(job.get("groupJid") or ""),
+                    group_name=target_chat or str(job.get("name") or ""),
+                    queue=queue,
+                    bubbles=open_bubbles,
+                )
+                _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
+                _mark_campaign_completed_if_done(queue)
             _save_bot_state(state)
             _write_qr_status(
                 "connected",
