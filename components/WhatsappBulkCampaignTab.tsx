@@ -105,6 +105,9 @@ export interface BroadcastStatsData {
 }
 
 interface Props {
+  viewMode?: 'compose' | 'log' | 'split';
+  onSwitchToLog?: () => void;
+  onSwitchToCompose?: () => void;
   botRunning: boolean;
   botStatus: string;
   accountOwnerPhone?: string;
@@ -147,6 +150,9 @@ const LANGUAGE_OPTIONS = [
 ] as const;
 
 export default function WhatsappBulkCampaignTab({
+  viewMode = 'split',
+  onSwitchToLog,
+  onSwitchToCompose,
   botRunning,
   botStatus,
   accountOwnerPhone,
@@ -609,10 +615,11 @@ export default function WhatsappBulkCampaignTab({
         </div>
       </div>
 
-      {/* Main Split Workspace: Left = Targets & Compose (7 cols) | Right ("Bagal Mein") = Live Progress & Log (5 cols) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* LEFT COLUMN (7 cols): Recipient Manager + Composer */}
-        <div className="lg:col-span-7 space-y-5">
+      {/* Main Workspace: Compose Mode, Log Mode, or Split Mode */}
+      <div className={viewMode === 'split' ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start' : 'space-y-5'}>
+        {/* COMPOSE & RECIPIENTS */}
+        {viewMode !== 'log' && (
+        <div className={viewMode === 'split' ? 'lg:col-span-7 space-y-5' : 'space-y-5'}>
           {/* STEP 1: Target Selector (Kisko Jodna Hai / Kisko Hatana Hai / All) */}
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -952,6 +959,15 @@ export default function WhatsappBulkCampaignTab({
                 <span className="text-emerald-300">{selectedContactsCount} Numbers</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {viewMode === 'compose' && onSwitchToLog && (
+                  <button
+                    type="button"
+                    onClick={onSwitchToLog}
+                    className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 font-bold text-xs cursor-pointer"
+                  >
+                    Open Bulk Message Log ({sentCount}/{totalInLog}) &rarr;
+                  </button>
+                )}
                 {isCampaignRunning && (
                   <button
                     type="button"
@@ -993,9 +1009,11 @@ export default function WhatsappBulkCampaignTab({
             )}
           </form>
         </div>
+        )}
 
-        {/* RIGHT COLUMN (5 cols - "Bagal Mein Log"): Live Progress Counter & Delivery Log */}
-        <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 lg:sticky lg:top-4">
+        {/* LOG PANEL */}
+        {viewMode !== 'compose' && (
+        <div className={viewMode === 'split' ? 'lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 lg:sticky lg:top-4' : 'bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4'}>
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div>
               <h3 className="text-sm font-black text-white flex items-center gap-2">
@@ -1006,15 +1024,26 @@ export default function WhatsappBulkCampaignTab({
                 #1 ko chala gaya, #2 ko chala gaya... auto-refreshes every 1.6s
               </p>
             </div>
-            {totalInLog > 0 && !isCampaignRunning && (
-              <button
-                type="button"
-                onClick={handleResetLog}
-                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-slate-300 flex items-center gap-1 cursor-pointer"
-              >
-                <Trash2 className="w-3 h-3" /> Reset Log
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {viewMode === 'log' && onSwitchToCompose && (
+                <button
+                  type="button"
+                  onClick={onSwitchToCompose}
+                  className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-[11px] font-bold text-amber-200 cursor-pointer"
+                >
+                  &larr; Bulk Message Setup
+                </button>
+              )}
+              {totalInLog > 0 && !isCampaignRunning && (
+                <button
+                  type="button"
+                  onClick={handleResetLog}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-slate-300 flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" /> Reset Log
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Live Progress Bar & Counter */}
@@ -1232,6 +1261,7 @@ export default function WhatsappBulkCampaignTab({
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

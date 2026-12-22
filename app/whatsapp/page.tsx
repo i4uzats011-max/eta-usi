@@ -121,7 +121,7 @@ export default function PrivateWhatsappQrPage() {
   const [syncModeInitialized, setSyncModeInitialized] = useState(false);
   const [purgeBusy, setPurgeBusy] = useState(false);
   const [purgeFeedback, setPurgeFeedback] = useState('');
-  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'live' | 'bulk'>('live');
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'connect' | 'bulk' | 'bulk_log' | 'ml_chats'>('connect');
 
   const fetchState = useCallback(async () => {
     try {
@@ -482,20 +482,20 @@ export default function PrivateWhatsappQrPage() {
           </div>
         </div>
 
-        {/* Workspace Tab Switcher: Live Bot & QR vs Dedicated Bulk Message & Live Log Tab */}
+        {/* 4 Dedicated Workspace Tabs: Connecting | Bulk Messages | Bulk Message Log | Live ML & Chats */}
         <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 border border-slate-800 rounded-2xl p-2">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setActiveWorkspaceTab('live')}
+              onClick={() => setActiveWorkspaceTab('connect')}
               className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition cursor-pointer ${
-                activeWorkspaceTab === 'live'
+                activeWorkspaceTab === 'connect'
                   ? 'bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-950/40'
                   : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'
               }`}
             >
-              <Bot className="w-4 h-4" />
-              <span>Live Bot, QR &amp; Auto-Reply</span>
+              <QrCode className="w-4 h-4" />
+              <span>1. Connecting &amp; QR</span>
             </button>
             <button
               type="button"
@@ -507,7 +507,7 @@ export default function PrivateWhatsappQrPage() {
               }`}
             >
               <Megaphone className="w-4 h-4" />
-              <span>Bulk Message Studio &amp; Live Log</span>
+              <span>2. Bulk Messages</span>
               <span
                 className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-black ${
                   activeWorkspaceTab === 'bulk'
@@ -515,24 +515,67 @@ export default function PrivateWhatsappQrPage() {
                     : 'bg-slate-800 text-cyan-300'
                 }`}
               >
-                {(waState?.broadcastGroupsCount ?? 0)} Groups + {(waState?.broadcastContactsCount ?? 0)} Numbers
+                {(waState?.broadcastGroupsCount ?? 0)}G + {(waState?.broadcastContactsCount ?? 0)}N
               </span>
-              {(waState?.pendingBroadcastCount ?? 0) > 0 && (
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-mono font-black animate-pulse">
-                  {waState?.broadcastStats?.summary?.sent ?? 0}/{waState?.broadcastStats?.summary?.total ?? waState?.pendingBroadcastCount} LIVE
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveWorkspaceTab('bulk_log')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition cursor-pointer ${
+                activeWorkspaceTab === 'bulk_log'
+                  ? 'bg-cyan-400 text-slate-950 shadow-lg shadow-cyan-950/40'
+                  : 'bg-slate-950 text-slate-200 hover:bg-slate-800 border border-slate-800'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>3. Bulk Message Log</span>
+              {(waState?.broadcastStats?.summary?.total ?? 0) > 0 && (
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-black ${
+                    (waState?.pendingBroadcastCount ?? 0) > 0
+                      ? 'bg-emerald-500 text-slate-950 animate-pulse'
+                      : activeWorkspaceTab === 'bulk_log'
+                      ? 'bg-slate-950/20 text-slate-950'
+                      : 'bg-slate-800 text-emerald-300'
+                  }`}
+                >
+                  {waState?.broadcastStats?.summary?.sent ?? 0}/{waState?.broadcastStats?.summary?.total ?? 0}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveWorkspaceTab('ml_chats')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 transition cursor-pointer ${
+                activeWorkspaceTab === 'ml_chats'
+                  ? 'bg-purple-400 text-slate-950 shadow-lg shadow-purple-950/40'
+                  : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'
+              }`}
+            >
+              <Brain className="w-4 h-4" />
+              <span>4. ML Replies &amp; Chat Log</span>
+              {(waState?.pendingSilentChats?.length ?? 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-mono font-black">
+                  {waState?.pendingSilentChats?.length}
                 </span>
               )}
             </button>
           </div>
           <div className="px-3 text-[11px] font-mono text-slate-400">
-            {activeWorkspaceTab === 'bulk'
-              ? 'Groups First → Numbers • Anti-Ban Inbound Priority Active'
-              : 'Live WhatsApp Web Monitoring & ML Co-Pilot'}
+            {activeWorkspaceTab === 'connect'
+              ? 'WhatsApp Session, QR & Sync Mode'
+              : activeWorkspaceTab === 'bulk'
+              ? 'Select Groups & Numbers • Compose & Send'
+              : activeWorkspaceTab === 'bulk_log'
+              ? 'Live Count (#1, #2, #3...) & Anti-Ban Timer'
+              : 'ML Co-Pilot, Manual Replies & Live Chat Viewer'}
           </div>
         </div>
 
         {activeWorkspaceTab === 'bulk' ? (
           <WhatsappBulkCampaignTab
+            viewMode="compose"
+            onSwitchToLog={() => setActiveWorkspaceTab('bulk_log')}
             botRunning={Boolean(waState?.botRunning)}
             botStatus={status}
             accountOwnerPhone={waState?.accountOwnerPhone}
@@ -544,12 +587,25 @@ export default function PrivateWhatsappQrPage() {
             broadcastStats={waState?.broadcastStats}
             onRefreshState={fetchState}
           />
-        ) : (
-        <>
-        {/* STAGE A / B / C: WhatsApp Loading Screen OR QR Code OR Connected Control */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left Panel (5 cols): Loading -> QR -> Connected Session */}
-          <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-6 flex flex-col justify-between space-y-5">
+        ) : activeWorkspaceTab === 'bulk_log' ? (
+          <WhatsappBulkCampaignTab
+            viewMode="log"
+            onSwitchToCompose={() => setActiveWorkspaceTab('bulk')}
+            botRunning={Boolean(waState?.botRunning)}
+            botStatus={status}
+            accountOwnerPhone={waState?.accountOwnerPhone}
+            accountOwnerName={waState?.accountOwnerName}
+            pendingBroadcastCount={waState?.pendingBroadcastCount ?? 0}
+            broadcastGroupsCount={waState?.broadcastGroupsCount ?? 0}
+            broadcastContactsCount={waState?.broadcastContactsCount ?? 0}
+            broadcastCampaign={waState?.broadcastCampaign}
+            broadcastStats={waState?.broadcastStats}
+            onRefreshState={fetchState}
+          />
+        ) : activeWorkspaceTab === 'connect' ? (
+        <div className="max-w-3xl mx-auto">
+          {/* Connecting & QR Control Panel */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 flex flex-col justify-between space-y-5">
             {waState?.isVercel ? (
               <div className="py-10 text-center space-y-4">
                 <ShieldAlert className="w-12 h-12 text-amber-400 mx-auto" />
@@ -979,8 +1035,13 @@ export default function PrivateWhatsappQrPage() {
               </div>
             )}
 
+          </div>
+        </div>
+        ) : (
+        <>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Live Anti-Leak + ML Test Sandbox */}
-            <div className="pt-4 border-t border-slate-800 space-y-2.5">
+            <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 self-start">
               <div className="text-xs font-black text-cyan-300 flex items-center gap-1.5">
                 <Sparkles className="w-4 h-4" />
                 <span>Test ML Reply &amp; Anti-Leak Guard (Know = Reply, Unsure = NO REPLY)</span>
@@ -1040,7 +1101,6 @@ export default function PrivateWhatsappQrPage() {
                 </div>
               )}
             </div>
-          </div>
 
           {/* Right Panel (7 cols): Logged-In Reply System, Silent Queue & Decision Feed */}
           <div className="lg:col-span-7 space-y-6">
