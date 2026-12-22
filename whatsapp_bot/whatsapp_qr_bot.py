@@ -42,6 +42,7 @@ KNOWN_CHATS_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_known_chats.json")
 GROUP_INTEL_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_group_intelligence.json")
 BROADCAST_LOG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_log.json")
 BROADCAST_CAMPAIGN_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_campaign.json")
+MEMBER_REACH_HISTORY_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_member_reach_history.json")
 ANTI_BAN_HOURLY_CAP = 45
 ANTI_BAN_DAILY_CAP = 300
 ANTI_BAN_BROADCAST_HOURLY_CAP = 15
@@ -3062,6 +3063,8 @@ def _handle_open_chat_if_needed(
                     header_title, item_phone, img_b64, pdf_b64, pdf_name, audio_b64, audio_mime, q_text, msg_uid=msg_uid, direction="in"
                 )
 
+            reach_note = _get_member_broadcast_reach_note(item_phone, state=state)
+            res_ctx = f"[System Broadcast Provenance: {reach_note}]\n{item_recent_ctx}" if reach_note else item_recent_ctx
             res = _call_local_whatsapp_ml({
                 "action": "query",
                 "chatKey": header_title,
@@ -3069,7 +3072,7 @@ def _handle_open_chat_if_needed(
                 "senderName": header_title,
                 "senderPhone": item_phone,
                 "messageText": q_text,
-                "recentChatContext": item_recent_ctx,
+                "recentChatContext": res_ctx,
                 "imageBase64": img_b64,
                 "pdfBase64": pdf_b64,
                 "pdfFileName": pdf_name,
@@ -3220,12 +3223,16 @@ def _handle_open_chat_if_needed(
                 out_texts = [str(b.get("text") or "").strip() for b in _list_chat_bubbles_with_direction(page) if b.get("dir") == "out" and b.get("text")]
                 last_out_prev = out_texts[-1] if out_texts else ""
                 q_disp = q_text or res.get("imageSummary", "") or "[Image Query]"
+                emp_ctx = str(res.get("employeeInternalContext") or "").strip()
+                if reach_note:
+                    emp_ctx = f"{emp_ctx}\n[Broadcast Provenance: {reach_note}]".strip()
                 state.setdefault("pending_human", {})[header_title] = {
                     "question": q_disp,
                     "imageSummary": res.get("imageSummary", ""),
                     "last_seen_out": last_out_prev,
                     "confidence": conf_score,
-                    "employeeInternalContext": res.get("employeeInternalContext", ""),
+                    "broadcastReachNote": reach_note,
+                    "employeeInternalContext": emp_ctx,
                     "employeeSuggestedDraft": res.get("employeeSuggestedDraft", ""),
                     "ts": time.time(),
                 }
@@ -3893,11 +3900,119 @@ def _collect_group_member_phones(
     return _collect_group_member_details(page, group_jid=group_jid, group_name=group_name, bubbles=bubbles).get("members", {})
 
 
+def _record_member_reach_provenance(
+    entries: List[Tuple[str, str]],
+    campaign_id: str,
+    channel: str,
+    group_name: str = "",
+    group_jid: str = "",
+    message_preview: str = "",
+) -> None:
+    """
+    Persists per-member broadcast reach provenance in MEMBER_REACH_HISTORY_PATH keyed by
+    10-digit phone so operators and bot queries can immediately identify WHICH Group
+    (or Direct chat) delivered the broadcast to that member even in future campaigns.
+    """
+    if not entries:
+        return
+    try:
+        history: Dict[str, Any] = {}
+        if os.path.exists(MEMBER_REACH_HISTORY_PATH):
+            try:
+                loaded = json.load(open(MEMBER_REACH_HISTORY_PATH, "r", encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    history = loaded
+            except Exception:
+                history = {}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_preview = str(message_preview or "").strip()[:160]
+        changed = False
+        for raw_phone, raw_name in entries:
+            p10 = re.sub(r"\D", "", str(raw_phone or ""))[-10:]
+            if len(p10) != 10:
+                continue
+            rec = history.get(p10)
+            if not isinstance(rec, dict):
+                rec = {
+                    "phone10": p10,
+                    "memberName": str(raw_name or p10),
+                    "allGroupNames": [],
+                    "history": [],
+                }
+            if raw_name and (not rec.get("memberName") or rec.get("memberName") == p10):
+                rec["memberName"] = str(raw_name)
+            rec["lastReachedAt"] = now_iso
+            rec["lastCampaignId"] = str(campaign_id or "")
+            rec["lastDeliveryChannel"] = channel
+            if group_name:
+                rec["lastGroupName"] = group_name
+                if group_jid:
+                    rec["lastGroupJid"] = group_jid
+                all_g = list(rec.get("allGroupNames") or [])
+                if group_name not in all_g:
+                    all_g.append(group_name)
+                rec["allGroupNames"] = all_g[-20:]
+            if clean_preview:
+                rec["lastMessagePreview"] = clean_preview
+            hist_list = list(rec.get("history") or [])
+            hist_list.insert(
+                0,
+                {
+                    "ts": now_iso,
+                    "campaignId": str(campaign_id or ""),
+                    "channel": channel,
+                    "groupName": group_name,
+                    "groupJid": group_jid,
+                    "messagePreview": clean_preview[:120],
+                },
+            )
+            rec["history"] = hist_list[:15]
+            history[p10] = rec
+            changed = True
+        if changed:
+            _write_json_atomic(MEMBER_REACH_HISTORY_PATH, history)
+    except Exception:
+        pass
+
+
+def _get_member_broadcast_reach_note(phone: str, state: Optional[Dict[str, Any]] = None) -> str:
+    """Returns verified human-readable reach provenance (which Group / Direct send) for a 10-digit phone."""
+    p10 = re.sub(r"\D", "", str(phone or ""))[-10:]
+    if len(p10) != 10:
+        return ""
+    if isinstance(state, dict):
+        all_cov = state.get("broadcast_group_covered_members", {})
+        if isinstance(all_cov, dict):
+            for cid in reversed(list(all_cov.keys())):
+                cmap = all_cov.get(cid)
+                if isinstance(cmap, dict) and p10 in cmap:
+                    info = cmap[p10]
+                    grp = str((info or {}).get("groupName") or "WhatsApp Group")
+                    ts_raw = str((info or {}).get("coveredAt") or "")[:19].replace("T", " ")
+                    return f"Reached via WhatsApp Group '{grp}'" + (f" ({ts_raw} UTC)" if ts_raw else "")
+    if os.path.exists(MEMBER_REACH_HISTORY_PATH):
+        try:
+            history = json.load(open(MEMBER_REACH_HISTORY_PATH, "r", encoding="utf-8"))
+            rec = history.get(p10) if isinstance(history, dict) else None
+            if isinstance(rec, dict):
+                ch = str(rec.get("lastDeliveryChannel") or "")
+                grp = str(rec.get("lastGroupName") or "")
+                ts_raw = str(rec.get("lastReachedAt") or "")[:19].replace("T", " ")
+                if ch == "group" and grp:
+                    return f"Reached via WhatsApp Group '{grp}'" + (f" ({ts_raw} UTC)" if ts_raw else "")
+                if ch == "direct":
+                    return "Reached via Direct Personal WhatsApp" + (f" ({ts_raw} UTC)" if ts_raw else "")
+        except Exception:
+            pass
+    return ""
+
+
 def _record_direct_sent_phone_for_campaign(
     campaign_id: str,
     phone: str,
     chat_title: str,
     state: Dict[str, Any],
+    message_preview: str = "",
 ) -> None:
     if not campaign_id:
         return
@@ -3913,6 +4028,12 @@ def _record_direct_sent_phone_for_campaign(
         "name": str(chat_title or p10),
         "sentAt": datetime.now(timezone.utc).isoformat(),
     }
+    _record_member_reach_provenance(
+        [(p10, str(chat_title or p10))],
+        campaign_id=campaign_id,
+        channel="direct",
+        message_preview=message_preview,
+    )
 
 
 def _get_campaign_covered_or_sent_phones(campaign_id: str, state: Dict[str, Any]) -> Dict[str, str]:
@@ -4048,9 +4169,11 @@ def _record_sent_group_coverage_and_dedupe_queue(
     group_name: str,
     queue: List[Dict[str, Any]],
     bubbles: Optional[List[Dict[str, Any]]] = None,
+    message_preview: str = "",
 ) -> int:
     """
-    After a Group receives the bulk message, records all its members and skips any pending
+    After a Group receives the bulk message, records all its members (including persistent group provenance
+    so future customer queries show WHICH group delivered the message) and skips any pending
     individual personal messages in the campaign queue for those members so no duplicate goes out.
     """
     if not campaign_id or not _should_skip_group_members_in_campaign():
@@ -4073,6 +4196,14 @@ def _record_sent_group_coverage_and_dedupe_queue(
                 "memberName": m_name,
                 "coveredAt": now_iso,
             }
+    _record_member_reach_provenance(
+        list(members.items()),
+        campaign_id=campaign_id,
+        channel="group",
+        group_name=group_name,
+        group_jid=group_jid,
+        message_preview=message_preview,
+    )
 
     # Update campaign coveredMembersCount
     try:
@@ -4360,7 +4491,7 @@ def _maybe_send_inbound_priority_broadcast(
     _record_sent_timestamp(state)
     _mark_target_handled_in_campaign(campaign_id, chat_title, clean_p, is_group, state)
     if not is_group and campaign_id:
-        _record_direct_sent_phone_for_campaign(campaign_id, clean_p, chat_title, state)
+        _record_direct_sent_phone_for_campaign(campaign_id, clean_p, chat_title, state, message_preview=msg_text[:140])
     if is_group and campaign_id:
         open_bubbles = _list_chat_bubbles_with_direction(page)
         _record_sent_group_coverage_and_dedupe_queue(
@@ -4372,6 +4503,7 @@ def _maybe_send_inbound_priority_broadcast(
             group_name=chat_title or str(matched_job.get("name") or ""),
             queue=queue,
             bubbles=open_bubbles,
+            message_preview=msg_text[:140],
         )
     _mark_campaign_completed_if_done(queue)
 
@@ -4733,7 +4865,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 if campaign_id:
                     _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
                     if not is_group_broadcast:
-                        _record_direct_sent_phone_for_campaign(campaign_id, target_phone, target_chat or str(job.get("name") or ""), state)
+                        _record_direct_sent_phone_for_campaign(campaign_id, target_phone, target_chat or str(job.get("name") or ""), state, message_preview=msg_text[:140])
             _record_sent_timestamp(state)
             state["next_notif_allowed_ts"] = time.time() + _next_human_variable_gap_sec()
             event_kind = (
@@ -4774,6 +4906,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                     group_name=target_chat or str(job.get("name") or ""),
                     queue=queue,
                     bubbles=open_bubbles,
+                    message_preview=msg_text[:140],
                 )
                 _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
                 _mark_campaign_completed_if_done(queue)
@@ -5152,6 +5285,7 @@ def run_whatsapp_qr_bot() -> None:
                                     and pre_phone not in vip_phones_10
                                     and not _is_vip_preview_row(row_preview_txt)
                                 ):
+                                    pre_reach_note = _get_member_broadcast_reach_note(pre_phone, state=state)
                                     pre_res = _call_local_whatsapp_ml({
                                         "action": "query",
                                         "chatKey": row_title_pre,
@@ -5159,6 +5293,7 @@ def run_whatsapp_qr_bot() -> None:
                                         "senderName": row_title_pre,
                                         "senderPhone": pre_phone,
                                         "messageText": preview_msg_pre,
+                                        "recentChatContext": f"[System Broadcast Provenance: {pre_reach_note}]" if pre_reach_note else "",
                                         "chatWasOpenedOnWhatsapp": False,
                                         "dryRun": True,
                                         "noCopy": True,
@@ -5167,6 +5302,9 @@ def run_whatsapp_qr_bot() -> None:
                                     pre_min = float(cfg.get("confidenceThreshold", 0.50))
                                     can_answer_pre = bool(pre_res.get("shouldReply") and str(pre_res.get("replyText") or "").strip() and pre_conf >= pre_min)
                                     if not can_answer_pre:
+                                        pre_emp_ctx = str(pre_res.get("employeeInternalContext") or "").strip()
+                                        if pre_reach_note:
+                                            pre_emp_ctx = f"{pre_emp_ctx}\n[Broadcast Provenance: {pre_reach_note}]".strip()
                                         state.setdefault("coordinator_unread_locks", {})[row_title_pre] = {
                                             "ts": now_unread_ts,
                                             "row_norm": _normalize_sidebar_row_preview(row_preview_txt),
@@ -5178,7 +5316,8 @@ def run_whatsapp_qr_bot() -> None:
                                             "imageSummary": "",
                                             "last_seen_out": "",
                                             "confidence": pre_conf,
-                                            "employeeInternalContext": pre_res.get("employeeInternalContext", ""),
+                                            "broadcastReachNote": pre_reach_note,
+                                            "employeeInternalContext": pre_emp_ctx,
                                             "employeeSuggestedDraft": pre_res.get("employeeSuggestedDraft", ""),
                                             "ts": now_unread_ts,
                                         }

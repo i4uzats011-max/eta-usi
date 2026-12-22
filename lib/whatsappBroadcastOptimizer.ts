@@ -11,6 +11,13 @@
  *    members have already received the message, and never send personally after group cover.
  */
 
+import fs from 'fs';
+import path from 'path';
+import {
+  personalizeBroadcastWithStyle,
+  type BroadcastLanguageMode,
+} from '@/lib/whatsappBroadcastPersonalizer';
+
 export interface OptimizerGroupInput {
   targetKey: string;
   groupJid?: string;
@@ -255,3 +262,453 @@ export function optimizeBroadcastCoveragePlan<
     },
   };
 }
+
+function readJsonSafeOpt<T>(filePath: string, fallback: T): T {
+  try {
+    if (fs.existsSync(filePath)) {
+      return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+    }
+  } catch {
+    // ignore transient read error
+  }
+  return fallback;
+}
+
+function writeJsonAtomicOpt(filePath: string, data: any): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function normalizePhoneOpt(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10 && /^[6-9]/.test(digits)) return `91${digits}`;
+  if (digits.length === 11 && /^1[3-9]\d{9}$/.test(digits)) return `86${digits}`;
+  if (digits.length >= 11 && digits.length <= 13) return digits;
+  return '';
+}
+
+function normGroupKeyOpt(s: string): string {
+  return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function loadGroupsFromDiskForUpgrade(dataDir: string, ownerLast10: string): OptimizerGroupInput[] {
+  const botState = readJsonSafeOpt<any>(path.join(dataDir, 'whatsapp_bot_state.json'), {});
+  const groupIntel = readJsonSafeOpt<any>(path.join(dataDir, 'whatsapp_group_intelligence.json'), {});
+  const knownChats = readJsonSafeOpt<any[]>(path.join(dataDir, 'whatsapp_known_chats.json'), []);
+
+  const groupMap = new Map<string, OptimizerGroupInput>();
+  const upsertGroup = (opts: { groupJid?: string; name?: string; chatKey?: string; source?: string; hasIncomingText?: boolean }) => {
+    const cleanName = String(opts.name || opts.chatKey || '').trim();
+    const rawJid = String(opts.groupJid || '').trim();
+    if (!cleanName || /^whatsapp client$/i.test(cleanName)) return;
+    if (/^\+?\d[\d\s\-().]{6,}$/.test(cleanName) && !rawJid.endsWith('@g.us')) return;
+    const dedupeKey = rawJid && rawJid.endsWith('@g.us') ? rawJid.toLowerCase() : `name:${normGroupKeyOpt(cleanName)}`;
+    const nameKey = `name:${normGroupKeyOpt(cleanName)}`;
+    const existing = groupMap.get(dedupeKey) || groupMap.get(nameKey);
+    if (!existing) {
+      groupMap.set(dedupeKey, {
+        targetKey: `grp:${rawJid || cleanName}`,
+        groupJid: rawJid.endsWith('@g.us') ? rawJid : '',
+        chatKey: cleanName,
+        name: cleanName,
+        source: opts.source || 'whatsapp_group',
+        hasIncomingText: Boolean(opts.hasIncomingText),
+        isSavedContact: true,
+        preferredLang: '',
+        priorityTier: 1,
+        priorityLabel: 'Group Chat (1st)',
+      });
+    } else if (rawJid && rawJid.endsWith('@g.us') && !existing.groupJid) {
+      existing.groupJid = rawJid;
+    }
+  };
+
+  if (groupIntel?.groups && typeof groupIntel.groups === 'object') {
+    for (const [jid, gObj] of Object.entries<any>(groupIntel.groups)) {
+      const gName = String(gObj?.groupName || gObj?.name || '').trim();
+      if (!gName || gName === jid) continue;
+      upsertGroup({
+        groupJid: String(gObj?.groupJid || jid),
+        name: gName,
+        chatKey: gName,
+        source: 'group_intelligence',
+        hasIncomingText: Number(gObj?.participantCount || 0) > 0,
+      });
+    }
+  }
+  if (botState?.known_group_chats && typeof botState.known_group_chats === 'object') {
+    for (const gName of Object.keys(botState.known_group_chats)) {
+      upsertGroup({ name: gName, chatKey: gName, source: 'known_group_chats', hasIncomingText: true });
+    }
+  }
+  for (const kc of knownChats) {
+    const nm = String(kc?.name || kc?.chatKey || '').trim();
+    if (kc?.isGroup || kc?.groupJid) {
+      upsertGroup({ groupJid: String(kc?.groupJid || ''), name: nm, chatKey: String(kc?.chatKey || nm), source: 'whatsapp_sidebar_group', hasIncomingText: true });
+    }
+  }
+
+  const byJid = new Map<string, Set<string>>();
+  const byName = new Map<string, Set<string>>();
+  const ownerJids = new Set<string>();
+  const ownerNames = new Set<string>();
+  if (groupIntel?.participants && typeof groupIntel.participants === 'object') {
+    for (const pObj of Object.values<any>(groupIntel.participants)) {
+      const p10 = String(pObj?.phone10 || '').replace(/\D/g, '').slice(-10);
+      const jids = Array.isArray(pObj?.groupJids) ? pObj.groupJids.map((x: any) => String(x).trim().toLowerCase()).filter(Boolean) : [];
+      const names = Array.isArray(pObj?.groupNames) ? pObj.groupNames.map((x: any) => normGroupKeyOpt(String(x))).filter(Boolean) : [];
+      if (p10.length !== 10) continue;
+      if (ownerLast10 && p10 === ownerLast10) {
+        jids.forEach((j: string) => ownerJids.add(j));
+        names.forEach((n: string) => ownerNames.add(n));
+        continue;
+      }
+      jids.forEach((j: string) => {
+        if (!byJid.has(j)) byJid.set(j, new Set());
+        byJid.get(j)!.add(p10);
+      });
+      names.forEach((n: string) => {
+        if (!byName.has(n)) byName.set(n, new Set());
+        byName.get(n)!.add(p10);
+      });
+    }
+  }
+
+  const metaCount = new Map<string, number>();
+  if (groupIntel?.groups && typeof groupIntel.groups === 'object') {
+    for (const [jid, gObj] of Object.entries<any>(groupIntel.groups)) {
+      const cnt = Number(gObj?.participantCount || gObj?.memberCount || gObj?.size || 0);
+      if (cnt > 0) {
+        metaCount.set(String(jid).trim().toLowerCase(), cnt);
+        const gn = normGroupKeyOpt(String(gObj?.groupName || gObj?.name || ''));
+        if (gn) metaCount.set(`name:${gn}`, cnt);
+      }
+    }
+  }
+
+  return Array.from(groupMap.values())
+    .map((g) => {
+      const jidK = String(g.groupJid || '').trim().toLowerCase();
+      const nameK = normGroupKeyOpt(g.name);
+      const members = new Set<string>();
+      if (jidK && byJid.has(jidK)) byJid.get(jidK)!.forEach((p) => members.add(p));
+      if (nameK && byName.has(nameK)) byName.get(nameK)!.forEach((p) => members.add(p));
+      const memberPhones10 = Array.from(members);
+      const mc = metaCount.get(jidK) || metaCount.get(`name:${nameK}`) || 0;
+      const ownSeen = (jidK && ownerJids.has(jidK)) || (nameK && ownerNames.has(nameK));
+      return {
+        ...g,
+        memberPhones10,
+        memberCount: Math.max(memberPhones10.length, mc),
+        unresolvedCount: mc > 0 ? Math.max(0, mc - memberPhones10.length - (ownSeen ? 1 : 0)) : 0,
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Upgrades any already-running PUBLIC_BROADCAST queue in place with the ML Set-Cover
+ * Optimizer (Groups First -> Group-Member Dedup -> Non-Group Stage-2 Contacts),
+ * preserving all already-sent contacts and seeding persistent reach history.
+ */
+export function runActiveCampaignOptimizerUpgrade(params: {
+  dataDir?: string;
+  username?: string;
+  includeGroups?: boolean;
+  templateText?: string;
+  languageMode?: string;
+  discoveredGroups?: OptimizerGroupInput[];
+  discoveredContacts?: OptimizerContactInput[];
+}) {
+  const dataDir = params.dataDir || path.join(process.cwd(), 'ml_customs', 'data');
+  const queuePath = path.join(dataDir, 'whatsapp_notification_queue.json');
+  const logPath = path.join(dataDir, 'whatsapp_broadcast_log.json');
+  const campPath = path.join(dataDir, 'whatsapp_broadcast_campaign.json');
+  const statePath = path.join(dataDir, 'whatsapp_bot_state.json');
+  const qrPath = path.join(dataDir, 'whatsapp_qr_status.json');
+  const histPath = path.join(dataDir, 'whatsapp_member_reach_history.json');
+
+  const queueAll = readJsonSafeOpt<any[]>(queuePath, []);
+  const pendingBc = queueAll.filter((j) => j?.kind === 'PUBLIC_BROADCAST');
+  if (pendingBc.length === 0) {
+    return { success: false as const, error: 'Koi active pending broadcast campaign nahi mila.' };
+  }
+
+  const otherQueue = queueAll.filter((j) => j?.kind !== 'PUBLIC_BROADCAST');
+  const botState = readJsonSafeOpt<any>(statePath, {});
+  const qrStatus = readJsonSafeOpt<any>(qrPath, {});
+  const prevCamp = readJsonSafeOpt<any>(campPath, null);
+  const existingLogs = readJsonSafeOpt<any[]>(logPath, []);
+  const rawOwner = String(qrStatus?.accountOwnerPhone || botState?.account_owner_phone || '').replace(/\D/g, '');
+  const ownerPhoneDigits = normalizePhoneOpt(rawOwner) || rawOwner;
+  const ownerLast10 = ownerPhoneDigits.length >= 10 ? ownerPhoneDigits.slice(-10) : '';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date().toISOString();
+  const campaignId = String(
+    prevCamp?.campaignId || pendingBc.find((j) => j?.campaignId)?.campaignId || `camp_opt_${nowSec}`
+  );
+  const messageText = String(
+    params.templateText ||
+      prevCamp?.templateText ||
+      pendingBc.find((j) => j?.templateText)?.templateText ||
+      pendingBc[0]?.messageText ||
+      ''
+  ).trim();
+  if (!messageText) {
+    return { success: false as const, error: 'Active queue mein message template nahi mila.' };
+  }
+
+  const alreadySentPhones10 = new Set<string>();
+  const sentPhoneMeta: Record<string, { name: string; sentAt: string }> = {
+    ...(botState?.broadcast_campaign_sent_phones?.[campaignId] || {}),
+  };
+  const handledMap: Record<string, number> = {
+    ...(botState?.broadcast_campaign_handled?.[campaignId] || {}),
+  };
+  const upgradedOldLogs = existingLogs.map((row) => {
+    if (!row || typeof row !== 'object') return row;
+    const r = row.campaignId ? row : { ...row, campaignId };
+    const isGrp = r.targetType === 'group' || Boolean(r.isGroup);
+    const p10 = String(r.phone || '').replace(/\D/g, '').slice(-10);
+    if (r.status === 'sent' && !isGrp && p10.length === 10) {
+      alreadySentPhones10.add(p10);
+      sentPhoneMeta[p10] = { name: String(r.name || p10), sentAt: String(r.processedAt || nowIso) };
+      handledMap[`num:${p10}`] = nowSec;
+    } else if (r.status === 'not_sent' && !isGrp && p10.length === 10) {
+      handledMap[`num:${p10}`] = nowSec;
+    }
+    return r;
+  });
+
+  const baseGroups =
+    Array.isArray(params.discoveredGroups) && params.discoveredGroups.length > 0
+      ? params.discoveredGroups
+      : loadGroupsFromDiskForUpgrade(dataDir, ownerLast10);
+  const includeGroups = params.includeGroups !== false;
+  const groupsToUse: OptimizerGroupInput[] = includeGroups ? [...baseGroups] : [];
+  const groupKeys = new Set<string>();
+  for (const g of groupsToUse) {
+    if (g.groupJid) groupKeys.add(g.groupJid.toLowerCase());
+    groupKeys.add(normGroupKeyOpt(g.name));
+  }
+
+  const contactByP10 = new Map<string, OptimizerContactInput>();
+  for (const c of params.discoveredContacts || []) {
+    const p10 = normPhone10(c.phone);
+    if (p10) contactByP10.set(p10, c);
+  }
+
+  const remainingContacts: OptimizerContactInput[] = [];
+  const seenNum10 = new Set<string>();
+  for (const jb of pendingBc) {
+    const isGrp = jb?.targetType === 'group' || Boolean(jb?.isGroup);
+    if (isGrp) {
+      const k = normGroupKeyOpt(jb?.groupJid || jb?.name || jb?.chatKey || '');
+      if (includeGroups && k && !groupKeys.has(k)) {
+        groupsToUse.push({
+          targetKey: `grp:${jb?.groupJid || jb?.chatKey}`,
+          groupJid: String(jb?.groupJid || ''),
+          chatKey: String(jb?.chatKey || jb?.name || ''),
+          name: String(jb?.name || jb?.chatKey || ''),
+          memberPhones10: Array.isArray(jb?.memberPhones10) ? jb.memberPhones10 : [],
+          unresolvedCount: Number(jb?.unresolvedCount || 0),
+          priorityTier: 1,
+          priorityLabel: 'Group Chat (1st)',
+        });
+      }
+      continue;
+    }
+    const rawP = normalizePhoneOpt(String(jb?.phone || jb?.verifiedPhone || ''));
+    const p10 = rawP.slice(-10);
+    if (!p10 || (ownerLast10 && p10 === ownerLast10) || alreadySentPhones10.has(p10) || seenNum10.has(p10)) {
+      continue;
+    }
+    seenNum10.add(p10);
+    const enriched = contactByP10.get(p10);
+    remainingContacts.push(
+      enriched || {
+        targetKey: `num:${p10}`,
+        phone: rawP,
+        chatKey: String(jb?.chatKey || jb?.name || rawP),
+        name: String(jb?.name || jb?.chatKey || `+${rawP}`),
+        hasIncomingText: Boolean(jb?.hasIncomingText),
+        isSavedContact: Boolean(jb?.isSavedContact),
+        preferredLang: String(jb?.preferredLang || ''),
+        priorityTier: Number(jb?.priorityTier) >= 2 && Number(jb?.priorityTier) <= 4 ? Number(jb.priorityTier) : 3,
+        priorityLabel: String(jb?.priorityLabel || 'Active Campaign Contact'),
+      }
+    );
+  }
+
+  const coveragePlan = optimizeBroadcastCoveragePlan({
+    groups: groupsToUse,
+    contacts: remainingContacts,
+    alreadyCoveredPhones10: alreadySentPhones10,
+    skipGroupMembers: true,
+  });
+  const rankMap = new Map<string, { coverRank: number; expectedNewMembers: number }>();
+  for (const rg of coveragePlan.orderedGroups) {
+    rankMap.set(rg.group.targetKey, { coverRank: rg.coverRank, expectedNewMembers: rg.newMembersCovered });
+  }
+  const rankedSorted: Array<(OptimizerGroupInput | OptimizerContactInput) & { targetType: 'group' | 'contact' }> = [
+    ...coveragePlan.orderedGroups.map((rg) => ({ ...rg.group, targetType: 'group' as const })),
+    ...coveragePlan.orderedContacts.map((c) => ({ ...c, targetType: 'contact' as const })),
+  ];
+
+  const rawLang = String(prevCamp?.languageMode || params.languageMode || 'auto_mix').trim().toLowerCase();
+  const languageMode: BroadcastLanguageMode =
+    rawLang === 'hindi' || rawLang === 'hinglish' || rawLang === 'casual_english' || rawLang === 'proper_english'
+      ? rawLang
+      : 'auto_mix';
+
+  const newQueuedJobs: any[] = [];
+  const newQueuedLogs: any[] = [];
+  let qIdx = 0;
+  let grpCount = 0;
+  let cntCount = 0;
+  const actor = String(params.username || prevCamp?.createdBy || 'system_optimizer');
+  for (const item of rankedSorted) {
+    const isGroup = item.targetType === 'group';
+    const grpItem = isGroup ? (item as OptimizerGroupInput) : null;
+    const cntItem = !isGroup ? (item as OptimizerContactInput) : null;
+    const rankInfo = isGroup ? rankMap.get(item.targetKey) : undefined;
+    const phoneStr = cntItem ? cntItem.phone : '';
+    const jobId = `bc_${nowSec}_${qIdx}_${isGroup ? `grp_${qIdx}` : `num_${phoneStr.slice(-10)}`}`;
+    const personalized = personalizeBroadcastWithStyle(
+      messageText,
+      {
+        name: item.name,
+        phone: phoneStr,
+        contactRefPhone: ownerPhoneDigits,
+        chatKey: item.chatKey,
+        isGroup,
+        hasIncomingText: item.hasIncomingText,
+        isSavedContact: item.isSavedContact,
+        preferredLang: item.preferredLang,
+      },
+      qIdx + 50,
+      languageMode
+    );
+    newQueuedJobs.push({
+      jobId,
+      campaignId,
+      kind: 'PUBLIC_BROADCAST',
+      source: 'PUBLIC_BROADCAST_1BY1',
+      targetType: item.targetType,
+      isGroup,
+      allowGroupBroadcast: isGroup,
+      groupJid: grpItem?.groupJid || '',
+      memberPhones10: grpItem ? grpItem.memberPhones10 || [] : undefined,
+      unresolvedCount: grpItem ? Number(grpItem.unresolvedCount || 0) : undefined,
+      coverRank: rankInfo?.coverRank ?? null,
+      expectedNewMembers: rankInfo?.expectedNewMembers ?? null,
+      partyVerified100Pct: true,
+      chatKey: item.chatKey,
+      phone: phoneStr,
+      contactRefPhone: ownerPhoneDigits,
+      usesOwnerContactRef: true,
+      name: item.name,
+      priorityTier: item.priorityTier || (isGroup ? 1 : 4),
+      priorityLabel: item.priorityLabel || (isGroup ? 'Group Chat (1st)' : 'Number'),
+      hasIncomingText: Boolean(item.hasIncomingText),
+      isSavedContact: Boolean(item.isSavedContact),
+      preferredLang: item.preferredLang || '',
+      languageMode,
+      languageStyle: personalized.languageStyle,
+      templateText: messageText,
+      messageText: personalized.messageText,
+      wasPersonalized: true,
+      notBeforeTs: nowSec,
+      retries: 0,
+      queuedBy: actor,
+      queuedAt: nowIso,
+    });
+    newQueuedLogs.push({
+      jobId,
+      campaignId,
+      targetType: item.targetType,
+      name: item.name,
+      phone: phoneStr,
+      groupJid: grpItem?.groupJid || '',
+      chatKey: item.chatKey,
+      priorityTier: item.priorityTier || (isGroup ? 1 : 4),
+      priorityLabel: item.priorityLabel || (isGroup ? 'Group Chat (1st)' : 'Number'),
+      languageStyle: personalized.languageStyle,
+      hasIncomingText: Boolean(item.hasIncomingText),
+      isSavedContact: Boolean(item.isSavedContact),
+      messagePreview: personalized.messageText.slice(0, 140),
+      status: 'queued',
+      sentOrder: null,
+      inboundPrioritized: false,
+      reason: isGroup ? 'Queued (ML Stage 1: Group Set-Cover)' : 'Queued (ML Stage 2: Number)',
+      queuedAt: nowIso,
+      processedAt: null,
+    });
+    qIdx++;
+    if (isGroup) grpCount++;
+    else cntCount++;
+  }
+
+  const finalLogs = [
+    ...upgradedOldLogs.filter((r) => r?.status === 'sent' || r?.status === 'not_sent'),
+    ...newQueuedLogs,
+  ].slice(0, 1500);
+  botState.broadcast_campaign_sent_phones = {
+    ...(botState.broadcast_campaign_sent_phones || {}),
+    [campaignId]: sentPhoneMeta,
+  };
+  botState.broadcast_campaign_handled = {
+    ...(botState.broadcast_campaign_handled || {}),
+    [campaignId]: handledMap,
+  };
+  writeJsonAtomicOpt(statePath, botState);
+  writeJsonAtomicOpt(queuePath, [...otherQueue, ...newQueuedJobs]);
+  writeJsonAtomicOpt(logPath, finalLogs);
+  try {
+    const reachHist = readJsonSafeOpt<Record<string, any>>(histPath, {});
+    for (const [p10, sInfo] of Object.entries<any>(sentPhoneMeta)) {
+      const prevRec = reachHist[p10] || { phone10: p10, memberName: sInfo?.name || p10, allGroupNames: [], history: [] };
+      prevRec.lastReachedAt = prevRec.lastReachedAt || String(sInfo?.sentAt || nowIso);
+      prevRec.lastCampaignId = campaignId;
+      prevRec.lastDeliveryChannel = prevRec.lastDeliveryChannel || 'direct';
+      reachHist[p10] = prevRec;
+    }
+    writeJsonAtomicOpt(histPath, reachHist);
+  } catch {
+    // non-fatal
+  }
+  writeJsonAtomicOpt(campPath, {
+    campaignId,
+    status: 'active',
+    templateText: messageText,
+    languageMode,
+    contactRefPhone: ownerPhoneDigits,
+    includeGroups,
+    includeContacts: true,
+    prioritizeInboundReplies: true,
+    skipGroupMembers: true,
+    coveredMembersCount: Object.keys(botState?.broadcast_group_covered_members?.[campaignId] || {}).length,
+    optimizationPlan: coveragePlan.stats,
+    totalQueued: qIdx,
+    groupsTotal: grpCount,
+    contactsTotal: cntCount,
+    createdBy: prevCamp?.createdBy || actor,
+    createdAt: prevCamp?.createdAt || nowIso,
+    upgradedAt: nowIso,
+    revokedAt: null,
+    completedAt: null,
+  });
+
+  return {
+    success: true as const,
+    upgraded: true,
+    campaignId,
+    preservedAlreadySent: alreadySentPhones10.size,
+    groupsQueued: grpCount,
+    contactsQueued: cntCount,
+    optimizationPlan: coveragePlan.stats,
+  };
+}
+

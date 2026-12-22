@@ -97,6 +97,20 @@ export interface BroadcastStatsRow {
   processedAt: string | null;
 }
 
+export interface BroadcastMemberReachRow {
+  phone10: string;
+  phone: string;
+  name: string;
+  status: 'reached_group' | 'reached_direct' | 'unreached';
+  viaGroupName: string;
+  viaGroupJid: string;
+  allGroupNames: string[];
+  reachedAt: string | null;
+  previousGroupName?: string;
+  messagePreview?: string;
+  belongsToGroups?: string[];
+}
+
 export interface BroadcastStatsData {
   summary: {
     total: number;
@@ -131,6 +145,7 @@ export interface BroadcastStatsData {
   };
   campaign?: BroadcastCampaignInfo | null;
   rows: BroadcastStatsRow[];
+  memberReachList?: BroadcastMemberReachRow[];
 }
 
 interface Props {
@@ -223,6 +238,8 @@ export default function WhatsappBulkCampaignTab({
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'sent' | 'queued' | 'inbound' | 'covered_group' | 'not_sent'>('all');
   const [logSearch, setLogSearch] = useState('');
+  const [logViewMode, setLogViewMode] = useState<'queue_log' | 'member_reach'>('queue_log');
+  const [memberReachFilter, setMemberReachFilter] = useState<'all' | 'reached_group' | 'reached_direct' | 'unreached'>('all');
 
   const loadAllTargets = useCallback(async (selectAllOnLoad = false) => {
     setLoadingTargets(true);
@@ -616,6 +633,21 @@ export default function WhatsappBulkCampaignTab({
       );
     });
   }, [broadcastStats?.rows, logFilter, logSearch]);
+
+  const filteredMemberReachRows = useMemo(() => {
+    const list = broadcastStats?.memberReachList || [];
+    const q = logSearch.trim().toLowerCase();
+    return list.filter((m) => {
+      if (memberReachFilter !== 'all' && m.status !== memberReachFilter) return false;
+      if (!q) return true;
+      return (
+        m.name.toLowerCase().includes(q) ||
+        m.phone10.includes(q) ||
+        m.viaGroupName.toLowerCase().includes(q) ||
+        (m.belongsToGroups || []).some((g) => g.toLowerCase().includes(q))
+      );
+    });
+  }, [broadcastStats?.memberReachList, memberReachFilter, logSearch]);
 
   const ownerPhoneDisplay = accountOwnerPhone ? `+${accountOwnerPhone}` : 'Detecting on connect...';
 
@@ -1362,6 +1394,34 @@ export default function WhatsappBulkCampaignTab({
             </div>
           </div>
 
+          {/* Sub-view Switcher: Delivery Queue Log vs Per-Member Reach Provenance Lookup */}
+          <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => setLogViewMode('queue_log')}
+              className={`flex-1 px-3 py-1.5 rounded-lg cursor-pointer transition ${
+                logViewMode === 'queue_log'
+                  ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-200'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              📋 Delivery Log ({totalInLog})
+            </button>
+            <button
+              type="button"
+              onClick={() => setLogViewMode('member_reach')}
+              className={`flex-1 px-3 py-1.5 rounded-lg cursor-pointer transition ${
+                logViewMode === 'member_reach'
+                  ? 'bg-indigo-500/20 border border-indigo-500/40 text-indigo-200'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              👥 Member Reach Source ({(broadcastStats?.memberReachList || []).length})
+            </button>
+          </div>
+
+          {logViewMode === 'queue_log' ? (
+          <>
           {/* Log Status Filter Pills + Search */}
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-1 text-[11px] font-bold">
@@ -1561,6 +1621,127 @@ export default function WhatsappBulkCampaignTab({
               })
             )}
           </div>
+          </>
+          ) : (
+          <>
+            {/* Member Reach Provenance Filter + Search (shows exact Group for future queries) */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setMemberReachFilter('all')}
+                  className={`px-2 py-1 rounded-lg border cursor-pointer ${
+                    memberReachFilter === 'all'
+                      ? 'bg-slate-700 border-slate-500 text-white'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  All Members ({summary?.totalMembersCount ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemberReachFilter('reached_group')}
+                  className={`px-2 py-1 rounded-lg border cursor-pointer ${
+                    memberReachFilter === 'reached_group'
+                      ? 'bg-indigo-500/25 border-indigo-400 text-indigo-200'
+                      : 'bg-indigo-950/30 border-indigo-900/60 text-indigo-300'
+                  }`}
+                >
+                  ✓ Via Group ({summary?.reachedViaGroupsCount ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemberReachFilter('reached_direct')}
+                  className={`px-2 py-1 rounded-lg border cursor-pointer ${
+                    memberReachFilter === 'reached_direct'
+                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                      : 'bg-emerald-950/30 border-emerald-900/60 text-emerald-300'
+                  }`}
+                >
+                  ✓ Direct ({summary?.reachedDirectCount ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemberReachFilter('unreached')}
+                  className={`px-2 py-1 rounded-lg border cursor-pointer ${
+                    memberReachFilter === 'unreached'
+                      ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                      : 'bg-amber-950/30 border-amber-900/60 text-amber-300'
+                  }`}
+                >
+                  ⏳ Unreached ({summary?.unreachedMembersCount ?? 0})
+                </button>
+              </div>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
+                <input
+                  type="text"
+                  value={logSearch}
+                  onChange={(e) => setLogSearch(e.target.value)}
+                  placeholder="Kisi member ko kis Group mein msg gaya — Name, Phone, ya Group search karein..."
+                  className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white outline-none focus:border-indigo-400"
+                />
+              </div>
+            </div>
+
+            <div className="max-h-[520px] overflow-y-auto space-y-2 pr-1">
+              {filteredMemberReachRows.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500 font-mono">
+                  Is filter mein koi member record nahi hai.
+                </div>
+              ) : (
+                filteredMemberReachRows.slice(0, 250).map((m) => (
+                  <div
+                    key={m.phone10}
+                    className={`p-3 rounded-xl border text-xs space-y-1.5 ${
+                      m.status === 'reached_group'
+                        ? 'bg-indigo-500/10 border-indigo-500/35'
+                        : m.status === 'reached_direct'
+                        ? 'bg-emerald-500/10 border-emerald-500/30'
+                        : 'bg-slate-950 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                        {m.status === 'reached_group' ? (
+                          <span className="px-2 py-0.5 rounded-md bg-indigo-500/25 border border-indigo-400/50 text-indigo-200 font-black font-mono text-[10px] shrink-0">
+                            VIA GROUP: {m.viaGroupName} ✓
+                          </span>
+                        ) : m.status === 'reached_direct' ? (
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-500 text-slate-950 font-black font-mono text-[10px] shrink-0">
+                            DIRECT PERSONAL ✓
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-300 font-black font-mono text-[10px] shrink-0">
+                            UNREACHED ⏳
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                        {m.reachedAt ? formatIstTime(m.reachedAt) : 'Pending'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-white truncate">{m.name}</span>
+                      <span className="font-mono text-[11px] text-cyan-300 shrink-0">+{m.phone}</span>
+                    </div>
+                    {m.belongsToGroups && m.belongsToGroups.length > 0 && (
+                      <div className="text-[10px] text-slate-400">
+                        Groups roster: {m.belongsToGroups.slice(0, 4).join(', ')}
+                        {m.belongsToGroups.length > 4 ? ` (+${m.belongsToGroups.length - 4} more)` : ''}
+                      </div>
+                    )}
+                    {m.previousGroupName && (
+                      <div className="text-[10px] text-purple-300">
+                        Pichli baar reached via Group: {m.previousGroupName}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+          )}
         </div>
         )}
       </div>
