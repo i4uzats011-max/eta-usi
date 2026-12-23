@@ -21,10 +21,23 @@ export async function GET(req: NextRequest) {
     if (!containerQuery) {
       const allContainers = await Container.find()
         .sort({ createdAt: -1 })
-        .select('container containerNumber status shipmentCount isDelivered loadingDate startDate')
+        .select('container containerNumber status planStatus shipmentCount isDelivered deliveryDate manualDeliveryConfirmed loadingDate startDate')
         .lean();
 
-      return NextResponse.json({ success: true, containers: allContainers });
+      const normalized = allContainers.map((c: any) => {
+        const deliv = Boolean(
+          c?.isDelivered ||
+            /^delivered$/i.test(String(c?.status || '')) ||
+            (c?.deliveryDate && String(c.deliveryDate).trim() && !/^(—|-|n\/a|pending|in transit)$/i.test(String(c.deliveryDate).trim()))
+        );
+        return {
+          ...c,
+          isDelivered: deliv,
+          status: deliv ? (c?.status && /deliver/i.test(String(c.status)) ? c.status : 'Delivered') : (c?.status || 'In Transit'),
+        };
+      });
+
+      return NextResponse.json({ success: true, containers: normalized });
     }
 
     // Match container by alias or partial number (e.g. '208' matches 'USSI-208', 'USI-208')

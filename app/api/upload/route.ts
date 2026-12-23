@@ -1505,15 +1505,19 @@ export async function POST(req: NextRequest) {
         }
         if (!resolvedShippingLine) resolvedShippingLine = 'MSC';
 
+        const preserveDelivered = Boolean(
+          existingC?.isDelivered || /^delivered$/i.test(String(existingC?.status || ''))
+        );
+
         const containerSetFields: any = {
           container: cAlias,
           planNumber: cAlias,
           containerNumber: finalActualNumber,
           shippingLine: resolvedShippingLine,
           warehouse: containerWh,
-          planStatus: finalIsFinalized ? 'Finalized' : 'Loaded',
+          planStatus: preserveDelivered ? 'Delivered' : finalIsFinalized ? 'Finalized' : 'Loaded',
           isFinalized: finalIsFinalized,
-          status: 'Loaded',
+          status: preserveDelivered ? (existingC?.status || 'Delivered') : 'Loaded',
         };
 
         if (finalBlNumber) {

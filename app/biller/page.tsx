@@ -1608,25 +1608,6 @@ export default function BillerPortalPage() {
       const contToUse = overrideContainer !== undefined ? overrideContainer : singleContainer;
       if (contToUse && contToUse !== 'all') {
         queryParams.set('container', contToUse);
-
-        // Prompt if container is not delivered yet
-        const cleanCont = contToUse.trim().toLowerCase();
-        const foundCont = containersList.find(
-          (c: any) =>
-            (c.container && c.container.toLowerCase() === cleanCont) ||
-            (c.containerNumber && c.containerNumber.toLowerCase() === cleanCont)
-        );
-        const isAlreadyDelivered = Boolean(
-          foundCont?.isDelivered ||
-          (foundCont?.status && foundCont.status.toLowerCase().includes('deliver')) ||
-          confirmedDeliveredContainers.has(cleanCont)
-        );
-
-        if (!isAlreadyDelivered) {
-          setDeliveryModalContainer(foundCont?.container || contToUse.trim());
-          setDeliveryModalReceipt(cleanMarka);
-          setShowDeliveryModal(true);
-        }
       }
       queryParams.set('marka', cleanMarka);
 
@@ -1638,9 +1619,21 @@ export default function BillerPortalPage() {
         if (data.container) setContainerAlias(data.container);
         if (contToUse && contToUse !== 'all') {
           const resolvedName = (data.container || contToUse).trim();
-          if (data.isDelivered) {
+          const resolvedDelivered = Boolean(
+            data.isDelivered || confirmedDeliveredContainers.has(resolvedName.toLowerCase())
+          );
+          if (resolvedDelivered) {
             setConfirmedDeliveredContainers((prev) => new Set(prev).add(resolvedName.toLowerCase()));
-          } else if (!confirmedDeliveredContainers.has(resolvedName.toLowerCase())) {
+            setContainersList((prev) =>
+              prev.map((c: any) =>
+                c.container?.toLowerCase() === resolvedName.toLowerCase() ||
+                c.containerNumber?.toLowerCase() === resolvedName.toLowerCase()
+                  ? { ...c, isDelivered: true, status: 'Delivered' }
+                  : c
+              )
+            );
+            setShowDeliveryModal(false);
+          } else {
             setDeliveryModalContainer(resolvedName);
             setDeliveryModalReceipt(cleanMarka);
             setShowDeliveryModal(true);
