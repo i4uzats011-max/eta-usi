@@ -1478,18 +1478,25 @@ def _clear_search_filter(page: Any) -> None:
 
 
 def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] = None) -> bool:
+    last_diag = ""
     try:
         _close_stray_attachment_preview(page)
         search_box = None
+        search_sel_used = ""
         for s_sel in (
             'div[contenteditable="true"][data-tab="3"]',
             '#side div[contenteditable="true"][role="textbox"]',
+            'div[aria-label*="Search input" i]',
             'div[aria-label*="Search" i][contenteditable="true"]',
+            '#side input',
         ):
             loc = page.locator(s_sel).first
             if loc.count() > 0:
                 search_box = loc
+                search_sel_used = s_sel
                 break
+        if search_box is None:
+            print(f"[SEARCH DIAG] '{chat_name}': NO search_box matched", flush=True)
         if search_box is not None:
             raw_want = str(chat_name or "").strip()
             want_norm = _norm_title_cmp(raw_want)
@@ -1579,6 +1586,25 @@ def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] =
                     except Exception:
                         continue
                 scored_rows.sort(key=lambda x: x[0], reverse=True)
+                seen_row_titles: List[str] = []
+                for idx_dbg in range(min(4, cnt)):
+                    try:
+                        sp_dbg = rows.nth(idx_dbg).locator("span[title]").first
+                        if sp_dbg.count() > 0:
+                            seen_row_titles.append(str(sp_dbg.get_attribute("title") or "")[:32])
+                        else:
+                            seen_row_titles.append(re.sub(r"\s+", " ", (rows.nth(idx_dbg).inner_text() or ""))[:32])
+                    except Exception:
+                        pass
+                typed_now = ""
+                try:
+                    typed_now = re.sub(r"\s+", " ", (search_box.inner_text() or search_box.input_value() or "")).strip()[:40]
+                except Exception:
+                    try:
+                        typed_now = re.sub(r"\s+", " ", (search_box.inner_text() or "")).strip()[:40]
+                    except Exception:
+                        pass
+                last_diag = f"sel={search_sel_used} q={q_str!r} box={typed_now!r} cnt={cnt} scored={len(scored_rows)} sample={seen_row_titles}"
                 for _sc, cand_row in scored_rows[:3]:
                     if cand_row.count() == 0:
                         continue
@@ -1586,16 +1612,20 @@ def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] =
                     time.sleep(1.1)
                     if expect_group is True:
                         hdr = _extract_open_chat_title(page)
-                        if _is_open_chat_group(page, header_title=hdr):
+                        is_grp_hdr = _is_open_chat_group(page, header_title=hdr)
+                        if is_grp_hdr:
                             return True
+                        last_diag += f" | clicked={hdr!r} is_grp=False"
                         continue
                     return True
                 if expect_group is None and cnt > 0 and rows.first.count() > 0:
                     rows.first.click()
                     time.sleep(1.1)
                     return True
-    except Exception:
-        pass
+        if last_diag:
+            print(f"[SEARCH DIAG MISS] want={chat_name!r} expect_group={expect_group} -> {last_diag}", flush=True)
+    except Exception as exc:
+        print(f"[SEARCH DIAG EXC] want={chat_name!r}: {exc}", flush=True)
     finally:
         _clear_search_filter(page)
     return False
@@ -3797,7 +3827,12 @@ def _try_pair_with_phone_number(page: Any, raw_phone: str) -> tuple[bool, str]:
         return False, f"Pairing error: {str(exc)[:100]}"
 
 
-def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to_db: bool = True) -> None:
+def _snapshot_known_chats_from_sidebar(
+    page: Any,
+    owner_phone: str = "",
+    sync_to_db: bool = True,
+    state: Optional[Dict[str, Any]] = None,
+) -> None:
     """Scrolls WhatsApp sidebar to scrape ALL contact names & mobile numbers, saving them tagged by owner_phone."""
     try:
         seen: Dict[str, Any] = {}
@@ -3839,7 +3874,8 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                             }
             except Exception:
                 pass
-        known_grp_state_norm = {_norm_title_cmp(k) for k in state.get("known_group_chats", {}).keys()}
+        known_grp_map = (state or {}).get("known_group_chats") or {}
+        known_grp_state_norm = {_norm_title_cmp(k) for k in known_grp_map.keys()}
 
         for step in range(45):
             rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
@@ -5470,7 +5506,7 @@ def run_whatsapp_qr_bot() -> None:
                         _save_bot_state(state)
                     is_sync_all = cfg.get("dataSyncMode") != "no_copy"
                     if is_sync_all and (time.time() - last_sidebar_snapshot_ts >= 60):
-                        _snapshot_known_chats_from_sidebar(page, owner_phone=owner_phone, sync_to_db=True)
+                        _snapshot_known_chats_from_sidebar(page, owner_phone=owner_phone, sync_to_db=True, state=state)
                         last_group_intel_ts = float(state.get("last_group_intel_sync_ts") or 0)
                         if time.time() - last_group_intel_ts >= 180:
                             _sync_indexeddb_group_intelligence(page, owner_phone=owner_phone)
