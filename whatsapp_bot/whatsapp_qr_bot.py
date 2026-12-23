@@ -1506,11 +1506,25 @@ def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] =
                 except Exception:
                     pass
 
-            queries_to_try = [raw_want[:45]]
+            queries_to_try: List[str] = []
+            for cand_q in (
+                raw_want[:45],
+                re.sub(r"\s+", " ", raw_want).strip()[:45],
+            ):
+                if cand_q and cand_q not in queries_to_try:
+                    queries_to_try.append(cand_q)
             clean_core = re.sub(r"[^\w\s\u4e00-\u9fff\u0900-\u097f&/\-]", " ", raw_want)
-            clean_core = re.sub(r"\s+", " ", clean_core).strip()[:36]
-            if clean_core and clean_core != queries_to_try[0]:
-                queries_to_try.append(clean_core)
+            clean_core = re.sub(r"\s+", " ", clean_core).strip()
+            if clean_core:
+                word_tokens = clean_core.split(" ")
+                # Word-boundary prefixes prevent mid-word truncation & double-space misses in WhatsApp Web search
+                for take_n in (5, 3, 2):
+                    if len(word_tokens) >= take_n:
+                        pref = " ".join(word_tokens[:take_n]).strip()[:36]
+                        if pref and pref not in queries_to_try:
+                            queries_to_try.append(pref)
+                if clean_core[:36] and clean_core[:36] not in queries_to_try:
+                    queries_to_try.append(clean_core[:36])
 
             for q_str in queries_to_try:
                 if not q_str:
