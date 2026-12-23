@@ -820,10 +820,10 @@ export default function WhatsappBulkCampaignTab({
           <div className="p-2.5 rounded-xl bg-slate-950 border border-cyan-500/30">
             <div className="text-[10px] text-cyan-300">TODAY SENT BREAKDOWN</div>
             <div className="text-base font-black text-cyan-300">
-              {summary?.sentToday ?? 0} <span className="text-[10px] text-slate-400 font-normal">/ {summary?.dailyCap ?? 200} cap</span>
+              {summary?.sentToday ?? 0} <span className="text-[10px] text-slate-400 font-normal">/ {summary?.dailyCap ?? 450} cap</span>
             </div>
             <div className="text-[10px] text-slate-300">
-              {summary?.sentTodayGroups ?? 0} Grps · {summary?.sentTodayContacts ?? 0} Indiv · {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 35} hr
+              {summary?.sentTodayGroups ?? 0} Grps · {summary?.sentTodayContacts ?? 0} Indiv · {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 65} hr
             </div>
           </div>
         </div>
@@ -853,7 +853,7 @@ export default function WhatsappBulkCampaignTab({
             <div>
               <div className="font-bold text-emerald-300">Anti-Ban Pacing &amp; Varied Contact Ref</div>
               <div className="text-slate-400">
-                28–95s human pacing, 35/hr • 200/day 24x7 cap, keystroke typing, aur har msg mein +91 / 91 / spacing badal kar jaata hai.
+                16–48s human pacing, 65/hr • 450/day 24x7 cap, keystroke typing, aur har msg mein +91 / 91 / spacing badal kar jaata hai.
               </div>
             </div>
           </div>
@@ -1455,7 +1455,7 @@ export default function WhatsappBulkCampaignTab({
               <div className="p-2 rounded-lg bg-slate-900 border border-slate-800 col-span-2 sm:col-span-2">
                 <div className="text-slate-400 text-[10px]">ANTI-BAN QUOTA</div>
                 <div className="font-black text-slate-200">
-                  {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 35} hr · {summary?.sentToday ?? 0}/{summary?.dailyCap ?? 200} day
+                  {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 65} hr · {summary?.sentToday ?? 0}/{summary?.dailyCap ?? 450} day
                 </div>
               </div>
             </div>

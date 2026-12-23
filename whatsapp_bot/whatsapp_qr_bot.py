@@ -22,10 +22,18 @@ import os
 import random
 import re
 import signal
+import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
 
 from ml_customs.database import DATA_STORE_DIR, DB_PATH, get_conn, init_db
 from ml_customs.daemon_24x7 import _load_dotenv_if_present
@@ -46,10 +54,10 @@ MEMBER_REACH_HISTORY_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_member_reach_
 DEVELOPER_RULES_CONFIG_PATH = os.path.join(DATA_STORE_DIR, "developer_whatsapp_rules_config.json")
 HUMAN_CONVO_COOLDOWN_1ON1_SEC = 180
 GROUP_CONVO_COOLDOWN_SEC = 300
-ANTI_BAN_HOURLY_CAP = 55
-ANTI_BAN_DAILY_CAP = 350
-ANTI_BAN_BROADCAST_HOURLY_CAP = 35
-ANTI_BAN_BROADCAST_DAILY_CAP = 200
+ANTI_BAN_HOURLY_CAP = 85
+ANTI_BAN_DAILY_CAP = 550
+ANTI_BAN_BROADCAST_HOURLY_CAP = 65
+ANTI_BAN_BROADCAST_DAILY_CAP = 450
 
 
 def _load_developer_rules_config() -> Dict[str, Any]:
@@ -742,13 +750,13 @@ def _locate_message_composer(page: Any) -> Any:
 
 
 def _next_human_variable_gap_sec() -> float:
-    """Anti-ban 24/7 broadcast delay curve: natural human pacing (~35/hr, ~200/day safely)."""
+    """Safe-fast 24/7 anti-ban broadcast delay curve (~65/hr, ~450/day without spam bursts)."""
     r = random.random()
-    if r < 0.62:
-        return random.uniform(28.0, 55.0)
-    if r < 0.90:
-        return random.uniform(58.0, 95.0)
-    return random.uniform(120.0, 175.0)
+    if r < 0.68:
+        return random.uniform(16.0, 28.0)
+    if r < 0.92:
+        return random.uniform(32.0, 48.0)
+    return random.uniform(55.0, 85.0)
 
 
 def _can_send_under_antiban_quota(state: Dict[str, Any]) -> bool:
@@ -1335,24 +1343,24 @@ def _human_type_and_send(
     box.click()
     t_start = time.time()
     # Focus pause inside composer so recipient visibly sees 'typing...' before text finishes
-    time.sleep(random.uniform(1.0, 2.0) if slow_human_typing else random.uniform(0.5, 1.1))
+    time.sleep(random.uniform(0.6, 1.1) if slow_human_typing else random.uniform(0.4, 0.9))
     lines = str(text or "").split("\n")
     for l_idx, line in enumerate(lines):
         if l_idx > 0:
             page.keyboard.press("Shift+Enter")
-            time.sleep(random.uniform(0.18, 0.42) if slow_human_typing else random.uniform(0.08, 0.22))
+            time.sleep(random.uniform(0.10, 0.24) if slow_human_typing else random.uniform(0.06, 0.16))
         words = re.findall(r"\S+\s*", line)
         for w in words:
             try:
                 page.keyboard.insert_text(w)
             except Exception:
-                page.keyboard.type(w, delay=30)
-            time.sleep(random.uniform(0.08, 0.20) if slow_human_typing else random.uniform(0.03, 0.09))
+                page.keyboard.type(w, delay=25)
+            time.sleep(random.uniform(0.04, 0.10) if slow_human_typing else random.uniform(0.025, 0.07))
     if slow_human_typing:
-        target_min_sec = min(9.0, max(3.0, len(text) * 0.03))
+        target_min_sec = min(5.5, max(2.2, len(text) * 0.018))
         elapsed_typing = time.time() - t_start
         if elapsed_typing < target_min_sec:
-            time.sleep(target_min_sec - elapsed_typing + random.uniform(0.2, 0.6))
+            time.sleep(target_min_sec - elapsed_typing + random.uniform(0.15, 0.45))
     time.sleep(random.uniform(0.45, 0.95))
     page.keyboard.press("Enter")
     time.sleep(0.65)
@@ -3983,7 +3991,7 @@ def _collect_group_member_details(
         try:
             idb_res = page.evaluate(
                 """async ({ wantJid, wantName, own10 }) => {
-                  const res = { checked: false, found: [], unresolved: 0, totalRaw: 0 };
+                  const res = { checked: false, found: [], unresolved: 0, totalRaw: 0, ownerSeen: false };
                   try {
                     if (typeof indexedDB === 'undefined') return res;
                     for (const dbName of ['model-storage', 'wawc']) {
@@ -4059,7 +4067,10 @@ def _collect_group_member_details(
                         const fallbackJid = (pid.endsWith('@c.us') || pid.endsWith('@s.whatsapp.net')) ? pid.replace(/@.*/, '') : '';
                         const digits = String(info.phone || directPn || fallbackJid).replace(/\\D/g, '');
                         const p10 = digits.length >= 10 ? digits.slice(-10) : '';
-                        if (info.isMe || (own10 && p10 === own10)) return;
+                        if (info.isMe || (own10 && p10 === own10)) {
+                          res.ownerSeen = true;
+                          return;
+                        }
                         if (p10) {
                           resolvedMap.set(p10, info.name || p10);
                         } else {
@@ -4094,12 +4105,17 @@ def _collect_group_member_details(
                 idb_checked = True
                 idb_unresolved_count = int(idb_res.get("unresolved") or 0)
                 idb_total_raw = int(idb_res.get("totalRaw") or 0)
+                idb_owner_seen = bool(idb_res.get("ownerSeen"))
                 for item in (idb_res.get("found") or []):
                     p10 = re.sub(r"\D", "", str(item.get("phone10") or ""))[-10:]
                     if len(p10) == 10 and (not own10 or p10 != own10) and p10 not in members:
                         members[p10] = str(item.get("name") or p10)
+            else:
+                idb_owner_seen = False
         except Exception:
-            pass
+            idb_owner_seen = False
+    else:
+        idb_owner_seen = False
 
     # 3. Also inspect visible chat bubble senders
     for b in (bubbles or []):
@@ -4111,7 +4127,12 @@ def _collect_group_member_details(
             if p10 not in members:
                 members[p10] = p10
 
-    unresolved_count = idb_unresolved_count if idb_checked else max(0, disk_expected_count - len(members) - (1 if disk_owner_seen else 0))
+    owner_seen_any = bool(disk_owner_seen or idb_owner_seen)
+    disk_unresolved = max(0, disk_expected_count - len(members) - (1 if owner_seen_any else 0))
+    if idb_checked and idb_total_raw >= disk_expected_count and idb_total_raw > 0:
+        unresolved_count = idb_unresolved_count
+    else:
+        unresolved_count = max(idb_unresolved_count, disk_unresolved)
     total_participants = max(len(members) + unresolved_count, idb_total_raw, disk_expected_count)
     return {
         "members": members,
@@ -4517,8 +4538,23 @@ def _is_target_handled_in_campaign(
                 for r in logs:
                     if campaign_id and str(r.get("campaignId") or "") != campaign_id:
                         continue
-                    if r.get("status") not in ("sent", "not_sent"):
+                    r_status = str(r.get("status") or "")
+                    if r_status not in ("sent", "not_sent"):
                         continue
+                    if r_status == "not_sent":
+                        r_skip_cat = str(r.get("skipCategory") or "").strip().lower()
+                        r_reason_l = str(r.get("reason") or "").strip().lower()
+                        is_permanent_skip = (
+                            r_skip_cat in ("all_members_covered", "covered_by_group", "admin_only")
+                            or "already received message" in r_reason_l
+                            or "admin-only" in r_reason_l
+                            or "read-only" in r_reason_l
+                            or "not_on_whatsapp" in r_reason_l
+                            or "invalid_phone" in r_reason_l
+                            or "covered by group" in r_reason_l
+                        )
+                        if not is_permanent_skip:
+                            continue
                     r_is_grp = str(r.get("targetType") or "") == "group" or bool(r.get("isGroup"))
                     r_p10 = re.sub(r"\D", "", str(r.get("phone") or ""))[-10:]
                     r_name = _norm_title_cmp(r.get("name") or r.get("chatKey") or "")
@@ -4903,10 +4939,50 @@ def _dynamic_setcover_sort_candidates(
     return sorted(candidate_indices, key=_sort_key)
 
 
+def _sync_campaign_resumed_state(state: Dict[str, Any]) -> None:
+    """Reloads campaign handled/covered maps from disk whenever Resume Unreached updates resumedAt while the daemon is live."""
+    camp = _load_active_broadcast_campaign()
+    if not isinstance(camp, dict):
+        return
+    campaign_id = str(camp.get("campaignId") or "").strip()
+    resumed_at = str(camp.get("resumedAt") or "").strip()
+    if not campaign_id or not resumed_at:
+        return
+    synced_map = state.setdefault("campaign_resumed_sync", {})
+    if str(synced_map.get(campaign_id) or "") == resumed_at:
+        return
+    disk_state: Dict[str, Any] = {}
+    if os.path.exists(BOT_STATE_PATH):
+        try:
+            raw = json.load(open(BOT_STATE_PATH, "r", encoding="utf-8"))
+            if isinstance(raw, dict):
+                disk_state = raw
+        except Exception:
+            disk_state = {}
+    disk_handled = (disk_state.get("broadcast_campaign_handled") or {}).get(campaign_id)
+    state.setdefault("broadcast_campaign_handled", {})[campaign_id] = dict(disk_handled) if isinstance(disk_handled, dict) else {}
+    disk_sent = (disk_state.get("broadcast_campaign_sent_phones") or {}).get(campaign_id)
+    if isinstance(disk_sent, dict):
+        state.setdefault("broadcast_campaign_sent_phones", {})[campaign_id] = dict(disk_sent)
+    disk_cov = (disk_state.get("broadcast_group_covered_members") or {}).get(campaign_id)
+    if isinstance(disk_cov, dict):
+        state.setdefault("broadcast_group_covered_members", {})[campaign_id] = dict(disk_cov)
+    try:
+        disk_next_ts = float(disk_state.get("next_notif_allowed_ts", 0) or 0)
+        if disk_next_ts > 0:
+            state["next_notif_allowed_ts"] = min(float(state.get("next_notif_allowed_ts", disk_next_ts)), disk_next_ts)
+    except Exception:
+        pass
+    synced_map[campaign_id] = resumed_at
+    _save_bot_state(state)
+    print(f"[CAMPAIGN RESUME SYNC] Reloaded clean handled state for {campaign_id} (resumedAt={resumed_at})", flush=True)
+
+
 def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[Dict[str, Any]]) -> None:
     """Drains 100%-Party-Matched Sales Notifications & Public 1-by-1 Broadcasts (Dynamic Set-Cover Groups First, then Non-Group Numbers) with variable human anti-ban delays."""
     if not os.path.exists(NOTIFICATION_QUEUE_PATH):
         return
+    _sync_campaign_resumed_state(state)
     now = time.time()
     if now < float(state.get("next_notif_allowed_ts", 0)):
         return
@@ -5017,10 +5093,9 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
         if not chat_opened and open_reason in ("invalid_phone", "not_on_whatsapp", "not_found"):
             if is_broadcast:
                 _upsert_broadcast_log(job, "not_sent", f"Skipped ({open_reason})")
-                if campaign_id:
+                # Only invalid_phone / not_on_whatsapp are permanent skips; allow not_found to retry on future Resume Unreached
+                if campaign_id and open_reason in ("invalid_phone", "not_on_whatsapp"):
                     _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
-                    if not is_group_broadcast:
-                        _record_direct_sent_phone_for_campaign(campaign_id, target_phone, target_chat or str(job.get("name") or ""), state)
             events = _append_event(
                 events,
                 "BROADCAST_SKIPPED",
@@ -5108,7 +5183,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 msg_text = _personalize_broadcast_before_send(job, int(time.time()) + i, owner_phone=owner_phone)
                 job["messageText"] = msg_text
                 job["usesOwnerContactRef"] = True
-            time.sleep(random.uniform(2.0, 4.2))
+            time.sleep(random.uniform(1.0, 2.2))
             sent_ok = _human_type_and_send(page, msg_text, slow_human_typing=is_broadcast)
 
         if chat_opened and sent_ok:
@@ -5189,8 +5264,6 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
             if retries >= 2:
                 if is_broadcast:
                     _upsert_broadcast_log(job, "not_sent", f"Failed after {retries} attempts ({open_reason or 'send_failed'})")
-                    if campaign_id:
-                        _mark_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state)
                 events = _append_event(
                     events,
                     "BROADCAST_SKIPPED",
