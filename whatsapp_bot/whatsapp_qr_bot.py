@@ -1466,11 +1466,15 @@ def _clear_search_filter(page: Any) -> None:
                 btn.click()
                 time.sleep(0.35)
                 return
-        search_box = page.locator('div[contenteditable="true"][data-tab="3"]').first
-        if search_box.count() > 0 and search_box.inner_text().strip():
-            search_box.click()
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Backspace")
+        search_box = page.locator('div[contenteditable="true"][data-tab="3"], #side input[type="text"], #side input[aria-label*="Search" i]').first
+        if search_box.count() > 0:
+            try:
+                search_box.fill("")
+            except Exception:
+                if (search_box.inner_text() or "").strip():
+                    search_box.click()
+                    page.keyboard.press("Control+A")
+                    page.keyboard.press("Backspace")
             page.keyboard.press("Escape")
             time.sleep(0.35)
     except Exception:
@@ -1484,11 +1488,15 @@ def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] =
         search_box = None
         search_sel_used = ""
         for s_sel in (
+            '#side div[contenteditable="true"][data-tab="3"]',
             'div[contenteditable="true"][data-tab="3"]',
-            '#side div[contenteditable="true"][role="textbox"]',
+            '#side [role="textbox"][contenteditable="true"]',
+            '#side input[type="text"]',
+            '#side input[aria-label*="Search" i]',
+            '#side input[placeholder*="Search" i]',
             'div[aria-label*="Search input" i]',
             'div[aria-label*="Search" i][contenteditable="true"]',
-            '#side input',
+            '#side input:not([type="file"]):not([type="checkbox"]):not([type="radio"])',
         ):
             loc = page.locator(s_sel).first
             if loc.count() > 0:
@@ -1536,16 +1544,42 @@ def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] =
             for q_str in queries_to_try:
                 if not q_str:
                     continue
-                search_box.click()
-                page.keyboard.press("Control+A")
-                page.keyboard.press("Backspace")
                 try:
-                    page.keyboard.insert_text(q_str)
+                    search_box.fill(q_str)
                 except Exception:
-                    page.keyboard.type(q_str, delay=30)
+                    search_box.click()
+                    page.keyboard.press("Control+A")
+                    page.keyboard.press("Backspace")
+                    try:
+                        page.keyboard.insert_text(q_str)
+                    except Exception:
+                        page.keyboard.type(q_str, delay=30)
                 time.sleep(1.5)
-                rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
-                cnt = min(12, rows.count())
+                rows = page.locator(
+                    '#pane-side div[role="listitem"], #pane-side div[role="row"], '
+                    '#side div[aria-label*="Search results" i] div[role="listitem"], '
+                    '#side div[aria-label*="Search results" i] div[role="row"], '
+                    '#side div[role="grid"] div[role="row"], #side div[role="listitem"]'
+                )
+                cnt = min(16, rows.count())
+                if cnt == 0:
+                    try:
+                        dom_snap = page.evaluate(
+                            """() => {
+                              const side = document.querySelector('#side') || document.body;
+                              const inputs = Array.from(side.querySelectorAll('input, [contenteditable="true"], [role="textbox"]')).map(el => ({
+                                tag: el.tagName, type: el.getAttribute('type') || '', role: el.getAttribute('role') || '',
+                                tab: el.getAttribute('data-tab') || '', aria: el.getAttribute('aria-label') || '',
+                                ph: el.getAttribute('placeholder') || '', testid: el.getAttribute('data-testid') || '',
+                                val: (el.value || el.innerText || '').slice(0, 30)
+                              }));
+                              const sideSpans = Array.from(side.querySelectorAll('span[title]')).slice(0, 8).map(s => s.getAttribute('title'));
+                              return { inputs: inputs.slice(0, 6), sideSpans, sideText: (side.innerText || '').replace(/\\s+/g, ' ').slice(0, 180) };
+                            }"""
+                        )
+                        print(f"[SEARCH DOM] sel={search_sel_used} q={q_str!r} snap={dom_snap}", flush=True)
+                    except Exception:
+                        pass
                 scored_rows: List[Tuple[int, Any]] = []
                 for idx in range(cnt):
                     try:
