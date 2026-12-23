@@ -6,6 +6,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: deploy-vps-main
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -80,7 +84,12 @@ jobs:
             fi
 
             npm install --legacy-peer-deps
-            npm run build
+            rm -rf .next-staging .next-old
+            NEXT_DIST_DIR=.next-staging npm run build
+            if [ -d ".next" ]; then
+              mv .next .next-old
+            fi
+            mv .next-staging .next
 
             WAS_BOT_RUNNING=0
             if pgrep -f "whatsapp_bot.whatsapp_qr_bot" >/dev/null 2>&1 || pgrep -f "whatsapp_session" >/dev/null 2>&1; then
@@ -136,12 +145,15 @@ jobs:
             CRON_NIGHT_ML_1="0,30 19-23 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
             CRON_NIGHT_ML_2="0,30 0 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
             CRON_NIGHT_ML_3="0 1 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
-            { crontab -l 2>/dev/null | grep -v "backup_postgres_to_supabase.js" | grep -v "vps_autonomous_loop.js" || true; echo "$CRON_BACKUP"; echo "$CRON_WATCHDOG"; echo "$CRON_NIGHT_ML_1"; echo "$CRON_NIGHT_ML_2"; echo "$CRON_NIGHT_ML_3"; } | crontab -
-            echo "SCHEDULED_AUTONOMOUS_CRONS=BACKUP_12AM_IST+WATCHDOG_5M+NIGHT_ML_12AM_TO_7AM_IST"
+            CRON_NIGHT_ML_4="35 18 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js >> $HOME/eta-usi/ml_customs/data/vps_autonomous_recursive.log 2>&1"
+            CRON_CHINA_HOURLY="0 4-18 * * * cd $HOME/eta-usi && $NODE_BIN scripts/vps_autonomous_loop.js --hourly-china-sync >> $HOME/eta-usi/ml_customs/data/vps_china_sync.log 2>&1"
+            { crontab -l 2>/dev/null | grep -v "backup_postgres_to_supabase.js" | grep -v "vps_autonomous_loop.js" || true; echo "$CRON_BACKUP"; echo "$CRON_WATCHDOG"; echo "$CRON_NIGHT_ML_1"; echo "$CRON_NIGHT_ML_2"; echo "$CRON_NIGHT_ML_3"; echo "$CRON_NIGHT_ML_4"; echo "$CRON_CHINA_HOURLY"; } | crontab -
+            echo "SCHEDULED_AUTONOMOUS_CRONS=BACKUP_12AM_IST+WATCHDOG_5M+NIGHT_ML_12AM_TO_7AM_IST+HOURLY_CHINA"
 
             for i in $(seq 1 30); do
               if curl -fsS http://127.0.0.1:3000/ > /dev/null; then
                 echo "LIVE_BUILD_VERIFIED_ON_PORT_3000"
+                rm -rf .next-old || true
                 # Pre-warm Local VPS Redis memory for all 9 VIP Admin tabs + isolated Public-Safe tracking cache
                 curl -sS -m 25 -X POST http://127.0.0.1:3000/api/local/vip-redis-warmup >/dev/null 2>&1 || true
                 exit 0

@@ -1485,6 +1485,16 @@ def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] =
     last_diag = ""
     try:
         _close_stray_attachment_preview(page)
+        # Ensure 'All' filter pill is active so Unread/Favourites filters do not hide searchable groups
+        for all_sel in ('#side button:has-text("All")', '#side span[title="All"]'):
+            try:
+                all_btn = page.locator(all_sel).first
+                if all_btn.count() > 0 and all_btn.is_visible():
+                    all_btn.click()
+                    time.sleep(0.2)
+                    break
+            except Exception:
+                pass
         search_box = None
         search_sel_used = ""
         for s_sel in (
