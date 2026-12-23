@@ -78,6 +78,10 @@ export interface IContainer extends Document {
   stageTrackingMeta?: Record<string, any> | null; // Per-stage source, 3-website+LDB check, lastCheckedAt, lastUpdatedAt, lastChangedAt
   lastModifiedBy?: string;      // Username of the user who last changed/updated data
   lastModifiedByRole?: string;  // Role of the user who last changed/updated data
+  humanEtaUpdatedAt?: Date | null;    // Last timestamp a human entered or edited ETA/Port/DryPort
+  humanEtaLockedUntil?: Date | null;  // 7-day lock deadline during which agents cannot auto-overwrite ETA
+  humanEtaEnteredBy?: string;         // Human user who last anchored/edited ETA
+  humanEtaSource?: string;            // Route/source used by the human (Manual ETA, Excel, GraphQL, etc.)
   modifiedHistory?: Array<{ timestamp: Date; username: string; action: string; details?: any }>; // Change audit trail
   dailyChanges?: Array<{
     date: string;
@@ -134,6 +138,10 @@ const ContainerSchema = new Schema<IContainer>(
     stageTrackingMeta: { type: Schema.Types.Mixed, default: null },
     lastModifiedBy: { type: String, default: '', index: true, trim: true },
     lastModifiedByRole: { type: String, default: '', trim: true },
+    humanEtaUpdatedAt: { type: Date, default: null },
+    humanEtaLockedUntil: { type: Date, default: null },
+    humanEtaEnteredBy: { type: String, default: '', trim: true },
+    humanEtaSource: { type: String, default: '', trim: true },
     modifiedHistory: { type: [Schema.Types.Mixed], default: [] },
     dailyChanges: { type: [Schema.Types.Mixed], default: [] },
     status: { type: String, default: 'Pending' },

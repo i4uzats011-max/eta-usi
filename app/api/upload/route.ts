@@ -33,6 +33,7 @@ import { evaluateMetricsMismatch } from '@/lib/exceptionReport';
 
 import { computeReceiptUniqueKey } from '@/lib/receiptUniqueKey';
 import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
+import { buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
@@ -1361,7 +1362,18 @@ export async function POST(req: NextRequest) {
       if (!updatePayload.rate && wh?.rate) updatePayload.rate = wh.rate;
       if (updatePayload.rateFixed === false && wh?.rateFixed) updatePayload.rateFixed = wh.rateFixed;
 
-      if (fileEta && fileEta !== 'N/A') updatePayload.eta = fileEta;
+      if (fileEta && hasActualEtaChange('', fileEta)) {
+        updatePayload.eta = fileEta;
+        const authUploadUser = getAuthenticatedUser(req);
+        Object.assign(
+          updatePayload,
+          buildHumanEtaLockFields({
+            username: authUploadUser?.username || 'admin',
+            role: authUploadUser?.role || 'admin',
+            source: 'Loading List Excel Upload',
+          })
+        );
+      }
       if (fileStatus) updatePayload.status = fileStatus;
 
       if (importMode === 'update') {
@@ -1641,9 +1653,24 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    // Continuous Self-Learning + Scoped Shipments Clearance Remark Backfill (parallel + time-bounded)
+    // Continuous Self-Learning + Scoped Shipments Clearance Remark Backfill + Immediate ETA Agent Trigger (parallel + time-bounded)
     let mlAutoLearn: any = null;
+    let etaAgentTriggered = false;
     if (distinctUploadContainers.length > 0) {
+      etaAgentTriggered = true;
+      const trackingAgentTask = import('@/lib/containerTrackingAgent')
+        .then(({ runContainerTrackingAgent }) =>
+          runContainerTrackingAgent({
+            forceRun: true,
+            containerAliases: distinctUploadContainers,
+            source: `loading_list_upload_${importMode || 'add'}`,
+          })
+        )
+        .catch((agentErr: any) => {
+          console.warn('[Upload Plan Auto-ETA] Non-fatal:', agentErr?.message);
+          return null;
+        });
+
       const postUploadTasks = Promise.all([
         (async () => {
           try {
@@ -1660,6 +1687,7 @@ export async function POST(req: NextRequest) {
           scope: 'shipments',
           shipmentFilter: { container: { $in: distinctUploadContainers } },
         }).catch(() => null),
+        trackingAgentTask,
       ]);
       await Promise.race([
         postUploadTasks,
@@ -1667,11 +1695,11 @@ export async function POST(req: NextRequest) {
       ]);
     }
 
-    // JSONCargo API is NOT called during upload to preserve API quota and prevent timeouts.
     return NextResponse.json({
       success: true,
       uploadId: uploadBatchId,
       mlAutoLearn,
+      etaAgentTriggered,
       message: importMode === 'update'
         ? `Loading Plan Processed: ${countInserted} new records inserted, ${countModified} updated.` + (detectedMismatches.length > 0 ? ` (${detectedMismatches.length} discrepancies routed to Sales Head Exception Report).` : '')
         : `Loading Plan Processed: Successfully added ${countInserted || bulkOperations.length} cargo records with actual quantities to internal container plan(s).` + (detectedMismatches.length > 0 ? ` (${detectedMismatches.length} discrepancies routed to Sales Head Exception Report).` : ''),

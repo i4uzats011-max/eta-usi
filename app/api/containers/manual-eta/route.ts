@@ -20,6 +20,7 @@ import { learnFromUserVerifiedContainerInputs } from '@/lib/etaPredictionModel';
 import { tuneMultiSiteEtaTrackingMlModel } from '@/lib/multiSiteEtaTrackingMl';
 import { notifyWebPushOfContainerUpdate, notifyWebPushOfDelivery } from '@/lib/webPushNotifier';
 import { notifySubscribersOfContainerUpdate, notifyTelegramOfDelivery } from '@/lib/telegramNotifier';
+import { buildEtaAuditRemark, buildHumanEtaLockFields } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 
@@ -147,6 +148,19 @@ export async function POST(req: NextRequest) {
       lastModifiedBy: modifiedBy,
       lastModifiedByRole: modifiedByRole,
     };
+
+    const hasHumanEtaOrDateEdit = Boolean(targetEta || targetDestDate || inputActualEta);
+    if (hasHumanEtaOrDateEdit) {
+      Object.assign(
+        updateFields,
+        buildHumanEtaLockFields({
+          username: modifiedBy,
+          role: modifiedByRole,
+          source: 'Manual ETA Portal',
+          now,
+        })
+      );
+    }
 
     if (finalAlias) {
       updateFields.container = finalAlias;
@@ -348,17 +362,33 @@ export async function POST(req: NextRequest) {
       remarkToPush = {
         date: String(newRemark.date).trim(),
         remarks: String(newRemark.remarks).trim(),
-        createdAt: new Date(),
-        createdBy: 'Admin',
+        createdAt: now,
+        createdBy: modifiedBy,
       };
     } else if (remarkDate && remarkText && String(remarkText).trim()) {
       remarkToPush = {
         date: String(remarkDate).trim(),
         remarks: String(remarkText).trim(),
-        createdAt: new Date(),
-        createdBy: 'Admin',
+        createdAt: now,
+        createdBy: modifiedBy,
       };
     }
+
+    const autoEtaAuditRemark = isEtaChanged
+      ? buildEtaAuditRemark({
+          prevEta: cleanOldEta || 'Pending',
+          newEta: cleanNewEta,
+          changedBy: modifiedBy,
+          changedByRole: modifiedByRole,
+          through: 'Manual ETA Portal',
+          at: now,
+          extraNote: remarkToPush?.remarks || '',
+        })
+      : null;
+
+    const remarksToPush: any[] = [];
+    if (autoEtaAuditRemark) remarksToPush.push(autoEtaAuditRemark);
+    if (remarkToPush) remarksToPush.push(remarkToPush);
 
     const containerUpdateOps: any = {
       $set: containerSetFields,
@@ -370,8 +400,8 @@ export async function POST(req: NextRequest) {
       },
     };
 
-    if (remarkToPush) {
-      containerUpdateOps.$push = { remarks: remarkToPush };
+    if (remarksToPush.length > 0) {
+      containerUpdateOps.$push = { remarks: { $each: remarksToPush } };
     }
 
     const savedContainer = await Container.findOneAndUpdate(
@@ -400,19 +430,19 @@ export async function POST(req: NextRequest) {
       ).catch(() => {});
     }
 
-    if (remarkToPush) {
-      // Push day-wise remark to all linked sibling containers
+    if (remarksToPush.length > 0) {
+      // Push day-wise & ETA audit remarks to all linked sibling containers and shipments
       await Container.updateMany(
         {
           _id: { $ne: savedContainer?._id },
           $or: linkedContainerOrQuery,
         },
-        { $push: { remarks: remarkToPush } }
+        { $push: { remarks: { $each: remarksToPush } } }
       ).catch(() => {});
 
       await Shipment.updateMany(
         { $or: linkedContainerOrQuery },
-        { $push: { containerRemarks: remarkToPush } }
+        { $push: { containerRemarks: { $each: remarksToPush } } }
       ).catch(() => {});
     }
 
@@ -505,6 +535,19 @@ export async function POST(req: NextRequest) {
           trainedSource: `admin_manual_eta_by_${modifiedBy}`,
         }),
       ]).catch((err) => console.error('[ManualETA] ML learning hook error:', err));
+    }
+
+    // If carrier container was assigned without an explicit manual ETA, trigger immediate background tracking agent
+    if (!hasHumanEtaOrDateEdit && (finalContainerNo || resolvedActual) && !isMarkedDelivered) {
+      void import('@/lib/containerTrackingAgent')
+        .then(({ runContainerTrackingAgent }) =>
+          runContainerTrackingAgent({
+            forceRun: true,
+            containerAliases: [effectiveTargetAlias],
+            source: 'manual_container_assign',
+          })
+        )
+        .catch((err) => console.warn('[ManualETA] Background tracking agent error:', err?.message));
     }
 
     return NextResponse.json({

@@ -20,6 +20,7 @@ import ExcelJS from 'exceljs';
 import * as XLSX from 'xlsx';
 import { notifyWebPushOfContainerUpdate } from '@/lib/webPushNotifier';
 import { notifySubscribersOfContainerUpdate } from '@/lib/telegramNotifier';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 
@@ -817,6 +818,18 @@ export async function POST(req: NextRequest) {
         etaUpdatedAt: now,
       };
 
+      if (userExplicitlyEditedEta || isEtaChanged || isPortDateChanged || userExplicitlyEditedDryPort) {
+        Object.assign(
+          containerSetFields,
+          buildHumanEtaLockFields({
+            username,
+            role: user?.role || 'admin',
+            source: 'Excel Bulk Update',
+            now,
+          })
+        );
+      }
+
       if (finalActualNo) containerSetFields.containerNumber = finalActualNo;
       if (blVal) containerSetFields.blNumber = blVal;
       if (resolvedShippingLine) containerSetFields.shippingLine = resolvedShippingLine;
@@ -952,12 +965,23 @@ export async function POST(req: NextRequest) {
           isDryPortDateChanged ? `Dry Port: ${finalDryPortDate}` : '',
           isEtaChanged ? `ETA: ${finalEta}` : '',
         ].filter(Boolean);
-        remarksToPush.push({
-          date: todayIst,
-          remarks: `[Operator Verified Ground-Truth] [User Anchor Priority] Excel Update by ${username}: ${summaryParts.join(' | ')} (${resolvedShippingLine} • ${finalPortName})`,
-          createdAt: now,
-          createdBy: `${username} (User Anchor)`,
+          remarksToPush.push({
+            date: todayIst,
+            remarks: `[Operator Verified Ground-Truth] [User Anchor Priority] Excel Update by ${username}: ${summaryParts.join(' | ')} (${resolvedShippingLine} • ${finalPortName})`,
+            createdAt: now,
+            createdBy: `${username} (User Anchor)`,
+          });
+      }
+      if (finalEta && hasActualEtaChange(oldEtaNorm, finalEta)) {
+        const auditRemark = buildEtaAuditRemark({
+          prevEta: oldEtaNorm || 'Pending',
+          newEta: finalEta,
+          changedBy: username,
+          changedByRole: user?.role || 'admin',
+          through: 'Excel Bulk Update',
+          at: now,
         });
+        if (auditRemark) remarksToPush.push(auditRemark);
       }
       if (isRemarkChanged) {
         remarksToPush.push({
@@ -1033,6 +1057,15 @@ export async function POST(req: NextRequest) {
         shipmentSetFields.eta = finalEta;
         shipmentSetFields.etaUpdatedAt = now;
         if (isEtaChanged && oldEtaNorm) shipmentSetFields.previousEta = oldEtaNorm;
+        Object.assign(
+          shipmentSetFields,
+          buildHumanEtaLockFields({
+            username,
+            role: user?.role || 'admin',
+            source: 'Excel Bulk Update',
+            now,
+          })
+        );
       }
 
       const humanRemarksForShipment = remarksToPush.filter(

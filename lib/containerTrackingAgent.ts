@@ -41,6 +41,13 @@ import {
   hydrateDynamicPortRegistry,
   lookupOrInferPortSync,
 } from '@/lib/dynamicPortRegistry';
+import {
+  buildEtaAuditRemark,
+  buildHumanEtaLockFields,
+  formatIstDateTime,
+  getHumanEtaLockStatus,
+  hasActualEtaChange,
+} from '@/lib/etaAuditAndLock';
 
 export { isRailOutDestinationUtil as isRailOutDestination };
 
@@ -1002,6 +1009,7 @@ async function persistAgentUpdateToDb(params: {
   resolvedBlNumber?: string;
   agentCarrier: string;
   timelineRemarks: Array<{ date: string; remark: string }>;
+  agentThrough?: string;
   now: Date;
 }): Promise<{
   autoSavedToDb: boolean;
@@ -1032,10 +1040,12 @@ async function persistAgentUpdateToDb(params: {
     resolvedBlNumber,
     agentCarrier,
     timelineRemarks,
+    agentThrough,
     now,
   } = params;
 
   const todayIst = getTodayIstYmd();
+  const humanEtaLock = getHumanEtaLockStatus(c, now);
 
   const storedLoadDate = normalizeDateToYmd(c.loadingDate || c.startDate);
   const storedChinaClearance = normalizeDateToYmd((c as any).chinaClearanceDate);
@@ -1054,18 +1064,24 @@ async function persistAgentUpdateToDb(params: {
 
   const newLoad = normalizeDateToYmd(agentLoadDate) || (storedLoadDate && storedLoadDate <= todayIst ? storedLoadDate : '');
   const newChinaClear = normalizeDateToYmd(agentChinaClearanceDate) || storedChinaClearance || newLoad || '';
-  const newPort = normalizeDateToYmd(resolvedPortDate) || (prevPort !== 'Pending' ? prevPort : 'Pending');
-  const newRail = normalizeDateToYmd(resolvedRailOutDate) || '';
-  const newDest = normalizeDateToYmd(suggestedDestDate) || (prevDest !== 'Pending' ? prevDest : 'Pending');
-  const newEta = normalizeDateToYmd(suggestedEta) || (prevEta !== 'Pending' ? prevEta : 'Pending');
+  const newPort = humanEtaLock.isLocked
+    ? prevPort
+    : normalizeDateToYmd(resolvedPortDate) || (prevPort !== 'Pending' ? prevPort : 'Pending');
+  const newRail = humanEtaLock.isLocked ? storedRailOut : normalizeDateToYmd(resolvedRailOutDate) || '';
+  const newDest = humanEtaLock.isLocked
+    ? prevDest
+    : normalizeDateToYmd(suggestedDestDate) || (prevDest !== 'Pending' ? prevDest : 'Pending');
+  const newEta = humanEtaLock.isLocked
+    ? prevEta
+    : normalizeDateToYmd(suggestedEta) || (prevEta !== 'Pending' ? prevEta : 'Pending');
 
   const loadChanged = Boolean(newLoad && newLoad !== storedLoadDate);
   const chinaClearChanged = Boolean(newChinaClear && newChinaClear !== storedChinaClearance);
-  const portChanged = newPort !== 'Pending' && (newPort !== storedPortDate || newPort !== storedRawEta);
+  const portChanged = !humanEtaLock.isLocked && newPort !== 'Pending' && (newPort !== storedPortDate || newPort !== storedRawEta);
   // IMPORTANT: Also detect when an invalid/stale storedRailOut must be cleared (`newRail === '' && storedRailOut !== ''`)!
-  const railChanged = newRail !== storedRailOut;
-  const destChanged = newDest !== 'Pending' && newDest !== storedDestDate;
-  const etaChanged = newEta !== 'Pending' && newEta !== storedEta;
+  const railChanged = !humanEtaLock.isLocked && newRail !== storedRailOut;
+  const destChanged = !humanEtaLock.isLocked && newDest !== 'Pending' && newDest !== storedDestDate;
+  const etaChanged = !humanEtaLock.isLocked && newEta !== 'Pending' && hasActualEtaChange(storedEta, newEta);
   const anyDateChanged = loadChanged || chinaClearChanged || portChanged || railChanged || destChanged || etaChanged;
 
   const computedStatus = computeContainerStatus({
@@ -1155,7 +1171,7 @@ async function persistAgentUpdateToDb(params: {
           }
           containerDoc.eta = newEta;
         }
-        if (internalEta && internalEta !== 'Pending' && containerDoc.internalEta !== internalEta) {
+        if (!humanEtaLock.isLocked && internalEta && internalEta !== 'Pending' && containerDoc.internalEta !== internalEta) {
           containerDoc.internalEta = internalEta;
           modifiedDoc = true;
         }
@@ -1163,6 +1179,16 @@ async function persistAgentUpdateToDb(params: {
         containerDoc.etaChangeMessage = reconciliationNote || `Agent auto-updated Port: ${prevPort} -> ${newPort}, ETA: ${prevEta} -> ${newEta}`;
         containerDoc.lastModifiedBy = 'Tracking Agent (Auto)';
         containerDoc.lastModifiedByRole = 'agent';
+
+        // Clear expired legacy anchor lock once 7-day human ETA protection has elapsed
+        if (!humanEtaLock.isLocked && (containerDoc.stageTrackingMeta as any)?.userAnchorLocked) {
+          containerDoc.stageTrackingMeta = {
+            ...(containerDoc.stageTrackingMeta || {}),
+            userAnchorLocked: false,
+            humanLockExpiredUnlockedAt: now.toISOString(),
+          };
+          containerDoc.markModified('stageTrackingMeta');
+        }
 
         // Log exact date change inside Container Remarks with old date -> new date & reason
         const fmt = (d: string) => (d && d !== 'Pending' ? (formatGlobalDate(d) || d) : 'Pending');
@@ -1186,6 +1212,26 @@ async function persistAgentUpdateToDb(params: {
             createdAt: now,
             createdBy: 'Tracking Agent (Auto-Update)',
           });
+        }
+
+        const etaAuditRemark = etaChanged
+          ? buildEtaAuditRemark({
+              prevEta,
+              newEta,
+              changedBy: 'Tracking Agent (Auto)',
+              changedByRole: 'agent',
+              through: agentThrough || 'Tracking Agent Auto-Update',
+              at: now,
+              extraNote: humanEtaLock.reason === 'HUMAN_LOCK_EXPIRED' ? 'Auto-updated after 7-day human ETA lock expiry' : undefined,
+            })
+          : null;
+        if (etaAuditRemark) {
+          const alreadyLoggedAudit = containerDoc.remarks.some(
+            (r: any) => r.remarks === etaAuditRemark.remarks
+          );
+          if (!alreadyLoggedAudit) {
+            containerDoc.remarks.push(etaAuditRemark);
+          }
         }
 
         // Upsert today's dailyChanges entry only when an actual date value changed vs previous value
@@ -1351,6 +1397,18 @@ async function persistAgentUpdateToDb(params: {
         shipmentUpdates.etaChangeMessage = reconciliationNote || `Agent auto-updated ETA from ${prevEta} to ${newEta}`;
       }
 
+      const shipmentEtaAuditRemark = etaChanged
+        ? buildEtaAuditRemark({
+            prevEta,
+            newEta,
+            changedBy: 'Tracking Agent (Auto)',
+            changedByRole: 'agent',
+            through: agentThrough || 'Tracking Agent Auto-Update',
+            at: now,
+            extraNote: humanEtaLock.reason === 'HUMAN_LOCK_EXPIRED' ? 'Auto-updated after 7-day human ETA lock expiry' : undefined,
+          })
+        : null;
+
       const containerRegex = new RegExp(`^${String(c.container || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
       await Shipment.updateMany(
         {
@@ -1361,7 +1419,9 @@ async function persistAgentUpdateToDb(params: {
               : []),
           ],
         },
-        { $set: shipmentUpdates }
+        shipmentEtaAuditRemark
+          ? { $set: shipmentUpdates, $push: { containerRemarks: shipmentEtaAuditRemark } }
+          : { $set: shipmentUpdates }
       ).catch((err) => console.error('[TrackingAgent] Auto Shipment sync error:', err));
 
       if (anyDateChanged) {
@@ -1442,9 +1502,10 @@ async function processSingleContainerTracking(params: {
   histStats: any;
   newsCtx: any;
   bypassLdbCache?: boolean;
+  agentThrough?: string;
   failures: Array<{ containerNumber: string; internalContainer: string; reason: string; timestamp: Date }>;
 }): Promise<IAgentTrackResult | null> {
-  const { c, now, histStats, newsCtx, bypassLdbCache, failures } = params;
+  const { c, now, histStats, newsCtx, bypassLdbCache, agentThrough, failures } = params;
   const rawNumber = (c.containerNumber || '').trim().toUpperCase();
   if (!rawNumber || rawNumber.length < 8) return null;
 
@@ -1538,14 +1599,15 @@ async function processSingleContainerTracking(params: {
 
     const liveHmm = preLdbExternalCheck?.liveHmmData || null;
     const liveFt = preLdbExternalCheck?.liveFindTeuData || null;
-    const hasUserAnchorMeta = Boolean(c.stageTrackingMeta?.userAnchorLocked);
-    const userAnchorPortYmd = normalizeDateToYmd(c.stageTrackingMeta?.userAnchorPortDate);
-    const userAnchorEtaYmd = normalizeDateToYmd(c.stageTrackingMeta?.userAnchorEtaDate);
-    const hasOperatorLockPre =
-      hasUserAnchorMeta ||
-      (Array.isArray(c.remarks)
-        ? c.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]|\[User Anchor Priority\]/i.test(String(r?.remarks || '')))
-        : false);
+    const humanEtaLock = getHumanEtaLockStatus(c, now);
+    const hasUserAnchorMeta = humanEtaLock.isLocked;
+    const userAnchorPortYmd =
+      normalizeDateToYmd(c.stageTrackingMeta?.userAnchorPortDate) ||
+      normalizeDateToYmd(c.portDate || c.rawEta);
+    const userAnchorEtaYmd =
+      normalizeDateToYmd(c.stageTrackingMeta?.userAnchorEtaDate) ||
+      normalizeDateToYmd(c.eta);
+    const hasOperatorLockPre = humanEtaLock.isLocked;
     if (hasUserAnchorMeta && userAnchorPortYmd) {
       resolvedPortDate = userAnchorPortYmd;
     }
@@ -1903,17 +1965,24 @@ async function processSingleContainerTracking(params: {
       reconciliationNote = `${reconciliationNote} | ${anchoredMlPred.mlRecommendedMethod} -> ${suggestedEta}`.trim();
     }
 
-    // Honor User Anchor Priority ETA when user explicitly anchored the container's ETA via Excel/Admin
-    if (hasUserAnchorMeta && userAnchorEtaYmd && !milestoneCalc.actualDryPortDate && !actualRailConfirmed) {
-      suggestedEta = userAnchorEtaYmd;
-      etaMethodUsed = 'USER_ANCHOR_PRIORITY_LOCKED';
-      reconciliationNote = `[User Anchor Priority] Anchored to user-verified Port Date (${resolvedPortDate}) & ETA (${userAnchorEtaYmd})`.trim();
+    // Honor active 7-day human ETA lock unless >= 7 days elapsed with no human update
+    if (humanEtaLock.isLocked) {
+      if (userAnchorEtaYmd && hasActualEtaChange('', userAnchorEtaYmd)) {
+        suggestedEta = userAnchorEtaYmd;
+      }
+      const lockedDestYmd = normalizeDateToYmd(c.destinationDate);
+      if (lockedDestYmd) {
+        suggestedDestDate = lockedDestYmd;
+      }
+      etaMethodUsed = 'HUMAN_7D_ETA_LOCK_ACTIVE';
+      const lockUntilStr = humanEtaLock.lockedUntil ? formatIstDateTime(humanEtaLock.lockedUntil) : '';
+      reconciliationNote = `[Human 7-Day Lock Active until ${lockUntilStr} by ${humanEtaLock.enteredBy}] Preserving human ETA (${suggestedEta})`.trim();
     }
 
-    // Strict Chronological Invariant:
+    // Strict Chronological Invariant (only runs when human 7-day ETA lock is NOT active):
     // - Dry Port >= Sea Port + (1..3d ship-unload/train-load + railTransitDays)
     // - Final ETA >= max(Sea Port + 15d, Dry Port + 7d) (or Dry Port + 7d when actual Dry Port confirmed)
-    if (resolvedPortDate && resolvedPortDate !== 'Pending') {
+    if (!humanEtaLock.isLocked && resolvedPortDate && resolvedPortDate !== 'Pending') {
       const portYmdClean = resolvedPortDate.slice(0, 10);
       const seaPlus15 = addFilingBufferDays(portYmdClean, SEA_PORT_CLEARANCE_FORMULA_DAYS);
       if (isRailRoute) {
@@ -2187,6 +2256,7 @@ async function processSingleContainerTracking(params: {
       resolvedBlNumber: resolvedBl,
       agentCarrier: effectiveAgentCarrier,
       timelineRemarks,
+      agentThrough,
       now,
     });
 
@@ -2387,17 +2457,37 @@ async function processSingleContainerTracking(params: {
  * Run container tracking agent across active in-transit containers with live Indian Railway LDB integration
  * Runs in bounded parallel batches (6 at a time) so all containers finish and save to DB within seconds without timeouts.
  */
-export async function runContainerTrackingAgent(options: { forceRun?: boolean; source?: string } = {}): Promise<ITrackingAgentRunSummary> {
+export async function runContainerTrackingAgent(
+  options: { forceRun?: boolean; source?: string; containerAliases?: string[] } = {}
+): Promise<ITrackingAgentRunSummary> {
   await connectToDatabase();
   const startedAt = Date.now();
   const now = new Date();
 
-  const activeContainers = await Container.find({
+  const cleanAliases = Array.isArray(options.containerAliases)
+    ? Array.from(new Set(options.containerAliases.map((a) => String(a || '').trim()).filter(Boolean)))
+    : [];
+
+  const containerQuery: Record<string, any> = {
     isDelivered: { $ne: true },
     containerNumber: { $exists: true, $ne: '' },
-  })
+  };
+  if (cleanAliases.length > 0) {
+    containerQuery.$or = cleanAliases.flatMap((alias) => {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(`^${escaped}$`, 'i');
+      return [{ container: rx }, { containerNumber: rx }];
+    });
+  }
+
+  const activeContainers = await Container.find(containerQuery)
     .sort({ loadingDate: -1, createdAt: -1 })
     .lean();
+
+  const rawSource = String(options.source || '').trim();
+  const agentThrough = /loading_list|loading_plan|finalize_and_allot|allocate_split|alter_container|manual_container_assign/i.test(rawSource)
+    ? `Auto-Agent on Loading List Update (${rawSource})`
+    : rawSource || 'Tracking Agent Auto-Update';
 
   const [newsCtx, histStats] = await Promise.all([
     buildNewsFeatureContext(14).catch(() => ({
@@ -2421,6 +2511,7 @@ export async function runContainerTrackingAgent(options: { forceRun?: boolean; s
           histStats,
           newsCtx,
           bypassLdbCache: options.forceRun,
+          agentThrough,
           failures,
         })
       )
@@ -2433,23 +2524,28 @@ export async function runContainerTrackingAgent(options: { forceRun?: boolean; s
     }
   }
 
-  stagedComparisonResults = results;
-  stagedFailureList = failures;
-  lastRunTimestamp = now.toISOString();
+  const runAtIso = now.toISOString();
+  if (cleanAliases.length === 0) {
+    stagedComparisonResults = results;
+    stagedFailureList = failures;
+    lastRunTimestamp = runAtIso;
+  }
   const durationMs = Math.max(1, Date.now() - startedAt);
   const memoryMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1));
   const changedCount = results.filter((r) => r.dailyChange?.changedToday).length;
   const successfulCount = results.filter((r) => r.status === 'SUCCESS').length;
 
-  await persistTrackingSnapshotToDb({
-    runAt: lastRunTimestamp,
-    results,
-    failureList: failures,
-    durationMs,
-    memoryMb,
-    source: options.source || (options.forceRun ? 'manual_or_scheduled_run' : 'bootstrap_run'),
-    appendHistory: true,
-  });
+  if (cleanAliases.length === 0) {
+    await persistTrackingSnapshotToDb({
+      runAt: runAtIso,
+      results,
+      failureList: failures,
+      durationMs,
+      memoryMb,
+      source: options.source || (options.forceRun ? 'manual_or_scheduled_run' : 'bootstrap_run'),
+      appendHistory: true,
+    });
+  }
 
   await Promise.all([
     ApiUsageLog.create({
@@ -2475,7 +2571,7 @@ export async function runContainerTrackingAgent(options: { forceRun?: boolean; s
       entityId: 'latest_tracking_agent_snapshot',
       description: `Tracking Agent swept ${results.length} containers (${successfulCount} OK, ${failures.length} failed, ${changedCount} ETA/Port changes) in ${durationMs}ms (${memoryMb}MB RAM)`,
       details: {
-        runAt: lastRunTimestamp,
+        runAt: runAtIso,
         totalTracked: results.length,
         successful: successfulCount,
         failed: failures.length,
@@ -2494,7 +2590,7 @@ export async function runContainerTrackingAgent(options: { forceRun?: boolean; s
   });
 
   return {
-    runAt: lastRunTimestamp,
+    runAt: cleanAliases.length === 0 ? runAtIso : (lastRunTimestamp || runAtIso),
     totalTracked: results.length,
     successful: successfulCount,
     failed: failures.length,
@@ -2719,13 +2815,23 @@ export async function confirmAgentPortDate(
     if (oldEta && oldEta !== 'Pending' && oldEta !== calculatedEta) {
       c.previousEta = oldEta;
     }
+    const confirmNow = new Date();
     c.eta = calculatedEta;
     c.destinationDate = calculatedDestDate;
-    c.etaUpdatedAt = new Date();
+    c.etaUpdatedAt = confirmNow;
+    Object.assign(
+      c,
+      buildHumanEtaLockFields({
+        username: 'Operator',
+        role: 'admin',
+        source: 'User Port Date Confirmation',
+        now: confirmNow,
+      })
+    );
   }
 
   c.lastModifiedBy = 'Tracking Agent (Port Date Save)';
-  c.lastModifiedByRole = 'agent';
+  c.lastModifiedByRole = 'admin';
 
   if (updates?.loadingDate && updates.loadingDate !== '—' && (!c.loadingDate || c.loadingDate === 'Pending')) {
     c.loadingDate = updates.loadingDate;
@@ -2739,6 +2845,19 @@ export async function confirmAgentPortDate(
 
   if (!Array.isArray(c.remarks)) {
     c.remarks = [];
+  }
+  const portConfirmAuditRemark = hasActualEtaChange(oldEta, c.eta)
+    ? buildEtaAuditRemark({
+        prevEta: oldEta || 'Pending',
+        newEta: c.eta,
+        changedBy: 'Operator',
+        changedByRole: 'admin',
+        through: 'User Port Date Confirmation',
+        at: new Date(),
+      })
+    : null;
+  if (portConfirmAuditRemark) {
+    c.remarks.push(portConfirmAuditRemark);
   }
   for (const r of remarksToAppend) {
     const exists = c.remarks.some((existing: any) => existing.date === r.date && existing.remarks === r.remark);
@@ -2820,7 +2939,9 @@ export async function confirmAgentPortDate(
         ...(c.containerNumber ? [{ containerNumber: new RegExp(`^${c.containerNumber.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }] : []),
       ],
     },
-    { $set: shipmentUpdates }
+    portConfirmAuditRemark
+      ? { $set: shipmentUpdates, $push: { containerRemarks: portConfirmAuditRemark } }
+      : { $set: shipmentUpdates }
   ).catch((err) => console.error('[TrackingAgent] Shipment sync error:', err));
 
   await invalidateContainerCache(c.container).catch(() => {});

@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
+import Shipment from '@/models/Shipment';
 import ClearanceVectorDoc from '@/models/ClearanceVectorDoc';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import {
   getAdminTokenFromRequest,
   isOperationsHeadAuthenticated,
@@ -188,9 +190,31 @@ export async function POST(req: NextRequest) {
       else if (nextBoeNo && (!doc.boeStatus || doc.boeStatus === 'Pending Filing')) setUpdates.boeStatus = 'Filed';
     }
 
-    // Recompute ML Post-Rail-Out 4..7d Holiday-Aware ETA if railOutDate is updated
+    // Recompute ML Post-Rail-Out 4..7d Holiday-Aware ETA if railOutDate is updated (unless locked by 7-day human ETA edit)
+    const now = new Date();
+    const humanEtaLock = getHumanEtaLockStatus(doc, now);
+    const explicitHumanEta = typeof body.eta === 'string' ? body.eta.trim() : '';
     const nextRailOut = setUpdates.railOutDate ?? doc.railOutDate;
-    if (nextRailOut && !doc.isDelivered && isRailOutDestination(doc.shippedTo || '', doc.remarks || [])) {
+
+    if (explicitHumanEta) {
+      setUpdates.eta = explicitHumanEta;
+      setUpdates.internalEta = explicitHumanEta;
+      setUpdates.etaUpdatedAt = now;
+      Object.assign(
+        setUpdates,
+        buildHumanEtaLockFields({
+          username: auth.username,
+          role: auth.role,
+          source: 'Clearance Portal (BOE Tracker)',
+          now,
+        })
+      );
+    } else if (
+      nextRailOut &&
+      !doc.isDelivered &&
+      !humanEtaLock.isLocked &&
+      isRailOutDestination(doc.shippedTo || '', doc.remarks || [])
+    ) {
       const mlPost = computeMlPostRailOutBufferEta({ anchorDate: nextRailOut });
       if (mlPost.eta && mlPost.eta !== 'Pending') {
         setUpdates.eta = mlPost.eta;
@@ -200,11 +224,55 @@ export async function POST(req: NextRequest) {
     }
 
     setUpdates.boeSource = body.boeSource || 'Clearance Portal';
-    setUpdates.boeLastTrackedAt = new Date();
+    setUpdates.boeLastTrackedAt = now;
     setUpdates.lastModifiedBy = auth.username;
     setUpdates.lastModifiedByRole = auth.role;
 
-    await Container.updateOne({ _id: doc._id }, { $set: setUpdates });
+    const etaAuditRemark =
+      setUpdates.eta && hasActualEtaChange(doc.eta, setUpdates.eta)
+        ? buildEtaAuditRemark({
+            prevEta: doc.eta || 'Pending',
+            newEta: setUpdates.eta,
+            changedBy: auth.username,
+            changedByRole: auth.role,
+            through: explicitHumanEta ? 'Clearance Portal (Manual ETA)' : 'Clearance Portal (BOE Tracker)',
+            at: now,
+          })
+        : null;
+
+    if (etaAuditRemark) {
+      setUpdates.previousEta = doc.eta || 'Pending';
+      setUpdates.etaUpdatedAt = now;
+    }
+
+    const containerOp: Record<string, any> = { $set: setUpdates };
+    if (etaAuditRemark) {
+      containerOp.$push = { remarks: etaAuditRemark };
+    }
+
+    await Container.updateOne({ _id: doc._id }, containerOp);
+
+    if (etaAuditRemark && doc.container) {
+      await Shipment.updateMany(
+        { container: doc.container },
+        {
+          $set: {
+            eta: setUpdates.eta,
+            etaUpdatedAt: now,
+            previousEta: doc.eta || 'Pending',
+            ...(explicitHumanEta
+              ? buildHumanEtaLockFields({
+                  username: auth.username,
+                  role: auth.role,
+                  source: 'Clearance Portal (BOE Tracker)',
+                  now,
+                })
+              : {}),
+          },
+          $push: { containerRemarks: etaAuditRemark },
+        }
+      ).catch(() => {});
+    }
     const updatedDoc = await Container.findById(doc._id).lean();
     const record = formatBoeClearanceRecord(updatedDoc);
 

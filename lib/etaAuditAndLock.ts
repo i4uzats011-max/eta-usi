@@ -1,0 +1,277 @@
+export const HUMAN_ETA_LOCK_DAYS = 7;
+export const HUMAN_ETA_LOCK_MS = HUMAN_ETA_LOCK_DAYS * 24 * 60 * 60 * 1000;
+
+export interface HumanEtaLockStatus {
+  isLocked: boolean;
+  reason: 'HUMAN_LOCK_ACTIVE' | 'HUMAN_LOCK_EXPIRED' | 'NO_HUMAN_LOCK';
+  enteredBy: string;
+  source: string;
+  enteredAt: Date | null;
+  enteredAtIso: string;
+  lockedUntil: Date | null;
+  lockedUntilIso: string;
+  remainingMs: number;
+  remainingDays: number;
+  remainingHours: number;
+}
+
+export interface EtaAuditRemarkItem {
+  date: string;
+  remarks: string;
+  createdAt: Date;
+  createdBy: string;
+}
+
+const NON_HUMAN_ROLE_REGEX = /^(agent|bot|system|cron)$/i;
+const NON_HUMAN_NAME_REGEX = /(tracking agent|auto-update|boe clearance agent|midnight|cron|ml engine|\(auto\))/i;
+
+/**
+ * Format a Date as YYYY-MM-DD in India Standard Time (Asia/Kolkata).
+ */
+export function getIstYmdFromDate(at: Date = new Date()): string {
+  const ist = new Date(at.getTime() + 5.5 * 3600 * 1000);
+  return ist.toISOString().slice(0, 10);
+}
+
+/**
+ * Format a Date in concise, unambiguous India Standard Time (e.g. "23 Dec 2026, 02:45:10 PM IST").
+ */
+export function formatIstDateTime(at: Date = new Date()): string {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    }).format(at);
+    return `${formatted} IST`;
+  } catch {
+    const ist = new Date(at.getTime() + 5.5 * 3600 * 1000);
+    return `${ist.toISOString().replace('T', ' ').slice(0, 19)} IST`;
+  }
+}
+
+/**
+ * Normalize an ETA string for change detection, treating empty placeholders uniformly as ''.
+ */
+export function normalizeEtaCompareValue(val?: any): string {
+  const raw = String(val ?? '').trim();
+  if (!raw || /^(pending|n\/a|na|null|undefined|-|—)$/i.test(raw)) {
+    return '';
+  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
+    return raw.slice(0, 10);
+  }
+  return raw;
+}
+
+/**
+ * Parse a loose timestamp/ISO string into a valid Date or null.
+ */
+function toValidDate(val: any): Date | null {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(val);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+/**
+ * Check whether an actor name + role represents a human operator rather than an automated agent/cron.
+ */
+export function isHumanModifier(username?: string, role?: string): boolean {
+  const cleanRole = String(role || '').trim();
+  const cleanUser = String(username || '').trim();
+  if (cleanRole && NON_HUMAN_ROLE_REGEX.test(cleanRole)) {
+    return false;
+  }
+  if (cleanUser && NON_HUMAN_NAME_REGEX.test(cleanUser)) {
+    return false;
+  }
+  return Boolean(cleanRole || cleanUser);
+}
+
+/**
+ * Determine whether a container/shipment currently has an active 7-day human ETA lock.
+ * If a human entered or updated the ETA within the last 7 days, machine/agent auto-updates
+ * MUST NOT overwrite the ETA. Once 7 days pass with no human update, the lock expires
+ * and automated agents are allowed to update ETA again.
+ */
+export function getHumanEtaLockStatus(doc: any, now: Date = new Date()): HumanEtaLockStatus {
+  if (!doc || typeof doc !== 'object') {
+    return {
+      isLocked: false,
+      reason: 'NO_HUMAN_LOCK',
+      enteredBy: '',
+      source: '',
+      enteredAt: null,
+      enteredAtIso: '',
+      lockedUntil: null,
+      lockedUntilIso: '',
+      remainingMs: 0,
+      remainingDays: 0,
+      remainingHours: 0,
+    };
+  }
+
+  let enteredAt: Date | null = toValidDate(doc.humanEtaUpdatedAt);
+  let lockedUntil: Date | null = toValidDate(doc.humanEtaLockedUntil);
+  let enteredBy = String(doc.humanEtaEnteredBy || '').trim();
+  let source = String(doc.humanEtaSource || '').trim();
+
+  // Compatibility bridge for existing User Anchor Excel edits before humanEtaUpdatedAt column existed
+  if (!enteredAt && doc.stageTrackingMeta?.userAnchorLocked) {
+    const anchorAt = toValidDate(doc.stageTrackingMeta?.userAnchorUpdatedAt);
+    if (anchorAt) {
+      enteredAt = anchorAt;
+      enteredBy = enteredBy || String(doc.stageTrackingMeta?.userAnchorUpdatedBy || doc.lastModifiedBy || 'Operator').trim();
+      source = source || 'User Anchor Excel';
+    }
+  }
+
+  // Fallback compatibility if a human role touched etaUpdatedAt without humanEtaUpdatedAt
+  if (!enteredAt && doc.etaUpdatedAt && isHumanModifier(doc.lastModifiedBy, doc.lastModifiedByRole)) {
+    const etaModAt = toValidDate(doc.etaUpdatedAt);
+    if (etaModAt) {
+      enteredAt = etaModAt;
+      enteredBy = enteredBy || String(doc.lastModifiedBy || 'Admin').trim();
+      source = source || String(doc.lastModifiedByRole || 'Human Update').trim();
+    }
+  }
+
+  if (!enteredAt) {
+    return {
+      isLocked: false,
+      reason: 'NO_HUMAN_LOCK',
+      enteredBy: '',
+      source: '',
+      enteredAt: null,
+      enteredAtIso: '',
+      lockedUntil: null,
+      lockedUntilIso: '',
+      remainingMs: 0,
+      remainingDays: 0,
+      remainingHours: 0,
+    };
+  }
+
+  if (!lockedUntil || lockedUntil.getTime() < enteredAt.getTime()) {
+    lockedUntil = new Date(enteredAt.getTime() + HUMAN_ETA_LOCK_MS);
+  }
+
+  const remainingMs = lockedUntil.getTime() - now.getTime();
+  const isLocked = remainingMs > 0;
+
+  return {
+    isLocked,
+    reason: isLocked ? 'HUMAN_LOCK_ACTIVE' : 'HUMAN_LOCK_EXPIRED',
+    enteredBy: enteredBy || 'Human User',
+    source: source || 'Manual Entry',
+    enteredAt,
+    enteredAtIso: enteredAt.toISOString(),
+    lockedUntil,
+    lockedUntilIso: lockedUntil.toISOString(),
+    remainingMs: Math.max(0, remainingMs),
+    remainingDays: isLocked ? Math.floor(remainingMs / (24 * 60 * 60 * 1000)) : 0,
+    remainingHours: isLocked ? Math.max(1, Math.ceil(remainingMs / (60 * 60 * 1000))) : 0,
+  };
+}
+
+/**
+ * Convenience boolean wrapper around getHumanEtaLockStatus.
+ */
+export function isHumanEtaLocked(doc: any, now: Date = new Date()): boolean {
+  return getHumanEtaLockStatus(doc, now).isLocked;
+}
+
+/**
+ * Build DB $set fields that stamp a fresh 7-day human ETA protection window.
+ */
+export function buildHumanEtaLockFields(params: {
+  username: string;
+  role?: string;
+  source: string;
+  now?: Date;
+}): {
+  humanEtaUpdatedAt: Date;
+  humanEtaLockedUntil: Date;
+  humanEtaEnteredBy: string;
+  humanEtaSource: string;
+} {
+  const now = params.now || new Date();
+  const lockedUntil = new Date(now.getTime() + HUMAN_ETA_LOCK_MS);
+  const cleanUser = String(params.username || 'admin').trim() || 'admin';
+  const cleanRole = String(params.role || '').trim();
+  const enteredBy = cleanRole && !cleanUser.toLowerCase().includes(cleanRole.toLowerCase())
+    ? `${cleanUser} (${cleanRole})`
+    : cleanUser;
+
+  return {
+    humanEtaUpdatedAt: now,
+    humanEtaLockedUntil: lockedUntil,
+    humanEtaEnteredBy: enteredBy,
+    humanEtaSource: String(params.source || 'Manual ETA Entry').trim(),
+  };
+}
+
+/**
+ * Check whether two ETA values differ meaningfully (ignoring Pending/N/A equivalence).
+ */
+export function hasActualEtaChange(prevEta?: any, newEta?: any): boolean {
+  const cleanNew = normalizeEtaCompareValue(newEta);
+  if (!cleanNew) return false;
+  const cleanOld = normalizeEtaCompareValue(prevEta);
+  return cleanOld.toLowerCase() !== cleanNew.toLowerCase();
+}
+
+/**
+ * Build a uniform auto-generated audit remark recording:
+ * - What ETA was (Was)
+ * - What ETA changed to (New)
+ * - Which user/agent made the change (User)
+ * - Through what path/tool/workflow (Through)
+ * - Exact IST timestamp (Time)
+ */
+export function buildEtaAuditRemark(params: {
+  prevEta?: any;
+  newEta?: any;
+  changedBy: string;
+  changedByRole?: string;
+  through: string;
+  at?: Date;
+  extraNote?: string;
+}): EtaAuditRemarkItem | null {
+  const cleanNew = normalizeEtaCompareValue(params.newEta);
+  if (!cleanNew) return null;
+
+  const cleanOld = normalizeEtaCompareValue(params.prevEta);
+  if (cleanOld.toLowerCase() === cleanNew.toLowerCase()) {
+    return null;
+  }
+
+  const at = params.at || new Date();
+  const prevDisplay = cleanOld || 'Pending';
+  const newDisplay = cleanNew;
+  const actorName = String(params.changedBy || 'System').trim() || 'System';
+  const roleLabel = String(params.changedByRole || '').trim();
+  const actorDisplay =
+    roleLabel && !actorName.toLowerCase().includes(roleLabel.toLowerCase())
+      ? `${actorName} (${roleLabel})`
+      : actorName;
+  const throughDisplay = String(params.through || 'Manual Entry').trim() || 'Manual Entry';
+  const istTime = formatIstDateTime(at);
+  const notePart = String(params.extraNote || '').trim();
+
+  const remarkLine =
+    `[ETA Altered] Was: ${prevDisplay} ➔ New: ${newDisplay} | User: ${actorDisplay} | Through: ${throughDisplay} | Time: ${istTime}` +
+    (notePart ? ` | Note: ${notePart}` : '');
+
+  return {
+    date: getIstYmdFromDate(at),
+    remarks: remarkLine,
+    createdAt: at,
+    createdBy: `${actorName} via ${throughDisplay}`,
+  };
+}

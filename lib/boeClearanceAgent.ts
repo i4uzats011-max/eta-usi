@@ -1,5 +1,7 @@
 import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
+import Shipment from '@/models/Shipment';
+import { buildEtaAuditRemark, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import { fetchLdbTracking, validateLdbForContainerVoyage } from '@/lib/containerTrackingAgent';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
@@ -979,7 +981,10 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (inferredPort) updates.portCode = inferredPort;
     }
 
-    // 3. Recompute Sea Port, Rail-Out, Dry Port Arrival & ETA using reconstructed LDB voyage milestones
+    const now = new Date();
+    const humanEtaLock = getHumanEtaLockStatus(c, now);
+
+    // 3. Recompute Sea Port, Rail-Out, Dry Port Arrival & ETA using reconstructed LDB voyage milestones (unless locked by 7-day human ETA edit)
     const recVoyage = reconstructActualVoyageMilestones({
       loadingDate: updates.loadingDate || c.loadingDate || c.startDate,
       shippedTo: c.shippedTo || '',
@@ -988,12 +993,14 @@ export async function runBoeClearanceTrackingAgent(options?: {
       existingRailOutDate: updates.railOutDate ?? c.railOutDate,
       existingDestDate: c.destinationDate,
     });
-    if (recVoyage.actualSeaPortDate && recVoyage.actualSeaPortDate !== normalizeYmd(c.portDate)) {
-      updates.portDate = recVoyage.actualSeaPortDate;
-      updates.rawEta = recVoyage.actualSeaPortDate;
-    }
-    if (recVoyage.actualRailOutDate && recVoyage.actualRailOutDate !== normalizeYmd(c.railOutDate)) {
-      updates.railOutDate = recVoyage.actualRailOutDate;
+    if (!humanEtaLock.isLocked) {
+      if (recVoyage.actualSeaPortDate && recVoyage.actualSeaPortDate !== normalizeYmd(c.portDate)) {
+        updates.portDate = recVoyage.actualSeaPortDate;
+        updates.rawEta = recVoyage.actualSeaPortDate;
+      }
+      if (recVoyage.actualRailOutDate && recVoyage.actualRailOutDate !== normalizeYmd(c.railOutDate)) {
+        updates.railOutDate = recVoyage.actualRailOutDate;
+      }
     }
 
     const finalRailOut = updates.railOutDate ?? c.railOutDate;
@@ -1006,7 +1013,7 @@ export async function runBoeClearanceTrackingAgent(options?: {
         ? normalizeYmd(c.destinationDate)
         : '');
     let etaChangeRemarkObj: { date: string; remarks: string; createdAt: Date; createdBy: string } | null = null;
-    if ((finalRailOut || effPortYmd) && !c.isDelivered && isRailOutDestination(c.shippedTo || '', remarks)) {
+    if (!humanEtaLock.isLocked && (finalRailOut || effPortYmd) && !c.isDelivered && isRailOutDestination(c.shippedTo || '', remarks)) {
       const calc = calculateContainerEtaDates(
         effPortYmd,
         true,
@@ -1025,30 +1032,54 @@ export async function runBoeClearanceTrackingAgent(options?: {
         curEta && calc.eta && calc.eta !== 'Pending'
           ? Math.round((new Date(curEta).getTime() - new Date(calc.eta).getTime()) / 86400000)
           : 999;
-      if (calc.eta && calc.eta !== 'Pending' && c.eta !== calc.eta && (diffFromCalc < 0 || diffFromCalc > 2)) {
+      if (calc.eta && calc.eta !== 'Pending' && hasActualEtaChange(c.eta, calc.eta) && (diffFromCalc < 0 || diffFromCalc > 2)) {
         const prevEta = String(c.eta || 'Pending');
         updates.eta = calc.eta;
         updates.internalEta = calc.eta;
+        updates.previousEta = prevEta;
+        updates.etaUpdatedAt = now;
         updates.etaBufferDays = DRY_PORT_CLEARANCE_FORMULA_DAYS;
-        etaChangeRemarkObj = {
-          date: todayIstYmd,
-          remarks: `[Tracking Agent Auto-Update] ETA: ${prevEta} ➔ ${calc.eta} | Reason: ${calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d'}`,
-          createdAt: new Date(),
-          createdBy: 'Tracking Agent (Auto-Update)',
-        };
+        updates.lastModifiedBy = 'BOE Clearance Agent';
+        updates.lastModifiedByRole = 'agent';
+        if (c.stageTrackingMeta?.userAnchorLocked) {
+          updates['stageTrackingMeta.userAnchorLocked'] = false;
+          updates['stageTrackingMeta.humanLockExpiredUnlockedAt'] = now.toISOString();
+        }
+        etaChangeRemarkObj = buildEtaAuditRemark({
+          prevEta,
+          newEta: calc.eta,
+          changedBy: 'BOE Clearance Agent',
+          changedByRole: 'agent',
+          through: options?.updatedBy || 'BOE Clearance Auto-Agent',
+          at: now,
+          extraNote: calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d',
+        });
       }
     }
 
     const changedKeys = Object.keys(updates);
     if (changedKeys.length > 0 || options?.container) {
-      updates.boeLastTrackedAt = new Date();
+      updates.boeLastTrackedAt = now;
       updates.boeSource = sourceTag || 'Online Carrier + LDB';
-      if (options?.updatedBy) updates.lastModifiedBy = options.updatedBy;
+      if (options?.updatedBy && !updates.lastModifiedBy) updates.lastModifiedBy = options.updatedBy;
       const updateOp: Record<string, any> = { $set: updates };
       if (etaChangeRemarkObj) {
         updateOp.$push = { remarks: etaChangeRemarkObj };
       }
       await Container.updateOne({ _id: c._id }, updateOp);
+      if (etaChangeRemarkObj && c.container) {
+        await Shipment.updateMany(
+          { container: c.container },
+          {
+            $set: {
+              eta: updates.eta,
+              etaUpdatedAt: now,
+              previousEta: updates.previousEta,
+            },
+            $push: { containerRemarks: etaChangeRemarkObj },
+          }
+        ).catch(() => {});
+      }
       if (changedKeys.length > 0) updatedCount += 1;
     }
 

@@ -11,6 +11,7 @@ import { parseMetricNumber } from '@/lib/metricUtils';
 import { invalidateContainerCache } from '@/lib/redis';
 import { notifyWebPushOfGoodsLoaded } from '@/lib/webPushNotifier';
 import { notifyTelegramOfGoodsLoaded } from '@/lib/telegramNotifier';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -556,6 +557,18 @@ export async function POST(req: NextRequest) {
         });
       } catch {}
 
+      if (hasActualContainerNumber(targetContainer.containerNumber)) {
+        void import('@/lib/containerTrackingAgent')
+          .then(({ runContainerTrackingAgent }) =>
+            runContainerTrackingAgent({
+              forceRun: true,
+              containerAliases: [targetContainer.container],
+              source: 'loading_plan_allocate_split',
+            })
+          )
+          .catch(() => {});
+      }
+
       return NextResponse.json({
         success: true,
         message: `Loaded ${qtyToLoad} units of receipt '${whReceipt.receipt}' (${whReceipt.warehouse}) into ${targetContainer.container}. (${whReceipt.remainingQuantity} remaining in ${whReceipt.warehouse} warehouse)`,
@@ -822,6 +835,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const oldFinalizeEta = targetContainer.eta || targetContainer.destinationDate || '';
       let trackingEta = targetContainer.eta || 'Pending';
       let trackingRawEta = targetContainer.rawEta || '';
       const trackingStatus = computeContainerStatus({
@@ -882,6 +896,21 @@ export async function POST(req: NextRequest) {
         targetContainer.lastApiSync = now;
         targetContainer.etaUpdatedAt = now;
       }
+      const finalizeEtaAuditRemark =
+        trackingEta && trackingEta !== 'Pending' && hasActualEtaChange(oldFinalizeEta, trackingEta)
+          ? buildEtaAuditRemark({
+              prevEta: oldFinalizeEta || 'Pending',
+              newEta: trackingEta,
+              changedBy: modifiedBy,
+              changedByRole: modifiedByRole,
+              through: 'Loading Plan Finalize & Allot',
+              at: now,
+            })
+          : null;
+      if (finalizeEtaAuditRemark) {
+        if (!Array.isArray(targetContainer.remarks)) targetContainer.remarks = [];
+        targetContainer.remarks.push(finalizeEtaAuditRemark);
+      }
       await targetContainer.save();
 
       // Update all shipment items under this container
@@ -916,10 +945,12 @@ export async function POST(req: NextRequest) {
 
       const updateResult = await Shipment.updateMany(
         { container: targetContainer.container },
-        { $set: updateShipmentPayload }
+        finalizeEtaAuditRemark
+          ? { $set: updateShipmentPayload, $push: { containerRemarks: finalizeEtaAuditRemark } }
+          : { $set: updateShipmentPayload }
       );
 
-      // Awaited safe closed-loop ML feedback + continuous learning trigger when a loading plan is finalized/allotted
+      // Awaited safe closed-loop ML feedback + immediate targeted Tracking Agent ETA update on allotment
       try {
         const { learnFromUploadedOrUpdatedPlans } = await import('@/lib/loadingPlanMlEngine');
         await learnFromUploadedOrUpdatedPlans({
@@ -927,6 +958,20 @@ export async function POST(req: NextRequest) {
           sourceAction: 'finalize_and_allot',
         });
       } catch {}
+
+      const trackingAgentPromise = import('@/lib/containerTrackingAgent')
+        .then(({ runContainerTrackingAgent }) =>
+          runContainerTrackingAgent({
+            forceRun: true,
+            containerAliases: [targetContainer.container],
+            source: 'loading_plan_finalize_and_allot',
+          })
+        )
+        .catch(() => null);
+      await Promise.race([
+        trackingAgentPromise,
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
 
       return NextResponse.json({
         success: true,
@@ -1412,6 +1457,8 @@ export async function POST(req: NextRequest) {
       const user = getAuthenticatedUser(req);
       const modifiedBy = user?.username || 'admin';
       const modifiedByRole = user?.role || 'admin';
+      const alterNow = new Date();
+      const oldAlterEta = targetContainer.eta || targetContainer.destinationDate || '';
 
       // If carrier container assigned, but API could not find it and user did not enter manually
       if (cleanCarrierNum && !cleanLoadingDate) {
@@ -1421,13 +1468,26 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      let hasExplicitAlterEta = false;
       // If custom destination / public ETA date explicitly provided or offset recalculation needed
       if (destinationDate !== undefined && String(destinationDate).trim()) {
-        targetContainer.destinationDate = String(destinationDate).trim();
-        targetContainer.etaUpdatedAt = new Date();
+        const nextDest = String(destinationDate).trim();
+        targetContainer.destinationDate = nextDest;
+        if (!targetContainer.eta || targetContainer.eta === 'Pending' || targetContainer.eta === oldAlterEta) {
+          targetContainer.eta = nextDest;
+        }
+        targetContainer.etaUpdatedAt = alterNow;
+        hasExplicitAlterEta = true;
+        const lockFields = buildHumanEtaLockFields({
+          username: modifiedBy,
+          role: modifiedByRole,
+          source: 'Loading Plan Alter Container',
+          now: alterNow,
+        });
+        Object.assign(targetContainer, lockFields);
       } else if (targetContainer.rawEta) {
         targetContainer.destinationDate = addFilingBufferDays(targetContainer.rawEta, cleanBufferDays);
-        if (!targetContainer.etaUpdatedAt) targetContainer.etaUpdatedAt = new Date();
+        if (!targetContainer.etaUpdatedAt) targetContainer.etaUpdatedAt = alterNow;
       }
 
       // Update Container document
@@ -1450,6 +1510,21 @@ export async function POST(req: NextRequest) {
         targetContainer.planStatus = targetContainer.status === 'Delivered' ? 'Delivered' : 'Finalized';
       }
 
+      const alterEtaAuditRemark = hasActualEtaChange(oldAlterEta, targetContainer.eta || targetContainer.destinationDate)
+        ? buildEtaAuditRemark({
+            prevEta: oldAlterEta || 'Pending',
+            newEta: targetContainer.eta || targetContainer.destinationDate,
+            changedBy: modifiedBy,
+            changedByRole: modifiedByRole,
+            through: 'Loading Plan Alter Container',
+            at: alterNow,
+          })
+        : null;
+      if (alterEtaAuditRemark) {
+        if (!Array.isArray(targetContainer.remarks)) targetContainer.remarks = [];
+        targetContainer.remarks.push(alterEtaAuditRemark);
+      }
+
       await targetContainer.save();
 
       // Update ALL shipments in Shipment collection across the entire database
@@ -1458,6 +1533,17 @@ export async function POST(req: NextRequest) {
         containerNumber: cleanCarrierNum,
         shippingLine: cleanShippingLine || 'MSC',
       };
+      if (hasExplicitAlterEta) {
+        Object.assign(
+          shipmentUpdatePayload,
+          buildHumanEtaLockFields({
+            username: modifiedBy,
+            role: modifiedByRole,
+            source: 'Loading Plan Alter Container',
+            now: alterNow,
+          })
+        );
+      }
       if (cleanWarehouse) shipmentUpdatePayload.warehouse = cleanWarehouse;
       if (cleanLoadingDate) {
         shipmentUpdatePayload.loadingDate = cleanLoadingDate;
@@ -1484,8 +1570,22 @@ export async function POST(req: NextRequest) {
 
       const shipmentsUpdated = await Shipment.updateMany(
         { container: new RegExp(`^${cleanOldAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
-        { $set: shipmentUpdatePayload }
+        alterEtaAuditRemark
+          ? { $set: shipmentUpdatePayload, $push: { containerRemarks: alterEtaAuditRemark } }
+          : { $set: shipmentUpdatePayload }
       );
+
+      if (!hasExplicitAlterEta && hasActualContainerNumber(cleanCarrierNum) && targetContainer.status !== 'Delivered') {
+        void import('@/lib/containerTrackingAgent')
+          .then(({ runContainerTrackingAgent }) =>
+            runContainerTrackingAgent({
+              forceRun: true,
+              containerAliases: [finalAlias],
+              source: 'loading_plan_alter_container',
+            })
+          )
+          .catch(() => {});
+      }
 
       // Update SyncError collection if any records exist
       try {

@@ -4,7 +4,8 @@ import { connectToDatabase } from '@/lib/mongodb';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
-import { isAdminAuthenticated } from '@/lib/auth';
+import { isAdminAuthenticated, getAuthenticatedUser } from '@/lib/auth';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import { fetchApiKeyStats, addFilingBufferDays } from '@/lib/jsoncargo';
 import { translateToEnglish } from '@/lib/translate';
 import { formatGlobalDate } from '@/lib/dateUtils';
@@ -920,32 +921,54 @@ function createRootResolver(req: NextRequest) {
 
       const finalStatus = (status || 'Manually Set').trim();
       const now = new Date();
+      const authUser = getAuthenticatedUser(req);
+      const modifiedBy = authUser?.username || 'admin';
+      const modifiedByRole = authUser?.role || 'admin';
+
+      const existingContainer: any = await Container.findOne({ $or: [{ container: regex }, { containerNumber: regex }] }).lean();
+      const oldEta = existingContainer?.eta || existingContainer?.destinationDate || '';
+      const humanLockFields = buildHumanEtaLockFields({
+        username: modifiedBy,
+        role: modifiedByRole,
+        source: 'GraphQL API (updateManualEta)',
+        now,
+      });
+      const etaAuditRemark = hasActualEtaChange(oldEta, finalEta)
+        ? buildEtaAuditRemark({
+            prevEta: oldEta || 'Pending',
+            newEta: finalEta,
+            changedBy: modifiedBy,
+            changedByRole: modifiedByRole,
+            through: 'GraphQL API (updateManualEta)',
+            at: now,
+          })
+        : null;
+
+      const sharedSet: Record<string, any> = {
+        eta: finalEta,
+        destinationDate: finalEta,
+        status: finalStatus,
+        lastApiSync: now,
+        etaUpdatedAt: now,
+        lastModifiedBy: modifiedBy,
+        lastModifiedByRole: modifiedByRole,
+        ...(etaAuditRemark ? { previousEta: oldEta || 'Pending' } : {}),
+        ...humanLockFields,
+      };
 
       const updateResult = await Shipment.updateMany(
         { $or: [{ container: regex }, { containerNumber: regex }] },
-        {
-          $set: {
-            eta: finalEta,
-            destinationDate: finalEta,
-            status: finalStatus,
-            lastApiSync: now,
-            etaUpdatedAt: now,
-          },
-        }
+        etaAuditRemark
+          ? { $set: sharedSet, $push: { containerRemarks: etaAuditRemark } }
+          : { $set: sharedSet }
       );
 
       // Also persist to Container collection
       await Container.findOneAndUpdate(
         { $or: [{ container: regex }, { containerNumber: regex }] },
-        {
-          $set: {
-            eta: finalEta,
-            destinationDate: finalEta,
-            status: finalStatus,
-            lastApiSync: now,
-            etaUpdatedAt: now,
-          },
-        }
+        etaAuditRemark
+          ? { $set: sharedSet, $push: { remarks: etaAuditRemark } }
+          : { $set: sharedSet }
       );
 
       return {
@@ -1229,6 +1252,16 @@ function createRootResolver(req: NextRequest) {
           },
         }
       );
+
+      void import('@/lib/containerTrackingAgent')
+        .then(({ runContainerTrackingAgent }) =>
+          runContainerTrackingAgent({
+            forceRun: true,
+            containerAliases: [target.container],
+            source: 'graphql_finalize_loading_plan',
+          })
+        )
+        .catch(() => {});
 
       return {
         success: true,

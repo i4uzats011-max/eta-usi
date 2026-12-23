@@ -9,6 +9,7 @@ import { recordEditLog } from '@/lib/auditLog';
 import { translateToEnglish, hasChineseCharacters } from '@/lib/translate';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import { computeBlindIndex } from '@/lib/cryptoEngine';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -1280,8 +1281,36 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({ error: 'Shipment not found' }, { status: 404 });
     }
 
-    if (updateFields.eta !== undefined && updateFields.eta !== existing.eta) {
-      updateFields.etaUpdatedAt = new Date();
+    const authUser = getAuthenticatedUser(req);
+    const now = new Date();
+    updateFields.lastModifiedBy = authUser.username;
+    updateFields.lastModifiedByRole = authUser.role;
+
+    const etaAuditRemark =
+      updateFields.eta !== undefined && hasActualEtaChange(existing.eta, updateFields.eta)
+        ? buildEtaAuditRemark({
+            prevEta: existing.eta || 'Pending',
+            newEta: updateFields.eta,
+            changedBy: authUser.username,
+            changedByRole: authUser.role,
+            through: 'Shipment Edit Modal',
+            at: now,
+            extraNote: existing.receipt ? `Receipt #${existing.receipt}` : undefined,
+          })
+        : null;
+
+    if (updateFields.eta !== undefined && hasActualEtaChange(existing.eta, updateFields.eta)) {
+      updateFields.etaUpdatedAt = now;
+      updateFields.previousEta = existing.eta || 'Pending';
+      Object.assign(
+        updateFields,
+        buildHumanEtaLockFields({
+          username: authUser.username,
+          role: authUser.role,
+          source: 'Shipment Edit Modal',
+          now,
+        })
+      );
     }
 
     const rawCn = updateFields.chinese || (hasChineseCharacters(updateFields.commodity) ? updateFields.commodity : '');
@@ -1294,15 +1323,23 @@ export async function PUT(req: NextRequest) {
       }
     }
 
-    const authUser = getAuthenticatedUser(req);
-    updateFields.lastModifiedBy = authUser.username;
-    updateFields.lastModifiedByRole = authUser.role;
-
     if (updateFields.rate !== undefined) {
       updateFields['Overall / Receipt Freight Rate'] = String(updateFields.rate).trim();
     }
 
-    const updated = await Shipment.findByIdAndUpdate(id, { $set: updateFields }, { new: true });
+    const shipmentUpdateOp: Record<string, any> = { $set: updateFields };
+    if (etaAuditRemark) {
+      shipmentUpdateOp.$push = { containerRemarks: etaAuditRemark };
+    }
+
+    const updated = await Shipment.findByIdAndUpdate(id, shipmentUpdateOp, { new: true });
+
+    if (etaAuditRemark && (updated?.container || existing.container)) {
+      await Container.updateOne(
+        { container: updated?.container || existing.container },
+        { $push: { remarks: etaAuditRemark } }
+      ).catch(() => {});
+    }
 
     if (updateFields.blNumber !== undefined && updated?.container) {
       await Container.findOneAndUpdate(
