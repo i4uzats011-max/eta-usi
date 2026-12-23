@@ -27,6 +27,76 @@ const REDIS_TYPO_ML_KEY = 'wa:ml:typos:v1';
 const l1Prefs = new Map<string, UserWhatsappPreferenceProfile>();
 let l1TypoMap: Record<string, { corrected: string; hits: number; updatedAt: string }> | null = null;
 
+/**
+ * Common English / Hindi / Hinglish / logistics vocabulary that MUST NEVER be
+ * auto-learned or rewritten by the self-correction typo map (prevents corrupting
+ * words like "not" -> "YOU"/"YES", "are" -> "NAME", "can" -> "CTNS", "hai" -> "HEAT").
+ */
+export const NON_TYPO_COMMON_WORDS = new Set<string>([
+  'THE', 'AND', 'FOR', 'FROM', 'WITH', 'THIS', 'THAT', 'THESE', 'THOSE', 'THEN', 'THAN',
+  'NOT', 'NO', 'YES', 'YOU', 'YOUR', 'YOURS', 'OUR', 'OURS', 'THEIR', 'THEY', 'THEM',
+  'ARE', 'IS', 'WAS', 'WERE', 'BEEN', 'BEING', 'HAVE', 'HAS', 'HAD', 'CAN', 'COULD',
+  'WILL', 'WOULD', 'SHALL', 'SHOULD', 'MAY', 'MIGHT', 'MUST', 'DO', 'DOES', 'DID', 'DONE',
+  'MAKE', 'MADE', 'LINK', 'CAR', 'PLZ', 'PLS', 'PLEASE', 'SIR', 'BHAIYA', 'BHAI', 'MADAM',
+  'MEI', 'MAIN', 'MERA', 'MERI', 'MERE', 'HUM', 'AAP', 'TUM', 'YEH', 'WOH', 'HAI', 'HAIN',
+  'NAHI', 'NAH', 'NAHIN', 'HAN', 'HAAN', 'KYA', 'KYUN', 'KAB', 'KAHAN', 'KAISE', 'PAR',
+  'LIST', 'SEND', 'SENT', 'SHARE', 'SHOW', 'GIVE', 'TELL', 'KNOW', 'CHECK', 'WAIT', 'STOP',
+  'RULE', 'RULES', 'PROBLEM', 'PROBLEMS', 'CLIENT', 'CLINT', 'HUMAN', 'HUMANS', 'PERSON',
+  'CHAT', 'CHEAT', 'TALK', 'TALKING', 'REPLY', 'REPLIED', 'MESSAGE', 'MSG', 'GROUP', 'GROUPS',
+  'MIN', 'MINS', 'MINUTE', 'MINUTES', 'HOUR', 'HOURS', 'DAY', 'DAYS', 'TIME', 'ALL', 'FULL',
+  'ONLY', 'BOTH', 'BETWEEN', 'AFTER', 'BEFORE', 'WHEN', 'WHAT', 'WHICH', 'WHO', 'HOW', 'WHY',
+  'STATUS', 'ETA', 'PDF', 'JPG', 'PNG', 'EXCEL', 'XLSX', 'TRACK', 'TRK', 'NAME', 'HEAT',
+  'RING', 'PCS', 'CTN', 'CTNS', 'CBM', 'KG', 'KGS', 'MARK', 'MARKA', 'CARGO', 'CONTAINER',
+  'RECEIPT', 'SHIPMENT', 'LOADING', 'WAREHOUSE', 'DELIVERY', 'DELIVERED', 'TRANSIT',
+  'FOLLOW', 'FOLLOWS', 'FOLLOWED', 'AGENT', 'MACHINE', 'WHATSAPP', 'DISTURB', 'DISTRIBUTE',
+  'UNDERSTAND', 'UNDERSTANDS', 'SAFETY', 'REPORT', 'WRONG', 'GALAT', 'GOOD', 'BAD', 'OK', 'OKAY',
+]);
+
+export function sanitizeLearnedTypoMap(
+  rawMap: Record<string, { corrected: string; hits?: number; updatedAt?: string } | string> | null | undefined,
+): { cleaned: Record<string, { corrected: string; hits: number; updatedAt: string }>; removedKeys: string[] } {
+  const cleaned: Record<string, { corrected: string; hits: number; updatedAt: string }> = {};
+  const removedKeys: string[] = [];
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+    return { cleaned, removedKeys };
+  }
+  for (const [k, meta] of Object.entries(rawMap)) {
+    const keyLow = String(k || '').trim().toLowerCase();
+    const keyUp = keyLow.toUpperCase();
+    const corrRaw = typeof meta === 'string' ? meta : meta?.corrected;
+    const corrUp = String(corrRaw || '').trim().toUpperCase();
+    if (
+      !keyLow ||
+      keyLow.length < 3 ||
+      !corrUp ||
+      NON_TYPO_COMMON_WORDS.has(keyUp) ||
+      (keyUp.length <= 4 && !/\d/.test(keyUp) && !/^(?:USII|USS|USIS|USHI|MAKRA|MARAK|GROUO)$/i.test(keyUp))
+    ) {
+      if (keyLow) removedKeys.push(keyLow);
+      continue;
+    }
+    cleaned[keyLow] = {
+      corrected: String(corrRaw).trim(),
+      hits: typeof meta === 'object' && meta ? Number(meta.hits || 1) : 1,
+      updatedAt:
+        typeof meta === 'object' && meta && meta.updatedAt ? String(meta.updatedAt) : new Date().toISOString(),
+    };
+  }
+  return { cleaned, removedKeys };
+}
+
+export function isSafeTypoLearnPair(prevTokRaw: string, curTokRaw: string): boolean {
+  const pt = String(prevTokRaw || '').trim().toUpperCase();
+  const ct = String(curTokRaw || '').trim().toUpperCase();
+  if (!pt || !ct || pt === ct || pt.length < 3 || ct.length < 3) return false;
+  if (NON_TYPO_COMMON_WORDS.has(pt) || NON_TYPO_COMMON_WORDS.has(ct)) return false;
+  if (/^(?:USII|USS|USIS|USHI)$/.test(pt) && ct === 'USSI') return true;
+  const hasDigitsOrCode = /\d|-/.test(pt) || /\d|-/.test(ct);
+  // Require either shipment/code structure (digits/hyphen) or >=5 char domain term (e.g., MAKRA -> MARKA)
+  if (!hasDigitsOrCode && Math.max(pt.length, ct.length) < 5) return false;
+  return true;
+}
+
 function levenshtein(a: string, b: string): number {
   if (a === b) return 0;
   if (!a.length) return b.length;
@@ -52,8 +122,12 @@ export async function loadLearnedTypoMap(): Promise<Record<string, { corrected: 
       if (raw && typeof raw === 'string') {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          l1TypoMap = parsed;
-          return parsed;
+          const { cleaned, removedKeys } = sanitizeLearnedTypoMap(parsed);
+          l1TypoMap = cleaned;
+          if (removedKeys.length > 0) {
+            await localRedisCommand(['SET', REDIS_TYPO_ML_KEY, JSON.stringify(cleaned)]).catch(() => null);
+          }
+          return cleaned;
         }
       }
     } catch {
@@ -64,8 +138,12 @@ export async function loadLearnedTypoMap(): Promise<Record<string, { corrected: 
     if (fs.existsSync(TYPO_ML_FILE_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(TYPO_ML_FILE_PATH, 'utf-8'));
       if (parsed && typeof parsed === 'object') {
-        l1TypoMap = parsed;
-        return parsed;
+        const { cleaned, removedKeys } = sanitizeLearnedTypoMap(parsed);
+        l1TypoMap = cleaned;
+        if (removedKeys.length > 0) {
+          fs.writeFileSync(TYPO_ML_FILE_PATH, JSON.stringify(cleaned, null, 2), 'utf-8');
+        }
+        return cleaned;
       }
     }
   } catch {
@@ -82,6 +160,10 @@ export async function loadLearnedTypoMap(): Promise<Record<string, { corrected: 
 export async function applyLearnedWhatsappTypoCorrections(text: string): Promise<string> {
   let out = String(text || '');
   if (!out) return out;
+  // Never rewrite explicit VIP rule/problem/command messages
+  if (/^(?:instructions?|rules?|system\s*rules?|bot\s*rules?|update\s*rules?|problem|problems|give\s+list\s+of\s+rules?)\b/i.test(out.trim())) {
+    return out;
+  }
   // Built-in logistics container prefix typo normalization (USII/U.S.S.I/U.S.I/USS1/USS -> USSI, letter O in digits -> 0)
   out = out
     .replace(/\bU\.?\s*S\.?\s*S?\.?\s*[I1L]\s*[-_ ]?\s*(\d{2,5})\b/gi, 'USSI-$1')
@@ -93,6 +175,7 @@ export async function applyLearnedWhatsappTypoCorrections(text: string): Promise
   if (entries.length > 0) {
     for (const [wrong, meta] of entries) {
       if (!wrong || !meta?.corrected || wrong.length < 3) continue;
+      if (NON_TYPO_COMMON_WORDS.has(wrong.toUpperCase())) continue;
       const rx = new RegExp(`\\b${wrong.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
       if (rx.test(out)) {
         out = out.replace(rx, meta.corrected);
@@ -104,7 +187,7 @@ export async function applyLearnedWhatsappTypoCorrections(text: string): Promise
 
 /**
  * Detects when a user self-corrects a typo from the immediately preceding message in recentCtx
- * (e.g., prev: "USII 105" or "EGC", current: "USSI 105" or "ECG") and persists the correction
+ * (e.g., prev: "USII 105" or "MAKRA", current: "USSI 105" or "MARKA") and persists the correction
  * into the ML typo dictionary + Local VPS Redis so future queries succeed on the very first try!
  */
 export async function learnTypoCorrectionFromSelfCorrection(params: {
@@ -125,9 +208,10 @@ export async function learnTypoCorrectionFromSelfCorrection(params: {
   if (curTokens.length === 0 || prevTokens.length === 0) return {};
 
   for (const ct of curTokens) {
-    if (/^(THE|AND|FOR|FROM|LIST|SEND|PLEASE|SIR|BHAIYA|STATUS|ETA|PDF|JPG|EXCEL)$/.test(ct)) continue;
+    if (NON_TYPO_COMMON_WORDS.has(ct)) continue;
     for (const pt of prevTokens) {
       if (pt === ct || pt.length < 3 || Math.abs(pt.length - ct.length) > 2) continue;
+      if (!isSafeTypoLearnPair(pt, ct)) continue;
       const dist = levenshtein(pt, ct);
       if (dist >= 1 && dist <= 2 && Math.max(pt.length, ct.length) >= 3) {
         // Require numeric part match if both have digits (e.g. USII-105 -> USSI-105, NOT USSI-380 -> USSI-385!)

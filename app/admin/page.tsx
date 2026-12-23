@@ -606,7 +606,10 @@ export default function AdminDashboardPage() {
         if (data.shippedFrom) setManualShippedFrom(data.shippedFrom);
         if (data.shippedTo) setManualShippedTo(data.shippedTo);
         if (data.shippingLine) setManualShippingCompany(data.shippingLine);
-        if (data.status) {
+        if (data.isDelivered) {
+          setManualStatusInput('Delivered');
+          setOriginalStatusInput('Delivered');
+        } else if (data.status) {
           setManualStatusInput(data.status);
           setOriginalStatusInput(data.status);
         }
@@ -829,6 +832,24 @@ export default function AdminDashboardPage() {
     }
 
     let effectiveDeliveryDate = manualDeliveryDate.trim();
+    const origDelivered = Boolean(originalStatusInput && /deliver/i.test(originalStatusInput));
+    const nextDelivered = Boolean(manualStatusInput && /deliver/i.test(manualStatusInput));
+    let confirmUndeliverText = '';
+    if (origDelivered && !nextDelivered) {
+      const typedUndo = window.prompt(
+        `Container '${effectiveContainer}' is currently Delivered. To revert it back to '${manualStatusInput || 'In Transit'}', type the word UNDELIVERED below:`
+      );
+      if (!typedUndo || !/^undeliver(?:ed)?$/i.test(typedUndo.trim())) {
+        setManualStatusInput(originalStatusInput);
+        setManualEtaStatus({
+          type: 'error',
+          message: 'Confirmation required: type "UNDELIVERED" in the prompt to revert a Delivered container.',
+        });
+        return;
+      }
+      confirmUndeliverText = typedUndo.trim();
+    }
+
     if (manualStatusInput.toLowerCase().includes('deliver') && !effectiveDeliveryDate) {
       const entered = prompt('Container is marked as Delivered. Please enter the Delivery Date (YYYY-MM-DD):', new Date().toISOString().slice(0, 10));
       if (!entered || !entered.trim()) {
@@ -867,6 +888,7 @@ export default function AdminDashboardPage() {
           status: manualStatusInput,
           deliveryDate: effectiveDeliveryDate,
           isDelivered: manualStatusInput.toLowerCase().includes('deliver'),
+          confirmUndeliverText: confirmUndeliverText || undefined,
           shippedFrom: manualShippedFrom,
           shippedTo: manualShippedTo,
           shippingLine: manualShippingCompany,
@@ -2982,6 +3004,23 @@ export default function AdminDashboardPage() {
                         onClick={() => {
                           const todayStr = new Date().toISOString().slice(0, 10);
                           const isDeliv = st === 'Delivered';
+                          const curDelivered = Boolean(
+                            (originalStatusInput && /deliver/i.test(originalStatusInput)) ||
+                            (manualStatusInput && /deliver/i.test(manualStatusInput))
+                          );
+                          let chipConfirmWord = '';
+                          if (curDelivered && !isDeliv) {
+                            const typedUndo = window.prompt(
+                              `This container is currently Delivered. To mark it as '${st}' (Undelivered), type the word UNDELIVERED below:`
+                            );
+                            if (!typedUndo || !/^undeliver(?:ed)?$/i.test(typedUndo.trim())) {
+                              if (typedUndo !== null) {
+                                alert('Confirmation failed: you must type "UNDELIVERED" to mark a delivered container as undelivered.');
+                              }
+                              return;
+                            }
+                            chipConfirmWord = typedUndo.trim();
+                          }
                           const isArrivOrClear = st === 'Arrived' || st === 'Processing for Clearance';
                           const isTransit = st === 'In Transit';
                           const requiresDate = isDeliv || isArrivOrClear || isTransit;
@@ -3043,8 +3082,9 @@ export default function AdminDashboardPage() {
                                       eta: manualGraceEtaDate,
                                       etaBufferDays: manualBufferDays,
                                       status: st,
-                                      deliveryDate: isDeliv ? chosenDate : manualDeliveryDate,
+                                      deliveryDate: isDeliv ? chosenDate : (chipConfirmWord ? '' : manualDeliveryDate),
                                       isDelivered: isDeliv,
+                                      confirmUndeliverText: chipConfirmWord || undefined,
                                       shippedFrom: manualShippedFrom,
                                       shippedTo: manualShippedTo,
                                       shippingLine: manualShippingCompany,

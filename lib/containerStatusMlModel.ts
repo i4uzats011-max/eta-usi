@@ -95,108 +95,19 @@ export async function reconcileContainerStatusesAndFutureEtas(options?: {
 
     const hasFutureEta = Boolean(maxFutureEta && maxFutureEta > todayIst);
 
-    // Case A: Wrongly marked Delivered while ETA is STILL in the future (> todayIst)
-    if (isCurrentlyMarkedDelivered && hasFutureEta) {
-      const wf = evaluateNonDeliveredWorkflowStatus(c, todayIst);
-
-      await Promise.all([
-        Container.updateOne(
-          { _id: c._id },
-          {
-            $set: {
-              isDelivered: false,
-              deliveryDate: '',
-              daysToDeliver: null,
-              status: wf.lawfulStatus,
-              planStatus: wf.lawfulStatus,
-              lastModifiedBy: options?.triggeredBy || 'container_status_guard_ml',
-              lastModifiedByRole: 'agent',
-            },
-          }
-        ),
-        Shipment.updateMany(
-          { container: c.container },
-          {
-            $set: {
-              isDelivered: false,
-              deliveryDate: '',
-              daysToDeliver: null,
-              status: wf.lawfulStatus,
-              lastModifiedBy: options?.triggeredBy || 'container_status_guard_ml',
-              lastModifiedByRole: 'agent',
-            },
-          }
-        ),
-      ]);
-
-      // Revert WarehouseReceipts tied to this container if they have no other delivered shipments
-      const affectedShips: any[] = await Shipment.find({ container: c.container }).select('receipt receiptId warehouse').lean();
-      for (const sh of affectedShips) {
-        const whFilter: any = sh.receiptId
-          ? { _id: sh.receiptId }
-          : { receipt: sh.receipt };
-        const wh: any = await WarehouseReceipt.findOne(whFilter).select('_id receipt remainingQuantity loadedQuantity isDelivered').lean();
-        if (wh && wh.isDelivered) {
-          const otherDelivered = await Shipment.countDocuments({
-            receipt: wh.receipt,
-            isDelivered: true,
-          });
-          if (otherDelivered === 0) {
-            const restoredWhStatus = Number(wh.remainingQuantity || 0) > 0 && Number(wh.loadedQuantity || 0) > 0
-              ? 'Partially Loaded'
-              : 'Fully Loaded';
-            await WarehouseReceipt.updateOne(
-              { _id: wh._id },
-              {
-                $set: {
-                  isDelivered: false,
-                  deliveryDate: '',
-                  status: restoredWhStatus,
-                  stockstatus: restoredWhStatus,
-                },
-              }
-            );
-          }
-        }
+    // Case A: Explicit manual / Biller / Admin delivery is NEVER auto-reverted back to In Transit by background ML!
+    // Reverting Delivered -> Undelivered requires explicit human confirmation typing the word "UNDELIVERED".
+    if (isCurrentlyMarkedDelivered) {
+      if (hasFutureEta) {
+        unDeliveredFutureContainers.push({
+          container: c.container,
+          previousStatus: String(c.status || 'Delivered'),
+          correctedStatus: 'Processing for Clearance',
+          wasFutureEtaDelivered: true,
+          eta: maxFutureEta,
+          reason: `Advisory only: ETA ${maxFutureEta} > ${todayIst}, preserved manual Delivered status`,
+        });
       }
-
-      // Update any ReceiptTracking public card showing Delivered for this future-ETA container
-      const rtDocs = await ReceiptTracking.find({ 'receipts.containerNo': c.container });
-      for (const rt of rtDocs) {
-        let dirty = false;
-        for (const item of (rt as any).receipts || []) {
-          if (String(item.containerNo || '').toUpperCase().trim() === String(c.container).toUpperCase().trim()) {
-            item.status = wf.lawfulStatus;
-            item.deliveryDate = '';
-            if (maxFutureEta) item.eta = maxFutureEta;
-            item.updatedAt = new Date();
-            dirty = true;
-          }
-        }
-        if (dirty) {
-          rt.markModified('receipts');
-          await rt.save().catch(() => {});
-        }
-      }
-
-      await EditLog.create({
-        username: options?.triggeredBy || 'Container Status Guard ML',
-        role: 'agent',
-        action: 'UPDATE',
-        entityType: 'Container',
-        entityId: c.container,
-        description: `Auto-reverted premature Delivered on ${c.container} (ETA ${maxFutureEta} > ${todayIst}) -> ${wf.lawfulStatus}`,
-        timestamp: new Date(),
-      }).catch(() => {});
-
-      unDeliveredFutureContainers.push({
-        container: c.container,
-        previousStatus: String(c.status || 'Delivered'),
-        correctedStatus: wf.lawfulStatus,
-        wasFutureEtaDelivered: true,
-        eta: maxFutureEta,
-        reason: `ETA ${maxFutureEta} is in future (> ${todayIst}); system reverted to ${wf.lawfulStatus}`,
-      });
       continue;
     }
 

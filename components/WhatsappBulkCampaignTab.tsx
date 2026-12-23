@@ -235,6 +235,7 @@ export default function WhatsappBulkCampaignTab({
   const [submitting, setSubmitting] = useState(false);
   const [revoking, setRevoking] = useState(false);
   const [upgrading, setUpgrading] = useState(false);
+  const [resumingUnreached, setResumingUnreached] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'sent' | 'queued' | 'inbound' | 'covered_group' | 'not_sent'>('all');
   const [logSearch, setLogSearch] = useState('');
@@ -585,6 +586,61 @@ export default function WhatsappBulkCampaignTab({
     }
   };
 
+  const handleResumeUnreachedCampaign = async () => {
+    setResumingUnreached(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/local/whatsapp-qr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'resume_unreached_campaign', includeGroups: true }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setFeedback({
+          kind: 'ok',
+          text: `🔄 Unreached Campaign Resumed 24/7! ${data.groupsQueued} Groups + ${data.contactsQueued} Numbers queued (${data.preservedAlreadyReached} already reached preserved — 0 duplicates).`,
+        });
+        await onRefreshState();
+      } else {
+        setFeedback({ kind: 'err', text: `❌ ${data?.error || 'Campaign resume nahi ho saka.'}` });
+      }
+    } finally {
+      setResumingUnreached(false);
+    }
+  };
+
+  const handleExportMemberReachCsv = () => {
+    const list = broadcastStats?.memberReachList || [];
+    if (list.length === 0) return;
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = ['Phone10', 'Phone', 'Name', 'Status', 'ViaGroupName', 'GroupsRoster', 'ReachedAt', 'PreviousGroup'];
+    const lines = [
+      headers.join(','),
+      ...list.map((m) =>
+        [
+          esc(m.phone10),
+          esc(m.phone),
+          esc(m.name),
+          esc(m.status),
+          esc(m.viaGroupName),
+          esc((m.belongsToGroups || []).join(' | ')),
+          esc(m.reachedAt || ''),
+          esc(m.previousGroupName || ''),
+        ].join(','),
+      ),
+    ];
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `whatsapp_member_reach_${activeCamp?.campaignId || 'latest'}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   const handleResetLog = async () => {
     await fetch('/api/local/whatsapp-qr', {
       method: 'POST',
@@ -698,6 +754,17 @@ export default function WhatsappBulkCampaignTab({
                 {accountOwnerName ? ` (${accountOwnerName})` : ''}
               </span>
             </div>
+            {!isCampaignRunning && (summary?.unreachedMembersCount ?? 0) > 0 && (
+              <button
+                type="button"
+                disabled={resumingUnreached}
+                onClick={handleResumeUnreachedCampaign}
+                className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-lg shadow-amber-950/40 disabled:opacity-50"
+              >
+                {resumingUnreached ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>Resume Unreached 24/7 ({summary?.unreachedMembersCount ?? 0})</span>
+              </button>
+            )}
             {isCampaignRunning && (!activeCamp?.optimizationPlan || (summary?.groupsTotal ?? 0) === 0) && (
               <button
                 type="button"
@@ -753,10 +820,10 @@ export default function WhatsappBulkCampaignTab({
           <div className="p-2.5 rounded-xl bg-slate-950 border border-cyan-500/30">
             <div className="text-[10px] text-cyan-300">TODAY SENT BREAKDOWN</div>
             <div className="text-base font-black text-cyan-300">
-              {summary?.sentToday ?? 0} <span className="text-[10px] text-slate-400 font-normal">/ {summary?.dailyCap ?? 75} cap</span>
+              {summary?.sentToday ?? 0} <span className="text-[10px] text-slate-400 font-normal">/ {summary?.dailyCap ?? 200} cap</span>
             </div>
             <div className="text-[10px] text-slate-300">
-              {summary?.sentTodayGroups ?? 0} Grps · {summary?.sentTodayContacts ?? 0} Indiv · {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 15} hr
+              {summary?.sentTodayGroups ?? 0} Grps · {summary?.sentTodayContacts ?? 0} Indiv · {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 35} hr
             </div>
           </div>
         </div>
@@ -786,7 +853,7 @@ export default function WhatsappBulkCampaignTab({
             <div>
               <div className="font-bold text-emerald-300">Anti-Ban Pacing &amp; Varied Contact Ref</div>
               <div className="text-slate-400">
-                55–125s+ delays, 4–8m natural breaks, 15/hr • 75/day cap, keystroke typing, aur har msg mein +91 / 91 / spacing badal kar jaata hai.
+                28–95s human pacing, 35/hr • 200/day 24x7 cap, keystroke typing, aur har msg mein +91 / 91 / spacing badal kar jaata hai.
               </div>
             </div>
           </div>
@@ -1388,7 +1455,7 @@ export default function WhatsappBulkCampaignTab({
               <div className="p-2 rounded-lg bg-slate-900 border border-slate-800 col-span-2 sm:col-span-2">
                 <div className="text-slate-400 text-[10px]">ANTI-BAN QUOTA</div>
                 <div className="font-black text-slate-200">
-                  {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 15} hr · {summary?.sentToday ?? 0}/{summary?.dailyCap ?? 75} day
+                  {summary?.sentLastHour ?? 0}/{summary?.hourlyCap ?? 35} hr · {summary?.sentToday ?? 0}/{summary?.dailyCap ?? 200} day
                 </div>
               </div>
             </div>
@@ -1671,6 +1738,14 @@ export default function WhatsappBulkCampaignTab({
                 >
                   ⏳ Unreached ({summary?.unreachedMembersCount ?? 0})
                 </button>
+                <button
+                  type="button"
+                  onClick={handleExportMemberReachCsv}
+                  disabled={(broadcastStats?.memberReachList || []).length === 0}
+                  className="ml-auto px-2.5 py-1 rounded-lg border border-cyan-500/40 bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 cursor-pointer disabled:opacity-40"
+                >
+                  ⬇ Export Reach CSV
+                </button>
               </div>
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
@@ -1690,7 +1765,7 @@ export default function WhatsappBulkCampaignTab({
                   Is filter mein koi member record nahi hai.
                 </div>
               ) : (
-                filteredMemberReachRows.slice(0, 250).map((m) => (
+                filteredMemberReachRows.slice(0, 1500).map((m) => (
                   <div
                     key={m.phone10}
                     className={`p-3 rounded-xl border text-xs space-y-1.5 ${

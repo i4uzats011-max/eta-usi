@@ -10333,11 +10333,13 @@ export default function BillerPortalPage() {
           setConfirmedDeliveredContainers((prev) => new Set(prev).add(cont.toLowerCase()));
           setContainersList((prev) =>
             prev.map((c: any) =>
-              c.container?.toLowerCase() === cont.toLowerCase()
+              c.container?.toLowerCase() === cont.toLowerCase() ||
+              c.containerNumber?.toLowerCase() === cont.toLowerCase()
                 ? { ...c, isDelivered: true, status: 'Delivered' }
                 : c
             )
           );
+          fetchContainers();
           setManualSuccessMsg(`✓ Container ${cont} marked Delivered successfully!`);
         }}
       />

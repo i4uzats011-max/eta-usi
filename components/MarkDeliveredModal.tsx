@@ -117,20 +117,28 @@ export default function MarkDeliveredModal() {
   };
 
   const handleRevert = async () => {
-    if (confirm(`Revert container ${activeContainerForDelivery.container} back to 'In Transit'?`)) {
-      try {
-        await dispatch(
-          markContainerDelivered({
-            container: activeContainerForDelivery.container,
-            deliveryDate: '',
-            isDelivered: false,
-          })
-        ).unwrap();
-        dispatch(setStatusFilter('in-transit'));
-        dispatch(fetchCargoFleet());
-      } catch (err: any) {
-        alert(err || 'Failed to revert delivery');
+    const entered = window.prompt(
+      `To revert delivered container '${activeContainerForDelivery.container}' back to 'In Transit', type UNDELIVERED below:`
+    );
+    if (!entered || !/^undeliver(?:ed)?$/i.test(entered.trim())) {
+      if (entered !== null) {
+        alert('Confirmation failed: you must type "UNDELIVERED" to mark a delivered container as undelivered.');
       }
+      return;
+    }
+    try {
+      await dispatch(
+        markContainerDelivered({
+          container: activeContainerForDelivery.container,
+          deliveryDate: '',
+          isDelivered: false,
+          confirmUndeliverText: entered.trim(),
+        })
+      ).unwrap();
+      dispatch(setStatusFilter('in-transit'));
+      dispatch(fetchCargoFleet());
+    } catch (err: any) {
+      alert(err || 'Failed to revert delivery');
     }
   };
 

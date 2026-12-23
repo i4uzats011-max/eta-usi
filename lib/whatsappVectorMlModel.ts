@@ -1446,6 +1446,14 @@ const MARKA_STOPWORDS = new Set([
   'HOGA', 'HAI', 'HAIN', 'KAISE', 'KYA', 'KYUN', 'BHI', 'DIJIYE', 'BHEJO', 'BATAIYE', 'QUERY', 'ABOUT',
   'FOR', 'WITH', 'FROM', 'THIS', 'THAT', 'YOUR', 'OUR', 'THE', 'AND', 'DELIVERED', 'TRANSIT', 'PENDING',
   'WAREHOUSE', 'GODOWN', 'CHINA', 'INDIA', 'DELHI', 'YIWU', 'GUANGZHOU', 'SHENZHEN', 'MUMBAI',
+  'PROBLEM', 'PROBLEMS', 'ISSUE', 'ISSUES', 'RULE', 'RULES', 'INSTRUCTION', 'INSTRUCTIONS', 'LIST', 'GIVE',
+  'WHATSAPP', 'BOT', 'SYSTEM', 'MACHINE', 'HUMAN', 'HUMANS', 'CLIENT', 'CLINT', 'CONVERSATION', 'WAIT',
+  'DISTURB', 'DISTRIBUTE', 'CONVERT', 'WORK', 'WORKING', 'FOLLOW', 'ACTUALLY', 'LIGHT', 'LINE', 'TALK',
+  'CALL', 'CONFIRM', 'CAVIN', 'KEVIN', 'WILL', 'DO', 'NOT', 'ARE', 'YOU', 'CAN', 'MAKE', 'CAR', 'PLZ',
+  'PLS', 'SORRY', 'HELP', 'ONLY', 'THEN', 'AFTER', 'BEFORE', 'MINUTE', 'MINUTES', 'MIN', 'SECOND',
+  'SECONDS', 'SEC', 'FIRST', 'LAST', 'PERSON', 'PEOPLE', 'BOTH', 'REPLY', 'GROUP', 'MESSAGE', 'MESSAGES',
+  'CHAT', 'CAMPAIGN', 'BULK', 'ACTIVE', 'CURRENTLY', 'START', 'STOP', 'PAUSE', 'RESUME', 'PROVIDE',
+  'PROVIDED', 'CHECKING', 'LOOKING', 'BETWEEN', 'OTHERS', 'NECESSARY', 'WHETHER',
 ]);
 
 function extractCandidateMarkaQueries(
@@ -1679,8 +1687,203 @@ async function adaptReplyToExtraLanguage(replyText: string, targetLanguage: stri
 }
 
 const DEVELOPER_RULES_PATH = path.join(process.cwd(), 'ml_customs', 'data', 'developer_whatsapp_rules.json');
+const DEVELOPER_RULES_CONFIG_PATH = path.join(process.cwd(), 'ml_customs', 'data', 'developer_whatsapp_rules_config.json');
 
-function loadDeveloperLiveRules(): string[] {
+export interface DeveloperWhatsappRulesConfig {
+  cooldown1on1Sec: number;
+  cooldownGroupSec: number;
+  waitWhenHumanConversing: boolean;
+  onlyReplyWhenCapable: boolean;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export const DEFAULT_DEVELOPER_RULES_CONFIG: DeveloperWhatsappRulesConfig = {
+  cooldown1on1Sec: 180,
+  cooldownGroupSec: 300,
+  waitWhenHumanConversing: true,
+  onlyReplyWhenCapable: true,
+  updatedAt: new Date(0).toISOString(),
+};
+
+export function loadDeveloperRulesConfig(): DeveloperWhatsappRulesConfig {
+  try {
+    if (!fs.existsSync(DEVELOPER_RULES_CONFIG_PATH)) return { ...DEFAULT_DEVELOPER_RULES_CONFIG };
+    const raw = JSON.parse(fs.readFileSync(DEVELOPER_RULES_CONFIG_PATH, 'utf-8'));
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_DEVELOPER_RULES_CONFIG };
+    const c1 = Number(raw.cooldown1on1Sec);
+    const cGrp = Number(raw.cooldownGroupSec);
+    return {
+      cooldown1on1Sec: Number.isFinite(c1) && c1 >= 30 && c1 <= 3600 ? Math.round(c1) : 180,
+      cooldownGroupSec: Number.isFinite(cGrp) && cGrp >= 30 && cGrp <= 3600 ? Math.round(cGrp) : 300,
+      waitWhenHumanConversing: raw.waitWhenHumanConversing !== false,
+      onlyReplyWhenCapable: raw.onlyReplyWhenCapable !== false,
+      updatedAt: String(raw.updatedAt || DEFAULT_DEVELOPER_RULES_CONFIG.updatedAt),
+      ...(raw.updatedBy ? { updatedBy: String(raw.updatedBy) } : {}),
+    };
+  } catch {
+    return { ...DEFAULT_DEVELOPER_RULES_CONFIG };
+  }
+}
+
+export function saveDeveloperRulesConfig(
+  patch: Partial<DeveloperWhatsappRulesConfig>,
+  updatedBy?: string,
+): DeveloperWhatsappRulesConfig {
+  const current = loadDeveloperRulesConfig();
+  const next: DeveloperWhatsappRulesConfig = {
+    cooldown1on1Sec:
+      typeof patch.cooldown1on1Sec === 'number' && patch.cooldown1on1Sec >= 30 && patch.cooldown1on1Sec <= 3600
+        ? Math.round(patch.cooldown1on1Sec)
+        : current.cooldown1on1Sec,
+    cooldownGroupSec:
+      typeof patch.cooldownGroupSec === 'number' && patch.cooldownGroupSec >= 30 && patch.cooldownGroupSec <= 3600
+        ? Math.round(patch.cooldownGroupSec)
+        : current.cooldownGroupSec,
+    waitWhenHumanConversing:
+      typeof patch.waitWhenHumanConversing === 'boolean' ? patch.waitWhenHumanConversing : current.waitWhenHumanConversing,
+    onlyReplyWhenCapable:
+      typeof patch.onlyReplyWhenCapable === 'boolean' ? patch.onlyReplyWhenCapable : current.onlyReplyWhenCapable,
+    updatedAt: new Date().toISOString(),
+    updatedBy: updatedBy || patch.updatedBy || current.updatedBy,
+  };
+  try {
+    fs.mkdirSync(path.dirname(DEVELOPER_RULES_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(DEVELOPER_RULES_CONFIG_PATH, JSON.stringify(next, null, 2), 'utf-8');
+  } catch {
+    // non-fatal config persist
+  }
+  return next;
+}
+
+export function parseCooldownRuleOverrides(ruleText: string): Partial<DeveloperWhatsappRulesConfig> {
+  const s = String(ruleText || '');
+  const out: Partial<DeveloperWhatsappRulesConfig> = {};
+  if (/\b(?:wait|cooldown|disturb|human|two\s*person|between\s*humans|inactive|inactivity)\b/i.test(s)) {
+    out.waitWhenHumanConversing = true;
+  }
+  if (/\b(?:only\s*reply\s*if|can\s*reply|capable|jaruri\s*nahi|zaroori\s*nahi|optional\s*reply|selective)\b/i.test(s)) {
+    out.onlyReplyWhenCapable = true;
+  }
+  // Parse clause-by-clause so "3 min for 1-on-1 and 5 min for group" never cross-matches numbers across clauses
+  const clauses = s.split(/[,;.\n]+|\band\b|\bwhile\b|\baur\b/i).map((c) => c.trim()).filter(Boolean);
+  for (const clause of clauses) {
+    const minMatch = clause.match(/(\d{1,2})\s*(?:min|mins|minute|minutes)\b/i);
+    if (!minMatch?.[1]) continue;
+    const sec = Number(minMatch[1]) * 60;
+    if (sec < 60 || sec > 3600) continue;
+    const hasGroupWord = /\bgroup\b/i.test(clause);
+    const has1on1Word =
+      /\b(?:1[\s-]*on[\s-]*1|two\s*persons?|humans?\s*(?:and|&|or)\s*(?:client|clint)|personal\s*chat|individual)\b/i.test(
+        clause,
+      );
+    if (hasGroupWord && !has1on1Word) {
+      out.cooldownGroupSec = sec;
+    } else if (has1on1Word && !hasGroupWord) {
+      out.cooldown1on1Sec = sec;
+    }
+  }
+  return out;
+}
+
+export function parseDeveloperWhatsappRuleCommand(rawText: string): {
+  isRuleCommand: boolean;
+  ruleBody: string;
+  configOverrides: Partial<DeveloperWhatsappRulesConfig>;
+} {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) {
+    return { isRuleCommand: false, ruleBody: '', configOverrides: {} };
+  }
+  const explicitPrefix = trimmed.match(
+    /^(?:instructions?|rules?|system\s*rules?|bot\s*rules?|update\s*rules?|new\s*rules?|set\s*rules?|teach|sikhao|नियम|निर्देश)\s*[:=\-]\s*([\s\S]+)$/i,
+  );
+  const conversationalHindi =
+    /(?:ollama|model|system|bot|machine)\s*(?:ko|को)\s*(?:update|sikha|सिखा|बदल|सेट)|hamesha\s+aisa\s+jawab\s+dena/i.test(
+      trimmed,
+    );
+  const isRuleCommand = Boolean(explicitPrefix || conversationalHindi);
+  const ruleBody = (explicitPrefix ? explicitPrefix[1] : trimmed).replace(/\s+/g, ' ').trim();
+  return {
+    isRuleCommand,
+    ruleBody,
+    configOverrides: isRuleCommand ? parseCooldownRuleOverrides(ruleBody || trimmed) : {},
+  };
+}
+
+export function isVipRulesListQuery(rawText: string): boolean {
+  const s = String(rawText || '').trim();
+  if (!s || parseDeveloperWhatsappRuleCommand(s).isRuleCommand) return false;
+  return (
+    /\b(?:give|show|list|share|print|get|tell|what\s*(?:is|are)|kya\s+hain?)\b[\s\S]{0,45}\b(?:all\s+|current\s+|working\s+|active\s+)?(?:rules?|instructions?|policy|policies)\b/i.test(
+      s,
+    ) || /^(?:rules?\s*list|active\s*rules?|current\s*rules?|working\s*rules?)[?!.\s]*$/i.test(s)
+  );
+}
+
+export function isNonActionableHumanChatter(rawText: string, recentCtx = '', hasMedia = false): boolean {
+  if (hasMedia) return false;
+  const s = String(rawText || '').trim();
+  if (!s) return true;
+  if (s.length < 2 && !/^\d$/.test(s)) return true;
+
+  // Strip emojis / punctuation to inspect plain words
+  const plain = s
+    .replace(/[^\p{L}\p{M}\p{N}\s?!]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return true;
+
+  // Explicit logistics/question/rate keywords mean real user intent -> never silence here
+  const hasExplicitLogisticsIntent =
+    /\b(?:receipt|rcpt|slip|ussi|usi|container|marka|mark|eta|delivery|delivered|freight|rate|price|tariff|quote|charges|bhav|cbm|kg|kgs|ctn|carton|warehouse|godown|bill|billing|invoice|khata|ledger|payment|paid|due|balance|dispatch|custom|customs|clearance|port|icd|schedule|sailing|vessel|loading|list|pdf|excel|report|status|kab|kahan|kitna|kaisa|kyun|what|when|where|how|why)\b|रसीद|कंटेनर|मार्का|डिलीवरी|स्टेटस|रेट|भाव|किराया|बिल|पेमेंट|कब|कहां|कितना/i.test(
+      plain,
+    ) ||
+    /\d{4,}/.test(plain) ||
+    /[?？]$/.test(s);
+
+  // Pure non-cargo "track light / track suit" phrases without cargo context
+  if (
+    /\b(?:track\s*(?:light|lights|lamp|lamps|suit|suits|pant|pants|shoe|shoes|jacket|spot|system|timer)|sound\s*track|race\s*track)\b/i.test(
+      plain,
+    ) &&
+    !/\b(?:receipt|container|shipment|cargo|marka|eta|status|delivery|order)\b/i.test(plain)
+  ) {
+    return true;
+  }
+
+  // Short casual acknowledgments / coordination chatter
+  if (
+    /^(?:ok+|okay|ok\s*sir|ok\s*bhai|ok\s*ji|ji\s*sir|ji\s*bhai|haan|han|hanji|haan\s*ji|hm+|hmm+|accha|acha|theek\s*hai|thik\s*hai|done|noted|copy(?:\s*that)?|got\s*it|received|alright|cool|sure|np|no\s*problem|thanks?|thank\s*you|thx|ty|welcome|same\s*here|wait|one\s*sec|1\s*sec|1\s*min|calling|busy)[!.\s]*$/i.test(
+      plain,
+    )
+  ) {
+    return true;
+  }
+
+  // Live human call / internal staff coordination ("on line talk", "confirm from cavin", "talked on call")
+  if (
+    /\b(?:on\s*line\s*talk|online\s*talk|on\s*call|on\s+the\s+call|in\s+call|spoke\s+(?:to|with)|talked\s+(?:to|with)|baat\s+ho\s+gayi|phone\s+pe\s+baat|confirm\s+from|check\s+with|ask\s+(?:from\s+)?(?:him|her|cavin|kevin|sir|bhai|boss|office|team)|talking\s+(?:to|with)|call\s+(?:pe|par|kar\s*raha))\b/i.test(
+      plain,
+    ) &&
+    !hasExplicitLogisticsIntent
+  ) {
+    return true;
+  }
+
+  // Very short vague 1-3 word non-greeting fragments with zero logistics/question signal
+  const words = plain.split(/\s+/).filter(Boolean);
+  const isGreetingWord = /^(?:hi+|hello+|hlo+|helo+|hey+|namaste|namaskar|salam|good\s*(?:morning|afternoon|evening)|ram\s*ram|你好|您好)$/i.test(
+    plain,
+  );
+  if (words.length <= 3 && !isGreetingWord && !hasExplicitLogisticsIntent && recentCtx.trim().length > 0) {
+    return true;
+  }
+
+  return false;
+}
+
+export function loadDeveloperLiveRules(): string[] {
   try {
     if (!fs.existsSync(DEVELOPER_RULES_PATH)) return [];
     const raw = JSON.parse(fs.readFileSync(DEVELOPER_RULES_PATH, 'utf-8'));
@@ -1694,7 +1897,7 @@ function loadDeveloperLiveRules(): string[] {
   }
 }
 
-function saveDeveloperLiveRule(ruleText: string, addedBy: string): number {
+export function saveDeveloperLiveRule(ruleText: string, addedBy: string): number {
   try {
     fs.mkdirSync(path.dirname(DEVELOPER_RULES_PATH), { recursive: true });
     let list: Array<{ rule: string; addedBy: string; createdAt: string }> = [];
@@ -1702,7 +1905,11 @@ function saveDeveloperLiveRule(ruleText: string, addedBy: string): number {
       const parsed = JSON.parse(fs.readFileSync(DEVELOPER_RULES_PATH, 'utf-8'));
       if (Array.isArray(parsed)) list = parsed;
     }
-    const clean = ruleText.trim().slice(0, 400);
+    const parsedCmd = parseDeveloperWhatsappRuleCommand(ruleText);
+    if (Object.keys(parsedCmd.configOverrides).length > 0) {
+      saveDeveloperRulesConfig(parsedCmd.configOverrides, addedBy);
+    }
+    const clean = (parsedCmd.isRuleCommand && parsedCmd.ruleBody ? parsedCmd.ruleBody : ruleText).trim().slice(0, 400);
     if (clean && !list.some((x) => String(x?.rule || '').toLowerCase() === clean.toLowerCase())) {
       list.push({ rule: clean, addedBy, createdAt: new Date().toISOString() });
     }
@@ -1712,6 +1919,51 @@ function saveDeveloperLiveRule(ruleText: string, addedBy: string): number {
   } catch {
     return 0;
   }
+}
+
+function buildVipRulesListReply(): string {
+  const devRules = loadDeveloperLiveRules();
+  const cfg = loadDeveloperRulesConfig();
+  let botCfg: { confidenceThreshold?: number; hourlyCap?: number; dailyCap?: number } = {};
+  try {
+    const botCfgPath = path.join(process.cwd(), 'ml_customs', 'data', 'whatsapp_bot_config.json');
+    if (fs.existsSync(botCfgPath)) {
+      botCfg = JSON.parse(fs.readFileSync(botCfgPath, 'utf-8')) || {};
+    }
+  } catch {
+    botCfg = {};
+  }
+  const thresh = typeof botCfg.confidenceThreshold === 'number' ? botCfg.confidenceThreshold : 0.72;
+  const hourly = typeof botCfg.hourlyCap === 'number' ? botCfg.hourlyCap : 35;
+  const daily = typeof botCfg.dailyCap === 'number' ? botCfg.dailyCap : 200;
+
+  const lines: string[] = [
+    `*Active WhatsApp Bot & ML System Rules:*`,
+    ``,
+    `*1. Reply & Human Cooldown Rules*`,
+    `• 1-on-1 Human Conversation Cooldown: Wait *${Math.round(cfg.cooldown1on1Sec / 60)} min (${cfg.cooldown1on1Sec}s)* of silence after the last human/client message before checking whether the bot needs to reply (${cfg.waitWhenHumanConversing ? 'ENABLED' : 'DISABLED'}).`,
+    `• Group Chat Cooldown & Policy: Groups are strictly *read-only* for auto-replies; wait *${Math.round(cfg.cooldownGroupSec / 60)} min (${cfg.cooldownGroupSec}s)* of group inactivity before any priority broadcast.`,
+    `• Selective Reply Gate: Bot only replies when confident (>= ${thresh}) and capable of giving a verified answer — stays silent on internal chatter ("on line talk", "confirm from ...") or uncertain prompts (${cfg.onlyReplyWhenCapable ? 'ENABLED' : 'DISABLED'}).`,
+    ``,
+    `*2. Security & Privacy Rules*`,
+    `• Public 1-on-1 chats never leak internal ports/ICDs, MBL/HBL, ISO container numbers, buying cost, margins, or Marka search (Marka/full DB access restricted to authorized VIP numbers).`,
+    `• Actual Container & Exact Location remain on-demand for VIP unless explicitly requested or customer-share-safe mode is active.`,
+    `• Rule, Problem, and Rule-List messages bypass ML typo rewriting so instructions never get altered.`,
+    ``,
+    `*3. Bulk Campaign & Dedup Rules*`,
+    `• 24/7 Continuous Campaign Loop: Runs continuously until all targets are reached; never stops early while targets remain unreached.`,
+    `• Zero-Duplicate Group-First Coverage: Members reached via a group are excluded from redundant individual sends; pacing caps currently ${hourly}/hr and ${daily}/day.`,
+  ];
+
+  if (devRules.length > 0) {
+    lines.push(``, `*4. Saved Custom Developer Rules (${devRules.length}):*`);
+    devRules.slice(-15).forEach((r, idx) => {
+      lines.push(`${idx + 1}. ${r}`);
+    });
+  } else {
+    lines.push(``, `*4. Saved Custom Developer Rules:* None currently saved (send \`Rules : <instruction>\` anytime to add one).`);
+  }
+  return lines.join('\n');
 }
 
 async function answerVipWhatsappFullQuery(params: {
@@ -1730,19 +1982,30 @@ async function answerVipWhatsappFullQuery(params: {
   const { combinedQuery, recentCtx, entities } = params;
   // VIP Full-Access replies must ALWAYS be strictly in English regardless of incoming language or chat history.
   const vipLang: WhatsappLanguage = 'english';
-  // Live Developer / Owner System Rule Update via WhatsApp (persists immediately for Ollama + Cloud AI replies)
-  const isDevInstruction =
-    !params.dryRun &&
-    /^(?:instruction|rule|system\s*rule|bot\s*rule|update\s*rule|teach|sikhao|नियम|निर्देश)\s*[:\-]|(?:ollama|model|system|bot)\s*(?:ko|को)\s*(?:update|sikha|सिखा|बदल|सेट)|hamesha\s+aisa\s+jawab\s+dena/i.test(
-      params.rawText.trim(),
-    );
-  if (isDevInstruction && params.rawText.trim().length >= 12) {
-    const totalRules = saveDeveloperLiveRule(params.rawText.trim(), params.senderPhone || params.chatKey);
-    const ack = `✅ Developer instruction saved and synced into live AI/Ollama system memory (total active rules: ${totalRules}). All subsequent replies will follow this rule.`;
+  // Live Developer / Owner System Rule Update via WhatsApp (persists immediately for Ollama + Cloud AI + Cooldown Config)
+  const parsedRuleCmd = parseDeveloperWhatsappRuleCommand(params.rawText);
+  if (parsedRuleCmd.isRuleCommand && parsedRuleCmd.ruleBody.length >= 8) {
+    let totalRules = loadDeveloperLiveRules().length + 1;
+    let activeCfg = { ...loadDeveloperRulesConfig(), ...parsedRuleCmd.configOverrides };
+    if (!params.dryRun) {
+      totalRules = saveDeveloperLiveRule(params.rawText.trim(), params.senderPhone || params.chatKey);
+      activeCfg = loadDeveloperRulesConfig();
+    }
+    const ack = `✅ Developer rule saved (${totalRules} custom rules active).\n• Saved Rule: ${parsedRuleCmd.ruleBody.slice(0, 260)}\n• Active Cooldowns: 1-on-1 human chat = ${Math.round(activeCfg.cooldown1on1Sec / 60)} min (${activeCfg.cooldown1on1Sec}s), Group chat = ${Math.round(activeCfg.cooldownGroupSec / 60)} min (${activeCfg.cooldownGroupSec}s)\n• Selective Reply Mode: ${activeCfg.onlyReplyWhenCapable ? 'ON (replies only when confident & capable)' : 'OFF'}`;
     return {
       replyText: ack,
       matchedReceipt: '',
       reason: `Developer live instruction saved (${totalRules} rules active).`,
+      attachmentsToSend: [],
+    };
+  }
+
+  // VIP Active Rules & Instructions List Lookup ("Give list of rules...")
+  if (isVipRulesListQuery(params.rawText)) {
+    return {
+      replyText: buildVipRulesListReply(),
+      matchedReceipt: '',
+      reason: 'VIP requested full list of active WhatsApp bot & ML rules.',
       attachmentsToSend: [],
     };
   }
@@ -1754,7 +2017,14 @@ async function answerVipWhatsappFullQuery(params: {
     const screenshotSummary = String(params.attachmentSummary || '').trim().slice(0, 500);
     const markaDiagIntent = extractVipMarkaSearchIntent(cleanProblemText, entities);
     let diagSummary = '';
-    if (markaDiagIntent.searchTerms.length > 0) {
+    const firstDiagTerm = String(markaDiagIntent.searchTerms[0] || '').trim().toUpperCase();
+    const shouldRunMarkaDiag =
+      Boolean(firstDiagTerm) &&
+      !MARKA_STOPWORDS.has(firstDiagTerm) &&
+      (/\b(?:marka|mark|receipt|container|shipment)\b|मार्का|रसीद/i.test(cleanProblemText) ||
+        /\d/.test(firstDiagTerm) ||
+        entities.receipts.length > 0);
+    if (shouldRunMarkaDiag) {
       const diagMatches = await discoverMatchingVipMarkas({
         searchTerm: markaDiagIntent.searchTerms[0],
         transitOnly: false,
@@ -3862,15 +4132,22 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   const ownerLast10 = extractWhatsappPhoneDigits(ownerFull);
   const rawTextOriginal = String(params.messageText || '').trim();
   const recentCtx = String(params.recentChatContext || '').trim();
+  const isProtectedControlMessage =
+    parseDeveloperWhatsappRuleCommand(rawTextOriginal).isRuleCommand ||
+    isVipRulesListQuery(rawTextOriginal) ||
+    /\b(problem|problems)\b|प्रॉब्लम/i.test(rawTextOriginal);
   // Self-learning typo ML: learn user self-corrections (e.g. prev "USII 105" -> now "USSI 105") & normalize typos!
-  if (rawTextOriginal && recentCtx) {
+  // Never rewrite or learn typos from developer rules, rule-list queries, or problem reports.
+  if (rawTextOriginal && recentCtx && !isProtectedControlMessage) {
     await learnTypoCorrectionFromSelfCorrection({
       currentText: rawTextOriginal,
       recentCtx,
       skipPersist,
     }).catch(() => null);
   }
-  const rawText = await applyLearnedWhatsappTypoCorrections(rawTextOriginal).catch(() => rawTextOriginal);
+  const rawText = isProtectedControlMessage
+    ? rawTextOriginal
+    : await applyLearnedWhatsappTypoCorrections(rawTextOriginal).catch(() => rawTextOriginal);
   const [imageAnalysis, docExtractedText, audioTranscript] = await Promise.all([
     params.imageBase64
       ? analyzeWhatsappImageWithMlModel({ imageBase64: params.imageBase64, caption: rawText, skipPersist }).catch(() => null)
@@ -3959,9 +4236,10 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     !params.imageBase64 &&
     !params.pdfBase64 &&
     !params.audioBase64 &&
-    /^(?:hi+|hello+|hlo+|helo+|hey+|namaste|namaskar|salam|assalam(?:\s+alaikum)?|good\s*(?:morning|afternoon|evening)|ram\s*ram|hi+\s+sir|hello+\s+sir|hi+\s+ji|hello+\s+ji|sir|ji|नमस्ते|नमस्कार|हलो|हेलो|你好|您好|வணக்கம்|ਸਤ\s*ਸ੍ਰੀ\s*ਅਕਾਲ)$/i.test(
+    (/^(?:hi+|hello+|hlo+|helo+|hey+|namaste|namaskar|salam|assalam(?:\s+alaikum)?|good\s*(?:morning|afternoon|evening)|ram\s*ram|hi+\s+sir|hello+\s+sir|hi+\s+ji|hello+\s+ji|नमस्ते|नमस्कार|हलो|हेलो|你好|您好|வணக்கம்|ਸਤ\s*ਸ੍ਰੀ\s*ਅਕਾਲ)$/i.test(
       cleanedGreet,
-    );
+    ) ||
+      (!recentCtx.trim() && /^(?:sir|ji)$/i.test(cleanedGreet)));
   if (isPureGreeting) {
     let welcomeText = vipCheck.isVip
       ? 'Hi! Welcome to US International Logistic. How can I help you today?'
@@ -4261,9 +4539,11 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       }).catch(() => {});
     }
 
-    let openedFallback = Boolean(params.chatWasOpenedOnWhatsapp)
-      ? buildSafeReadChatFallbackReply(userLang)
-      : '';
+    let openedFallback =
+      Boolean(params.chatWasOpenedOnWhatsapp) &&
+      !isNonActionableHumanChatter(rawText, recentCtx, Boolean(params.imageBase64 || params.pdfBase64 || params.audioBase64))
+        ? buildSafeReadChatFallbackReply(userLang)
+        : '';
     if (openedFallback && extraLang) {
       openedFallback = await adaptReplyToExtraLanguage(openedFallback, extraLang);
     }
@@ -4399,9 +4679,20 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     ? 'date'
     : 'auto';
 
+  const hasCargoTrackWord =
+    /\btrack(?:ing)?\b/i.test(combinedQuery) &&
+    !/\b(?:track\s*(?:light|lights|lamp|lamps|suit|suits|pant|pants|shoe|shoes|jacket|spot|system|timer)|sound\s*track|race\s*track|on\s+track)\b/i.test(
+      combinedQuery,
+    ) &&
+    (/\b(?:cargo|shipment|shipments|receipt|receipts|container|parcel|order|maal|goods|delivery|eta|status|link|id|no|number|code|my|mera|meri|mere|kab|kahan)\b/i.test(
+      combinedQuery,
+    ) ||
+      /^(?:track|tracking)[?!.\s]*$/i.test(rawText || combinedQuery));
+
   const isFollowUpTrackingQuestion =
     isDelayOrTimingFollowUp ||
-    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kahan|update|receipt|shipment|container|arrive|arrival|pahuchega|pahunch|track|tracking)\b|डिलीवरी|स्टेटस/i.test(
+    hasCargoTrackWord ||
+    /\b(eta|delivery|delivered|date\s*of\s*delivery|status|location|kahan|update|receipt|shipment|container|arrive|arrival|pahuchega|pahunch)\b|डिलीवरी|स्टेटस/i.test(
       combinedQuery,
     );
 
@@ -4581,7 +4872,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     /\b(?:USSI|USI|MM)[-_ ]?\d{1,5}\b/i.test(combinedQuery) ||
     /\b(?:container|shipment)\b[^\d]{0,12}\d{1,5}\b/i.test(combinedQuery);
   const isStrictBarePhoneEtaFlow =
-    isBareEtaHistoryQuery && entities.receipts.length === 0 && !isUserConfirming;
+    isBareEtaHistoryQuery && Boolean(senderPhone && senderPhone.length === 10) && entities.receipts.length === 0 && !isUserConfirming;
   const targetReceipts =
     entities.receipts.length > 0
       ? entities.receipts
@@ -4589,7 +4880,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       ? []
       : historyReceipts.length > 0
       ? historyReceipts
-      : !isStrictBarePhoneEtaFlow && isFollowUpTrackingQuestion && contextEntities.receipts.length > 0
+      : !isStrictBarePhoneEtaFlow && contextEntities.receipts.length > 0 && (isFollowUpTrackingQuestion || isBareEtaHistoryQuery)
       ? contextEntities.receipts.slice(0, 1)
       : [];
 
@@ -5111,8 +5402,16 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     }
   }
 
+  const hasAnyMedia = Boolean(params.imageBase64 || params.pdfBase64 || params.audioBase64);
+  const humanChatterSilent = isNonActionableHumanChatter(rawText, recentCtx, hasAnyMedia);
+
   // If bare ETA/status query had NO >=95% phone-linked container in history, ask politely for receipt/container instead of guessing
-  if (candidateConf < effectiveThreshold && isBareEtaHistoryQuery && (targetReceipts.length === 0 || isStrictBarePhoneEtaFlow)) {
+  if (
+    candidateConf < effectiveThreshold &&
+    !humanChatterSilent &&
+    isBareEtaHistoryQuery &&
+    (targetReceipts.length === 0 || isStrictBarePhoneEtaFlow)
+  ) {
     candidateConf = 0.88;
     candidateSource = 'ML_VECTOR_MEMORY';
     candidateReply = formatLocalizedText(userLang, {
@@ -5123,6 +5422,21 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       tamil: 'வணக்கம், உங்கள் மொபைல் எண்ணுடன் இணைக்கப்பட்ட ஷிப்மென்ட் எதுவும் கிடைக்கவில்லை. தயவுசெய்து உங்கள் **Receipt Number** அல்லது **Container Code** (எ.கா. 260000001) அனுப்பவும்.',
       punjabi: 'ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਤੁਹਾਡੇ ਮੋਬਾਈਲ ਨੰਬਰ ਨਾਲ ਲਿੰਕ ਕੋਈ ਸਰਗਰਮ ਕੰਟੇਨਰ ਅਪਡੇਟ ਨਹੀਂ ਮਿਲਿਆ। ਕਿਰਪਾ ਕਰਕੇ ਆਪਣਾ **Receipt Number** ਜਾਂ **Container Code** (ਜਿਵੇਂ 260000001) ਭੇਜੋ।',
     });
+  }
+
+  // Selective Reply Gate: if message is non-actionable human chatter/coordination and no structured cargo match occurred, stay silent.
+  if (candidateConf < effectiveThreshold && humanChatterSilent) {
+    return {
+      shouldReply: false,
+      replyText: '',
+      confidenceScore: 0,
+      replySource: 'SILENT_UNCONFIDENT',
+      humanDelayMs: 0,
+      typingDurationMs: 0,
+      imageSummary: attachmentSummary,
+      reason: 'Non-actionable human chatter or incomplete coordination fragment — staying silent per selective-reply rule.',
+      detectedLang: effectiveLangLabel,
+    };
   }
 
   // 2. Check Learned Human Q&A Vector Memory + Retrieved RAG Chunks -> Local Ollama Conversational AI
@@ -5196,7 +5510,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
         const aiRes = await Promise.race([
           executeDualAiCompletion({
             systemPrompt:
-              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context).${sentimentDirective}${liveDevRulesSuffix}${custPrefsSuffix} TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. If customer greets you, reply: 'Hi, Welcome to US International Logistic. आपको कैसे मदद चाहिए?' (or localized greeting in Chinese/Tamil/Punjabi if customer writes in that language). IF UNCLEAR / GARBLED TEXT / TYPO: Do NOT guess! Ask one short polite confirming question asking for their receipt number, shipment reference (e.g. USSI-385), or product details. MANDATORY LANGUAGE RULE: Reply strictly in ${formatOllamaLanguageDirective(
+              `You are a warm, friendly, and professional human coordinator on WhatsApp for US International Logistic / China-to-India cargo logistics (Today IST date: ${todayIst}). Talk naturally like a helpful business partner — polite, structured, and complete (answer EVERY question/sub-part in the customer's message using the chat context).${sentimentDirective}${liveDevRulesSuffix}${custPrefsSuffix} SELECTIVE SILENCE RULE (CRITICAL): You do NOT have to reply to every message. First check whether you can genuinely and helpfully answer this message. If humans/operators are conversing or coordinating internally (e.g. 'on line talk', 'confirm from cavin'), if it is a casual acknowledgment ('ok', 'hmm', 'thik hai'), if it is an unclear non-logistics product fragment ('track light'), OR if you cannot provide a helpful verified answer without guessing, return EXACTLY '__NO_REPLY_NEEDED__' and nothing else! NEVER force a welcome greeting ('Hi, Welcome to...') when a conversation thread already exists. TIMELINE & DATE RULE: NEVER calculate or state remaining day counts (for example NEVER say '30 days left' or '30 din baad milega'). When asked 'kitna time lagega / how long', explain diplomatically by week/month (e.g. 'agle mahine ke doosre hafte mein aa jayega'). When asked for expected date, share only an approximate tentative date (e.g. 'lagbhag 19 Jan ke aaspaas') without calculating days. STRICT NO-HALLUCINATION RULE: NEVER invent or guess random shipment/receipt codes (like ENMOSS/CORNUA) that are not present in the context. Only use a greeting when the user explicitly greets first in an empty thread. MANDATORY LANGUAGE RULE: Reply strictly in ${formatOllamaLanguageDirective(
                 userLang,
               )}. If image OCR or document content (PDF/Excel/Word/TXT) is included, summarize the exact receipt/items/cartons helpful to the client. STRICT CONFIDENTIALITY: NEVER reveal ports/ICDs (like Khatuwas, Nhava Sheva, Mundra, Tughlakabad), B/L numbers, ISO carrier codes, internal buying costs, profit margins, or vessel routes.`,
             userPrompt: `${profCtx}\nRequired Reply Language: ${userLang.toUpperCase()}\nLatest Trade Context: ${tradeBrief || 'Normal sailings'}${
@@ -5220,13 +5534,39 @@ export async function analyzeAndRespondWhatsappQuery(params: {
             !/^(UNKNOWN|PENDING|TRANSIT|DELIVERED|WELCOME)$/i.test(inventedCodeMatch[1]) &&
             !sourceContextLower.includes(inventedCodeMatch[1].toLowerCase()),
         );
-        if (aiClean && !hasInventedCode && !containsWhatsappCustomerPrivateData(aiClean).isPrivate) {
+        const aiSaidNoReply = /_{0,2}NO_REPLY_NEEDED_{0,2}/i.test(aiClean);
+        const aiForcedWelcomeMidChat =
+          /\bwelcome\s+to\s+us\s+international\b/i.test(aiClean) && recentCtx.trim().length >= 25;
+        const aiAdmittedUnable =
+          /\b(?:couldn'?t\s+find\s+a\s+verified|unable\s+to\s+verify|not\s+sure\s+what|don'?t\s+have\s+enough\s+information)\b/i.test(
+            aiClean,
+          ) && !hasAnyMedia;
+        if (
+          aiClean &&
+          !aiSaidNoReply &&
+          !aiForcedWelcomeMidChat &&
+          !aiAdmittedUnable &&
+          !hasInventedCode &&
+          !containsWhatsappCustomerPrivateData(aiClean).isPrivate
+        ) {
           candidateConf = Math.max(candidateConf, 0.84);
           candidateSource = 'ML_VECTOR_MEMORY';
           candidateReply = aiClean;
         }
       } catch {
         // non-fatal
+      }
+      if (candidateConf < effectiveThreshold && hasRateOrUnitTerms && !humanChatterSilent) {
+        candidateConf = 0.85;
+        candidateSource = 'ML_VECTOR_MEMORY';
+        candidateReply = formatLocalizedText(userLang, {
+          hindi: 'जी बिल्कुल, कृपया आइटम की पैकिंग व गोदाम (Yiwu/Guangzhou) कन्फर्म करें — हमारी सेल्स टीम अभी आपको सटीक फ्रेट रेट शेयर करेगी 🙂।',
+          hinglish: 'Bilkul sir, kripya item ki packing detail aur warehouse (Yiwu/Guangzhou) confirm karein — hamari team aapko exact freight rate abhi share karegi 👍',
+          english: 'Hi! Please share the item photo/packing list and origin warehouse (Yiwu/Guangzhou) so our team can share your exact freight quotation right away 🙂.',
+          chinese: '您好，请告知货物包装明细与发货仓库（义乌/广州），我们的团队将立即为您提供精准运费报价 🙂。',
+          tamil: 'வணக்கம், பொருளின் பேக்கிங் விவரங்கள் மற்றும் கிடங்கு (Yiwu/Guangzhou) தகவலைப் பகிரவும் — எங்கள் குழு உடனடியாக கட்டண விவரத்தை வழங்கும் 🙂.',
+          punjabi: 'ਸਤ ਸ੍ਰੀ ਅਕਾਲ ਜੀ, ਕਿਰਪਾ ਕਰਕੇ ਆਈਟਮ ਦੀ ਪੈਕਿੰਗ ਅਤੇ ਗੋਦਾਮ (Yiwu/Guangzhou) ਦੱਸੋ — ਸਾਡੀ ਟੀਮ ਤੁਰੰਤ ਸਹੀ ਰੇਟ ਸਾਂਝਾ ਕਰੇਗੀ 🙂।',
+        });
       }
     }
   }
@@ -5256,13 +5596,6 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   });
   let shouldReply = Boolean(!leakAudit.isPrivate && sanitized && candidateConf >= effectiveThreshold);
   let safeReply = shouldReply ? sanitized : '';
-  if (!shouldReply && params.chatWasOpenedOnWhatsapp && !markaDeniedSuppressAck) {
-    // Ask smart confirmation prompt if opened chat was ambiguous/unclear rather than ignoring
-    safeReply = buildSafeReadChatFallbackReply(userLang, rawText, entities.markas);
-    shouldReply = true;
-    candidateConf = Math.max(candidateConf, 0.78);
-    candidateSource = candidateConf >= 0.78 && candidateSource !== 'SILENT_UNCONFIDENT' ? candidateSource : 'ML_VECTOR_MEMORY';
-  }
   if (shouldReply && safeReply && extraLang) {
     safeReply = await adaptReplyToExtraLanguage(safeReply, extraLang);
   }

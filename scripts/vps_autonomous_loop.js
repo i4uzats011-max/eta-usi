@@ -174,6 +174,38 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = [], forceRun = fal
     60000,
   );
 
+  // Trigger Nightly Application Crons on localhost (Tracking Agent, China Sync, ML Retrain, BOE Midnight Sync)
+  let cronAgents = null;
+  if (depth === 1) {
+    const cronSecret = process.env.CRON_SECRET || 'cron_secret_bearer_token_998877';
+    const istNow = getCurrentIstHour();
+    const calls = [
+      ['trackingAgent', 'http://127.0.0.1:3000/api/cron/tracking-agent', 90000],
+      ['chinaSync', 'http://127.0.0.1:3000/api/cron/china-sync', 90000],
+      ['mlRetrain', 'http://127.0.0.1:3000/api/cron/ml-retrain', 90000],
+    ];
+    if (istNow.hour === 0 && istNow.minute < 35) {
+      calls.push(['boeMidnightSync', 'http://127.0.0.1:3000/api/cron/boe-midnight-sync', 90000]);
+      calls.push([
+        'chinaVerify',
+        `http://127.0.0.1:3000/api/cron/china-verify?type=${istNow.dayOfWeek === 0 ? 'sunday' : 'daily'}`,
+        90000,
+      ]);
+    }
+    cronAgents = {};
+    for (const [key, url, tMs] of calls) {
+      const r = await fetchJson(
+        url,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${cronSecret}`, 'Content-Type': 'application/json' },
+        },
+        tMs,
+      );
+      cronAgents[key] = { ok: r.ok, status: r.status, skipped: Boolean(r.data?.skipped), reason: r.data?.reason || r.data?.message || null };
+    }
+  }
+
   // Run Nightly PyTorch + scikit-learn 3-Timescale Nested Neural Trainer (strictly when KVM RAM/CPU is GREEN)
   let pytorchTrainOut = 'skipped_on_retry';
   if (depth === 1 && mlTune.data?.kvm4ResourcePolicy?.allowNightlyTraining !== false) {
@@ -189,6 +221,7 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = [], forceRun = fal
     mlTuneOk: mlTune.ok,
     mlTotalVectors: mlTune.data?.totalVectors ?? null,
     pytorchTrained: !String(pytorchTrainOut).startsWith('ERR:'),
+    cronAgents,
     arrivalLearn,
     stepOk,
   });
@@ -212,6 +245,7 @@ function getCurrentIstHour() {
   return {
     hour: istNow.getUTCHours(),
     minute: istNow.getUTCMinutes(),
+    dayOfWeek: istNow.getUTCDay(),
     label: `${String(istNow.getUTCHours()).padStart(2, '0')}:${String(istNow.getUTCMinutes()).padStart(2, '0')} IST`,
   };
 }
@@ -224,11 +258,47 @@ function isInsideIstNightLearningWindow() {
 
 async function main() {
   loadEnv();
-  const mode = process.argv.includes('--health-only') ? 'health_only' : 'full_recursive';
+  const mode = process.argv.includes('--health-only')
+    ? 'health_only'
+    : process.argv.includes('--hourly-china-sync')
+    ? 'hourly_china_sync'
+    : 'full_recursive';
   const forceRun = process.argv.includes('--force');
   const ist = getCurrentIstHour();
   let result;
-  if (mode === 'health_only') {
+  if (mode === 'hourly_china_sync') {
+    const cronSecret = process.env.CRON_SECRET || 'cron_secret_bearer_token_998877';
+    const syncRes = await fetchJson(
+      'http://127.0.0.1:3000/api/cron/china-sync',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cronSecret}`, 'Content-Type': 'application/json' },
+      },
+      90000,
+    );
+    let verifyRes = null;
+    if (ist.hour === 19 && ist.minute < 35) {
+      verifyRes = await fetchJson(
+        'http://127.0.0.1:3000/api/cron/china-verify?type=daily',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${cronSecret}`, 'Content-Type': 'application/json' },
+        },
+        90000,
+      );
+    }
+    result = {
+      status: syncRes.ok ? 'CHINA_SYNC_OK' : 'CHINA_SYNC_FAILED',
+      mode,
+      istTime: ist.label,
+      recursionDepth: 1,
+      syncOk: syncRes.ok,
+      skipped: Boolean(syncRes.data?.skipped),
+      reason: syncRes.data?.reason || syncRes.data?.message || null,
+      verifyOk: verifyRes ? verifyRes.ok : null,
+      completedAt: new Date().toISOString(),
+    };
+  } else if (mode === 'health_only') {
     const health = await ensureCoreServicesHealthy();
     result = {
       status: health.nextOk && health.ollamaOk && health.botAlive ? 'HEALTHY' : 'AUTO_HEALED',

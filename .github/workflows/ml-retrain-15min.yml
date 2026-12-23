@@ -10,20 +10,20 @@ jobs:
   retrain:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger Nightly ML Retrain & Hub Sync on eta-10sept
+      - name: Trigger Nightly ML Retrain & Hub Sync on VPS
         run: |
-          curl -s -f -X POST "https://eta-10sept.vercel.app/api/cron/ml-retrain" \
+          curl -s -L -f -X POST "https://easyaccountindia.tech/api/cron/ml-retrain" \
             -H "Authorization: Bearer cron_secret_bearer_token_998877" \
-            -H "Content-Type: application/json" || echo "eta-10sept retrain finished"
+            -H "Content-Type: application/json" || echo "VPS ml-retrain finished"
 
-      - name: Trigger Nightly ETA Tracking Agent on eta-10sept
+      - name: Trigger Nightly ETA Tracking Agent on VPS
         run: |
-          curl -s -f -X POST "https://eta-10sept.vercel.app/api/cron/tracking-agent" \
+          curl -s -L -f -X POST "https://easyaccountindia.tech/api/cron/tracking-agent" \
             -H "Authorization: Bearer cron_secret_bearer_token_998877" \
-            -H "Content-Type: application/json" || echo "eta-10sept tracking agent finished"
+            -H "Content-Type: application/json" || echo "VPS tracking-agent finished"
 
-      - name: Trigger Nightly ML Retrain & Hub Sync on eta-usi
+      - name: Trigger Nightly China Warehouse Sync on VPS
         run: |
-          curl -s -f -X POST "https://eta-usi.vercel.app/api/cron/ml-retrain" \
+          curl -s -L -f -X POST "https://easyaccountindia.tech/api/cron/china-sync" \
             -H "Authorization: Bearer cron_secret_bearer_token_998877" \
-            -H "Content-Type: application/json" || echo "eta-usi retrain finished"
+            -H "Content-Type: application/json" || echo "VPS china-sync finished"

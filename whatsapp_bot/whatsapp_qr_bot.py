@@ -43,10 +43,94 @@ GROUP_INTEL_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_group_intelligence.jso
 BROADCAST_LOG_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_log.json")
 BROADCAST_CAMPAIGN_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_broadcast_campaign.json")
 MEMBER_REACH_HISTORY_PATH = os.path.join(DATA_STORE_DIR, "whatsapp_member_reach_history.json")
-ANTI_BAN_HOURLY_CAP = 45
-ANTI_BAN_DAILY_CAP = 300
-ANTI_BAN_BROADCAST_HOURLY_CAP = 15
-ANTI_BAN_BROADCAST_DAILY_CAP = 75
+DEVELOPER_RULES_CONFIG_PATH = os.path.join(DATA_STORE_DIR, "developer_whatsapp_rules_config.json")
+HUMAN_CONVO_COOLDOWN_1ON1_SEC = 180
+GROUP_CONVO_COOLDOWN_SEC = 300
+ANTI_BAN_HOURLY_CAP = 55
+ANTI_BAN_DAILY_CAP = 350
+ANTI_BAN_BROADCAST_HOURLY_CAP = 35
+ANTI_BAN_BROADCAST_DAILY_CAP = 200
+
+
+def _load_developer_rules_config() -> Dict[str, Any]:
+    cfg = {
+        "cooldown1on1Sec": HUMAN_CONVO_COOLDOWN_1ON1_SEC,
+        "cooldownGroupSec": GROUP_CONVO_COOLDOWN_SEC,
+        "waitWhenHumanConversing": True,
+        "onlyReplyWhenCapable": True,
+    }
+    if os.path.exists(DEVELOPER_RULES_CONFIG_PATH):
+        try:
+            raw = json.load(open(DEVELOPER_RULES_CONFIG_PATH, "r", encoding="utf-8"))
+            if isinstance(raw, dict):
+                c1 = int(raw.get("cooldown1on1Sec") or HUMAN_CONVO_COOLDOWN_1ON1_SEC)
+                cg = int(raw.get("cooldownGroupSec") or GROUP_CONVO_COOLDOWN_SEC)
+                cfg["cooldown1on1Sec"] = max(30, min(3600, c1))
+                cfg["cooldownGroupSec"] = max(30, min(3600, cg))
+                cfg["waitWhenHumanConversing"] = bool(raw.get("waitWhenHumanConversing", True))
+                cfg["onlyReplyWhenCapable"] = bool(raw.get("onlyReplyWhenCapable", True))
+        except Exception:
+            pass
+    return cfg
+
+
+def _get_latest_bubble_epoch(bubbles: Optional[List[Dict[str, Any]]]) -> Optional[float]:
+    for b in reversed(bubbles or []):
+        ts = _parse_pre_plain_epoch(str(b.get("prePlain") or ""))
+        if ts is not None:
+            return ts
+    return None
+
+
+def _detect_active_1on1_human_convo(
+    bubbles: Optional[List[Dict[str, Any]]],
+    bot_sent_prefixes: Set[str],
+    cooldown_sec: int,
+    now_ts: Optional[float] = None,
+) -> tuple[bool, float, str]:
+    """
+    Returns (is_active, last_activity_ts, reason) when two humans (operator + client) are
+    actively conversing in a 1-on-1 chat and less than `cooldown_sec` (default 180s) has
+    elapsed since the latest message.
+    """
+    if not bubbles:
+        return False, 0.0, ""
+    now_val = float(now_ts if now_ts is not None else time.time())
+    last_ts = _get_latest_bubble_epoch(bubbles)
+    if last_ts is None:
+        return False, 0.0, ""
+    age_since_last = max(0.0, now_val - last_ts)
+    if age_since_last >= float(cooldown_sec):
+        return False, last_ts, "cooldown_elapsed"
+
+    recent = list(bubbles[-10:])
+    last_human_out_ts: Optional[float] = None
+    has_non_bot_out = False
+    for b in recent:
+        if b.get("dir") != "out":
+            continue
+        txt_norm = re.sub(r"\s+", " ", str(b.get("text") or "").strip().lower())[:72]
+        if txt_norm and txt_norm in bot_sent_prefixes:
+            continue
+        has_non_bot_out = True
+        bts = _parse_pre_plain_epoch(str(b.get("prePlain") or ""))
+        if bts is not None:
+            last_human_out_ts = bts
+
+    if not has_non_bot_out:
+        return False, last_ts, ""
+    if last_human_out_ts is not None and (now_val - last_human_out_ts) > 900.0:
+        return False, last_ts, ""
+    return True, last_ts, "active_1on1_human_convo"
+
+
+def _norm_title_cmp(s: str) -> str:
+    cleaned = re.sub(r"[\u200b-\u200f\ufeff\xa0]+", " ", str(s or ""))
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _norm_alnum_cmp(s: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff\u0900-\u097f]+", " ", _norm_title_cmp(s)).strip()
 
 
 def _ensure_sqlite_wa_table() -> None:
@@ -205,7 +289,7 @@ def _upsert_broadcast_log(
                     break
         if not updated:
             logs.insert(0, entry)
-        _write_json_atomic(BROADCAST_LOG_PATH, logs[:1500])
+        _write_json_atomic(BROADCAST_LOG_PATH, logs[:5000])
         return sent_order
     except Exception:
         return None
@@ -497,7 +581,7 @@ def _load_bot_config() -> Dict[str, Any]:
     default_sync = str(os.environ.get("WHATSAPP_DATA_SYNC_MODE", "sync_all") or "sync_all").strip().lower()
     cfg = {
         "mlModeEnabled": True,
-        "confidenceThreshold": 0.50,
+        "confidenceThreshold": 0.72,
         "passiveLearnEnabled": True,
         "billingGroupName": "bill",
         "loginMode": os.environ.get("WHATSAPP_LOGIN_MODE", "qr"),
@@ -509,7 +593,7 @@ def _load_bot_config() -> Dict[str, Any]:
             loaded = json.load(open(BOT_CONFIG_PATH, "r", encoding="utf-8"))
             if isinstance(loaded, dict):
                 cfg["mlModeEnabled"] = bool(loaded.get("mlModeEnabled", True))
-                cfg["confidenceThreshold"] = float(loaded.get("confidenceThreshold", 0.50))
+                cfg["confidenceThreshold"] = float(loaded.get("confidenceThreshold", 0.72))
                 cfg["passiveLearnEnabled"] = bool(loaded.get("passiveLearnEnabled", True))
                 cfg["billingGroupName"] = str(loaded.get("billingGroupName", "bill") or "bill").strip()
                 cfg["loginMode"] = str(loaded.get("loginMode", cfg["loginMode"]) or "qr").strip().lower()
@@ -658,13 +742,13 @@ def _locate_message_composer(page: Any) -> Any:
 
 
 def _next_human_variable_gap_sec() -> float:
-    """Anti-ban broadcast delay curve: 55-135s between sends, plus periodic 3-8m natural breaks."""
+    """Anti-ban 24/7 broadcast delay curve: natural human pacing (~35/hr, ~200/day safely)."""
     r = random.random()
-    if r < 0.60:
-        return random.uniform(55.0, 105.0)
-    if r < 0.88:
-        return random.uniform(110.0, 210.0)
-    return random.uniform(240.0, 480.0)
+    if r < 0.62:
+        return random.uniform(28.0, 55.0)
+    if r < 0.90:
+        return random.uniform(58.0, 95.0)
+    return random.uniform(120.0, 175.0)
 
 
 def _can_send_under_antiban_quota(state: Dict[str, Any]) -> bool:
@@ -934,7 +1018,7 @@ def _has_open_attachment_preview(page: Any) -> bool:
                         if (isVis(el)) return true;
                     }
                     const closeCandidates = document.querySelectorAll(
-                        'div[role="button"][aria-label="Close" i], button[aria-label="Close" i], span[data-icon="x-viewer"]'
+                        'div[role="button"][aria-label="Close" i], button[aria-label="Close" i], span[data-icon="x-viewer"], [data-wds-dialog-overlay="true"]'
                     );
                     for (const el of closeCandidates) {
                         if (el.closest('footer') || el.closest('#side')) continue;
@@ -946,6 +1030,27 @@ def _has_open_attachment_preview(page: Any) -> bool:
         )
     except Exception:
         return False
+
+
+def _close_stray_attachment_preview(page: Any) -> None:
+    try:
+        for _ in range(2):
+            if not _has_open_attachment_preview(page):
+                return
+            for csel in (
+                'div[role="button"][aria-label="Close" i]',
+                'button[aria-label="Close" i]',
+                'span[data-icon="x-viewer"]',
+            ):
+                btn = page.locator(csel).first
+                if btn.count() > 0 and btn.is_visible():
+                    btn.click()
+                    time.sleep(0.35)
+                    break
+            page.keyboard.press("Escape")
+            time.sleep(0.35)
+    except Exception:
+        pass
 
 
 def _click_attachment_preview_send(page: Any) -> bool:
@@ -1169,29 +1274,32 @@ def _send_whatsapp_file_attachment(page: Any, file_path: str, caption: str = "",
                 pass
 
         # Click the preview overlay's Send button (NEVER #main footer's Send button!)
+        try:
+            out_before = page.locator('#main div.message-out, #main div[data-id^="true_"]').count()
+        except Exception:
+            out_before = 0
         clicked_send = _click_attachment_preview_send(page)
         if not clicked_send:
             # Preview IS confirmed open — pressing Enter submits the open media preview modal
             page.keyboard.press("Enter")
             clicked_send = True
 
-        # Hard verification: wait up to 6.5s for preview overlay to close AND outgoing message count to rise
+        # Hard verification: wait up to 9.0s for preview overlay to close OR outgoing message count to rise
         closed_ok = False
         out_after = out_before
-        verify_deadline = time.time() + 6.5
+        verify_deadline = time.time() + 9.0
         while time.time() < verify_deadline:
             time.sleep(0.45)
             still_open = _has_open_attachment_preview(page)
             try:
-                out_after = page.locator("#main div.message-out").count()
+                out_after = page.locator('#main div.message-out, #main div[data-id^="true_"]').count()
             except Exception:
                 pass
             if not still_open:
                 closed_ok = True
                 if out_after > out_before:
                     break
-            elif time.time() > verify_deadline - 3.5:
-                # One retry click if preview is still open
+            elif time.time() > verify_deadline - 4.0:
                 _click_attachment_preview_send(page)
 
         print(
@@ -1199,10 +1307,7 @@ def _send_whatsapp_file_attachment(page: Any, file_path: str, caption: str = "",
             flush=True,
         )
         if not closed_ok and out_after <= out_before:
-            try:
-                page.keyboard.press("Escape")
-            except Exception:
-                pass
+            _close_stray_attachment_preview(page)
             print(f"[VIP ATTACHMENT FAILED] file={fname}: overlay did not close / send not confirmed", flush=True)
             return False
 
@@ -1210,10 +1315,7 @@ def _send_whatsapp_file_attachment(page: Any, file_path: str, caption: str = "",
         return True
     except Exception as exc:
         print(f"[WHATSAPP ATTACHMENT SEND ERROR]: {exc}", flush=True)
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
+        _close_stray_attachment_preview(page)
         return False
 
 
@@ -1369,6 +1471,7 @@ def _clear_search_filter(page: Any) -> None:
 
 def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] = None) -> bool:
     try:
+        _close_stray_attachment_preview(page)
         search_box = None
         for s_sel in (
             'div[contenteditable="true"][data-tab="3"]',
@@ -1380,51 +1483,95 @@ def _open_chat_by_name(page: Any, chat_name: str, expect_group: Optional[bool] =
                 search_box = loc
                 break
         if search_box is not None:
-            want_norm = re.sub(r"\s+", " ", str(chat_name or "").strip().lower())
-            search_box.click()
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Backspace")
-            page.keyboard.type(str(chat_name or "")[:45], delay=35)
-            time.sleep(1.6)
-            rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
-            cnt = min(10, rows.count())
-            best_row = None
-            best_score = -1
-            for idx in range(cnt):
+            raw_want = str(chat_name or "").strip()
+            want_norm = _norm_title_cmp(raw_want)
+            want_alnum = _norm_alnum_cmp(raw_want)
+            known_group_names_norm: Set[str] = set()
+            if expect_group is True and os.path.exists(GROUP_INTEL_PATH):
                 try:
-                    row = rows.nth(idx)
-                    sp = row.locator("span[title]").first
-                    if sp.count() == 0:
-                        continue
-                    r_title = re.sub(r"\s+", " ", (sp.get_attribute("title") or sp.inner_text() or "").strip().lower())
-                    if not r_title:
-                        continue
-                    is_grp_row = row.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() > 0
-                    if expect_group is True and not is_grp_row and r_title != want_norm:
-                        continue
-                    score = 0
-                    if r_title == want_norm:
-                        score += 100
-                    elif want_norm and want_norm in r_title:
-                        score += 40
-                    elif r_title in want_norm:
-                        score += 20
-                    if expect_group is True and is_grp_row:
-                        score += 50
-                    elif expect_group is False and not is_grp_row:
-                        score += 50
-                    elif expect_group is False and is_grp_row:
-                        score -= 80
-                    if score > best_score:
-                        best_score = score
-                        best_row = row
+                    gi = json.load(open(GROUP_INTEL_PATH, "r", encoding="utf-8"))
+                    for gmeta in (gi.get("groups") or {}).values():
+                        if isinstance(gmeta, dict):
+                            gn = _norm_title_cmp(gmeta.get("groupName") or gmeta.get("name") or "")
+                            if gn:
+                                known_group_names_norm.add(gn)
                 except Exception:
+                    pass
+
+            queries_to_try = [raw_want[:45]]
+            clean_core = re.sub(r"[^\w\s\u4e00-\u9fff\u0900-\u097f&/\-]", " ", raw_want)
+            clean_core = re.sub(r"\s+", " ", clean_core).strip()[:36]
+            if clean_core and clean_core != queries_to_try[0]:
+                queries_to_try.append(clean_core)
+
+            for q_str in queries_to_try:
+                if not q_str:
                     continue
-            target_row = best_row if best_row is not None else (rows.first if cnt > 0 and expect_group is None else None)
-            if target_row is not None and target_row.count() > 0:
-                target_row.click()
-                time.sleep(1.1)
-                return True
+                search_box.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                try:
+                    page.keyboard.insert_text(q_str)
+                except Exception:
+                    page.keyboard.type(q_str, delay=30)
+                time.sleep(1.5)
+                rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
+                cnt = min(12, rows.count())
+                scored_rows: List[Tuple[int, Any]] = []
+                for idx in range(cnt):
+                    try:
+                        row = rows.nth(idx)
+                        sp = row.locator("span[title]").first
+                        if sp.count() == 0:
+                            continue
+                        r_title_raw = sp.get_attribute("title") or sp.inner_text() or ""
+                        r_title = _norm_title_cmp(r_title_raw)
+                        r_alnum = _norm_alnum_cmp(r_title_raw)
+                        if not r_title:
+                            continue
+                        is_grp_row = (
+                            row.locator('[data-icon*="group" i], [data-icon*="community" i], svg[aria-label*="group" i]').count() > 0
+                            or r_title in known_group_names_norm
+                        )
+                        score = 0
+                        if r_title == want_norm:
+                            score += 120
+                        elif want_alnum and r_alnum == want_alnum:
+                            score += 105
+                        elif want_norm and want_norm in r_title:
+                            score += 55
+                        elif want_alnum and want_alnum in r_alnum:
+                            score += 45
+                        elif r_title in want_norm or (r_alnum and r_alnum in want_alnum):
+                            score += 25
+                        else:
+                            continue
+                        if expect_group is True and is_grp_row:
+                            score += 50
+                        elif expect_group is False and not is_grp_row:
+                            score += 50
+                        elif expect_group is False and is_grp_row:
+                            score -= 90
+                        if score > 0:
+                            scored_rows.append((score, row))
+                    except Exception:
+                        continue
+                scored_rows.sort(key=lambda x: x[0], reverse=True)
+                for _sc, cand_row in scored_rows[:3]:
+                    if cand_row.count() == 0:
+                        continue
+                    cand_row.click()
+                    time.sleep(1.1)
+                    if expect_group is True:
+                        hdr = _extract_open_chat_title(page)
+                        if _is_open_chat_group(page, header_title=hdr):
+                            return True
+                        continue
+                    return True
+                if expect_group is None and cnt > 0 and rows.first.count() > 0:
+                    rows.first.click()
+                    time.sleep(1.1)
+                    return True
     except Exception:
         pass
     finally:
@@ -2914,8 +3061,10 @@ def _handle_open_chat_if_needed(
     baseline_only: bool = False,
     connected_ts: float = 0.0,
     from_unread: bool = False,
+    ignore_human_cooldown: bool = False,
 ) -> bool:
     bot_sent_map = state.setdefault("bot_sent_out_sigs", {})
+    rules_cfg = _load_developer_rules_config()
     no_copy_mode = cfg.get("dataSyncMode") == "no_copy"
     owner_phone = str(state.get("account_owner_phone") or "")
     handled_any = False
@@ -2985,7 +3134,19 @@ def _handle_open_chat_if_needed(
                 except Exception:
                     pass
             sent_group_bc = False
-            if not baseline_only and trailing_items:
+            latest_grp_ts = _get_latest_bubble_epoch(all_bubbles)
+            grp_cooldown = float(rules_cfg.get("cooldownGroupSec") or GROUP_CONVO_COOLDOWN_SEC)
+            grp_convo_active = bool(
+                rules_cfg.get("waitWhenHumanConversing", True)
+                and latest_grp_ts is not None
+                and (time.time() - latest_grp_ts) < grp_cooldown
+            )
+            if grp_convo_active and header_title:
+                print(
+                    f"[GROUP COOLDOWN] Humans active in '{header_title}' ({int(time.time() - (latest_grp_ts or time.time()))}s < {int(grp_cooldown)}s) — skipping interruption.",
+                    flush=True,
+                )
+            elif not baseline_only and trailing_items:
                 sent_group_bc = _maybe_send_inbound_priority_broadcast(
                     page, state, events, chat_title=header_title, phone="", is_group=True
                 )
@@ -2995,6 +3156,42 @@ def _handle_open_chat_if_needed(
         sender_phone = _extract_open_chat_phone(page, all_bubbles, header_title, state)
         if sender_phone and header_title and not is_group_chat:
             state.setdefault("resolved_chat_phones", {})[header_title] = sender_phone
+
+        if not baseline_only and not ignore_human_cooldown and rules_cfg.get("waitWhenHumanConversing", True):
+            cd_sec = int(rules_cfg.get("cooldown1on1Sec") or HUMAN_CONVO_COOLDOWN_1ON1_SEC)
+            last_q_txt = str(trailing_items[-1].get("text") or "").strip()
+            is_rule_or_vip_cmd = bool(re.match(r"^(?:rules?|instructions?|problem)\s*[:=\-]", last_q_txt, re.I))
+            if not is_rule_or_vip_cmd:
+                human_active, last_act_ts, _cd_reason = _detect_active_1on1_human_convo(
+                    all_bubbles, sent_prefixes, cd_sec
+                )
+                if human_active and header_title:
+                    watch_map = state.setdefault("human_cooldown_watch", {})
+                    prev_entry = watch_map.get(header_title) or {}
+                    watch_map[header_title] = {
+                        "chatTitle": header_title,
+                        "phone": sender_phone,
+                        "lastActivityTs": last_act_ts or time.time(),
+                        "cooldownSec": cd_sec,
+                        "isGroup": False,
+                        "queuedAt": float(prev_entry.get("queuedAt") or time.time()),
+                    }
+                    if not prev_entry:
+                        events = _append_event(
+                            events,
+                            "HUMAN_CONVO_COOLDOWN",
+                            header_title,
+                            last_q_txt[:120],
+                            f"Deferring reply for {cd_sec // 60}m inactivity while humans converse",
+                            1.0,
+                            "HUMAN_COOLDOWN",
+                        )
+                    _save_bot_state(state)
+                    print(
+                        f"[HUMAN COOLDOWN 3M] Deferring '{header_title}' — operator & client conversing (wait {cd_sec}s inactivity).",
+                        flush=True,
+                    )
+                    return False
 
         if baseline_only:
             # Preserve very fresh incoming bubbles (<300s old) so queries sent during deploy/restart are never swallowed
@@ -3594,6 +3791,34 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                 pass
 
         new_contacts: List[Dict[str, Any]] = []
+        intel_group_names_norm: Set[str] = set()
+        if os.path.exists(GROUP_INTEL_PATH):
+            try:
+                gi_snap = json.load(open(GROUP_INTEL_PATH, "r", encoding="utf-8"))
+                for gj_snap, gmeta_snap in (gi_snap.get("groups") or {}).items():
+                    if not isinstance(gmeta_snap, dict):
+                        continue
+                    gn_raw = str(gmeta_snap.get("groupName") or gmeta_snap.get("name") or "").strip()
+                    gn_norm = _norm_title_cmp(gn_raw)
+                    if gn_norm:
+                        intel_group_names_norm.add(gn_norm)
+                    if gn_raw:
+                        ek_g = f"{owner_phone or ''}:{gn_raw}"
+                        if ek_g not in seen:
+                            seen[ek_g] = {
+                                "chatKey": gn_raw,
+                                "phone": "",
+                                "name": gn_raw,
+                                "groupJid": str(gj_snap),
+                                "isGroup": True,
+                                "isSavedContact": False,
+                                "accountOwnerPhone": owner_phone,
+                                "source": "whatsapp_indexeddb",
+                            }
+            except Exception:
+                pass
+        known_grp_state_norm = {_norm_title_cmp(k) for k in state.get("known_group_chats", {}).keys()}
+
         for step in range(45):
             rows = page.locator('#pane-side div[role="listitem"], #pane-side div[role="row"]')
             cnt = min(60, rows.count())
@@ -3605,7 +3830,12 @@ def _snapshot_known_chats_from_sidebar(page: Any, owner_phone: str = "", sync_to
                     if not title:
                         continue
                     row_txt = (row_el.inner_text() or "").strip()
-                    is_grp_row = row_el.locator('[data-icon="default-group"], [data-icon="group"], [data-icon="community"]').count() > 0
+                    title_norm = _norm_title_cmp(title)
+                    is_grp_row = (
+                        row_el.locator('[data-icon*="group" i], [data-icon*="community" i], svg[aria-label*="group" i]').count() > 0
+                        or title_norm in intel_group_names_norm
+                        or title_norm in known_grp_state_norm
+                    )
                     if is_grp_row:
                         phone = ""
                     else:
@@ -3677,8 +3907,9 @@ def _normalize_target_match_keys(chat_title: str = "", phone: str = "", is_group
     if not is_group:
         d = re.sub(r"\D", "", str(phone or ""))
         if len(d) >= 10:
-            keys.append(f"num:{d[-10:]}")
-    t = re.sub(r"\s+", " ", str(chat_title or "").strip().lower())
+            # Strict unique 10-digit mobile number key prevents shared contact names from deduping distinct numbers!
+            return [f"num:{d[-10:]}"]
+    t = _norm_title_cmp(chat_title)
     if t and not re.match(r"^\+?\d[\d\s\-().]{6,}$", t):
         keys.append(f"{'grp' if is_group else 'chat'}:{t}")
     return keys
@@ -4282,7 +4513,7 @@ def _is_target_handled_in_campaign(
         try:
             logs = json.load(open(BROADCAST_LOG_PATH, "r", encoding="utf-8"))
             if isinstance(logs, list):
-                t_norm = re.sub(r"\s+", " ", str(chat_title or "").strip().lower())
+                t_norm = _norm_title_cmp(chat_title)
                 for r in logs:
                     if campaign_id and str(r.get("campaignId") or "") != campaign_id:
                         continue
@@ -4290,10 +4521,15 @@ def _is_target_handled_in_campaign(
                         continue
                     r_is_grp = str(r.get("targetType") or "") == "group" or bool(r.get("isGroup"))
                     r_p10 = re.sub(r"\D", "", str(r.get("phone") or ""))[-10:]
-                    r_name = re.sub(r"\s+", " ", str(r.get("name") or r.get("chatKey") or "").strip().lower())
-                    if not is_group and not r_is_grp and p10 and r_p10 == p10:
-                        return True
-                    if r_is_grp == bool(is_group) and t_norm and r_name == t_norm:
+                    r_name = _norm_title_cmp(r.get("name") or r.get("chatKey") or "")
+                    if not is_group and not r_is_grp:
+                        if p10:
+                            if r_p10 and r_p10 == p10:
+                                return True
+                            continue
+                        elif t_norm and r_name == t_norm and not r_p10:
+                            return True
+                    elif is_group and r_is_grp and t_norm and r_name == t_norm:
                         return True
         except Exception:
             pass
@@ -4393,7 +4629,10 @@ def _maybe_send_inbound_priority_broadcast(
                     jb_is_grp = str(jb.get("targetType") or "") == "group" or bool(jb.get("isGroup"))
                     jb_p10 = re.sub(r"\D", "", str(jb.get("phone") or ""))[-10:]
                     jb_name = re.sub(r"\s+", " ", str(jb.get("name") or jb.get("chatKey") or "").strip().lower())
-                    if (not is_group and not jb_is_grp and p10 and jb_p10 == p10) or (jb_is_grp == bool(is_group) and t_norm and jb_name == t_norm):
+                    if (not is_group and not jb_is_grp and p10 and jb_p10 == p10) or (
+                        (is_group and jb_is_grp and t_norm and jb_name == t_norm)
+                        or (not is_group and not jb_is_grp and not p10 and not jb_p10 and t_norm and jb_name == t_norm)
+                    ):
                         matched_job = jb
                         matched_idx = idx
                         break
@@ -4478,6 +4717,11 @@ def _maybe_send_inbound_priority_broadcast(
         return False
 
     typing_elapsed = max(0.0, time.time() - type_started)
+    norm_sent_inb = re.sub(r"\s+", " ", msg_text.strip().lower())[:72]
+    if norm_sent_inb and chat_title:
+        bmap = state.setdefault("bot_sent_out_sigs", {})
+        bmap.setdefault(chat_title, []).append(norm_sent_inb)
+        bmap[chat_title] = bmap[chat_title][-25:]
     if matched_idx >= 0:
         queue.pop(matched_idx)
         _write_json_atomic(NOTIFICATION_QUEUE_PATH, queue)
@@ -4708,6 +4952,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
             processed_idx = i
             break
         if is_broadcast and campaign_id and _is_target_handled_in_campaign(campaign_id, target_chat, target_phone, is_group_broadcast, state, include_group_cov=False):
+            _upsert_broadcast_log(job, "not_sent", "Skipped (duplicate target already processed)")
             processed_idx = i
             break
         if is_broadcast and is_group_broadcast and campaign_id:
@@ -4786,7 +5031,7 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                 job_source,
             )
             processed_idx = i
-            state["next_notif_allowed_ts"] = time.time() + random.uniform(6.0, 14.0)
+            state["next_notif_allowed_ts"] = time.time() + random.uniform(1.5, 3.2)
             _save_bot_state(state)
             break
 
@@ -4814,6 +5059,20 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
                     break
                 if is_broadcast and campaign_id:
                     open_bubbles_pre = _list_chat_bubbles_with_direction(page)
+                    rules_cfg_q = _load_developer_rules_config()
+                    latest_grp_q_ts = _get_latest_bubble_epoch(open_bubbles_pre)
+                    grp_q_cd = float(rules_cfg_q.get("cooldownGroupSec") or GROUP_CONVO_COOLDOWN_SEC)
+                    if (
+                        rules_cfg_q.get("waitWhenHumanConversing", True)
+                        and latest_grp_q_ts is not None
+                        and (time.time() - latest_grp_q_ts) < grp_q_cd
+                    ):
+                        job["notBeforeTs"] = latest_grp_q_ts + grp_q_cd
+                        queue_mutated = True
+                        state["next_notif_allowed_ts"] = time.time() + 1.5
+                        _save_bot_state(state)
+                        print(f"[GROUP QUEUE COOLDOWN] Deferring '{pre_send_q_title or target_chat}' — active group chat (<{int(grp_q_cd)}s idle).", flush=True)
+                        break
                     all_cov, m_cnt, _unres, src_sum = _check_group_all_members_covered(
                         page,
                         state,
@@ -4854,6 +5113,12 @@ def _process_notification_queue(page: Any, state: Dict[str, Any], events: List[D
 
         if chat_opened and sent_ok:
             typing_elapsed = max(0.0, time.time() - type_started)
+            norm_sent_q = re.sub(r"\s+", " ", msg_text.strip().lower())[:72]
+            hdr_q = target_chat or str(job.get("name") or "")
+            if norm_sent_q and hdr_q:
+                bmap_q = state.setdefault("bot_sent_out_sigs", {})
+                bmap_q.setdefault(hdr_q, []).append(norm_sent_q)
+                bmap_q[hdr_q] = bmap_q[hdr_q][-25:]
             sent_ord = None
             if is_broadcast:
                 _record_broadcast_timestamp(state)
@@ -5387,6 +5652,50 @@ def run_whatsapp_qr_bot() -> None:
                     if not handled_unread_this_tick:
                         _process_notification_queue(page, state, events)
                         _dismiss_whatsapp_modals(page)
+
+                    # 1b. Re-evaluate any 1-on-1 chats deferred by the 3-minute human conversation cooldown
+                    watch_map = state.get("human_cooldown_watch", {})
+                    if not handled_unread_this_tick and isinstance(watch_map, dict) and watch_map:
+                        now_cd = time.time()
+                        for w_title, w_info in list(watch_map.items())[:8]:
+                            try:
+                                last_act = float(w_info.get("lastActivityTs") or 0)
+                                cd_s = float(w_info.get("cooldownSec") or HUMAN_CONVO_COOLDOWN_1ON1_SEC)
+                                if now_cd - float(w_info.get("queuedAt") or last_act) > 3600.0:
+                                    watch_map.pop(w_title, None)
+                                    _save_bot_state(state)
+                                    continue
+                                if now_cd - last_act < cd_s:
+                                    continue
+                                w_phone = str(w_info.get("phone") or "")
+                                opened_w = (
+                                    bool(w_phone and _open_chat_by_phone_or_name(page, w_title, w_phone, is_group=False)[0])
+                                    or _open_chat_by_name(page, w_title, expect_group=False)
+                                )
+                                if not opened_w:
+                                    continue
+                                time.sleep(0.9)
+                                w_bubbles = _list_chat_bubbles_with_direction(page)
+                                w_live_ts = _get_latest_bubble_epoch(w_bubbles)
+                                if w_live_ts is not None and (time.time() - w_live_ts) < cd_s:
+                                    w_info["lastActivityTs"] = w_live_ts
+                                    _save_bot_state(state)
+                                    continue
+                                watch_map.pop(w_title, None)
+                                _save_bot_state(state)
+                                _handle_open_chat_if_needed(
+                                    page,
+                                    state,
+                                    events,
+                                    cfg,
+                                    baseline_only=False,
+                                    connected_ts=connected_session_ts,
+                                    from_unread=True,
+                                    ignore_human_cooldown=True,
+                                )
+                                break
+                            except Exception:
+                                continue
 
                     # 1c. Incremental chat-history sync ONLY when Production Sync Mode (`sync_all`) is enabled!
                     if is_sync_all:

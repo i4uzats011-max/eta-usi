@@ -75,6 +75,13 @@ export async function checkVercelFree40PctQuota(clock: IstClock = getIstClock())
     todayCpuPctUsed: number;
   };
 }> {
+  if (process.env.VERCEL !== '1') {
+    return {
+      allowed: true,
+      reason: 'Dedicated Hostinger KVM4 VPS runtime (no Vercel 40% free-tier cap)',
+      usage: { monthCalls: 0, monthLatencyMs: 0, monthCpuPctUsed: 0, todayLatencyMs: 0, todayCpuPctUsed: 0 },
+    };
+  }
   const monthStartIstMs =
     Date.UTC(clock.istDate.getUTCFullYear(), clock.istDate.getUTCMonth(), 1, 0, 0, 0) - IST_OFFSET_MS;
   const dayStartIstMs =

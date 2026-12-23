@@ -2590,11 +2590,13 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
 
   // Revert Container Delivery (Make Undelivered)
   const handleUnmarkDeliver = async (plan: LoadingPlanItem) => {
-    if (
-      !confirm(
-        `Are you sure you want to revert container '${plan.container}' back to Undelivered (In Transit)?\n\nDelivery status and delivery date will be cleared.`
-      )
-    ) {
+    const entered = window.prompt(
+      `To revert delivered container '${plan.container}' back to Undelivered (In Transit), type UNDELIVERED below:`
+    );
+    if (!entered || !/^undeliver(?:ed)?$/i.test(entered.trim())) {
+      if (entered !== null) {
+        alert('Confirmation failed: you must type "UNDELIVERED" to mark a delivered container as undelivered.');
+      }
       return;
     }
     const res = await dispatch(
@@ -2602,6 +2604,7 @@ export default function LoaderHub({ readOnly = false }: LoaderHubProps = {}) {
         container: plan.container,
         deliveryDate: '',
         isDelivered: false,
+        confirmUndeliverText: entered.trim(),
       })
     );
     if (markContainerDelivered.fulfilled.match(res)) {

@@ -41,15 +41,34 @@ export async function POST(req: NextRequest) {
       const user = getAuthenticatedUser(req);
       const modifiedBy = user?.username || 'admin';
       const modifiedByRole = user?.role || 'admin';
+      const escapedUndo = cleanAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const existingUndo: any = await Container.findOne({ container: new RegExp(`^${escapedUndo}$`, 'i') }).lean();
+      const currentlyDelivered = Boolean(
+        existingUndo?.isDelivered ||
+          /deliver/i.test(String(existingUndo?.status || '')) ||
+          (existingUndo?.deliveryDate && String(existingUndo.deliveryDate).trim())
+      );
+      const undoWord = String(body?.confirmUndeliverText || '').trim();
+      if (currentlyDelivered && !/^undeliver(?:ed)?$/i.test(undoWord)) {
+        return NextResponse.json(
+          {
+            error: `Confirmation word required: type "UNDELIVERED" in the prompt to revert delivered container '${cleanAlias}' back to In Transit.`,
+            requiresUndeliverWord: true,
+          },
+          { status: 400 }
+        );
+      }
 
       const updated = await Container.findOneAndUpdate(
-        { container: cleanAlias },
+        { container: new RegExp(`^${escapedUndo}$`, 'i') },
         {
           $set: {
             status: 'In Transit',
+            planStatus: existingUndo?.containerNumber ? 'Finalized' : 'In Transit',
             deliveryDate: '',
             daysToDeliver: null,
             isDelivered: false,
+            manualDeliveryConfirmed: false,
             lastModifiedBy: modifiedBy,
             lastModifiedByRole: modifiedByRole,
           },
@@ -247,9 +266,13 @@ export async function POST(req: NextRequest) {
         $set: {
           container: canonicalContainer,
           status: isAllDelivered ? 'Delivered' : 'Partially Delivered',
+          planStatus: isAllDelivered ? 'Delivered' : (existing?.planStatus || 'Finalized'),
           deliveryDate: formattedDelivery,
           daysToDeliver: daysToDeliver,
           isDelivered: isAllDelivered,
+          manualDeliveryConfirmed: true,
+          manualDeliveredAt: new Date(),
+          manualDeliveredBy: modifiedBy,
           lastModifiedBy: modifiedBy,
           lastModifiedByRole: modifiedByRole,
         },

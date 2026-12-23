@@ -192,8 +192,34 @@ export async function POST(req: NextRequest) {
       updateFields.shippingLine = shippingLine.trim();
     }
 
+    const wasAlreadyDelivered = existingDocs.some((d) =>
+      Boolean(
+        d?.isDelivered ||
+          /^delivered$/i.test(String(d?.status || '')) ||
+          (d?.deliveryDate && String(d.deliveryDate).trim())
+      )
+    );
+    const wantsToRevertDelivered =
+      wasAlreadyDelivered &&
+      (isDelivered === false || Boolean(status && status.trim() && !/deliver/i.test(status.trim())));
+
+    if (wantsToRevertDelivered) {
+      const undoWord = String(body?.confirmUndeliverText || '').trim();
+      if (!/^undeliver(?:ed)?$/i.test(undoWord)) {
+        return NextResponse.json(
+          {
+            error: `Container '${effectiveTargetAlias}' is already Delivered. To revert it to Undelivered / In Transit, type the word "UNDELIVERED" in the prompt.`,
+            requiresUndeliverWord: true,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    const preserveExistingDelivered = wasAlreadyDelivered && !wantsToRevertDelivered;
     const isMarkedDelivered = Boolean(
-      isDelivered ||
+      preserveExistingDelivered ||
+      isDelivered === true ||
       (status && status.toLowerCase().includes('deliver')) ||
       (deliveryDate && String(deliveryDate).trim())
     );
@@ -201,7 +227,11 @@ export async function POST(req: NextRequest) {
     if (isMarkedDelivered) {
       updateFields.isDelivered = true;
       updateFields.status = 'Delivered';
-      const cleanDelivDate = deliveryDate ? formatReceiptDate(deliveryDate) : formatReceiptDate(new Date().toISOString().slice(0, 10));
+      updateFields.planStatus = 'Delivered';
+      updateFields.manualDeliveryConfirmed = true;
+      const cleanDelivDate = deliveryDate
+        ? formatReceiptDate(deliveryDate)
+        : (existingDocs[0]?.deliveryDate || formatReceiptDate(new Date().toISOString().slice(0, 10)));
       updateFields.deliveryDate = cleanDelivDate;
 
       // Calculate days to deliver if loading / start date is available
@@ -212,10 +242,11 @@ export async function POST(req: NextRequest) {
           updateFields.daysToDeliver = days;
         }
       }
-    } else if (isDelivered === false) {
+    } else if (isDelivered === false || wantsToRevertDelivered) {
       updateFields.isDelivered = false;
       updateFields.deliveryDate = '';
       updateFields.daysToDeliver = null;
+      updateFields.manualDeliveryConfirmed = false;
     }
 
     let resolvedActual = finalContainerNo;

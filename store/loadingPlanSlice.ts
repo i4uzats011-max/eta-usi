@@ -526,6 +526,7 @@ export const markContainerDelivered = createAsyncThunk(
       deliveryDate?: string;
       isDelivered?: boolean;
       excludedReceipts?: string[];
+      confirmUndeliverText?: string;
     },
     { rejectWithValue }
   ) => {

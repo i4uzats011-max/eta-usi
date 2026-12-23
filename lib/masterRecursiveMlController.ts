@@ -6,6 +6,7 @@ import LoadingPlanModelState from '@/models/LoadingPlanModelState';
 import ApiUsageLog from '@/models/ApiUsageLog';
 import WhatsappQaVector from '@/models/WhatsappQaVector';
 import { runRecursiveMlSelfImprovement } from '@/lib/whatsappVectorMlModel';
+import { runNightlySelfHealingCycle, type NightlySelfHealingReport } from '@/lib/nightlySelfHealingMlModel';
 import {
   evaluateKvm4ResourcePolicy,
   queueAutonomousApprovalProposal,
@@ -390,6 +391,14 @@ export async function runCentralMasterRecursiveController(params: {
     nightlyDistillation = await runNightlyModelDistillation().catch(() => null);
   }
 
+  // Run Nightly Runtime Self-Healing Cycle (typo-map sanitization, rule-config healing, VIP problem verification, report snapshot)
+  let nightlySelfHeal: NightlySelfHealingReport | null = null;
+  nightlySelfHeal = await runNightlySelfHealingCycle({
+    triggerSource: triggerSource || 'central_master_controller',
+    applyPatches: false,
+    dryRun: false,
+  }).catch(() => null);
+
   // Run Nested Learning + Loop Transformation across EVERY supervised ML module + Global Master Controller
   const nestedTargetW = antiOverfit.clampedConfidenceThreshold;
   const nestedBaseLr = Math.min(0.6, Math.max(0.15, antiOverfit.dampenedLearningRate * 0.5));
@@ -510,6 +519,23 @@ export async function runCentralMasterRecursiveController(params: {
         moduleId: 'kvm4_resource_manager_ml',
         initialWeight: 0.80,
         targetWeight: kvm4ResourcePolicy.mode === 'GREEN' ? 0.80 : 0.88,
+        baseLearningRate: nestedBaseLr,
+        l2Decay,
+      }),
+    },
+    {
+      moduleId: 'nightly_self_healing_ml',
+      label: 'Autonomous Nightly Self-Healing & Problem Verification',
+      status: nightlySelfHeal && nightlySelfHeal.clustersFound === 0 ? 'HEALTHY' : 'REGULARIZED',
+      metrics: {
+        clustersFound: nightlySelfHeal?.clustersFound ?? 0,
+        healthScore: nightlySelfHeal?.healthScore ?? 95,
+        triageModel: nightlySelfHeal?.modelsUsed?.triageModel || 'heuristic',
+      },
+      nestedLearning: executeTransformedNestedLoop({
+        moduleId: 'nightly_self_healing_ml',
+        initialWeight: 0.84,
+        targetWeight: 0.88,
         baseLearningRate: nestedBaseLr,
         l2Decay,
       }),

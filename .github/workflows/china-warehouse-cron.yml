@@ -12,10 +12,10 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger China Warehouse Auto-Sync on Vercel
+      - name: Trigger China Warehouse Auto-Sync on VPS
         run: |
-          echo "Triggering China Warehouse sync on production..."
-          curl -s -X POST "https://eta-10sept.vercel.app/api/cron/china-sync" \
+          echo "Triggering China Warehouse sync on production VPS..."
+          curl -s -L -X POST "https://easyaccountindia.tech/api/cron/china-sync" \
             -H "Authorization: Bearer cron_secret_bearer_token_998877" \
             -H "Content-Type: application/json" || echo "Sync trigger completed"
 
@@ -23,6 +23,6 @@ jobs:
         if: github.event.schedule == '30 13 * * *' || github.event_name == 'workflow_dispatch'
         run: |
           echo "Triggering Verification & Audit..."
-          curl -s -X POST "https://eta-10sept.vercel.app/api/cron/china-verify" \
+          curl -s -L -X POST "https://easyaccountindia.tech/api/cron/china-verify" \
             -H "Authorization: Bearer cron_secret_bearer_token_998877" \
             -H "Content-Type: application/json" || echo "Verify trigger completed"

@@ -113,12 +113,17 @@ async function handleMlDriftAndRetrain(req: NextRequest) {
     let pythonTrained = false;
     let pythonTrainError = '';
     if (driftStatus.autoRetrainTriggered && process.env.VERCEL !== '1') {
-      try {
-        const scriptPath = path.join(process.cwd(), 'ml', 'train_loading_plan_model.py');
-        await execFileAsync('py', [scriptPath], { timeout: 15000 });
-        pythonTrained = true;
-      } catch (pyErr: any) {
-        pythonTrainError = String(pyErr?.message || 'Python trainer skipped/unavailable');
+      const scriptPath = path.join(process.cwd(), 'ml', 'train_loading_plan_model.py');
+      const pyBins = ['/opt/wa-venv/bin/python', 'python3', 'python', 'py'];
+      for (const pyBin of pyBins) {
+        try {
+          await execFileAsync(pyBin, [scriptPath], { timeout: 25000 });
+          pythonTrained = true;
+          pythonTrainError = '';
+          break;
+        } catch (pyErr: any) {
+          pythonTrainError = String(pyErr?.message || 'Python trainer skipped/unavailable');
+        }
       }
     }
 

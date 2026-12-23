@@ -349,16 +349,22 @@ export default function CargoMasterTable({
 
   // Handle Reverting Delivered Container back to Undelivered (In Transit)
   const handleUnmarkDeliverRow = async (c: ContainerMasterItem) => {
-    if (
-      !confirm(
-        `Are you sure you want to revert container '${c.container}' back to Undelivered (In Transit)?\n\nThis will clear the delivery date and restore its cargo status to In Transit.`
-      )
-    ) {
+    const entered = window.prompt(
+      `To revert delivered container '${c.container}' back to Undelivered (In Transit), type UNDELIVERED below:\n\nThis will clear the delivery date and restore In Transit status.`
+    );
+    if (!entered || !/^undeliver(?:ed)?$/i.test(entered.trim())) {
+      if (entered !== null) {
+        alert('Confirmation failed: you must type "UNDELIVERED" to mark a delivered container as undelivered.');
+      }
       return;
     }
     try {
       await dispatch(
-        markContainerDelivered({ container: c.container, isDelivered: false })
+        markContainerDelivered({
+          container: c.container,
+          isDelivered: false,
+          confirmUndeliverText: entered.trim(),
+        })
       ).unwrap();
       dispatch(setStatusFilter('in-transit'));
       alert(`Container '${c.container}' has been reverted to Undelivered (In Transit).`);

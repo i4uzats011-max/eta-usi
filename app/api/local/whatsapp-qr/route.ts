@@ -18,6 +18,7 @@ import {
 } from '@/lib/whatsappBroadcastPersonalizer';
 import {
   optimizeBroadcastCoveragePlan,
+  resumeUnreachedCampaign,
   runActiveCampaignOptimizerUpgrade,
   type BroadcastCoveragePlan,
 } from '@/lib/whatsappBroadcastOptimizer';
@@ -644,8 +645,7 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       const d = rank(a.status) - rank(b.status);
       if (d !== 0) return d;
       return String(b.reachedAt || '').localeCompare(String(a.reachedAt || '')) || a.name.localeCompare(b.name);
-    })
-    .slice(0, 1200);
+    });
   const totalReachedSet = new Set<string>([...reachedDirectSet, ...reachedViaGroupsSet]);
   const totalMembersCount = totalUniqueMembersSet.size;
   const reachedMembersCount = totalReachedSet.size;
@@ -687,7 +687,7 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       }
       return String(b.processedAt || b.queuedAt || '').localeCompare(String(a.processedAt || a.queuedAt || ''));
     })
-    .slice(0, 800);
+    .slice(0, 2500);
 
   const nowSec = Date.now() / 1000;
   const bTs: number[] = Array.isArray(botState?.broadcast_timestamps)
@@ -696,7 +696,7 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
   const bTsLastHour = bTs.filter((t) => nowSec - t < 3600).sort((a, b) => a - b);
   const nextNotifTs = Number(botState?.next_notif_allowed_ts || 0);
   const nextNotifWaitSec = nextNotifTs > nowSec ? Math.ceil(nextNotifTs - nowSec) : 0;
-  const hourlyWaitSec = bTsLastHour.length >= 15 ? Math.max(0, Math.ceil(bTsLastHour[0] + 3600 - nowSec)) : 0;
+  const hourlyWaitSec = bTsLastHour.length >= 35 ? Math.max(0, Math.ceil(bTsLastHour[0] + 3600 - nowSec)) : 0;
   const nextSendInSec = Math.max(nextNotifWaitSec, hourlyWaitSec);
 
   const groupRows = allMergedRows.filter((r) => r.targetType === 'group');
@@ -738,8 +738,8 @@ function buildBroadcastStatsPayload(notifQueue: any[], logs: any[], botState: an
       sentToday: Math.max(bTs.length, sentTodayGroups + sentTodayContacts),
       sentTodayGroups,
       sentTodayContacts,
-      hourlyCap: 15,
-      dailyCap: 75,
+      hourlyCap: 35,
+      dailyCap: 200,
       nextSendInSec,
     },
     campaign: campaign && typeof campaign === 'object' ? campaign : null,
@@ -1444,7 +1444,7 @@ export async function POST(req: NextRequest) {
         .slice(0, 400);
 
       writeJsonAtomic(NOTIFICATION_QUEUE_PATH, existingQueue);
-      writeJsonAtomic(BROADCAST_LOG_PATH, [...newCampaignLogs, ...prevLogsMarked].slice(0, 1500));
+      writeJsonAtomic(BROADCAST_LOG_PATH, [...newCampaignLogs, ...prevLogsMarked].slice(0, 5000));
       writeJsonAtomic(BROADCAST_CAMPAIGN_PATH, {
         campaignId,
         status: 'active',
@@ -1499,10 +1499,28 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(result);
     }
 
+    if (action === 'resume_unreached_campaign') {
+      const botState = readJsonSafe<any>(BOT_STATE_PATH, {});
+      const qrStatus = readJsonSafe<any>(QR_STATUS_PATH, {});
+      const ownerPhoneDigits = getConnectedOwnerPhoneDigits(botState, qrStatus);
+      const targets = await collectAllWhatsappBroadcastTargets(ownerPhoneDigits);
+      const result = resumeUnreachedCampaign({
+        dataDir: DATA_DIR,
+        username: getAuthenticatedUser(req).username,
+        includeGroups: body?.includeGroups !== false,
+        discoveredGroups: targets.groups,
+        discoveredContacts: targets.contacts,
+      });
+      if (!result.success) {
+        return NextResponse.json({ error: result.error }, { status: 400 });
+      }
+      return NextResponse.json(result);
+    }
+
     if (action === 'set_config') {
       const prev = readJsonSafe<any>(BOT_CONFIG_PATH, {
         mlModeEnabled: true,
-        confidenceThreshold: 0.50,
+        confidenceThreshold: 0.72,
         passiveLearnEnabled: true,
         billingGroupName: 'bill',
         loginMode: 'qr',
@@ -1538,7 +1556,7 @@ export async function POST(req: NextRequest) {
     if (action === 'trigger_full_sync') {
       const prev = readJsonSafe<any>(BOT_CONFIG_PATH, {
         mlModeEnabled: true,
-        confidenceThreshold: 0.50,
+        confidenceThreshold: 0.72,
         passiveLearnEnabled: true,
         billingGroupName: 'bill',
         loginMode: 'qr',

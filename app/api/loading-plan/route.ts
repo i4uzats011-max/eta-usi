@@ -957,6 +957,22 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: `Container '${cleanAlias}' not found` }, { status: 404 });
       }
 
+      const wasDelivered = Boolean(
+        targetContainer.isDelivered ||
+          /deliver/i.test(String(targetContainer.status || '')) ||
+          (targetContainer.deliveryDate && String(targetContainer.deliveryDate).trim())
+      );
+      const undoWord = String(body?.confirmUndeliverText || '').trim();
+      if (wasDelivered && !/^undeliver(?:ed)?$/i.test(undoWord)) {
+        return NextResponse.json(
+          {
+            error: `Confirmation word required: type "UNDELIVERED" in the prompt to revert delivered container '${targetContainer.container}' back to Undelivered.`,
+            requiresUndeliverWord: true,
+          },
+          { status: 400 }
+        );
+      }
+
       const restoredStatus = computeContainerStatus({
         ...targetContainer.toObject(),
         isDelivered: false,
@@ -1094,6 +1110,22 @@ export async function POST(req: NextRequest) {
 
       if (!targetContainer) {
         return NextResponse.json({ error: `Container '${cleanAlias}' not found` }, { status: 404 });
+      }
+
+      const wasDelivered = Boolean(
+        targetContainer.isDelivered ||
+          /deliver/i.test(String(targetContainer.status || '')) ||
+          (targetContainer.deliveryDate && String(targetContainer.deliveryDate).trim())
+      );
+      const undoWord = String(body?.confirmUndeliverText || '').trim();
+      if (wasDelivered && !/^undeliver(?:ed)?$/i.test(undoWord)) {
+        return NextResponse.json(
+          {
+            error: `Confirmation word required: type "UNDELIVERED" in the prompt to revert delivered container '${targetContainer.container}' back to Undelivered.`,
+            requiresUndeliverWord: true,
+          },
+          { status: 400 }
+        );
       }
 
       const todayIst = getTodayIstYmd();

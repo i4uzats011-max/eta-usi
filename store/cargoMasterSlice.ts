@@ -103,6 +103,7 @@ export const markContainerDelivered = createAsyncThunk(
       excludedReceipts,
       confirmBeforeEta = false,
       confirmedContainer,
+      confirmUndeliverText,
     }: {
       container: string;
       deliveryDate?: string;
@@ -110,6 +111,7 @@ export const markContainerDelivered = createAsyncThunk(
       excludedReceipts?: string[];
       confirmBeforeEta?: boolean;
       confirmedContainer?: string;
+      confirmUndeliverText?: string;
     },
     { rejectWithValue }
   ) => {
@@ -124,6 +126,7 @@ export const markContainerDelivered = createAsyncThunk(
           excludedReceipts,
           confirmBeforeEta,
           confirmedContainer,
+          confirmUndeliverText,
         }),
       });
       const data = await res.json();
