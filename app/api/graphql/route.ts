@@ -4,12 +4,16 @@ import { connectToDatabase } from '@/lib/mongodb';
 import Shipment from '@/models/Shipment';
 import Container from '@/models/Container';
 import WarehouseReceipt from '@/models/WarehouseReceipt';
-import { isAdminAuthenticated, getAuthenticatedUser } from '@/lib/auth';
+import { isAdminAuthenticated, isAnyAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import { fetchApiKeyStats, addFilingBufferDays } from '@/lib/jsoncargo';
 import { translateToEnglish } from '@/lib/translate';
 import { formatGlobalDate } from '@/lib/dateUtils';
 import { calculateCommittedEta, getContainerForReceiptDate } from '@/lib/committedEtaHelper';
+import { computeContainerStatus } from '@/lib/containerStatus';
+import { decodeSundayKiteContainer, isKs29PublicAirBatchCode, maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { canonicalWarehouseGroup, getWarehouseGroupRegexes } from '@/lib/warehouseStockReconciler';
+import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
 import crypto from 'crypto';
 import { getCache, setCache, deleteCache, evaluateContainerEtaTTL, cachedAppFetch, bumpAppCacheVersion } from '@/lib/redis';
 
@@ -191,7 +195,7 @@ const schema = buildSchema(`
 // GraphQL Root Resolvers
 function createRootResolver(req: NextRequest) {
   return {
-    // 1. Receipt Search Query (Pure Direct MongoDB Read - Zero JSONCargo API Calls)
+    // 1. Receipt Search Query (Direct DB Read + Canonical Warehouse Aliases + Live China Fetch)
     trackByReceipt: async ({ receipt, cartons }: { receipt: string; cartons?: number }) => {
       const cleanQuery = receipt.trim();
       if (!cleanQuery) {
@@ -199,18 +203,38 @@ function createRootResolver(req: NextRequest) {
       }
 
       await connectToDatabase();
+      const isInternalCall = isAnyAuthenticated(req) && new URL(req.url).searchParams.get('internal') === '1';
 
       // Check if duplicate receipt exists in multiple China warehouses
-      const matchingWhItems: any[] = await WarehouseReceipt.find({
-        receipt: new RegExp(`^${cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+      const receiptExactRegex = new RegExp(`^${cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      let matchingWhItems: any[] = await WarehouseReceipt.find({
+        receipt: receiptExactRegex,
       }).sort({ createdAt: -1 }).lean();
 
-      const distinctWhNames = Array.from(new Set(matchingWhItems.map((w) => (w.warehouse || 'China Warehouse').trim())));
+      const looksLikeContainerQuery =
+        decodeSundayKiteContainer(cleanQuery).valid ||
+        isKs29PublicAirBatchCode(cleanQuery) ||
+        /^[A-Z]{4}\d{7}$/i.test(cleanQuery) ||
+        /^(USI|USSI)[-_\s]?\d+/i.test(cleanQuery);
+
+      if (matchingWhItems.length === 0 && !looksLikeContainerQuery) {
+        const preShipCount = await Shipment.countDocuments({ receipt: receiptExactRegex });
+        if (preShipCount === 0) {
+          const chinaResult = await fetchSingleReceiptFromChina(cleanQuery, 'ALL').catch(() => null);
+          if (chinaResult?.success) {
+            matchingWhItems = await WarehouseReceipt.find({ receipt: receiptExactRegex }).sort({ createdAt: -1 }).lean();
+          }
+        }
+      }
+
+      const distinctWhGroups = Array.from(
+        new Set(matchingWhItems.map((w) => canonicalWarehouseGroup(w.warehouse) || (w.warehouse || 'China Warehouse').trim()))
+      );
 
       let whItem: any = null;
       let selectedWarehouse: string = '';
 
-      if (distinctWhNames.length > 1) {
+      if (distinctWhGroups.length > 1) {
         if (!cartons || cartons <= 0) {
           return {
             success: false,
@@ -234,15 +258,26 @@ function createRootResolver(req: NextRequest) {
         if (whItem) selectedWarehouse = whItem.warehouse;
       }
 
-      // Query shipments for this specific warehouse / receipt
-      const shipmentQuery: any = {
-        receipt: new RegExp(`^${cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-      };
-      if (selectedWarehouse) {
-        shipmentQuery.warehouse = new RegExp(`^${selectedWarehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      // Query shipments using receiptId or canonical warehouse group aliases (RS-21 === GZ === Guangzhou, AS-14 === YW === Yiwu)
+      let rawShipments: any[] = [];
+      if (whItem) {
+        const whAliases = getWarehouseGroupRegexes(selectedWarehouse || whItem.warehouse);
+        rawShipments = await Shipment.find({
+          $or: [
+            { receiptId: whItem._id },
+            ...(whAliases.length > 0
+              ? [{ receipt: receiptExactRegex, warehouse: { $in: whAliases } }]
+              : [{ receipt: receiptExactRegex }]),
+          ],
+        })
+          .sort({ uploadedAt: -1 })
+          .lean();
+        if (rawShipments.length === 0) {
+          rawShipments = await Shipment.find({ receipt: receiptExactRegex }).sort({ uploadedAt: -1 }).lean();
+        }
+      } else {
+        rawShipments = await Shipment.find({ receipt: receiptExactRegex }).sort({ uploadedAt: -1 }).lean();
       }
-
-      let rawShipments: any[] = await Shipment.find(shipmentQuery).sort({ uploadedAt: -1 }).lean();
 
       if ((!rawShipments || rawShipments.length === 0) && !whItem) {
         throw new Error(`No cargo record found for receipt number '${cleanQuery}'`);
@@ -436,11 +471,29 @@ function createRootResolver(req: NextRequest) {
             ? fallbackDoc?.updatedAt || s.updatedAt || s.uploadedAt
             : null);
 
+        const rawCarrierStatus = !isItemDelivered && fallbackDoc?.stageTrackingMeta?.carrierVerifiedSchedule?.statusLabel
+          ? String(fallbackDoc.stageTrackingMeta.carrierVerifiedSchedule.statusLabel)
+          : '';
+        const computedItemStatus = computeContainerStatus({
+          container: s.container,
+          containerNumber: s.containerNumber || fallbackDoc?.containerNumber,
+          isDelivered: isItemDelivered,
+          deliveryDate: rawDeliveryDate,
+          status: s.status || fallbackDoc?.status,
+          destinationDate: s.destinationDate || fallbackDoc?.destinationDate,
+          eta: rawActualEta,
+          rawEta: rawPortDate,
+          portDate: rawPortDate,
+          shippedTo: s.shippedTo || fallbackDoc?.shippedTo,
+          remarks: fallbackDoc?.remarks || s.containerRemarks,
+        }).status;
+        const publicContainer = isInternalCall ? s.container : maskContainerForPublic(s.container);
+
         return {
           id: String(s._id),
           receipt: s.receipt,
           party: s.party || whItem?.party || 'General Party',
-          container: s.container,
+          container: publicContainer,
           containerNumber: null, // Strictly masked
           shippingLine: null,
           portDate: formattedPortDate,
@@ -449,7 +502,7 @@ function createRootResolver(req: NextRequest) {
           deliveryDate: formattedDeliveryDate,
           isDelivered: isItemDelivered,
           daysToDeliver: s.daysToDeliver ?? fallbackDoc?.daysToDeliver ?? null,
-          status: isItemDelivered ? 'Delivered' : (s.status || 'In Transit'),
+          status: isItemDelivered ? 'Delivered' : (rawCarrierStatus || computedItemStatus || 'In Transit'),
           lastApiSync: null,
           etaUpdatedAt: null,
           warehouseEntry: null,
@@ -482,34 +535,37 @@ function createRootResolver(req: NextRequest) {
       };
     },
 
-    // 2. Container Alias Search Query (Pure Direct MongoDB Read - Zero JSONCargo API Calls)
+    // 2. Container Search Query (Supports 6-letter SUNDAYKITE code + Carrier ISO container + B/L + real status)
     trackByContainer: async ({ container }: { container: string }) => {
       const cleanQuery = container.trim();
       if (!cleanQuery) {
         throw new Error('Container parameter is required');
       }
 
+      const isInternalCall = isAnyAuthenticated(req) && new URL(req.url).searchParams.get('internal') === '1';
+      const skDecoded = decodeSundayKiteContainer(cleanQuery);
+      const isIsoCarrierNumber = /^[A-Z]{4}\d{7}$/i.test(cleanQuery.replace(/\s+/g, ''));
+      const isKs29AirLot = isKs29PublicAirBatchCode(cleanQuery);
+      if (!isInternalCall && !skDecoded.valid && !isIsoCarrierNumber && !isKs29AirLot) {
+        throw new Error('Public container search accepts your 6-letter Public Container Code, KS-29 Air code, or 11-character Carrier Container No.');
+      }
+
       await connectToDatabase();
 
-      const cleanEscaped = cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const normalizedRegex = new RegExp(`^${cleanEscaped.replace(/[-\s]/g, '[-_\\s]?')}$`, 'i');
-
-      const alphaNumericMatch = cleanQuery.match(/^([a-zA-Z]+)[-_\s]*0*(\d+)$/i);
-      let zeroPaddedRegex: RegExp | null = null;
-      if (alphaNumericMatch) {
-        const prefix = alphaNumericMatch[1];
-        const num = alphaNumericMatch[2];
-        zeroPaddedRegex = new RegExp(`^${prefix}[-_\\s]*0*${num}$`, 'i');
+      const orConditions: any[] = [];
+      if (skDecoded.valid && skDecoded.matchRegex) {
+        orConditions.push({ container: { $regex: skDecoded.matchRegex } });
+      } else {
+        const cleanEscaped = cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const normalizedRegex = new RegExp(`^${cleanEscaped.replace(/[-\s]/g, '[-_\\s]?')}$`, 'i');
+        const alphaNumericMatch = cleanQuery.match(/^([a-zA-Z]+)[-_\s]*0*(\d+)$/i);
+        orConditions.push({ container: cleanQuery }, { container: normalizedRegex });
+        if (alphaNumericMatch) {
+          orConditions.push({ container: new RegExp(`^${alphaNumericMatch[1]}[-_\\s]*0*${alphaNumericMatch[2]}$`, 'i') });
+        }
+        orConditions.push({ containerNumber: new RegExp(`^${cleanEscaped}$`, 'i') });
+        orConditions.push({ blNumber: new RegExp(`^${cleanEscaped}$`, 'i') });
       }
-
-      const orConditions: any[] = [
-        { container: cleanQuery },
-        { container: normalizedRegex },
-      ];
-      if (zeroPaddedRegex) {
-        orConditions.push({ container: zeroPaddedRegex });
-      }
-      orConditions.push({ containerNumber: new RegExp(`^${cleanEscaped}$`, 'i') });
 
       // 1. Check Container fleet model first
       const foundContainer: any = await Container.findOne({ $or: orConditions }).lean();
@@ -534,7 +590,6 @@ function createRootResolver(req: NextRequest) {
       }
 
       // Two arrival dates: Port Date (vessel arrival at port) and ETA Date (destination ETA).
-      // DO NOT add three days or any buffer: show the actual ETA date directly.
       const actualCarrierEta = target.rawEta;
       const rawPortDate = actualCarrierEta || '';
       const formattedPortDate =
@@ -578,25 +633,43 @@ function createRootResolver(req: NextRequest) {
       }
 
       const formattedDeliveryDate = rawDeliveryDate ? (formatGlobalDate(rawDeliveryDate) || rawDeliveryDate) : '';
+      const computedStatus = computeContainerStatus({
+        container: containerAlias,
+        containerNumber: target.containerNumber,
+        isDelivered,
+        deliveryDate: rawDeliveryDate,
+        status: target.status,
+        destinationDate: target.destinationDate,
+        eta: rawActualEta,
+        rawEta: target.rawEta || target.portDate,
+        portDate: target.portDate || target.rawEta,
+        shippedTo: target.shippedTo,
+        remarks: target.remarks || target.containerRemarks,
+      }).status;
+      const carrierVerifiedMeta = !isDelivered ? target.stageTrackingMeta?.carrierVerifiedSchedule : null;
+      const displayStatus = isDelivered
+        ? 'Delivered'
+        : carrierVerifiedMeta?.statusLabel || computedStatus || 'In Transit';
+      const publicCode = maskContainerForPublic(containerAlias);
 
       return {
         success: true,
-        container: containerAlias,
-        containerNumber: target.containerNumber || '',
-        portDate: formattedPortDate,
+        container: isInternalCall ? containerAlias : publicCode,
+        containerNumber: isInternalCall ? (target.containerNumber || '') : '',
+        portDate: isInternalCall ? formattedPortDate : null,
         eta: calculatedDeliveryDate,
         dateOfDelivery: isDelivered ? (formattedDeliveryDate || calculatedDeliveryDate) : calculatedDeliveryDate,
         deliveryDate: formattedDeliveryDate,
         isDelivered,
         daysToDeliver: target.daysToDeliver ?? null,
         etaUpdatedAt: null,
-        status: isDelivered ? (target.status || 'Delivered') : 'Scheduled',
-        shippedFrom: null,
-        shippedTo: null,
-        currentLocation: null,
+        status: displayStatus,
+        shippedFrom: target.shippedFrom || carrierVerifiedMeta?.fromPort || null,
+        shippedTo: target.shippedTo || carrierVerifiedMeta?.toRoute || null,
+        currentLocation: carrierVerifiedMeta?.location || target.liveLocation || null,
         startDate: null,
         destinationDate: calculatedDeliveryDate,
-        vesselName: null,
+        vesselName: target.vesselName || carrierVerifiedMeta?.vesselName || null,
         voyageNumber: null,
         formattedArrivalMessage: '',
         daysRemaining: null,
@@ -1338,8 +1411,9 @@ export async function POST(req: NextRequest) {
     // Receipt search is strictly bypassed per user requirement:
     // "ony save in case of search by co memory public search by 'container': only"
     let publicCacheKey: string | null = null;
+    const isInternalReq = isAnyAuthenticated(req) && new URL(req.url).searchParams.get('internal') === '1';
     if (isPublicContainerSearch && variables?.container) {
-      publicCacheKey = `public:track:container:v2:${String(variables.container).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+      publicCacheKey = `${isInternalReq ? 'staff' : 'public'}:track:container:sk:v5:${String(variables.container).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
     }
 
     if (publicCacheKey) {

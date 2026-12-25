@@ -533,17 +533,23 @@ export function validateLdbForContainerVoyage(
     shippedTo?: string;
     destination?: string;
     remarks?: any[];
+    stageTrackingMeta?: any;
   }
 ): ILdbTrackResult {
   if (!ldb?.found || !ldb.orgName) return ldb;
 
   const todayIst = getTodayIstYmd();
   const loadYmd = normalizeDateToYmd(c.loadingDate || c.startDate);
-  const portYmd = normalizeDateToYmd(c.portDate || c.rawEta);
+  const carrierSched = c.stageTrackingMeta?.carrierVerifiedSchedule;
+  const carrierPodYmd = normalizeDateToYmd(carrierSched?.podEtaYmd);
+  const portYmd = carrierPodYmd || normalizeDateToYmd(c.portDate || c.rawEta);
 
-  const hasOperatorVerifiedFutureLock = Array.isArray(c.remarks)
-    ? c.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
-    : false;
+  const hasOperatorVerifiedFutureLock =
+    Boolean(carrierSched?.inChinaOrTransshipment) ||
+    Boolean(carrierPodYmd && diffCalendarDays(carrierPodYmd, todayIst) > 2) ||
+    (Array.isArray(c.remarks)
+      ? c.remarks.some((r: any) => /\[Operator Verified Ground-Truth\]/i.test(String(r?.remarks || '')))
+      : false);
 
   // 1. Temporal Voyage Filter:
   //    - If vessel loaded in China < 11 days ago, it is physically impossible to have discharged in India yet.
@@ -560,12 +566,12 @@ export function validateLdbForContainerVoyage(
       message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): container loaded ${daysSinceLoad}d ago (${loadYmd})`,
     };
   }
-  if (hasOperatorVerifiedFutureLock && portYmd && diffCalendarDays(portYmd, todayIst) > 2) {
+  if (hasOperatorVerifiedFutureLock && ((portYmd && diffCalendarDays(portYmd, todayIst) > 2) || carrierSched?.inChinaOrTransshipment)) {
     return {
       found: false,
       statusType: 'PENDING',
       staleVoyageFiltered: true,
-      message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): operator-verified port arrival is ${portYmd}`,
+      message: `Filtered stale previous-voyage LDB record (${ldb.orgName}): ${carrierSched?.inChinaOrTransshipment ? 'carrier schedule still in transshipment' : `operator-verified port arrival is ${portYmd}`}`,
     };
   }
 
@@ -573,16 +579,32 @@ export function validateLdbForContainerVoyage(
   //    If booked for West-Coast Delhi Gateway (Mundra / Pipavav / Nhava Sheva / Hazira, ~1,110–1,460 km from Delhi)
   //    or Delhi NCR ICD, reject far South/East coast LDB terminals (>1,700 km from Delhi, e.g. Chennai CITPL 2,180 km).
   const bookedText = `${c.shippedTo || ''} ${c.destination || ''}`;
-  const bookedSeaKey = detectSeaPortKey(bookedText);
+  const rawCarrierPod = carrierSched?.podKey ? String(carrierSched.podKey).trim() : '';
+  type LocalSeaPortKey = keyof typeof SEA_PORT_DEFINITIONS;
+  const carrierPodKey: LocalSeaPortKey | null = rawCarrierPod
+    ? (rawCarrierPod.toUpperCase() in SEA_PORT_DEFINITIONS
+        ? (rawCarrierPod.toUpperCase() as LocalSeaPortKey)
+        : detectSeaPortKey(rawCarrierPod))
+    : null;
+  const bookedSeaKey: LocalSeaPortKey | null = carrierPodKey || detectSeaPortKey(bookedText);
   const bookedDryKey = detectDryPortKey(bookedText);
   const isBookedDelhiOrWestCoast =
-    (bookedSeaKey ? SEA_PORT_DEFINITIONS[bookedSeaKey].isDelhiWestCoastGateway : true) ||
+    (bookedSeaKey && SEA_PORT_DEFINITIONS[bookedSeaKey] ? SEA_PORT_DEFINITIONS[bookedSeaKey].isDelhiWestCoastGateway : true) ||
     (bookedDryKey ? DRY_PORT_DEFINITIONS[bookedDryKey].isDelhiNcrCluster : false) ||
     /DELHI|NCR|MUNDRA|NHAVA|PIPAVAV|KATHUWAS|NEEMRANA|TKD|DADRI|LONI|GARHI|ACTL|PPG|SONIPAT/i.test(bookedText);
 
   const ldbSeaKey = detectSeaPortKey(ldb.orgName);
   const ldbDryKey = detectDryPortKey(ldb.orgName);
   const ldbIsRailCorridor = isMidRouteRailJunction(ldb.orgName);
+
+  if (carrierPodKey && ldbSeaKey && carrierPodKey !== ldbSeaKey) {
+    return {
+      found: false,
+      statusType: 'PENDING',
+      staleVoyageFiltered: true,
+      message: `Filtered mismatched LDB port (${ldb.orgName}) vs carrier-verified discharge port (${carrierSched.podName || carrierPodKey})`,
+    };
+  }
 
   if (isBookedDelhiOrWestCoast && ldbSeaKey) {
     const ldbSeaMeta = SEA_PORT_DEFINITIONS[ldbSeaKey];
@@ -1583,6 +1605,7 @@ async function processSingleContainerTracking(params: {
 
     // ── STEP 1: TRACK 3 OTHER (EXTERNAL OCEAN / GLOBAL) WEBSITES FIRST ────────
     // Probes 3 distinct non-LDB portals first (Official Carrier Portal [e.g. HMM Official API] + Live FindTEU API + Track-Trace Global)
+    const carrierVerifiedSched = c.stageTrackingMeta?.carrierVerifiedSchedule || null;
     const preLdbExternalCheck = await resolveMultiSiteEtaWithMl({
       containerNumber: rawNumber,
       shippingLine: agentCarrier,
@@ -1595,6 +1618,7 @@ async function processSingleContainerTracking(params: {
       bypassCache: Boolean(bypassLdbCache),
       cachedFindTeuData: !bypassLdbCache ? c.stageTrackingMeta?.findTeuSnapshot || null : null,
       cachedHmmData: !bypassLdbCache ? c.stageTrackingMeta?.hmmSnapshot || null : null,
+      carrierVerifiedSchedule: carrierVerifiedSched,
     }).catch(() => null);
 
     const liveHmm = preLdbExternalCheck?.liveHmmData || null;
@@ -1610,13 +1634,24 @@ async function processSingleContainerTracking(params: {
     const hasOperatorLockPre = humanEtaLock.isLocked;
     if (hasUserAnchorMeta && userAnchorPortYmd) {
       resolvedPortDate = userAnchorPortYmd;
+    } else if (carrierVerifiedSched?.podEtaYmd && /^\d{4}-\d{2}-\d{2}/.test(carrierVerifiedSched.podEtaYmd)) {
+      resolvedPortDate = carrierVerifiedSched.podEtaYmd.slice(0, 10);
     }
 
-    const liveOceanToPortYmd = liveHmm?.dischargingPortArrivalYmd || liveFt?.toPortDateYmd || '';
-    const liveOceanLastLoc = liveHmm?.lastMoveLocation || liveFt?.lastStatusLocation || '';
+    const liveOceanToPortYmd =
+      liveHmm?.dischargingPortArrivalYmd ||
+      liveFt?.toPortDateYmd ||
+      normalizeDateToYmd(carrierVerifiedSched?.podEtaYmd) ||
+      '';
+    const liveOceanLastLoc =
+      liveHmm?.lastMoveLocation ||
+      liveFt?.lastStatusLocation ||
+      String(carrierVerifiedSched?.location || '') ||
+      '';
     const isStillAtSeaByLiveOcean = Boolean(
-      (liveHmm?.found || liveFt?.found) &&
-        ((liveOceanToPortYmd && diffCalendarDays(liveOceanToPortYmd, todayIstNow) >= 2) ||
+      (liveHmm?.found || liveFt?.found || carrierVerifiedSched?.podEtaYmd) &&
+        (carrierVerifiedSched?.inChinaOrTransshipment ||
+          (liveOceanToPortYmd && diffCalendarDays(liveOceanToPortYmd, todayIstNow) >= 2) ||
           (liveOceanLastLoc &&
             /CHINA|SINGAPORE|MALAYSIA|COLOMBO|PORT\s*KLANG|SHEKOU|NANSHA|NINGBO|SHANGHAI|QINGDAO|YANTIAN|XIAMEN/i.test(
               liveOceanLastLoc
@@ -1669,6 +1704,8 @@ async function processSingleContainerTracking(params: {
         resolvedPortDate = liveHmm.dischargingPortArrivalYmd;
       } else if (liveFt?.found && liveFt.toPortDateYmd) {
         resolvedPortDate = liveFt.toPortDateYmd;
+      } else if (carrierVerifiedSched?.podEtaYmd && /^\d{4}-\d{2}-\d{2}/.test(carrierVerifiedSched.podEtaYmd)) {
+        resolvedPortDate = carrierVerifiedSched.podEtaYmd.slice(0, 10);
       }
     }
 
@@ -1695,8 +1732,8 @@ async function processSingleContainerTracking(params: {
         });
 
     // Reconstruct verified actual Sea Port, Rail-Out, and Dry Port dates from LDB history & live LDB response
-    const liveSeaLocationHint = liveHmm?.dischargingPortLocation || liveFt?.toLocation || '';
-    const liveDryLocationHint = liveHmm?.destinationLocation || '';
+    const liveSeaLocationHint = liveHmm?.dischargingPortLocation || liveFt?.toLocation || carrierVerifiedSched?.podName || '';
+    const liveDryLocationHint = liveHmm?.destinationLocation || carrierVerifiedSched?.hub || '';
     // Auto-discover & permanently store any unseen Indian Sea Port or Dry Port returned by live Carrier Website / FindTEU / LDB!
     await hydrateDynamicPortRegistry();
     if (liveSeaLocationHint) {
@@ -1767,6 +1804,7 @@ async function processSingleContainerTracking(params: {
         ldbStaleFiltered: Boolean(ldbData?.staleVoyageFiltered),
         isLessorBox: isLessor,
         probeWebsites: true,
+        carrierVerifiedSchedule: carrierVerifiedSched,
       }).catch(() => preLdbExternalCheck)) || preLdbExternalCheck;
 
     if (!resolvedPortDate && multiSiteMl?.recoveredPortDateYmd) {
@@ -2074,9 +2112,12 @@ async function processSingleContainerTracking(params: {
 
     if (multiSiteMl) {
       const dv = multiSiteMl.dualWebsiteVerification;
+      const isUnconfirmed = dv?.consensusStatus === 'UNCONFIRMED_HEURISTIC' || (multiSiteMl.confidencePct ?? 100) < 80;
       timelineRemarks.push({
         date: getTodayIstYmd(),
-        remark: dv
+        remark: isUnconfirmed
+          ? `[⚠️ Tracking Agent Unconfirmed] External carrier portals returned 403/404 for ${rawNumber}; using baseline/existing schedule (${multiSiteMl.confidencePct}% conf). Verify manually or via carrier portal.`
+          : dv
           ? `[✅ 3 Websites + LDB Verified] Ext1: ${dv.website1} + Ext2: ${dv.website2} + Ext3: ${dv.website3} ➔ LDB: ${(dv as any).website4Ldb || 'ldb.co.in'} | Rule=${dv.tieBreakRule || 'MAJORITY_2_OF_3'} (${dv.consensusStatus}, ${multiSiteMl.confidencePct}% conf)`
           : `[🤖 Multi-Site ETA ML] Carrier=${effectiveAgentCarrier} | Method=${multiSiteMl.recoveryMethod} (${multiSiteMl.confidencePct}% conf)`,
       });
@@ -2228,13 +2269,15 @@ async function processSingleContainerTracking(params: {
         : undefined;
 
     const resolvedOriginFrom =
-      liveHmm?.loadingPortLocation || liveHmm?.originLocation || liveFt?.fromLocation || undefined;
+      carrierVerifiedSched?.fromPort || liveHmm?.loadingPortLocation || liveHmm?.originLocation || liveFt?.fromLocation || undefined;
     const resolvedRouteTo =
-      liveHmm?.dischargingPortLocation || liveFt?.toLocation
-        ? `${seaPort} ➔ ${dryPort}`
-        : undefined;
-    const resolvedVessel = liveHmm?.vesselName || liveFt?.vesselName || undefined;
+      carrierVerifiedSched?.toRoute ||
+      (liveHmm?.dischargingPortLocation || liveFt?.toLocation ? `${seaPort} ➔ ${dryPort}` : undefined);
+    const resolvedVessel = carrierVerifiedSched?.vesselName || liveHmm?.vesselName || liveFt?.vesselName || undefined;
     const resolvedBl = liveHmm?.blNumber || undefined;
+    const resolvedCarrierLiveLoc = carrierVerifiedSched?.location
+      ? `${carrierVerifiedSched.location} — ${carrierVerifiedSched.statusLabel || 'Discharged in Transhipment'}`
+      : resolvedLiveLocation;
 
     // Directly persist Loading Date, China Clearance Date, Port Date, Rail-Out Date, Dry Port Date, ETA, stageTrackingMeta, remarks log, dailyChanges & EditLog
     const persisted = await persistAgentUpdateToDb({
@@ -2244,7 +2287,7 @@ async function processSingleContainerTracking(params: {
       suggestedDestDate,
       suggestedEta,
       internalEta: internalEtaValue,
-      liveLocation: resolvedLiveLocation,
+      liveLocation: resolvedCarrierLiveLoc,
       stageTrackingMeta,
       reconciliationNote,
       agentLoadDate,

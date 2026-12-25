@@ -9,7 +9,7 @@ import { recordEditLog } from '@/lib/auditLog';
 import { translateToEnglish, hasChineseCharacters } from '@/lib/translate';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import { computeBlindIndex } from '@/lib/cryptoEngine';
-import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, buildStatusAuditRemark, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -1327,17 +1327,33 @@ export async function PUT(req: NextRequest) {
       updateFields['Overall / Receipt Freight Rate'] = String(updateFields.rate).trim();
     }
 
+    const prevShipmentStatus = existing.status || '';
+    const nextShipmentStatus = updateFields.status !== undefined ? updateFields.status : prevShipmentStatus;
+    const statusAuditRemark = buildStatusAuditRemark({
+      prevStatus: prevShipmentStatus,
+      newStatus: nextShipmentStatus,
+      changedBy: authUser.username,
+      changedByRole: authUser.role,
+      through: 'Shipment Edit Modal',
+      at: now,
+      extraNote: existing.receipt ? `Receipt #${existing.receipt}` : undefined,
+    });
+
+    const shipmentRemarksToPush: any[] = [];
+    if (etaAuditRemark) shipmentRemarksToPush.push(etaAuditRemark);
+    if (statusAuditRemark) shipmentRemarksToPush.push(statusAuditRemark);
+
     const shipmentUpdateOp: Record<string, any> = { $set: updateFields };
-    if (etaAuditRemark) {
-      shipmentUpdateOp.$push = { containerRemarks: etaAuditRemark };
+    if (shipmentRemarksToPush.length > 0) {
+      shipmentUpdateOp.$push = { containerRemarks: { $each: shipmentRemarksToPush } };
     }
 
     const updated = await Shipment.findByIdAndUpdate(id, shipmentUpdateOp, { new: true });
 
-    if (etaAuditRemark && (updated?.container || existing.container)) {
+    if (shipmentRemarksToPush.length > 0 && (updated?.container || existing.container)) {
       await Container.updateOne(
         { container: updated?.container || existing.container },
-        { $push: { remarks: etaAuditRemark } }
+        { $push: { remarks: { $each: shipmentRemarksToPush } } }
       ).catch(() => {});
     }
 

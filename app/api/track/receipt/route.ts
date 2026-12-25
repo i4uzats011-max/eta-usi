@@ -10,7 +10,9 @@ import { calculateCommittedEta, getContainerForReceiptDate } from '@/lib/committ
 import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
 import { isAnyAuthenticated } from '@/lib/auth';
 import { isMarkaMatch, normalizeWhGroupCode } from '@/lib/liveTrackingResolver';
-import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { decodeSundayKiteContainer, isKs29PublicAirBatchCode, maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { getWarehouseGroupRegexes } from '@/lib/warehouseStockReconciler';
+import { computeContainerStatus } from '@/lib/containerStatus';
 
 export const dynamic = 'force-dynamic';
 
@@ -62,7 +64,12 @@ export async function GET(req: NextRequest) {
         ]);
 
     // User Rule: If receipt not found in DB, search in China warehouse, update DB, then show results to public user!
-    if (matchingWhItems.length === 0 && existingShipmentCount === 0) {
+    const looksLikeContainerCode =
+      decodeSundayKiteContainer(receiptQuery).valid ||
+      isKs29PublicAirBatchCode(receiptQuery) ||
+      /^[A-Z]{4}\d{7}$/i.test(receiptQuery) ||
+      /^(USI|USSI)[-_\s]?\d+/i.test(receiptQuery);
+    if (matchingWhItems.length === 0 && existingShipmentCount === 0 && !looksLikeContainerCode) {
       try {
         const chinaResult = await fetchSingleReceiptFromChina(receiptQuery, 'ALL');
         if (chinaResult.success && chinaResult.receipt) {
@@ -136,14 +143,7 @@ export async function GET(req: NextRequest) {
 
     // Query shipments using canonical Warehouse Group aliases (e.g. RS-21 === Guangzhou, AS-14 === Yiwu)
     const receiptExactRegex = new RegExp(`^${receiptQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-    const getWarehouseAliasRegexes = (whName?: string): RegExp[] => {
-      const grp = normalizeWhGroupCode(whName);
-      if (grp === 'RS-21') return [/^RS-?21$/i, /^GZ$/i, /GUANGZHOU/i, /NANSHA/i];
-      if (grp === 'AS-14') return [/^AS-?14$/i, /^YW$/i, /YIWU/i];
-      if (grp === 'YW-55') return [/^YW-?55$/i, /^YW$/i, /YIWU/i];
-      const clean = String(whName || '').trim();
-      return clean ? [new RegExp(`^${clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i')] : [];
-    };
+    const getWarehouseAliasRegexes = (whName?: string): RegExp[] => getWarehouseGroupRegexes(whName);
 
     let rawShipments: any[] = [];
     if (usePg) {
@@ -356,7 +356,26 @@ export async function GET(req: NextRequest) {
       const publicContainerCode = finalContainer ? maskContainerForPublic(finalContainer) : '';
       const isInternalReceiptCall = searchParams.get('internal') === '1' && isStaff;
 
-      const publicSafeReceiptStatus = isItemDelivered ? 'Delivered' : 'In Transit';
+      const computedItemStatus = computeContainerStatus({
+        container: finalContainer,
+        containerNumber: shipment.containerNumber || fallbackDoc?.containerNumber,
+        isDelivered: isItemDelivered,
+        deliveryDate: rawDeliveryDate,
+        status: shipment.status || fallbackDoc?.status,
+        destinationDate: shipment.destinationDate || fallbackDoc?.destinationDate,
+        eta: rawActualEta,
+        rawEta: rawPortDate,
+        portDate: rawPortDate,
+        shippedTo: shipment.shippedTo || fallbackDoc?.shippedTo,
+        remarks: fallbackDoc?.remarks || shipment.containerRemarks,
+      }).status;
+      const carrierStageLabel =
+        !isItemDelivered && fallbackDoc?.stageTrackingMeta?.carrierVerifiedSchedule?.statusLabel
+          ? String(fallbackDoc.stageTrackingMeta.carrierVerifiedSchedule.statusLabel)
+          : '';
+      const publicSafeReceiptStatus = isItemDelivered
+        ? 'Delivered'
+        : carrierStageLabel || computedItemStatus || 'In Transit';
 
       return {
         id: shipment._id,

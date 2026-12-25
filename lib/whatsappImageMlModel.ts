@@ -318,118 +318,106 @@ export async function analyzeWhatsappImageWithMlModel(params: {
   const caption = String(params.caption || '').trim();
   const ollamaUrl = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/$/, '');
 
-  // Run OCR and Ollama Vision model lookup in parallel
-  const [ocrText, visionModel] = await Promise.all([
-    extractTextFromImageBuffer(imgBuf, { maxChars: 2500, lang: 'eng' }).catch(() => ''),
-    resolveAvailableOllamaVisionModel(ollamaUrl),
-  ]);
-
-  let ollamaVisionText = '';
-  if (visionModel) {
-    try {
-      const prompt =
-        params.customInstruction ||
-        `Carefully read this WhatsApp Chinese/English warehouse receipt or logistics image, TRANSLATE all Chinese labels to English (入仓号/进仓编号/单号=Receipt No, 仓库/仓号/义乌/广州=Warehouse, 唛头/客户号=Marka, 品名/货名=Item, 件数=CTN, 重量=KG, 体积/方数=CBM), and DOUBLE-CHECK every single digit. Extract: (1) Exact Receipt Number (verify every digit twice, never guess blurred digits), (2) Exact Warehouse Code/Number (e.g. RS-21, AS-14, KS-29, YW, GZ), (3) Exact Marka / Shipping Mark (e.g. WINK/25, NOWI), (4) Translated English Item Name, CTN, KG, CBM, and Container code if printed. Caption: "${caption}".`;
-      const isThinkingVision = /gemma4|qwen3/i.test(visionModel);
-      const buildVisionPayload = (disableThink: boolean) => ({
-        model: visionModel,
-        messages: [{ role: 'user', content: prompt, images: [cleanB64] }],
-        stream: false,
-        keep_alive: '15m',
-        ...(disableThink ? { think: false } : {}),
-        options: { temperature: 0.1, num_predict: disableThink ? 280 : 520, num_ctx: 4096 },
-      });
-      try {
-        const vResp = await axios.post(`${ollamaUrl}/api/chat`, buildVisionPayload(isThinkingVision), {
-          timeout: 24000,
-        });
-        ollamaVisionText = stripModelThinkingTags(String(vResp.data?.message?.content || ''));
-        if (!ollamaVisionText && isThinkingVision) {
-          const retry = await axios.post(`${ollamaUrl}/api/chat`, buildVisionPayload(false), { timeout: 24000 });
-          ollamaVisionText = stripModelThinkingTags(String(retry.data?.message?.content || ''));
-        }
-      } catch (vErr: any) {
-        if (isThinkingVision && Number(vErr?.response?.status) === 400) {
-          const retry = await axios.post(`${ollamaUrl}/api/chat`, buildVisionPayload(false), { timeout: 24000 });
-          ollamaVisionText = stripModelThinkingTags(String(retry.data?.message?.content || ''));
-        } else {
-          ollamaVisionText = '';
-        }
-      }
-    } catch {
-      ollamaVisionText = '';
-    }
-  }
+  // Run fast Tesseract OCR + Gemini Vision IN PARALLEL (Ollama CPU fallback only if both yield empty)
+  const fallbackGemini = typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '';
+  const geminiKeys = parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], fallbackGemini);
 
   let parsedJson: any = null;
   let geminiText = '';
-  let provider = visionModel ? `ollama:${visionModel}` : ocrText ? 'tesseract_ocr' : 'heuristic';
 
-  // PASS 2 (INDEPENDENT DOUBLE-CHECK): ALWAYS run Gemini Vision as a second independent reader for receipt/document images
-  // (or whenever Pass 1 has low text), so receipt digits, warehouse code (RS-21/AS-14/KS-29), and Marka are verified TWICE!
-  const pass1Entities = extractImageEntities(`${caption} ${ocrText} ${ollamaVisionText}`);
-  const needsDoubleCheckPass = Boolean(
-    !ollamaVisionText ||
-      ocrText.length < 40 ||
-      pass1Entities.receiptNumbers.length > 0 ||
-      pass1Entities.warehouseCodes.length > 0 ||
-      /\b(receipt|rcpt|slip|warehouse|marka|ctn|carton|cbm|kg|rs|as|ks)\b|\d{6,10}/i.test(`${caption} ${ocrText} ${ollamaVisionText}`),
-  );
-  try {
-    const fallbackGemini = typeof window === 'undefined' ? (await import('@/lib/config')).CONFIG.GEMINI_API_KEY : '';
-    const geminiKeys = parseProviderApiKeyList(['GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GOOGLE_AI_API_KEY'], fallbackGemini);
-    if (geminiKeys.length > 0 && needsDoubleCheckPass) {
-      const structuredPrompt =
-        params.customInstruction ||
-        `DOUBLE-CHECK this Chinese/English WhatsApp warehouse receipt or logistics image with extreme precision. Properly TRANSLATE all Chinese labels (入仓号/进仓编号/单号=Receipt No, 仓库/仓号/义乌/广州=Warehouse, 唛头/客户号=Marka, 品名/货名=Item, 件数=CTN, 重量=KG, 体积/方数=CBM) into English. Read EVERY digit of the Receipt Number, the Warehouse Code (RS-21, AS-14, KS-29, YW, GZ, etc.), and the Marka (e.g. WINK/25, NOWI) TWICE before answering — NEVER guess blurred digits. Return strict JSON with keys: {"category":"RECEIPT_SLIP|MARKA_SHIPPING_MARK|CONTAINER_LABEL|VEHICLE_BILLING_DOC|PRODUCT_RATE_PHOTO|GENERAL_TEXT_PHOTO","itemName":"","receiptNumbers":[],"warehouseCodes":[],"containerCodes":[],"markas":[],"cartons":null,"weightKg":null,"volumeCbm":null,"visibleQuestion":"","summary":"concise 1-2 sentence English translated summary including exact Receipt No, Warehouse code, Marka, Item, CTN, KG, CBM"}. Caption: "${caption}".`;
-      for (const gKey of geminiKeys) {
-        if ((geminiVisionKeyDisabledUntil.get(gKey) || 0) > Date.now()) continue;
-        try {
-          const gModel = (process.env.GEMINI_VISION_MODEL || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${gModel}:generateContent?key=${encodeURIComponent(gKey)}`;
-          const resp = await axios.post(
-            url,
-            {
-              contents: [
-                {
-                  parts: [
-                    { text: structuredPrompt },
-                    { inlineData: { mimeType, data: cleanB64 } },
-                  ],
-                },
-              ],
-              generationConfig: {
-                temperature: 0.1,
-                maxOutputTokens: 320,
-                responseMimeType: 'application/json',
+  const runGeminiVision = async (): Promise<void> => {
+    if (geminiKeys.length === 0) return;
+    const structuredPrompt =
+      params.customInstruction ||
+      `DOUBLE-CHECK this Chinese/English WhatsApp warehouse receipt or logistics image with extreme precision. Properly TRANSLATE all Chinese labels (入仓号/进仓编号/单号=Receipt No, 仓库/仓号/义乌/广州=Warehouse, 唛头/客户号=Marka, 品名/货名=Item, 件数=CTN, 重量=KG, 体积/方数=CBM) into English. Read EVERY digit of the Receipt Number, the Warehouse Code (RS-21, AS-14, KS-29, YW, GZ, etc.), and the Marka (e.g. WINK/25, NOWI) TWICE before answering — NEVER guess blurred digits. Return strict JSON with keys: {"category":"RECEIPT_SLIP|MARKA_SHIPPING_MARK|CONTAINER_LABEL|VEHICLE_BILLING_DOC|PRODUCT_RATE_PHOTO|GENERAL_TEXT_PHOTO","itemName":"","receiptNumbers":[],"warehouseCodes":[],"containerCodes":[],"markas":[],"cartons":null,"weightKg":null,"volumeCbm":null,"visibleQuestion":"","summary":"concise 1-2 sentence English translated summary including exact Receipt No, Warehouse code, Marka, Item, CTN, KG, CBM"}. Caption: "${caption}".`;
+    for (const gKey of geminiKeys) {
+      if ((geminiVisionKeyDisabledUntil.get(gKey) || 0) > Date.now()) continue;
+      try {
+        const gModel = (process.env.GEMINI_VISION_MODEL || process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${gModel}:generateContent?key=${encodeURIComponent(gKey)}`;
+        const resp = await axios.post(
+          url,
+          {
+            contents: [
+              {
+                parts: [
+                  { text: structuredPrompt },
+                  { inlineData: { mimeType, data: cleanB64 } },
+                ],
               },
+            ],
+            generationConfig: {
+              temperature: 0.1,
+              maxOutputTokens: 320,
+              responseMimeType: 'application/json',
             },
-            { headers: { 'Content-Type': 'application/json' }, timeout: 11000 },
-          );
-          const rawOut = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-          if (rawOut) {
-            try {
-              parsedJson = JSON.parse(rawOut);
-              geminiText = String(parsedJson?.summary || '').trim() || rawOut.slice(0, 350);
-            } catch {
-              geminiText = rawOut.slice(0, 350);
-            }
-            provider = ollamaVisionText ? `${provider}+gemini_vision` : 'gemini_vision';
-            break;
+          },
+          { headers: { 'Content-Type': 'application/json' }, timeout: 14000 },
+        );
+        const rawOut = String(resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+        if (rawOut) {
+          try {
+            parsedJson = JSON.parse(rawOut);
+            geminiText = String(parsedJson?.summary || '').trim() || rawOut.slice(0, 350);
+          } catch {
+            geminiText = rawOut.slice(0, 350);
           }
-        } catch (gErr: any) {
-          const status = Number(gErr?.response?.status || 0);
-          if (status === 401 || status === 403) {
-            geminiVisionKeyDisabledUntil.set(gKey, Date.now() + 30 * 60 * 1000);
-          } else if (status === 429) {
-            geminiVisionKeyDisabledUntil.set(gKey, Date.now() + 60 * 1000);
-          }
+          break;
         }
+      } catch (gErr: any) {
+        const status = Number(gErr?.response?.status || 0);
+        if (status === 401 || status === 403 || status === 404) {
+          geminiVisionKeyDisabledUntil.set(gKey, Date.now() + 30 * 60 * 1000);
+        } else if (status === 429) {
+          geminiVisionKeyDisabledUntil.set(gKey, Date.now() + 60 * 1000);
+        }
+        console.warn(`[ImageML] Gemini key error (status=${status || 'err'}):`, String(gErr?.message || '').slice(0, 120));
       }
     }
-  } catch {
-    // Non-fatal Gemini fallback
+  };
+
+  const [ocrText] = await Promise.all([
+    extractTextFromImageBuffer(imgBuf, { maxChars: 2500, lang: 'eng' }).catch(() => ''),
+    runGeminiVision().catch(() => {}),
+  ]);
+
+  let ollamaVisionText = '';
+  let visionModel: string | null = null;
+  if (!geminiText && !ocrText) {
+    visionModel = await resolveAvailableOllamaVisionModel(ollamaUrl);
+    if (visionModel) {
+      try {
+        const prompt =
+          params.customInstruction ||
+          `Carefully read this Chinese/English warehouse receipt or logistics image. Extract Receipt Number, Warehouse Code (RS-21, AS-14, KS-29, YW, GZ), Marka, Item Name, CTN, KG, CBM. Caption: "${caption}".`;
+        const isThinkingVision = /gemma4|qwen3/i.test(visionModel);
+        const vResp = await axios.post(
+          `${ollamaUrl}/api/chat`,
+          {
+            model: visionModel,
+            messages: [{ role: 'user', content: prompt, images: [cleanB64] }],
+            stream: false,
+            keep_alive: '15m',
+            ...(isThinkingVision ? { think: false } : {}),
+            options: { temperature: 0.1, num_predict: 240, num_ctx: 2048 },
+          },
+          { timeout: 12000 },
+        );
+        ollamaVisionText = stripModelThinkingTags(String(vResp.data?.message?.content || ''));
+      } catch {
+        ollamaVisionText = '';
+      }
+    }
   }
+
+  let provider = geminiText
+    ? 'gemini_vision'
+    : ollamaVisionText
+    ? `ollama:${visionModel}`
+    : ocrText
+    ? 'tesseract_ocr'
+    : 'heuristic';
+  const pass1Entities = extractImageEntities(`${caption} ${ocrText} ${geminiText} ${ollamaVisionText}`);
 
   const visionText = [geminiText, ollamaVisionText].filter(Boolean).join(' | ').trim();
   const scored = scoreWhatsappImageFeatures({ ocrText, visionText, caption, parsedJson });

@@ -20,11 +20,9 @@ import {
 import { batchTranslateWithGemini } from '@/lib/geminiTranslate';
 import { translatePackaging, translateMark } from '@/lib/translate';
 import { indexSingleWarehouseReceipt } from '@/lib/typesense';
-import {
-  buildSimpleEnglishClearanceRemark,
-  ensureAiVerificationForCommodities,
-  loadRemarkComputationContext,
-} from '@/lib/salesClearanceRemarkEngine';
+import { buildSimpleEnglishClearanceRemark, ensureAiVerificationForCommodities, loadRemarkComputationContext } from '@/lib/salesClearanceRemarkEngine';
+import { getTodayIstYmd } from '@/lib/containerStatus';
+import { isKs29Warehouse, syncKs29AirReceiptToLoadingList } from '@/lib/ks29AirWorkflow';
 
 export type SyncMode = 'sync' | 'verify_24h' | 'audit_sunday' | 'audit_month';
 
@@ -165,9 +163,12 @@ export async function runChinaWarehouseSync(
 
       const whUpdateOps: any[] = [];
       const matchedCleanCodes: string[] = [];
+      const ks29DispatchSyncQueue: Array<{ doc: any; dispatchDate: string }> = [];
+      const canonicalWh = toCanonicalWarehouse(wh);
+      const isKs29Wh = isKs29Warehouse(canonicalWh);
+      const todayIst = getTodayIstYmd();
 
       // 3. Query existing WarehouseReceipt records in DB for this warehouse (matching canonical and legacy)
-      const canonicalWh = toCanonicalWarehouse(wh);
       const portalCodes = portalRecords.map((r) => r.code).filter(Boolean);
       const legacyAlias = canonicalWh === 'RS-21' ? 'GZ' : canonicalWh === 'AS-14' ? 'YW' : canonicalWh === 'KS-29' ? 'GZ-SEA' : 'YW-55';
       const existingInDb = await WarehouseReceipt.find({
@@ -211,34 +212,44 @@ export async function runChinaWarehouseSync(
           }
           const uploadBatchId = `SYNC-AUTO-${Date.now()}`;
           const isVerified = mode === 'verify_24h' || mode === 'audit_sunday';
-          const initialStatus =
-            inStockQty <= 0 && dispatchedQty > 0
-              ? 'Fully Loaded'
-              : inStockQty > 0 && dispatchedQty > 0
-              ? 'Partially Loaded'
-              : 'Received in Warehouse';
-          const initialStockStatus =
-            inStockQty <= 0 && dispatchedQty > 0
-              ? 'Dispatched'
-              : inStockQty > 0 && dispatchedQty > 0
-              ? 'Partially Dispatched'
-              : 'In Stock';
+          const isDispatchedNow = dispatchedQty > 0 || (inStockQty <= 0 && item.stockState === 1);
+          const effectiveLoadedInit = isKs29Wh ? dispatchedQty : 0;
+          const effectiveRemInit = isKs29Wh ? inStockQty : totalPortalQty;
+          const effectiveLoadedWeightInit = isKs29Wh ? Math.round(dispatchedWeight * 100) / 100 : 0;
+          const effectiveRemWeightInit = isKs29Wh ? Math.round(inStockWeight * 100) / 100 : Math.round(totalPortalWeight * 100) / 100;
+          const effectiveLoadedVolInit = isKs29Wh ? Math.round(dispatchedVolume * 1000) / 1000 : 0;
+          const effectiveRemVolInit = isKs29Wh ? Math.round(inStockVolume * 1000) / 1000 : Math.round(totalPortalVolume * 1000) / 1000;
+          const initialStatus = isKs29Wh
+            ? (inStockQty <= 0 && isDispatchedNow
+                ? 'Loaded in Container'
+                : inStockQty > 0 && dispatchedQty > 0
+                ? 'Partially Loaded'
+                : 'Received in Warehouse')
+            : 'Received in Warehouse';
+          const initialStockStatus = isKs29Wh
+            ? (inStockQty <= 0 && isDispatchedNow
+                ? 'Dispatched'
+                : inStockQty > 0 && dispatchedQty > 0
+                ? 'Partially Dispatched'
+                : 'In Stock')
+            : 'In Stock';
+          const ksDispatchYmd = isDispatchedNow ? (item.formattedDate || todayIst) : '';
 
           const basePayload = {
             receipt: item.code,
             party: item.customerName || 'General Party',
             warehouse: canonicalWh,
             warehouseEntry: item.entryCode || canonicalWh,
-            date: item.formattedDate || new Date().toISOString().slice(0, 10),
+            date: item.formattedDate || todayIst,
             quantity: totalPortalQty,
-            loadedQuantity: dispatchedQty,
-            remainingQuantity: inStockQty,
+            loadedQuantity: effectiveLoadedInit,
+            remainingQuantity: effectiveRemInit,
             weight: String(Math.round(totalPortalWeight * 100) / 100),
-            loadedWeight: Math.round(dispatchedWeight * 100) / 100,
-            remainingWeight: Math.round(inStockWeight * 100) / 100,
+            loadedWeight: effectiveLoadedWeightInit,
+            remainingWeight: effectiveRemWeightInit,
             volume: String(Math.round(totalPortalVolume * 1000) / 1000),
-            loadedVolume: Math.round(dispatchedVolume * 1000) / 1000,
-            remainingVolume: Math.round(inStockVolume * 1000) / 1000,
+            loadedVolume: effectiveLoadedVolInit,
+            remainingVolume: effectiveRemVolInit,
             commodity: translatedCommodity,
             chinese: item.commodity,
             english: translatedCommodity,
@@ -257,6 +268,7 @@ export async function runChinaWarehouseSync(
             chinaRawDate: item.date || '',
             chinaId: item.id,
             chinaStockState: item.stockState,
+            chinaDispatchDate: ksDispatchYmd,
             chinaReceivedQty: totalPortalQty,
             chinaDeliveredQty: dispatchedQty,
             chinaBalanceQty: inStockQty,
@@ -270,7 +282,7 @@ export async function runChinaWarehouseSync(
           };
 
           const comp = buildSimpleEnglishClearanceRemark(basePayload, {
-            isLoaded: initialStatus === 'Fully Loaded',
+            isLoaded: initialStatus === 'Loaded in Container',
             forceTodayWarehouseEvaluation: inStockQty > 0,
             receiptDate: basePayload.date,
             context: remarkCtx,
@@ -315,7 +327,11 @@ export async function runChinaWarehouseSync(
           });
 
           await receiptDoc.save();
-          existingMap.set(codeKey, receiptDoc.toObject());
+          const savedObj = receiptDoc.toObject();
+          existingMap.set(codeKey, savedObj);
+          if (isKs29Wh && isDispatchedNow) {
+            ks29DispatchSyncQueue.push({ doc: savedObj, dispatchDate: ksDispatchYmd || todayIst });
+          }
 
           overall.insertedCount++;
           overall.warehouses[wh].inserted++;
@@ -356,22 +372,37 @@ export async function runChinaWarehouseSync(
             Number(existing.chinaStockState ?? 0) !== Number(item.stockState ?? 0);
 
           if (hasPortalDelta) {
-            const nextStatus =
-              inStockQty <= 0 && dispatchedQty > 0
-                ? 'Fully Loaded'
-                : inStockQty > 0 && dispatchedQty > 0
-                ? 'Partially Loaded'
-                : 'Received in Warehouse';
-            const nextStockStatus =
-              inStockQty <= 0 && dispatchedQty > 0
-                ? 'Dispatched'
-                : inStockQty > 0 && dispatchedQty > 0
-                ? 'Partially Dispatched'
-                : 'In Stock';
+            const ksTransitionedDispatched =
+              isKs29Wh && (dispatchedQty > 0 || (inStockQty <= 0 && item.stockState === 1));
+            const effectiveLoadedDelta = isKs29Wh ? dispatchedQty : 0;
+            const effectiveRemDelta = isKs29Wh ? inStockQty : totalPortalQty;
+            const effectiveLoadedWtDelta = isKs29Wh ? Math.round(dispatchedWeight * 100) / 100 : 0;
+            const effectiveRemWtDelta = isKs29Wh ? Math.round(inStockWeight * 100) / 100 : Math.round(totalPortalWeight * 100) / 100;
+            const effectiveLoadedVolDelta = isKs29Wh ? Math.round(dispatchedVolume * 1000) / 1000 : 0;
+            const effectiveRemVolDelta = isKs29Wh ? Math.round(inStockVolume * 1000) / 1000 : Math.round(totalPortalVolume * 1000) / 1000;
+            const nextStatus = isKs29Wh
+              ? (inStockQty <= 0 && dispatchedQty > 0
+                  ? 'Loaded in Container'
+                  : inStockQty > 0 && dispatchedQty > 0
+                  ? 'Partially Loaded'
+                  : 'Received in Warehouse')
+              : 'Received in Warehouse';
+            const nextStockStatus = isKs29Wh
+              ? (inStockQty <= 0 && dispatchedQty > 0
+                  ? 'Dispatched'
+                  : inStockQty > 0 && dispatchedQty > 0
+                  ? 'Partially Dispatched'
+                  : 'In Stock')
+              : 'In Stock';
+            const ksDispatchYmdDelta = ksTransitionedDispatched
+              ? Number(existing.chinaStockState ?? 0) === 0
+                ? todayIst
+                : existing.chinaDispatchDate || existing.date || todayIst
+              : existing.chinaDispatchDate || '';
 
             const comp = buildSimpleEnglishClearanceRemark(
-              { ...existing, english: translatedCommodity, commodity: translatedCommodity, mainMarka: cleanMark || existing.mainMarka, weight: String(totalPortalWeight), volume: String(totalPortalVolume), remainingQuantity: inStockQty, status: nextStatus },
-              { isLoaded: nextStatus === 'Fully Loaded', forceTodayWarehouseEvaluation: inStockQty > 0, receiptDate: existing.date || item.formattedDate, context: remarkCtx }
+              { ...existing, english: translatedCommodity, commodity: translatedCommodity, mainMarka: cleanMark || existing.mainMarka, weight: String(totalPortalWeight), volume: String(totalPortalVolume), remainingQuantity: effectiveRemDelta, status: nextStatus },
+              { isLoaded: nextStatus === 'Loaded in Container', forceTodayWarehouseEvaluation: effectiveRemDelta > 0, receiptDate: existing.date || item.formattedDate, context: remarkCtx }
             );
 
             await WarehouseReceipt.updateOne(
@@ -379,14 +410,14 @@ export async function runChinaWarehouseSync(
               {
                 $set: {
                   quantity: totalPortalQty,
-                  loadedQuantity: dispatchedQty,
-                  remainingQuantity: inStockQty,
+                  loadedQuantity: effectiveLoadedDelta,
+                  remainingQuantity: effectiveRemDelta,
                   weight: String(Math.round(totalPortalWeight * 100) / 100),
-                  loadedWeight: Math.round(dispatchedWeight * 100) / 100,
-                  remainingWeight: Math.round(inStockWeight * 100) / 100,
+                  loadedWeight: effectiveLoadedWtDelta,
+                  remainingWeight: effectiveRemWtDelta,
                   volume: String(Math.round(totalPortalVolume * 1000) / 1000),
-                  loadedVolume: Math.round(dispatchedVolume * 1000) / 1000,
-                  remainingVolume: Math.round(inStockVolume * 1000) / 1000,
+                  loadedVolume: effectiveLoadedVolDelta,
+                  remainingVolume: effectiveRemVolDelta,
                   commodity: translatedCommodity,
                   chinese: item.commodity,
                   english: translatedCommodity,
@@ -395,6 +426,7 @@ export async function runChinaWarehouseSync(
                   ...(item.remark ? { notes: item.remark, remarks: item.remark } : {}),
                   status: nextStatus,
                   stockstatus: nextStockStatus,
+                  ...(ksDispatchYmdDelta ? { chinaDispatchDate: ksDispatchYmdDelta } : {}),
                   hasMismatch: false,
                   lastChinaSyncAt: new Date(),
                   chinaId: item.id,
@@ -418,6 +450,24 @@ export async function runChinaWarehouseSync(
               }
             );
             overall.matchedCount++;
+            if (isKs29Wh && ksTransitionedDispatched) {
+              ks29DispatchSyncQueue.push({
+                doc: {
+                  ...existing,
+                  quantity: totalPortalQty,
+                  loadedQuantity: dispatchedQty,
+                  remainingQuantity: inStockQty,
+                  chinaStockState: item.stockState,
+                  chinaDeliveredQty: dispatchedQty,
+                  chinaDeliveredWeight: Math.round(dispatchedWeight * 100) / 100,
+                  chinaDeliveredVolume: Math.round(dispatchedVolume * 1000) / 1000,
+                  commodity: translatedCommodity,
+                  english: translatedCommodity,
+                  mainMarka: cleanMark || existing.mainMarka,
+                },
+                dispatchDate: ksDispatchYmdDelta || todayIst,
+              });
+            }
             continue;
           }
         }
@@ -592,18 +642,18 @@ export async function runChinaWarehouseSync(
           // Backfill missing/zero warehouse metrics from China Portal when DB had 0/empty
           if (dbQty <= 0 && totalPortalQty > 0) {
             updateFields.quantity = totalPortalQty;
-            updateFields.loadedQuantity = dispatchedQty;
-            updateFields.remainingQuantity = inStockQty;
+            updateFields.loadedQuantity = isKs29Wh ? dispatchedQty : 0;
+            updateFields.remainingQuantity = isKs29Wh ? inStockQty : totalPortalQty;
           }
           if (dbWeight <= 0 && totalPortalWeight > 0) {
             updateFields.weight = String(Math.round(totalPortalWeight * 100) / 100);
-            updateFields.loadedWeight = Math.round(dispatchedWeight * 100) / 100;
-            updateFields.remainingWeight = Math.round(inStockWeight * 100) / 100;
+            updateFields.loadedWeight = isKs29Wh ? Math.round(dispatchedWeight * 100) / 100 : 0;
+            updateFields.remainingWeight = isKs29Wh ? Math.round(inStockWeight * 100) / 100 : Math.round(totalPortalWeight * 100) / 100;
           }
           if (dbVolume <= 0 && totalPortalVolume > 0) {
             updateFields.volume = String(Math.round(totalPortalVolume * 1000) / 1000);
-            updateFields.loadedVolume = Math.round(dispatchedVolume * 1000) / 1000;
-            updateFields.remainingVolume = Math.round(inStockVolume * 1000) / 1000;
+            updateFields.loadedVolume = isKs29Wh ? Math.round(dispatchedVolume * 1000) / 1000 : 0;
+            updateFields.remainingVolume = isKs29Wh ? Math.round(inStockVolume * 1000) / 1000 : Math.round(totalPortalVolume * 1000) / 1000;
           }
 
           if (mode === 'verify_24h' || mode === 'audit_sunday') {
@@ -625,6 +675,17 @@ export async function runChinaWarehouseSync(
       if (whUpdateOps.length > 0) {
         await WarehouseReceipt.bulkWrite(whUpdateOps, { ordered: false }).catch(() => null);
         triggerLiveLoadingPlanRecalculation(`china_warehouse_sync:${wh}`);
+      }
+      if (isKs29Wh && ks29DispatchSyncQueue.length > 0) {
+        for (const qItem of ks29DispatchSyncQueue) {
+          await syncKs29AirReceiptToLoadingList({
+            receiptDoc: qItem.doc,
+            dispatchDateYmd: qItem.dispatchDate,
+            forceDeliverBeforeDec1: false,
+            changedBy: 'China Warehouse Agent (KS-29)',
+            through: `China Sync (${mode})`,
+          }).catch((e) => console.warn('[KS-29 Auto Load Sync Warning]:', e?.message));
+        }
       }
       if (matchedCleanCodes.length > 0) {
         await ChinaSyncMismatch.updateMany(
@@ -864,27 +925,28 @@ export async function fetchSingleReceiptFromChina(
         typeof existing.loadedQuantity === 'number'
           ? existing.loadedQuantity
           : parseInt(String(existing.loadedQuantity || 0), 10) || 0;
-      const remainingQty = inStockQty;
-      const effectiveLoadedQty = Math.max(loadedQty, dispatchedQty);
-      const totalQty =
-        effectiveLoadedQty > 0
-          ? effectiveLoadedQty + remainingQty
-          : Math.max(existing.quantity || 0, totalPortalQty);
+      const isKs29Single = isKs29Warehouse(canonicalFoundWh);
+      const effectiveLoadedQty = isKs29Single ? Math.max(loadedQty, dispatchedQty) : loadedQty;
+      const totalQty = Math.max(Number(existing.quantity || 0), totalPortalQty);
+      const remainingQty = isKs29Single ? Math.max(0, totalQty - effectiveLoadedQty) : Math.max(0, totalQty - loadedQty);
 
       existing.quantity = totalQty;
       existing.loadedQuantity = effectiveLoadedQty;
       existing.remainingQuantity = remainingQty;
-      existing.remainingWeight = String(inStockWeight);
-      existing.remainingVolume = String(inStockVolume);
+      existing.chinaReceivedQty = totalPortalQty;
+      existing.chinaDeliveredQty = dispatchedQty;
+      existing.chinaBalanceQty = inStockQty;
       if (loadedQty === 0) {
         existing.weight = String(Math.round(totalPortalWeight * 100) / 100);
         existing.volume = String(Math.round(totalPortalVolume * 1000) / 1000);
+        existing.remainingWeight = String(Math.round(totalPortalWeight * 100) / 100);
+        existing.remainingVolume = String(Math.round(totalPortalVolume * 1000) / 1000);
       }
       if (!existing.isDelivered && String(existing.status || '').toLowerCase() !== 'delivered') {
-        if (inStockQty <= 0 && effectiveLoadedQty > 0) {
-          existing.status = 'Fully Loaded';
+        if (remainingQty <= 0 && effectiveLoadedQty > 0) {
+          existing.status = isKs29Single ? 'Loaded in Container' : 'Fully Loaded';
           existing.stockstatus = 'Dispatched';
-        } else if (inStockQty > 0 && effectiveLoadedQty > 0) {
+        } else if (remainingQty > 0 && effectiveLoadedQty > 0) {
           existing.status = 'Partially Loaded';
           existing.stockstatus = 'Partially Dispatched';
         } else {
@@ -929,6 +991,19 @@ export async function fetchSingleReceiptFromChina(
       };
 
       await existing.save();
+      if (isKs29Warehouse(canonicalFoundWh) && (foundRecord.stockState === 1 || effectiveLoadedQty > 0)) {
+        const ksSingleDate =
+          Number(existing.chinaStockState ?? 0) === 0
+            ? getTodayIstYmd()
+            : existing.chinaDispatchDate || existing.date || getTodayIstYmd();
+        await syncKs29AirReceiptToLoadingList({
+          receiptDoc: existing.toObject(),
+          dispatchDateYmd: ksSingleDate,
+          forceDeliverBeforeDec1: false,
+          changedBy: 'China Warehouse Agent (Single Fetch KS-29)',
+          through: '1-Click China Sync',
+        }).catch(() => {});
+      }
 
       await ChinaSyncMismatch.updateMany(
         { receipt: foundRecord.code, warehouse: { $in: whAliasList }, status: 'PENDING' },
@@ -958,18 +1033,21 @@ export async function fetchSingleReceiptFromChina(
       }
     } else {
       const uploadBatchId = `SYNC-CLICK-${Date.now()}`;
-      const initialStatus =
-        inStockQty <= 0 && dispatchedQty > 0
-          ? 'Fully Loaded'
-          : inStockQty > 0 && dispatchedQty > 0
-          ? 'Partially Loaded'
-          : 'Received in Warehouse';
-      const initialStockStatus =
-        inStockQty <= 0 && dispatchedQty > 0
-          ? 'Dispatched'
-          : inStockQty > 0 && dispatchedQty > 0
-          ? 'Partially Dispatched'
-          : 'In Stock';
+      const isKs29SingleCreate = isKs29Warehouse(canonicalFoundWh);
+      const initialStatus = isKs29SingleCreate
+        ? (inStockQty <= 0 && dispatchedQty > 0
+            ? 'Loaded in Container'
+            : inStockQty > 0 && dispatchedQty > 0
+            ? 'Partially Loaded'
+            : 'Received in Warehouse')
+        : 'Received in Warehouse';
+      const initialStockStatus = isKs29SingleCreate
+        ? (inStockQty <= 0 && dispatchedQty > 0
+            ? 'Dispatched'
+            : inStockQty > 0 && dispatchedQty > 0
+            ? 'Partially Dispatched'
+            : 'In Stock')
+        : 'In Stock';
 
       const basePayload = {
         receipt: foundRecord.code,
@@ -978,14 +1056,17 @@ export async function fetchSingleReceiptFromChina(
         warehouseEntry: foundRecord.entryCode || canonicalFoundWh,
         date: foundRecord.formattedDate || new Date().toISOString().slice(0, 10),
         quantity: totalPortalQty,
-        loadedQuantity: dispatchedQty,
-        remainingQuantity: inStockQty,
+        loadedQuantity: isKs29SingleCreate ? dispatchedQty : 0,
+        remainingQuantity: isKs29SingleCreate ? inStockQty : totalPortalQty,
         weight: String(Math.round(totalPortalWeight * 100) / 100),
-        loadedWeight: Math.round(dispatchedWeight * 100) / 100,
-        remainingWeight: Math.round(inStockWeight * 100) / 100,
+        loadedWeight: isKs29SingleCreate ? Math.round(dispatchedWeight * 100) / 100 : 0,
+        remainingWeight: isKs29SingleCreate ? Math.round(inStockWeight * 100) / 100 : Math.round(totalPortalWeight * 100) / 100,
         volume: String(Math.round(totalPortalVolume * 1000) / 1000),
-        loadedVolume: Math.round(dispatchedVolume * 1000) / 1000,
-        remainingVolume: Math.round(inStockVolume * 1000) / 1000,
+        loadedVolume: isKs29SingleCreate ? Math.round(dispatchedVolume * 1000) / 1000 : 0,
+        remainingVolume: isKs29SingleCreate ? Math.round(inStockVolume * 1000) / 1000 : Math.round(totalPortalVolume * 1000) / 1000,
+        chinaReceivedQty: totalPortalQty,
+        chinaDeliveredQty: dispatchedQty,
+        chinaBalanceQty: inStockQty,
         commodity: translatedCommodity,
         chinese: foundRecord.commodity,
         english: translatedCommodity,
@@ -1007,7 +1088,7 @@ export async function fetchSingleReceiptFromChina(
       };
 
       const comp = buildSimpleEnglishClearanceRemark(basePayload, {
-        isLoaded: initialStatus === 'Fully Loaded',
+        isLoaded: initialStatus === 'Loaded in Container',
         forceTodayWarehouseEvaluation: inStockQty > 0,
         receiptDate: basePayload.date,
         context: remarkCtx,
@@ -1052,6 +1133,15 @@ export async function fetchSingleReceiptFromChina(
       });
 
       await newDoc.save();
+      if (isKs29Warehouse(canonicalFoundWh) && (foundRecord.stockState === 1 || dispatchedQty > 0)) {
+        await syncKs29AirReceiptToLoadingList({
+          receiptDoc: newDoc.toObject(),
+          dispatchDateYmd: foundRecord.formattedDate || getTodayIstYmd(),
+          forceDeliverBeforeDec1: false,
+          changedBy: 'China Warehouse Agent (Single Fetch KS-29)',
+          through: '1-Click China Sync',
+        }).catch(() => {});
+      }
       try {
         await indexSingleWarehouseReceipt(newDoc);
       } catch {}

@@ -6,8 +6,12 @@ import {
   isTypesenseAvailable,
 } from '@/lib/typesense';
 import { isAnyAuthenticated } from '@/lib/auth';
+import { connectToDatabase } from '@/lib/mongodb';
+import Container from '@/models/Container';
+import { computeContainerStatus } from '@/lib/containerStatus';
 import {
   decodeSundayKiteContainer,
+  isKs29PublicAirBatchCode,
   isRawInternalContainerQuery,
   maskContainerForPublic,
 } from '@/lib/sundayKiteContainer';
@@ -34,9 +38,14 @@ export async function GET(req: NextRequest) {
     const isStaff = searchParams.get('internal') === '1' && isAnyAuthenticated(req);
     const typesenseActive = await isTypesenseAvailable();
     const skDecoded = decodeSundayKiteContainer(q);
+    const isIsoContainer = /^[A-Z]{4}\d{4,7}$/i.test(q.replace(/\s+/g, ''));
+    const isKs29AirSearch =
+      isKs29PublicAirBatchCode(q) ||
+      /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]+\d{2}(?:[\s\-_]+\d*)?$/i.test(q);
+    const isAllowedPublicQuery = skDecoded.valid || isIsoContainer || isKs29AirSearch;
 
-    // STRICT PUBLIC RULE: External users cannot search internal USSI-301 / 102 container numbers
-    if (!isStaff && isRawInternalContainerQuery(q) && !skDecoded.valid) {
+    // STRICT PUBLIC RULE: External users cannot search raw internal USSI-301 / 102 container numbers
+    if (!isStaff && isRawInternalContainerQuery(q) && !isAllowedPublicQuery) {
       return NextResponse.json({
         success: true,
         query: q,
@@ -52,6 +61,38 @@ export async function GET(req: NextRequest) {
     }
 
     const effectiveQuery = !isStaff && skDecoded.valid && skDecoded.numberStr ? skDecoded.numberStr : q;
+    const dbFallbackContainerSearch = async () => {
+      await connectToDatabase();
+      const orConds: any[] = [];
+      if (skDecoded.valid && skDecoded.matchRegex) {
+        orConds.push({ container: skDecoded.matchRegex });
+      } else {
+        const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (isIsoContainer) {
+          orConds.push({ containerNumber: new RegExp(`^${escaped}`, 'i') });
+        }
+        if (isKs29AirSearch) {
+          orConds.push({ container: new RegExp(`^${escaped.replace(/[\s\-_]+/g, '[\\s\\-_]*')}`, 'i') });
+        }
+        if (isStaff) {
+          orConds.push(
+            { container: new RegExp(escaped, 'i') },
+            { containerNumber: new RegExp(escaped, 'i') }
+          );
+        }
+      }
+      if (orConds.length === 0) return [];
+      const docs: any[] = await Container.find({ $or: orConds })
+        .select('container containerNumber status isDelivered deliveryDate eta destinationDate rawEta portDate shippedTo')
+        .sort({ updatedAt: -1 })
+        .limit(limit)
+        .lean();
+      return docs.map((c: any) => ({
+        id: String(c._id || c.container),
+        container: c.container,
+        status: computeContainerStatus(c).status,
+      }));
+    };
     const maskContainerHit = (c: any) =>
       isStaff
         ? { ...c, publicContainerCode: maskContainerForPublic(c?.container || c?.label || '') }
@@ -63,15 +104,16 @@ export async function GET(req: NextRequest) {
           };
 
     if (type === 'suggestions') {
-      if (!isStaff && !skDecoded.valid) {
+      if (!isStaff && !isAllowedPublicQuery) {
         return NextResponse.json({ success: true, query: q, typesenseActive, suggestions: [] });
       }
       const data = await searchUnifiedSuggestions(effectiveQuery, limit);
+      const hits = (data.suggestions || []).length > 0 ? data.suggestions : await dbFallbackContainerSearch();
       return NextResponse.json({
         success: true,
         query: q,
         typesenseActive,
-        suggestions: (data.suggestions || []).map(maskContainerHit),
+        suggestions: hits.map(maskContainerHit),
       });
     }
 
@@ -88,10 +130,12 @@ export async function GET(req: NextRequest) {
     }
 
     if (type === 'container') {
-      if (!isStaff && !skDecoded.valid) {
+      if (!isStaff && !isAllowedPublicQuery) {
         return NextResponse.json({ success: true, query: q, typesenseActive, count: 0, results: [] });
       }
-      const containers = (await searchContainersTypesense(effectiveQuery, limit)).map(maskContainerHit);
+      const tsHits = typesenseActive ? await searchContainersTypesense(effectiveQuery, limit) : [];
+      const rawHits = tsHits.length > 0 ? tsHits : await dbFallbackContainerSearch();
+      const containers = rawHits.map(maskContainerHit);
       return NextResponse.json({
         success: true,
         query: q,
@@ -102,10 +146,13 @@ export async function GET(req: NextRequest) {
     }
 
     // Default 'all': only return public containers (receipts are confidential documents)
-    const containers =
-      !isStaff && !skDecoded.valid
+    const tsAll =
+      !isStaff && !isAllowedPublicQuery
         ? []
-        : (await searchContainersTypesense(effectiveQuery, limit)).map(maskContainerHit);
+        : typesenseActive
+        ? await searchContainersTypesense(effectiveQuery, limit)
+        : [];
+    const containers = (tsAll.length > 0 ? tsAll : (!isStaff && !isAllowedPublicQuery ? [] : await dbFallbackContainerSearch())).map(maskContainerHit);
 
     return NextResponse.json({
       success: true,

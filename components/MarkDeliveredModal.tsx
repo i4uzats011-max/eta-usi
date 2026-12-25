@@ -19,11 +19,13 @@ export default function MarkDeliveredModal() {
   const [loadingItems, setLoadingItems] = useState(false);
   const [confirmStep, setConfirmStep] = useState<1 | 2>(1);
   const [manualContainerInput, setManualContainerInput] = useState('');
+  const [confirmDateInput, setConfirmDateInput] = useState('');
 
   useEffect(() => {
     if (activeContainerForDelivery) {
       setConfirmStep(1);
       setManualContainerInput('');
+      setConfirmDateInput('');
       if (activeContainerForDelivery.deliveryDate) {
         setDeliveryDate(activeContainerForDelivery.deliveryDate);
       } else {
@@ -72,6 +74,10 @@ export default function MarkDeliveredModal() {
     activeContainerForDelivery.isDelivered ||
     (activeContainerForDelivery.status && activeContainerForDelivery.status.toLowerCase().includes('deliver'))
   );
+  const originalDeliveryDate = String(activeContainerForDelivery.deliveryDate || '').trim();
+  const isChangingExistingDeliveryDate = Boolean(
+    isAlreadyDelivered && originalDeliveryDate && deliveryDate && deliveryDate !== originalDeliveryDate
+  );
 
   const aliasTarget = String(activeContainerForDelivery.container || '').trim().toLowerCase();
   const actualTarget = String(activeContainerForDelivery.containerNumber || '').trim().toLowerCase();
@@ -79,6 +85,7 @@ export default function MarkDeliveredModal() {
   const isManualMatch = Boolean(
     typedNorm && (typedNorm === aliasTarget || (actualTarget && typedNorm === actualTarget))
   );
+  const isDateConfirmMatch = !isChangingExistingDeliveryDate || confirmDateInput.trim() === deliveryDate.trim();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -88,13 +95,24 @@ export default function MarkDeliveredModal() {
     }
 
     if (confirmStep === 1) {
+      if (isChangingExistingDeliveryDate) {
+        const firstOk = window.confirm(
+          `Confirmation 1/2: Container "${activeContainerForDelivery.container}" is already Delivered on ${originalDeliveryDate}.\n\nAre you sure you want to change its delivery date to ${deliveryDate}?`
+        );
+        if (!firstOk) return;
+      }
       setManualContainerInput('');
+      setConfirmDateInput('');
       setConfirmStep(2);
       return;
     }
 
     if (!isManualMatch) {
       alert(`Please type exact container number "${activeContainerForDelivery.container}" to confirm.`);
+      return;
+    }
+    if (isChangingExistingDeliveryDate && confirmDateInput.trim() !== deliveryDate.trim()) {
+      alert(`Confirmation 2/2: Please re-enter the exact new delivery date "${deliveryDate}" to unlock saving.`);
       return;
     }
 
@@ -107,6 +125,8 @@ export default function MarkDeliveredModal() {
           excludedReceipts: Array.from(excludedReceipts),
           confirmBeforeEta: true,
           confirmedContainer: manualContainerInput.trim(),
+          confirmDeliveryDateChange1: isChangingExistingDeliveryDate ? true : undefined,
+          confirmDeliveryDateChange2: isChangingExistingDeliveryDate ? confirmDateInput.trim() : undefined,
         })
       ).unwrap();
       dispatch(setStatusFilter('delivered'));
@@ -362,6 +382,19 @@ export default function MarkDeliveredModal() {
                   ? `✓ "${activeContainerForDelivery.container}" verified — click Final Confirm Delivery below`
                   : `Please type "${activeContainerForDelivery.container}" manually to unlock Final Confirm`}
               </p>
+              {isChangingExistingDeliveryDate && (
+                <label className="block space-y-1 pt-2 border-t border-amber-200">
+                  <span className="text-[11px] font-black text-rose-800">
+                    Locked Delivery Date Change (Confirmation 2/2): Re-enter new date ({deliveryDate})
+                  </span>
+                  <input
+                    type="date"
+                    value={confirmDateInput}
+                    onChange={(e) => setConfirmDateInput(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-rose-400 bg-white font-mono font-bold text-slate-900 text-sm outline-none focus:ring-2 focus:ring-rose-500"
+                  />
+                </label>
+              )}
             </div>
           )}
 
@@ -398,7 +431,7 @@ export default function MarkDeliveredModal() {
 
               <button
                 type="submit"
-                disabled={actionLoading || !deliveryDate || (confirmStep === 2 && !isManualMatch)}
+                disabled={actionLoading || !deliveryDate || (confirmStep === 2 && (!isManualMatch || !isDateConfirmMatch))}
                 className="flex-1 sm:flex-none px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition shadow-md flex items-center justify-center space-x-1.5 disabled:opacity-50"
               >
                 {actionLoading ? (

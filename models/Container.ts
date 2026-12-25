@@ -43,7 +43,7 @@ export interface IContainer extends Document {
   warehouse?: string;           // China origin loading warehouse (e.g. 'Guangzhou', 'Yiwu')
   loadingDate?: string;         // Stage 1: Loading / dispatch date from warehouse / origin
   chinaClearanceDate?: string;  // Stage 2: China port customs clearance & vessel departure date (ATD/ETD)
-  planStatus?: 'Draft' | 'Planning' | 'Finalized' | 'In Transit' | 'Delivered'; // Loading plan status
+  planStatus?: 'Draft' | 'Planning' | 'Loaded' | 'Loaded in Container' | 'Finalized' | 'In Transit' | 'Partially Delivered' | 'Delivered'; // Loading plan status
   isFinalized?: boolean;        // Whether the loading plan has been finalized by loader
   finalizedAt?: Date | null;    // Timestamp when plan was finalized
   allottedActualAt?: Date | null; // Timestamp when actual container number was allotted
@@ -163,7 +163,7 @@ const ContainerSchema = new Schema<IContainer>(
     chinaClearanceDate: { type: String, default: '' },
     planStatus: {
       type: String,
-      enum: ['Draft', 'Planning', 'Finalized', 'In Transit', 'Delivered'],
+      enum: ['Draft', 'Planning', 'Loaded', 'Loaded in Container', 'Finalized', 'In Transit', 'Partially Delivered', 'Delivered'],
       default: 'Planning',
       index: true,
     },
@@ -200,6 +200,8 @@ ContainerSchema.pre('save', function (next) {
   const computed = computeContainerStatus({
     container: doc.container,
     containerNumber: doc.containerNumber,
+    warehouse: doc.warehouse,
+    shippingLine: doc.shippingLine,
     isDelivered: doc.isDelivered,
     deliveryDate: doc.deliveryDate,
     status: doc.status,
@@ -214,6 +216,8 @@ ContainerSchema.pre('save', function (next) {
   if (doc.planStatus && doc.planStatus !== 'Delivered') {
     if (computed.status === 'Delivered') {
       doc.planStatus = 'Delivered';
+    } else if (computed.status === 'Loaded in Container') {
+      doc.planStatus = 'Loaded in Container';
     } else if (hasActualContainerNumber(doc.containerNumber, doc.container)) {
       doc.planStatus = 'In Transit';
     } else {
@@ -240,6 +244,8 @@ ContainerSchema.pre(['findOneAndUpdate', 'updateOne'], function (next) {
   const computed = computeContainerStatus({
     container: setObj.container,
     containerNumber: setObj.containerNumber,
+    warehouse: setObj.warehouse,
+    shippingLine: setObj.shippingLine,
     isDelivered: setObj.isDelivered,
     deliveryDate: setObj.deliveryDate,
     status: setObj.status,
@@ -254,12 +260,22 @@ ContainerSchema.pre(['findOneAndUpdate', 'updateOne'], function (next) {
     if (update.$set) {
       update.$set.status = computed.status;
       if (update.$set.planStatus && update.$set.planStatus !== 'Delivered') {
-        update.$set.planStatus = hasActualContainerNumber(setObj.containerNumber, setObj.container) ? 'In Transit' : 'Planning';
+        update.$set.planStatus =
+          computed.status === 'Loaded in Container'
+            ? 'Loaded in Container'
+            : hasActualContainerNumber(setObj.containerNumber, setObj.container)
+            ? 'In Transit'
+            : 'Planning';
       }
     } else {
       update.status = computed.status;
       if (update.planStatus && update.planStatus !== 'Delivered') {
-        update.planStatus = hasActualContainerNumber(setObj.containerNumber, setObj.container) ? 'In Transit' : 'Planning';
+        update.planStatus =
+          computed.status === 'Loaded in Container'
+            ? 'Loaded in Container'
+            : hasActualContainerNumber(setObj.containerNumber, setObj.container)
+            ? 'In Transit'
+            : 'Planning';
       }
     }
   }

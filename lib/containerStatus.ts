@@ -2,6 +2,7 @@ import { parseReceiptDate, parseFlexibleDate, isRailOutDestination, addFilingBuf
 
 export type ContainerStatusLabel =
   | 'Pending'
+  | 'Loaded in Container'
   | 'In Transit'
   | 'Arrived'
   | 'Processing for Clearance'
@@ -10,6 +11,8 @@ export type ContainerStatusLabel =
 export interface ContainerStatusInput {
   container?: string | null;
   containerNumber?: string | null;
+  warehouse?: string | null;
+  shippingLine?: string | null;
   isDelivered?: boolean | null;
   deliveryDate?: string | null;
   status?: string | null;
@@ -126,6 +129,25 @@ export function computeContainerStatus(
   if (isDelivered) {
     return {
       status: 'Delivered',
+      hasActualContainerNumber: hasActual,
+      finalDestinationDate,
+      daysFromArrival: null,
+    };
+  }
+
+  const rawStatusLower = String(c.status || '').trim().toLowerCase();
+  const contStr = String(c.container || '').trim();
+  const isKs29Wh = /^KS-?29$/i.test(String(c.warehouse || '').trim()) || String(c.shippingLine || '').trim().toUpperCase() === 'AIR';
+  const isMonthlyKs29 = /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(contStr);
+  const isAirLoaded = Boolean(
+    rawStatusLower === 'loaded in container' ||
+    /-air$/i.test(contStr) ||
+    isMonthlyKs29 ||
+    isKs29Wh
+  );
+  if (isAirLoaded) {
+    return {
+      status: 'Loaded in Container',
       hasActualContainerNumber: hasActual,
       finalDestinationDate,
       daysFromArrival: null,

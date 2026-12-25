@@ -10,6 +10,7 @@ import { invalidateContainerCache } from '@/lib/redis';
 import { notifyWebPushOfDelivery } from '@/lib/webPushNotifier';
 import { notifyTelegramOfDelivery } from '@/lib/telegramNotifier';
 import { enqueueContainerDeliveredNotifications } from '@/lib/whatsappVectorMlModel';
+import { buildStatusAuditRemark, checkDeliveredDateChangeLock, getIstYmdFromDate } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 
@@ -59,36 +60,56 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const undeliverNow = new Date();
+      const undeliverRemark = buildStatusAuditRemark({
+        prevStatus: existingUndo?.status || (currentlyDelivered ? 'Delivered' : ''),
+        newStatus: 'In Transit',
+        changedBy: modifiedBy,
+        changedByRole: modifiedByRole,
+        through: 'Delivery Modal (Revert)',
+        at: undeliverNow,
+        extraNote: existingUndo?.deliveryDate ? `Previous Delivery Date: ${existingUndo.deliveryDate}` : '',
+      });
+
+      const undoContainerOp: any = {
+        $set: {
+          status: 'In Transit',
+          planStatus: existingUndo?.containerNumber ? 'Finalized' : 'In Transit',
+          deliveryDate: '',
+          daysToDeliver: null,
+          isDelivered: false,
+          manualDeliveryConfirmed: false,
+          lastModifiedBy: modifiedBy,
+          lastModifiedByRole: modifiedByRole,
+        },
+      };
+      if (undeliverRemark) {
+        undoContainerOp.$push = { remarks: undeliverRemark };
+      }
+
       const updated = await Container.findOneAndUpdate(
         { container: new RegExp(`^${escapedUndo}$`, 'i') },
-        {
-          $set: {
-            status: 'In Transit',
-            planStatus: existingUndo?.containerNumber ? 'Finalized' : 'In Transit',
-            deliveryDate: '',
-            daysToDeliver: null,
-            isDelivered: false,
-            manualDeliveryConfirmed: false,
-            lastModifiedBy: modifiedBy,
-            lastModifiedByRole: modifiedByRole,
-          },
-        },
+        undoContainerOp,
         { new: true }
       );
 
       const affectedShipments = await Shipment.find({ container: cleanAlias });
+      const undoShipOp: any = {
+        $set: {
+          status: 'In Transit',
+          deliveryDate: '',
+          daysToDeliver: null,
+          isDelivered: false,
+          lastModifiedBy: modifiedBy,
+          lastModifiedByRole: modifiedByRole,
+        },
+      };
+      if (undeliverRemark) {
+        undoShipOp.$push = { containerRemarks: undeliverRemark };
+      }
       const shipUpdate = await Shipment.updateMany(
         { container: cleanAlias },
-        {
-          $set: {
-            status: 'In Transit',
-            deliveryDate: '',
-            daysToDeliver: null,
-            isDelivered: false,
-            lastModifiedBy: modifiedBy,
-            lastModifiedByRole: modifiedByRole,
-          },
-        }
+        undoShipOp
       );
 
       // Revert WarehouseReceipt status for receipts in this container (Scoped by receiptId and warehouse)
@@ -177,6 +198,31 @@ export async function POST(req: NextRequest) {
     // 3. Look up container to calculate days to deliver & honor ML ETA while always allowing manual delivery
     const escapedAlias = cleanAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let existing = await Container.findOne({ container: new RegExp(`^${escapedAlias}$`, 'i') });
+    const existingAlreadyDelivered = Boolean(
+      existing?.isDelivered ||
+        /deliver/i.test(String(existing?.status || '')) ||
+        (existing?.deliveryDate && String(existing.deliveryDate).trim())
+    );
+    const prevDeliveryDate = String(existing?.deliveryDate || '').trim();
+    const dateLockCheck = checkDeliveredDateChangeLock({
+      isAlreadyDelivered: existingAlreadyDelivered,
+      existingDeliveryDate: prevDeliveryDate,
+      requestedDeliveryDate: formattedDelivery,
+      confirmStep1: body?.confirmDeliveryDateChange1 === true,
+      confirmStep2Date: body?.confirmDeliveryDateChange2,
+    });
+    if (!dateLockCheck.allowed) {
+      return NextResponse.json(
+        {
+          error: dateLockCheck.reason,
+          requiresDoubleDeliveryDateConfirm: true,
+          existingDeliveryDate: dateLockCheck.existingDate,
+          requestedDeliveryDate: dateLockCheck.requestedDate,
+        },
+        { status: 400 }
+      );
+    }
+
     const todayIst = getTodayIstYmd();
     const etaYmd = String(existing?.eta || '').trim().slice(0, 10);
     const destYmd = String(existing?.destinationDate || '').trim().slice(0, 10);
@@ -260,41 +306,76 @@ export async function POST(req: NextRequest) {
 
     // 5. Update Container record in PostgreSQL/DB (keep ML/carrier ETA fields untouched)
     const canonicalContainer = existing?.container || cleanAlias;
+    const delivNow = new Date();
+    const nextDelivStatus = isAllDelivered ? 'Delivered' : 'Partially Delivered';
+    const delivRemarksToPush: any[] = [];
+    const statusChangeRemark = buildStatusAuditRemark({
+      prevStatus: existing?.status || (existingAlreadyDelivered ? 'Delivered' : 'In Transit'),
+      newStatus: nextDelivStatus,
+      changedBy: modifiedBy,
+      changedByRole: modifiedByRole,
+      through: 'Mark Delivered Endpoint',
+      at: delivNow,
+      extraNote: `Delivery Date: ${formattedDelivery}`,
+    });
+    if (statusChangeRemark) delivRemarksToPush.push(statusChangeRemark);
+    if (
+      existingAlreadyDelivered &&
+      prevDeliveryDate &&
+      prevDeliveryDate !== formattedDelivery
+    ) {
+      delivRemarksToPush.push({
+        date: getIstYmdFromDate(delivNow),
+        remarks: `[Delivery Date Changed (2x Confirmed)] Was: ${prevDeliveryDate} ➔ New: ${formattedDelivery} | User: ${modifiedBy} (${modifiedByRole}) | Through: Mark Delivered Endpoint`,
+        createdAt: delivNow,
+        createdBy: `${modifiedBy} via Mark Delivered Endpoint`,
+      });
+    }
+
+    const containerUpdateOp: any = {
+      $set: {
+        container: canonicalContainer,
+        status: nextDelivStatus,
+        planStatus: isAllDelivered ? 'Delivered' : (existing?.planStatus || 'Finalized'),
+        deliveryDate: formattedDelivery,
+        daysToDeliver: daysToDeliver,
+        isDelivered: isAllDelivered,
+        manualDeliveryConfirmed: true,
+        manualDeliveredAt: delivNow,
+        manualDeliveredBy: modifiedBy,
+        lastModifiedBy: modifiedBy,
+        lastModifiedByRole: modifiedByRole,
+      },
+    };
+    if (delivRemarksToPush.length > 0) {
+      containerUpdateOp.$push = { remarks: { $each: delivRemarksToPush } };
+    }
+
     const updatedContainer = await Container.findOneAndUpdate(
       { container: new RegExp(`^${escapedAlias}$`, 'i') },
-      {
-        $set: {
-          container: canonicalContainer,
-          status: isAllDelivered ? 'Delivered' : 'Partially Delivered',
-          planStatus: isAllDelivered ? 'Delivered' : (existing?.planStatus || 'Finalized'),
-          deliveryDate: formattedDelivery,
-          daysToDeliver: daysToDeliver,
-          isDelivered: isAllDelivered,
-          manualDeliveryConfirmed: true,
-          manualDeliveredAt: new Date(),
-          manualDeliveredBy: modifiedBy,
-          lastModifiedBy: modifiedBy,
-          lastModifiedByRole: modifiedByRole,
-        },
-      },
+      containerUpdateOp,
       { new: true, upsert: true }
     );
 
     // 6. Update shipments in MongoDB
     if (toDeliverShipments.length > 0) {
       const deliverIds = toDeliverShipments.map((s) => s._id);
+      const shipDeliverOp: any = {
+        $set: {
+          status: 'Delivered',
+          deliveryDate: formattedDelivery,
+          daysToDeliver: daysToDeliver,
+          isDelivered: true,
+          lastModifiedBy: modifiedBy,
+          lastModifiedByRole: modifiedByRole,
+        },
+      };
+      if (delivRemarksToPush.length > 0) {
+        shipDeliverOp.$push = { containerRemarks: { $each: delivRemarksToPush } };
+      }
       await Shipment.updateMany(
         { _id: { $in: deliverIds } },
-        {
-          $set: {
-            status: 'Delivered',
-            deliveryDate: formattedDelivery,
-            daysToDeliver: daysToDeliver,
-            isDelivered: true,
-            lastModifiedBy: modifiedBy,
-            lastModifiedByRole: modifiedByRole,
-          },
-        }
+        shipDeliverOp
       );
     }
 

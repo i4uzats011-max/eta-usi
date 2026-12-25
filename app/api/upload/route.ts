@@ -34,6 +34,7 @@ import { evaluateMetricsMismatch } from '@/lib/exceptionReport';
 import { computeReceiptUniqueKey } from '@/lib/receiptUniqueKey';
 import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
 import { buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { recomputeWarehouseReceiptsFromShipments } from '@/lib/warehouseStockReconciler';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
@@ -1421,64 +1422,22 @@ export async function POST(req: NextRequest) {
     const countInserted = (bulkResult.insertedCount || 0) + (bulkResult.upsertedCount || 0);
     const countModified = bulkResult.modifiedCount || 0;
 
-    // 4. Batch-update WarehouseReceipt loaded quantities, volume, weight, and remaining stock balances
-    const whBulkOps: any[] = [];
-    for (const [key, loadedQty] of fileQtyByKey.entries()) {
+    // 4. Recompute WarehouseReceipt loaded & remaining balances strictly from actual Shipment documents in DB
+    // (Available to Load = Received in Warehouse - Loaded in Container; prevents cumulative 2x doubling on re-uploads or China sync)
+    const touchedIds: any[] = [];
+    const touchedReceipts: string[] = [];
+    for (const [key] of fileQtyByKey.entries()) {
       const wh = whReceiptMap.get(key);
       if (wh) {
-        const loadedCbm = fileCbmByKey.get(key) || 0;
-        const loadedWeight = fileWeightByKey.get(key) || 0;
-
-        const newLoaded = (wh.loadedQuantity || 0) + loadedQty;
-        const newRemaining = Math.max(0, wh.quantity - newLoaded);
-
-        const origCbm = parseMetricNumber(wh.volume);
-        const origWeight = parseMetricNumber(wh.weight);
-
-        const newLoadedCbm = Number(((parseMetricNumber(wh.loadedVolume) || 0) + loadedCbm).toFixed(3));
-        const newRemainingCbm = Math.max(0, Number((origCbm - newLoadedCbm).toFixed(3)));
-
-        const newLoadedWeight = Number(((parseMetricNumber(wh.loadedWeight) || 0) + loadedWeight).toFixed(3));
-        const newRemainingWeight = Math.max(0, Number((origWeight - newLoadedWeight).toFixed(3)));
-
-        const hasDelivered = Boolean(wh.isDelivered || wh.status === 'Partially Delivered' || wh.status === 'Delivered');
-        const newStatus = hasDelivered ? 'Partially Delivered' : (newRemaining === 0 ? 'Fully Loaded' : 'Partially Loaded');
-        const newStockStatus = hasDelivered ? 'Partially Delivered' : (newRemaining === 0 ? 'Dispatched' : 'Partially Dispatched');
-
-        const originalName = wh.commodity || wh.english || 'General Goods';
-        const balanceItem = {
-          name: originalName,
-          ctn: newRemaining,
-          cbm: newRemainingCbm,
-          weight: newRemainingWeight,
-        };
-
-        const evalM = evaluateMetricsMismatch(wh.quantity, newLoaded, origCbm, newLoadedCbm, origWeight, newLoadedWeight);
-
-        whBulkOps.push({
-          updateOne: {
-            filter: { _id: wh._id },
-            update: {
-              $set: {
-                loadedQuantity: newLoaded,
-                remainingQuantity: newRemaining,
-                loadedVolume: newLoadedCbm,
-                remainingVolume: newRemainingCbm,
-                loadedWeight: newLoadedWeight,
-                remainingWeight: newRemainingWeight,
-                balanceItem,
-                status: newStatus,
-                stockstatus: newStockStatus,
-                isDelivered: false,
-                hasMismatch: evalM.hasMismatch,
-              },
-            },
-          },
-        });
+        if (wh._id) touchedIds.push(wh._id);
+        if (wh.receipt) touchedReceipts.push(String(wh.receipt));
       }
     }
-    if (whBulkOps.length > 0) {
-      await WarehouseReceipt.bulkWrite(whBulkOps, { ordered: false });
+    if (touchedIds.length > 0 || touchedReceipts.length > 0) {
+      await recomputeWarehouseReceiptsFromShipments({
+        receiptIds: touchedIds,
+        receipts: touchedReceipts,
+      });
       triggerLiveLoadingPlanRecalculation('excel_warehouse_upload');
     }
 

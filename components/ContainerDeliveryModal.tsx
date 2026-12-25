@@ -27,14 +27,32 @@ export default function ContainerDeliveryModal({
   const [deliveryDate, setDeliveryDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [confirmStep, setConfirmStep] = useState<1 | 2>(1);
   const [manualContainerInput, setManualContainerInput] = useState('');
+  const [existingDeliveryDate, setExistingDeliveryDate] = useState('');
+  const [isContainerAlreadyDelivered, setIsContainerAlreadyDelivered] = useState(false);
+  const [confirmDateInput, setConfirmDateInput] = useState('');
   const [successPayload, setSuccessPayload] = useState<StatusSuccessPayload | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && container) {
       setDeliveryDate(new Date().toISOString().slice(0, 10));
       setConfirmStep(1);
       setManualContainerInput('');
+      setConfirmDateInput('');
+      setExistingDeliveryDate('');
+      setIsContainerAlreadyDelivered(false);
       setError(null);
+      fetch(`/api/admin/container-details?container=${encodeURIComponent(container.trim())}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.deliveryDate) {
+            setExistingDeliveryDate(d.deliveryDate);
+            setDeliveryDate(d.deliveryDate);
+          }
+          if (d?.isDelivered || /^delivered$/i.test(String(d?.status || ''))) {
+            setIsContainerAlreadyDelivered(true);
+          }
+        })
+        .catch(() => {});
     }
   }, [isOpen, container]);
 
@@ -54,14 +72,28 @@ export default function ContainerDeliveryModal({
 
   const normalizedTarget = container.trim().toLowerCase();
   const isManualMatch = Boolean(normalizedTarget && manualContainerInput.trim().toLowerCase() === normalizedTarget);
+  const isChangingLockedDate = Boolean(
+    isContainerAlreadyDelivered &&
+      existingDeliveryDate &&
+      deliveryDate &&
+      deliveryDate.trim() !== existingDeliveryDate.trim()
+  );
+  const isDateConfirmMatch = !isChangingLockedDate || confirmDateInput.trim() === deliveryDate.trim();
 
   const handleFirstConfirmStep = () => {
     if (!deliveryDate) {
       setError('Delivery date is mandatory.');
       return;
     }
+    if (isChangingLockedDate) {
+      const ok1 = window.confirm(
+        `Confirmation 1/2: Container "${container.trim()}" is already Delivered on ${existingDeliveryDate}. Are you sure you want to change its delivery date to ${deliveryDate}?`
+      );
+      if (!ok1) return;
+    }
     setError(null);
     setManualContainerInput('');
+    setConfirmDateInput('');
     setConfirmStep(2);
   };
 
@@ -72,6 +104,10 @@ export default function ContainerDeliveryModal({
     }
     if (!isManualMatch) {
       setError(`Please type exact container number "${container.trim()}" to confirm.`);
+      return;
+    }
+    if (isChangingLockedDate && confirmDateInput.trim() !== deliveryDate.trim()) {
+      setError(`Confirmation 2/2: Please re-enter the exact new delivery date "${deliveryDate}" below.`);
       return;
     }
 
@@ -88,6 +124,8 @@ export default function ContainerDeliveryModal({
           deliveryDate,
           confirmBeforeEta: true,
           confirmedContainer: manualContainerInput.trim(),
+          confirmDeliveryDateChange1: isChangingLockedDate ? true : undefined,
+          confirmDeliveryDateChange2: isChangingLockedDate ? confirmDateInput.trim() : undefined,
         }),
       });
 
@@ -245,6 +283,23 @@ export default function ContainerDeliveryModal({
                 </span>
               </label>
 
+              {isChangingLockedDate && (
+                <label className="block space-y-1.5 pt-2 border-t border-amber-500/30">
+                  <span className="text-xs font-black text-rose-300 block">
+                    Confirmation 2/2: Re-enter new Delivery Date ({deliveryDate}) to unlock locked date
+                  </span>
+                  <input
+                    type="date"
+                    value={confirmDateInput}
+                    onChange={(event) => {
+                      setConfirmDateInput(event.target.value);
+                      if (error) setError(null);
+                    }}
+                    className="w-full rounded-xl border border-rose-500/60 bg-slate-950 px-3 py-2.5 text-sm font-mono font-bold text-white outline-none focus:ring-2 focus:ring-rose-500"
+                  />
+                </label>
+              )}
+
               {error && (
                 <div className="p-3 bg-red-950/80 border border-red-500/50 rounded-xl text-red-200 text-xs flex items-center space-x-2">
                   <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
@@ -256,7 +311,7 @@ export default function ContainerDeliveryModal({
             <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
               <button
                 type="button"
-                disabled={isSubmitting || !isManualMatch}
+                disabled={isSubmitting || !isManualMatch || !isDateConfirmMatch}
                 onClick={handleConfirmDeliver}
                 className="flex-1 py-3 px-4 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-95 text-white font-black rounded-2xl text-xs sm:text-sm transition flex items-center justify-center space-x-2 shadow-lg shadow-emerald-950/50 disabled:opacity-40 disabled:cursor-not-allowed"
               >

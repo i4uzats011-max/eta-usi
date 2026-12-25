@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
+import EditLog from '@/models/EditLog';
 import { isAdminAuthenticated } from '@/lib/auth';
 import { isRailOutDestination, calculateContainerEtaDates, addFilingBufferDays, calculateRailTransitInfo } from '@/lib/dateUtils';
 import { computeContainerStatus } from '@/lib/containerStatus';
@@ -93,14 +94,77 @@ export async function GET(req: NextRequest) {
       remarks: remarksList,
     }).status;
 
-    const [newsCtx, histStats] = await Promise.all([
+    const [newsCtx, histStats, editLogDocs] = await Promise.all([
       buildNewsFeatureContext(14).catch(() => ({
         newsCount: 0, hasCustomsNews: false, hasCongestionNews: false, hasRedSeaOrLineNews: false,
         hasWeatherOrRailNews: false, newsRiskScore: 0, newsDelayAdjustmentDays: 0, newsSnapshot: [],
       })),
       buildHistoricalCarrierStats().catch(() => createEmptyHistoricalStats()),
+      EditLog.find({
+        $or: [
+          { entityId: regex },
+          ...(doc.container ? [{ entityId: new RegExp(`^${String(doc.container).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }] : []),
+          ...(doc.containerNumber ? [{ 'details.containerNumber': new RegExp(`^${String(doc.containerNumber).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }] : []),
+          { 'details.container': regex },
+        ],
+      })
+        .sort({ timestamp: -1 })
+        .limit(40)
+        .lean()
+        .catch(() => []),
     ]);
     const mlPrediction = predictProperEta(doc, histStats, newsCtx);
+
+    const etaHistory: Array<{
+      timestamp: string;
+      actor: string;
+      role: string;
+      source: string;
+      prevPortDate: string;
+      newPortDate: string;
+      prevEta: string;
+      newEta: string;
+      reason: string;
+      summary: string;
+    }> = [];
+
+    for (const log of editLogDocs as any[]) {
+      const det = log.details || {};
+      const ts = log.timestamp ? new Date(log.timestamp).toISOString() : '';
+      etaHistory.push({
+        timestamp: ts,
+        actor: String(log.username || 'system'),
+        role: String(log.role || 'admin'),
+        source: log.role === 'agent' ? 'Tracking Agent' : 'User Action',
+        prevPortDate: String(det.prevPortDate || ''),
+        newPortDate: String(det.newPortDate || det.rawEta || ''),
+        prevEta: String(det.prevEta || ''),
+        newEta: String(det.newEta || det.eta || ''),
+        reason: String(det.note || det.reason || det.through || ''),
+        summary: String(log.description || ''),
+      });
+    }
+
+    for (const r of remarksList as any[]) {
+      const txt = String(r?.remarks || '');
+      if (/^\[(ETA Updated|Tracking Agent Auto-Update|Delivery Date|Status Changed|Human Lock)/i.test(txt)) {
+        const ts = r?.createdAt ? new Date(r.createdAt).toISOString() : String(r?.date || '');
+        etaHistory.push({
+          timestamp: ts,
+          actor: String(r?.createdBy || 'System'),
+          role: /agent/i.test(String(r?.createdBy || '')) ? 'agent' : 'user',
+          source: 'Container Remark',
+          prevPortDate: '',
+          newPortDate: '',
+          prevEta: '',
+          newEta: '',
+          reason: txt,
+          summary: txt,
+        });
+      }
+    }
+
+    etaHistory.sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
 
     return NextResponse.json({
       container: doc.container,
@@ -121,8 +185,10 @@ export async function GET(req: NextRequest) {
       lastApiSync: doc.lastApiSync ? new Date(doc.lastApiSync).toISOString() : null,
       status: computedStatus,
       isDelivered: Boolean(doc.isDelivered),
+      deliveryDate: doc.deliveryDate || '',
       shipmentCount: doc.shipmentCount || 0,
       remarks: remarksList,
+      etaHistory: etaHistory.slice(0, 60),
       mlPredictedPortDate: mlPrediction.mlPredictedPortDate,
       mlPredictedEta: mlPrediction.modelPredictedEta,
       mlConfidence: mlPrediction.modelConfidence,

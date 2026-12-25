@@ -177,6 +177,8 @@ export async function GET(req: NextRequest) {
       const computedStatusResult = computeContainerStatus({
         container: c.container,
         containerNumber: c.containerNumber,
+        warehouse: c.warehouse,
+        shippingLine: c.shippingLine,
         isDelivered,
         deliveryDate: c.deliveryDate,
         status: c.status,

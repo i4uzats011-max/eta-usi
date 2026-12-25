@@ -275,3 +275,124 @@ export function buildEtaAuditRemark(params: {
     createdBy: `${actorName} via ${throughDisplay}`,
   };
 }
+
+/**
+ * Normalize a delivery date string (YYYY-MM-DD or DD-MM-YYYY or DD/MM/YY) into YYYY-MM-DD for equality checks.
+ */
+export function normalizeDeliveryDateCompareValue(val?: any): string {
+  const s = String(val ?? '').trim();
+  if (!s || /^(—|-|n\/a|pending|in transit|null|undefined)$/i.test(s)) return '';
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dmy = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{2,4})$/);
+  if (dmy) {
+    const day = dmy[1].padStart(2, '0');
+    const month = dmy[2].padStart(2, '0');
+    const yr = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
+    return `${yr}-${month}-${day}`;
+  }
+  return s.toLowerCase();
+}
+
+/**
+ * Guard: once a container is Delivered and already has a deliveryDate set,
+ * that delivery date cannot be changed unless the user explicitly confirms twice
+ * (confirmStep1 === true AND confirmStep2Date matching the new deliveryDate).
+ */
+export function checkDeliveredDateChangeLock(params: {
+  isAlreadyDelivered: boolean;
+  existingDeliveryDate?: any;
+  requestedDeliveryDate?: any;
+  confirmStep1?: boolean;
+  confirmStep2Date?: any;
+}): {
+  allowed: boolean;
+  existingDate: string;
+  requestedDate: string;
+  reason?: string;
+} {
+  const existingDate = normalizeDeliveryDateCompareValue(params.existingDeliveryDate);
+  const requestedDate = normalizeDeliveryDateCompareValue(params.requestedDeliveryDate);
+
+  if (!params.isAlreadyDelivered || !existingDate || !requestedDate || existingDate === requestedDate) {
+    return { allowed: true, existingDate, requestedDate };
+  }
+
+  const step1Ok = params.confirmStep1 === true;
+  const step2Norm = normalizeDeliveryDateCompareValue(params.confirmStep2Date);
+  const step2Ok = Boolean(step2Norm && step2Norm === requestedDate);
+
+  if (step1Ok && step2Ok) {
+    return { allowed: true, existingDate, requestedDate };
+  }
+
+  return {
+    allowed: false,
+    existingDate,
+    requestedDate,
+    reason: `Delivery date is locked (${existingDate}) because container is already Delivered. Changing it to ${requestedDate} requires 2-step user confirmation.`,
+  };
+}
+
+/**
+ * Normalize status labels for reliable change detection.
+ */
+export function normalizeStatusCompareValue(val?: any): string {
+  const s = String(val ?? '').trim();
+  if (!s || /^(—|-|n\/a|null|undefined)$/i.test(s)) return '';
+  return s.replace(/\s+/g, ' ');
+}
+
+/**
+ * Returns true when newStatus represents a meaningful status transition from prevStatus.
+ */
+export function hasActualStatusChange(prevStatus?: any, newStatus?: any): boolean {
+  const cleanNew = normalizeStatusCompareValue(newStatus);
+  if (!cleanNew) return false;
+  const cleanOld = normalizeStatusCompareValue(prevStatus);
+  return cleanOld.toLowerCase() !== cleanNew.toLowerCase();
+}
+
+/**
+ * Build a uniform auto-generated audit remark whenever container/shipment status changes.
+ */
+export function buildStatusAuditRemark(params: {
+  prevStatus?: any;
+  newStatus?: any;
+  changedBy: string;
+  changedByRole?: string;
+  through: string;
+  at?: Date;
+  extraNote?: string;
+}): EtaAuditRemarkItem | null {
+  const cleanNew = normalizeStatusCompareValue(params.newStatus);
+  if (!cleanNew) return null;
+
+  const cleanOld = normalizeStatusCompareValue(params.prevStatus);
+  if (cleanOld.toLowerCase() === cleanNew.toLowerCase()) {
+    return null;
+  }
+
+  const at = params.at || new Date();
+  const prevDisplay = cleanOld || 'Pending';
+  const actorName = String(params.changedBy || 'System').trim() || 'System';
+  const roleLabel = String(params.changedByRole || '').trim();
+  const actorDisplay =
+    roleLabel && !actorName.toLowerCase().includes(roleLabel.toLowerCase())
+      ? `${actorName} (${roleLabel})`
+      : actorName;
+  const throughDisplay = String(params.through || 'System').trim() || 'System';
+  const istTime = formatIstDateTime(at);
+  const notePart = String(params.extraNote || '').trim();
+
+  const remarkLine =
+    `[Status Changed] Was: ${prevDisplay} ➔ New: ${cleanNew} | User: ${actorDisplay} | Through: ${throughDisplay} | Time: ${istTime}` +
+    (notePart ? ` | Note: ${notePart}` : '');
+
+  return {
+    date: getIstYmdFromDate(at),
+    remarks: remarkLine,
+    createdAt: at,
+    createdBy: `${actorName} via ${throughDisplay}`,
+  };
+}

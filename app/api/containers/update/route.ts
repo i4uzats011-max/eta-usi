@@ -6,6 +6,7 @@ import { isSuperAdminAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import { recordEditLog } from '@/lib/auditLog';
 import { detectCarrierWithGemini, ensureShippingLineExists } from '@/lib/carrierDetector';
 import { computeContainerStatus } from '@/lib/containerStatus';
+import { buildStatusAuditRemark } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,27 +25,42 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Container alias is required to de-map actual container' }, { status: 400 });
       }
 
-      await Shipment.updateMany(
-        { container: targetAlias },
-        {
-          $set: {
-            containerNumber: '',
-            status: 'Pending',
-          },
-        }
-      );
+      const user = getAuthenticatedUser(req);
+      const modifiedBy = user?.username || 'admin';
+      const modifiedByRole = user?.role || 'admin';
+      const prevDemapCont: any = await Container.findOne({ container: targetAlias }).select('status').lean();
+      const demapStatusRemark = buildStatusAuditRemark({
+        prevStatus: prevDemapCont?.status || '',
+        newStatus: 'Pending',
+        changedBy: modifiedBy,
+        changedByRole: modifiedByRole,
+        through: 'Container Demap API',
+      });
+
+      const demapShipOp: any = {
+        $set: {
+          containerNumber: '',
+          status: 'Pending',
+        },
+      };
+      if (demapStatusRemark) demapShipOp.$push = { containerRemarks: demapStatusRemark };
+
+      await Shipment.updateMany({ container: targetAlias }, demapShipOp);
+
+      const demapContOp: any = {
+        $set: {
+          containerNumber: '',
+          allottedActualAt: null,
+          planStatus: 'Planning',
+          status: 'Pending',
+          isFinalized: false,
+        },
+      };
+      if (demapStatusRemark) demapContOp.$push = { remarks: demapStatusRemark };
 
       const updatedContainer = await Container.findOneAndUpdate(
         { container: targetAlias },
-        {
-          $set: {
-            containerNumber: '',
-            allottedActualAt: null,
-            planStatus: 'Planning',
-            status: 'Pending',
-            isFinalized: false,
-          },
-        },
+        demapContOp,
         { new: true }
       );
 
@@ -118,12 +134,22 @@ export async function POST(req: NextRequest) {
       updateFields.startDate = cleanLoadingDate;
     }
 
+    const mapStatusRemark = buildStatusAuditRemark({
+      prevStatus: existingContainer?.status || '',
+      newStatus: computedStatus,
+      changedBy: modifiedBy,
+      changedByRole: modifiedByRole,
+      through: 'Container Mapping API',
+      at: now,
+      extraNote: `Actual Container: ${actualContainerNo.trim()}`,
+    });
+
     // 2. Execute updateMany for all matching records with the target container alias
+    const shipMapOp: any = { $set: updateFields };
+    if (mapStatusRemark) shipMapOp.$push = { containerRemarks: mapStatusRemark };
     const updateResult = await Shipment.updateMany(
       { container: container.trim() },
-      {
-        $set: updateFields,
-      }
+      shipMapOp
     );
 
     if (updateResult.matchedCount === 0) {
@@ -134,17 +160,19 @@ export async function POST(req: NextRequest) {
     }
 
     // 3. Update or insert into Container fleet collection
+    const contMapOp: any = {
+      $set: {
+        container: container.trim(),
+        ...updateFields,
+        shipmentCount: updateResult.matchedCount,
+        planStatus: 'Finalized',
+        isFinalized: true,
+      },
+    };
+    if (mapStatusRemark) contMapOp.$push = { remarks: mapStatusRemark };
     await Container.findOneAndUpdate(
       { container: container.trim() },
-      {
-        $set: {
-          container: container.trim(),
-          ...updateFields,
-          shipmentCount: updateResult.matchedCount,
-          planStatus: 'Finalized',
-          isFinalized: true,
-        },
-      },
+      contMapOp,
       { upsert: true, new: true }
     );
 

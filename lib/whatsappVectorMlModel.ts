@@ -3078,9 +3078,9 @@ ACCESS POLICY FOR THIS VIP NUMBER:
 - NEVER invent or guess numbers/IDs not present in the Grounded Database Records. If Grounded Database Records exist, ALWAYS summarize them completely and NEVER claim "record not found".
 - Reply strictly in ${targetLangDirective} — NEVER output Chinese, Hindi, Hinglish, Tamil, Punjabi, or Devanagari characters even if the VIP user wrote in Hindi/Hinglish/Chinese or if database records contain Chinese party/item names (translate or transliterate cleanly into clear English). Keep the reply clean, readable on WhatsApp mobile, and accurate.${attachedFilesNote}${userPrefsPromptBlock}${devRulesPromptBlock}`,
       userPrompt: `VIP Sender: ${params.senderName || params.chatKey}${params.senderPhone ? ` (+${params.senderPhone})` : ''}
-Query: ${combinedQuery.slice(0, 3000)}
-${cleanRecentCtxForVipPrompt ? `Recent Thread:\n${cleanRecentCtxForVipPrompt}\n` : ''}
-${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.length}):\n${effectiveDbFacts.slice(0, 45).join('\n')}` : 'Grounded Database Records: No direct shipment/warehouse/container/marka match found for extracted tokens.'}`,
+User Prompt / Image Summary: ${combinedQuery.slice(0, 3000)}
+${params.attachmentSummary ? `Attachment Analysis: ${params.attachmentSummary.slice(0, 1200)}\n` : ''}${cleanRecentCtxForVipPrompt ? `Recent Thread:\n${cleanRecentCtxForVipPrompt}\n` : ''}
+${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.length}):\n${effectiveDbFacts.slice(0, 45).join('\n')}` : 'Grounded Database Records: No direct shipment/warehouse/container/marka match found for extracted tokens. If Attachment Analysis extracted receipt/document details, summarize what is visible in the receipt clearly in English and mention no matching DB shipment was found for that number/marka.'}`,
       temperature: 0.2,
       maxTokens: 900,
       actionContext: 'whatsapp_vip_full_access',
@@ -3118,6 +3118,8 @@ ${effectiveDbFacts.length > 0 ? `Grounded Database Records (${effectiveDbFacts.l
           .slice(0, 3600);
     } else if (prefLearn.learnedSomething) {
       finalText = `✅ Saved your formatting preference (${prefLearn.summaryChanges.join('; ')}). All your future chats and exported reports will follow this automatically.`;
+    } else if (params.attachmentSummary) {
+      finalText = `I read the attached receipt/image:\n${params.attachmentSummary.slice(0, 600)}\n\nNo matching shipment or warehouse record was found in the database for the extracted number/marka. Please share or confirm the exact Receipt No, Container No, or Marka.`;
     } else {
       finalText = formatLocalizedText(vipLang, {
         hindi: 'जी सर, इस क्वेरी के लिए डेटाबेस में सीधा रिकॉर्ड नहीं मिला। कृपया सटीक रसीद नंबर, कंटेनर नंबर या मार्का भेजें।',
@@ -4169,19 +4171,6 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     .join(' ')
     .trim();
 
-  if (!combinedQuery || (combinedQuery.length < 2 && !/^\d$/.test(combinedQuery))) {
-    return {
-      shouldReply: false,
-      replyText: '',
-      confidenceScore: 0,
-      replySource: 'SILENT_UNCONFIDENT',
-      humanDelayMs: 0,
-      typingDurationMs: 0,
-      imageSummary: attachmentSummary,
-      reason: 'Empty or non-actionable message — staying silent.',
-    };
-  }
-
   // STRICT POLICY: Group messaging is completely disabled — machine replies ONLY to 1-on-1 personal numbers!
   if (params.isGroupChat || /@g\.us/i.test(String(params.chatKey || ''))) {
     return {
@@ -4197,6 +4186,43 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   }
 
   const senderPhone = extractWhatsappPhoneDigits(params.senderPhone || params.chatKey || params.senderName);
+  const vipCheck = await isWhatsappFullAccessPhone(
+    params.senderPhone,
+    senderPhone,
+    params.chatKey,
+    params.senderName,
+  ).catch(() => ({ isVip: false }));
+
+  if (!combinedQuery || (combinedQuery.length < 2 && !/^\d$/.test(combinedQuery))) {
+    if (vipCheck.isVip && (params.imageBase64 || params.pdfBase64 || params.audioBase64)) {
+      const clarifyText = params.imageBase64
+        ? 'I received your receipt/image, but the text and numbers could not be read clearly. Please send a clearer photo or type the Receipt No / Marka / Container No.'
+        : 'I received your attachment/voice note, but could not extract readable text. Please type your Receipt No, Marka, or Container No.';
+      return {
+        shouldReply: true,
+        replyText: clarifyText,
+        confidenceScore: 0.88,
+        replySource: 'VIP_FULL_ACCESS',
+        humanDelayMs: 1800,
+        typingDurationMs: 2000,
+        imageSummary: attachmentSummary,
+        reason: 'VIP media received with unclear OCR/vision — requested clearer input instead of going silent.',
+        detectedLang: 'english',
+        isVipFullAccess: true,
+      };
+    }
+    return {
+      shouldReply: false,
+      replyText: '',
+      confidenceScore: 0,
+      replySource: 'SILENT_UNCONFIDENT',
+      humanDelayMs: 0,
+      typingDurationMs: 0,
+      imageSummary: attachmentSummary,
+      reason: 'Empty or non-actionable message — staying silent.',
+    };
+  }
+
   let existingProfileDoc: any = null;
   try {
     const profCol = isPostgresEnabled()
@@ -4218,13 +4244,6 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   });
   const extraLang = detectExtraCustomerLanguageName(combinedQuery);
   const effectiveLangLabel = extraLang || userLang;
-
-  const vipCheck = await isWhatsappFullAccessPhone(
-    params.senderPhone,
-    senderPhone,
-    params.chatKey,
-    params.senderName,
-  ).catch(() => ({ isVip: false }));
 
   // Instant custom welcome greeting for "Hi" / "Hello" / "Namaste" / "你好" / "வணக்கம்" / "ਸਤ ਸ੍ਰੀ ਅਕਾਲ"
   const cleanedGreet = rawText

@@ -47,7 +47,7 @@ export interface IWarehouseReceipt extends Document {
   mainMarka?: string;           // Main shipping mark
   subMarka?: string;            // Sub mark
   items?: IReceiptItem[];       // Multiple line items / commodities with individual quantities
-  status: 'Received in Warehouse' | 'Received' | 'Partially Loaded' | 'Fully Loaded' | 'Partially Delivered' | 'Delivered'; // Loading status: Received in Warehouse, Partially Loaded, Fully Loaded, Partially Delivered, Delivered
+  status: 'Received in Warehouse' | 'Received' | 'Partially Loaded' | 'Loaded in Container' | 'Fully Loaded' | 'Partially Delivered' | 'Delivered'; // Loading status: Received in Warehouse, Partially Loaded, Loaded in Container, Fully Loaded, Partially Delivered, Delivered
   stockstatus?: string;         // 'In Stock' | 'Partially Dispatched' | 'Dispatched' | 'Partially Delivered' | 'Delivered'
   deliveryDate?: string;        // Final delivery date
   isDelivered?: boolean;        // Delivery status
@@ -166,7 +166,7 @@ export interface IWarehouseReceipt extends Document {
   lastChinaSyncAt?: Date;       // Timestamp when last checked with China portal
   chinaRawDate?: string;        // Exact full date+time string from China portal (CST)
   chinaId?: string;             // Internal ID from China warehouse portal
-  chinaStockState?: number;     // 0 = In Stock, 1 = Out of Stock / Dispatched
+  chinaStockState?: number; chinaDispatchDate?: string; loadedContainer?: string;     // 0 = In Stock, 1 = Out of Stock / Dispatched
   chinaReceivedQty?: number;    // China Total Stock = Delivered + Balance (CTN)
   chinaDeliveredQty?: number;   // China Delivered / Dispatched from China WH (CTN)
   chinaBalanceQty?: number;     // China Balance Available in China WH (CTN)
@@ -228,7 +228,7 @@ const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
     items: { type: [ReceiptItemSchema], default: [] },
     status: {
       type: String,
-      enum: ['Received in Warehouse', 'Received', 'Partially Loaded', 'Fully Loaded', 'Partially Delivered', 'Delivered'],
+      enum: ['Received in Warehouse', 'Received', 'Partially Loaded', 'Loaded in Container', 'Fully Loaded', 'Partially Delivered', 'Delivered'],
       default: 'Received in Warehouse',
       index: true,
     },
@@ -257,7 +257,7 @@ const WarehouseReceiptSchema = new Schema<IWarehouseReceipt>(
     verifiedAt: { type: Date, default: null },
     lastChinaSyncAt: { type: Date, default: null },
     chinaId: { type: String, default: '', trim: true },
-    chinaStockState: { type: Number, default: 0 },
+    chinaStockState: { type: Number, default: 0 }, chinaDispatchDate: { type: String, default: '', trim: true }, loadedContainer: { type: String, default: '', trim: true },
     hasMismatch: { type: Boolean, default: false, index: true },
     salesPerson: { type: String, default: '', index: true, trim: true },
     salesPersonUsername: { type: String, default: '', index: true, trim: true },
@@ -430,7 +430,8 @@ WarehouseReceiptSchema.pre('save', function (next) {
         this.status = 'Received in Warehouse';
         this.stockstatus = 'In Stock';
       } else {
-        this.status = 'Fully Loaded';
+        const whNorm = String(this.warehouse || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        this.status = whNorm === 'KS29' || whNorm === 'GZSEA' ? 'Loaded in Container' : 'Fully Loaded';
         this.stockstatus = 'Dispatched';
       }
     }

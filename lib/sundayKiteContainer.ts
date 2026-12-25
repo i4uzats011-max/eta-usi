@@ -208,9 +208,23 @@ export function decodeSundayKiteContainer(publicCode: string): {
  * Detects if a public/external user is trying to search by raw internal container number
  * (e.g., "USSI-301", "USSI 102", "USSI104", or short 2-4 digit container number like "301").
  */
+export function isKs29PublicAirBatchCode(code?: string | null): boolean {
+  const s = String(code || '').trim();
+  if (!s) return false;
+  return (
+    /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(s) ||
+    /-AIR$/i.test(s)
+  );
+}
+
+/**
+ * Detects if a public/external user is trying to search by raw internal container number
+ * (e.g., "USSI-301", "USSI 102", "USSI104", or short 2-4 digit container number like "301").
+ */
 export function isRawInternalContainerQuery(query: string): boolean {
   const q = String(query || '').trim().toUpperCase();
   if (!q) return false;
+  if (isKs29PublicAirBatchCode(q)) return false;
   if (/^USSI[\s\-_]?\d{1,5}$/i.test(q)) return true;
   if (/^[A-Z]{2,5}[\s\-_]?\d{2,4}$/.test(q) && !/^RNF/i.test(q)) return true;
   if (/^\d{2,4}$/.test(q)) return true;
@@ -219,12 +233,17 @@ export function isRawInternalContainerQuery(query: string): boolean {
 
 /**
  * Masks any internal container number for public/external responses.
- * Preserves empty / "Pending" / "N/A" / "In Warehouse" placeholders.
+ * Preserves empty / "Pending" / "N/A" / "In Warehouse" / KS-29 monthly Air lot codes (`DEC 26 01`).
  */
 export function maskContainerForPublic(internalContainerNo: string | null | undefined): string {
   const raw = String(internalContainerNo || '').trim();
   if (!raw) return '';
   if (/^(pending|n\/a|none|unassigned|in\s*warehouse|tbd|-|—)$/i.test(raw)) return raw;
+  const ks29Match = raw.match(/^(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*(\d{2})[\s\-_]*(\d{2,})$/i);
+  if (ks29Match) {
+    return `${ks29Match[1].toUpperCase()} ${ks29Match[2]} ${ks29Match[3].padStart(2, '0')}`;
+  }
+  if (/-AIR$/i.test(raw)) return raw.toUpperCase();
   const digits4 = extractContainerDigits4(raw);
   if (!digits4) return raw;
   return encodeSundayKiteContainer(raw);

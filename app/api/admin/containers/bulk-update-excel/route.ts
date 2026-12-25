@@ -20,7 +20,8 @@ import ExcelJS from 'exceljs';
 import * as XLSX from 'xlsx';
 import { notifyWebPushOfContainerUpdate } from '@/lib/webPushNotifier';
 import { notifySubscribersOfContainerUpdate } from '@/lib/telegramNotifier';
-import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, buildStatusAuditRemark, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { computeContainerStatus } from '@/lib/containerStatus';
 
 export const dynamic = 'force-dynamic';
 
@@ -856,6 +857,22 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const prevExcelStatus = existingContainer?.status || '';
+      const computedExcelStatus = computeContainerStatus({
+        container: effectiveAlias,
+        containerNumber: finalActualNo || oldActualNorm,
+        isDelivered: existingContainer?.isDelivered,
+        deliveryDate: existingContainer?.deliveryDate,
+        status: prevExcelStatus,
+        destinationDate: finalDryPortDate || oldDryPortNorm,
+        eta: finalEta || oldEtaNorm,
+        rawEta: finalPortDate || oldPortDateNorm,
+        portDate: finalPortDate || oldPortDateNorm,
+        shippedTo: finalPortName || oldPortName,
+        remarks: existingContainer?.remarks,
+      }).status;
+      containerSetFields.status = computedExcelStatus;
+
       // Stamp stageTrackingMeta source audit so Operations clickable stage modal shows User Verified Excel source & timestamps!
       const prevMeta = existingContainer?.stageTrackingMeta || {};
       const prevStages = prevMeta.stages || {};
@@ -991,6 +1008,17 @@ export async function POST(req: NextRequest) {
           createdBy: username,
         });
       }
+      const excelStatusRemark = buildStatusAuditRemark({
+        prevStatus: prevExcelStatus,
+        newStatus: computedExcelStatus,
+        changedBy: username,
+        changedByRole: user?.role || 'admin',
+        through: 'Excel Bulk Update',
+        at: now,
+      });
+      if (excelStatusRemark) {
+        remarksToPush.push(excelStatusRemark);
+      }
 
       const updateOps: any = {
         $set: containerSetFields,
@@ -1040,6 +1068,7 @@ export async function POST(req: NextRequest) {
       const shipmentSetFields: Record<string, any> = {
         shippingLine: resolvedShippingLine,
         shippedTo: finalPortName,
+        status: computedExcelStatus,
         lastModifiedBy: `${username} (User Excel Verified)`,
       };
       if (finalActualNo) shipmentSetFields.containerNumber = finalActualNo;

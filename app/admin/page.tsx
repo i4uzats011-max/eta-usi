@@ -63,6 +63,7 @@ import {
   Train,
   Box,
   Layers,
+  History,
   ArrowRight,
   Globe,
   Anchor,
@@ -324,6 +325,7 @@ export default function AdminDashboardPage() {
   const [statusConfirmModal, setStatusConfirmModal] = useState<StatusConfirmPayload | null>(null);
   const [statusSuccessModal, setStatusSuccessModal] = useState<StatusSuccessPayload | null>(null);
   const [manualDeliveryDate, setManualDeliveryDate] = useState('');
+  const [originalDeliveryDate, setOriginalDeliveryDate] = useState('');
   const [manualShippedFrom, setManualShippedFrom] = useState('Ningbo / Shanghai, China');
   const [manualShippedTo, setManualShippedTo] = useState('India Port');
   const [manualShippingCompany, setManualShippingCompany] = useState('MSC');
@@ -335,6 +337,7 @@ export default function AdminDashboardPage() {
 
   // Container Remarks & Status Timeline state (Container-wise chronological records)
   const [containerRemarks, setContainerRemarks] = useState<Array<{ _id?: string; date: string; remarks: string; createdAt?: string; createdBy?: string }>>([]);
+  const [containerEtaHistory, setContainerEtaHistory] = useState<Array<{ timestamp: string; actor: string; role: string; source: string; prevPortDate?: string; newPortDate?: string; prevEta?: string; newEta?: string; reason?: string; summary: string }>>([]);
   const [expandedAdminAgentRemarks, setExpandedAdminAgentRemarks] = useState<Record<string, boolean>>({});
   const [remarkDateInput, setRemarkDateInput] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [remarkTextInput, setRemarkTextInput] = useState<string>('');
@@ -613,11 +616,17 @@ export default function AdminDashboardPage() {
           setManualStatusInput(data.status);
           setOriginalStatusInput(data.status);
         }
-        if (data.deliveryDate) setManualDeliveryDate(data.deliveryDate);
-        else setManualDeliveryDate('');
+        if (data.deliveryDate) {
+          setManualDeliveryDate(data.deliveryDate);
+          setOriginalDeliveryDate(data.deliveryDate);
+        } else {
+          setManualDeliveryDate('');
+          setOriginalDeliveryDate('');
+        }
         if (data.etaBufferDays !== undefined) setManualBufferDays(data.etaBufferDays);
         setManualEtaLastUpdated(data.etaUpdatedAt || data.lastApiSync || null);
         setContainerRemarks(data.remarks || []);
+        setContainerEtaHistory(Array.isArray(data.etaHistory) ? data.etaHistory : []);
         setMlPredictedPortDate(data.mlPredictedPortDate || '');
         setMlPredictedEta(data.mlPredictedEta || '');
         setMlConfidence(typeof data.mlConfidence === 'number' ? data.mlConfidence : null);
@@ -826,8 +835,8 @@ export default function AdminDashboardPage() {
       return;
     }
 
-    if (!manualActualEtaDate && !manualGraceEtaDate && !manualLoadingDate && !manualStatusInput) {
-      setManualEtaStatus({ type: 'error', message: 'Please enter at least an Arrival ETA Date, Loading Date, or Status' });
+    if (!manualActualEtaDate && !manualGraceEtaDate && !manualLoadingDate && !manualStatusInput && !manualDeliveryDate.trim()) {
+      setManualEtaStatus({ type: 'error', message: 'Please enter at least an Arrival ETA Date, Loading Date, Delivery Date, or Status' });
       return;
     }
 
@@ -850,14 +859,45 @@ export default function AdminDashboardPage() {
       confirmUndeliverText = typedUndo.trim();
     }
 
-    if (manualStatusInput.toLowerCase().includes('deliver') && !effectiveDeliveryDate) {
-      const entered = prompt('Container is marked as Delivered. Please enter the Delivery Date (YYYY-MM-DD):', new Date().toISOString().slice(0, 10));
+    if ((manualStatusInput.toLowerCase().includes('deliver') || nextDelivered) && !effectiveDeliveryDate) {
+      const entered = prompt('Container is marked as Delivered. Please enter the Delivery Date (YYYY-MM-DD):', originalDeliveryDate || new Date().toISOString().slice(0, 10));
       if (!entered || !entered.trim()) {
         setManualEtaStatus({ type: 'error', message: 'Delivery Date is mandatory when marking container as Delivered.' });
         return;
       }
       effectiveDeliveryDate = entered.trim();
       setManualDeliveryDate(effectiveDeliveryDate);
+    }
+
+    let confirmDeliveryDateChange1 = false;
+    let confirmDeliveryDateChange2 = '';
+    if (
+      origDelivered &&
+      nextDelivered &&
+      originalDeliveryDate &&
+      effectiveDeliveryDate &&
+      effectiveDeliveryDate !== originalDeliveryDate
+    ) {
+      const ok1 = window.confirm(
+        `Confirmation 1/2: Container '${effectiveContainer}' is already Delivered and its Delivery Date is set to ${originalDeliveryDate}.\n\nAre you sure you want to change the Delivery Date to ${effectiveDeliveryDate}?`
+      );
+      if (!ok1) {
+        setManualDeliveryDate(originalDeliveryDate);
+        return;
+      }
+      const typedNewDate = window.prompt(
+        `Confirmation 2/2: To confirm changing Delivery Date from ${originalDeliveryDate} to ${effectiveDeliveryDate}, type the new Delivery Date (${effectiveDeliveryDate}) below:`
+      );
+      if (!typedNewDate || typedNewDate.trim() !== effectiveDeliveryDate) {
+        setManualDeliveryDate(originalDeliveryDate);
+        setManualEtaStatus({
+          type: 'error',
+          message: `Delivery date change cancelled: must confirm twice and re-enter "${effectiveDeliveryDate}".`,
+        });
+        return;
+      }
+      confirmDeliveryDateChange1 = true;
+      confirmDeliveryDateChange2 = typedNewDate.trim();
     }
 
     setIsSettingManualEta(true);
@@ -887,8 +927,10 @@ export default function AdminDashboardPage() {
           etaBufferDays: manualBufferDays,
           status: manualStatusInput,
           deliveryDate: effectiveDeliveryDate,
-          isDelivered: manualStatusInput.toLowerCase().includes('deliver'),
+          isDelivered: manualStatusInput.toLowerCase().includes('deliver') || Boolean(effectiveDeliveryDate),
           confirmUndeliverText: confirmUndeliverText || undefined,
+          confirmDeliveryDateChange1: confirmDeliveryDateChange1 || undefined,
+          confirmDeliveryDateChange2: confirmDeliveryDateChange2 || undefined,
           shippedFrom: manualShippedFrom,
           shippedTo: manualShippedTo,
           shippingLine: manualShippingCompany,
@@ -916,7 +958,10 @@ export default function AdminDashboardPage() {
         type: 'success',
         message: data.message || `Successfully updated dates & details for container '${savedAlias}'!`,
       });
-      setOriginalStatusInput(manualStatusInput);
+      setOriginalStatusInput(data.status || manualStatusInput);
+      const savedDelivDate = data.deliveryDate !== undefined ? String(data.deliveryDate || '') : effectiveDeliveryDate;
+      setManualDeliveryDate(savedDelivDate);
+      setOriginalDeliveryDate(savedDelivDate);
       setStatusSuccessModal({
         targetLabel: `Container ${savedAlias}`,
         status: manualStatusInput || 'Updated',
@@ -3056,6 +3101,33 @@ export default function AdminDashboardPage() {
                               },
                               onCancel: () => setStatusConfirmModal(null),
                               onConfirm: async () => {
+                                let chipDate1Confirm = false;
+                                let chipDate2Confirm = '';
+                                if (
+                                  isDeliv &&
+                                  curDelivered &&
+                                  originalDeliveryDate &&
+                                  chosenDate &&
+                                  chosenDate !== originalDeliveryDate
+                                ) {
+                                  const ok1 = window.confirm(
+                                    `Confirmation 1/2: Container '${effContainer || 'Selected'}' is already Delivered on ${originalDeliveryDate}.\n\nChange Delivery Date to ${chosenDate}?`
+                                  );
+                                  if (!ok1) return;
+                                  const typed2 = window.prompt(
+                                    `Confirmation 2/2: Re-type the new Delivery Date (${chosenDate}) below to unlock saving:`
+                                  );
+                                  if (!typed2 || typed2.trim() !== chosenDate) {
+                                    setManualEtaStatus({
+                                      type: 'error',
+                                      message: `Delivery date change cancelled: must re-enter "${chosenDate}" to confirm twice.`,
+                                    });
+                                    return;
+                                  }
+                                  chipDate1Confirm = true;
+                                  chipDate2Confirm = typed2.trim();
+                                }
+
                                 setManualStatusInput(st);
                                 if (isDeliv) setManualDeliveryDate(chosenDate);
                                 if (isArrivOrClear && chosenDate) setManualActualEtaDate(chosenDate);
@@ -3085,6 +3157,8 @@ export default function AdminDashboardPage() {
                                       deliveryDate: isDeliv ? chosenDate : (chipConfirmWord ? '' : manualDeliveryDate),
                                       isDelivered: isDeliv,
                                       confirmUndeliverText: chipConfirmWord || undefined,
+                                      confirmDeliveryDateChange1: chipDate1Confirm || undefined,
+                                      confirmDeliveryDateChange2: chipDate2Confirm || undefined,
                                       shippedFrom: manualShippedFrom,
                                       shippedTo: manualShippedTo,
                                       shippingLine: manualShippingCompany,
@@ -3093,7 +3167,12 @@ export default function AdminDashboardPage() {
                                   });
                                   const d = await res.json();
                                   if (!res.ok) throw new Error(d.error || 'Failed to update status');
-                                  setOriginalStatusInput(st);
+                                  setOriginalStatusInput(d.status || st);
+                                  if (d.deliveryDate !== undefined) {
+                                    setManualDeliveryDate(d.deliveryDate || '');
+                                    setOriginalDeliveryDate(d.deliveryDate || '');
+                                  }
+                                  if (d.remarks) setContainerRemarks(d.remarks);
                                   setStatusConfirmModal(null);
                                   setStatusSuccessModal({
                                     targetLabel: `Container ${d.container || effContainer}`,
@@ -3296,6 +3375,69 @@ export default function AdminDashboardPage() {
                       ))}
                     </div>
 
+                    {/* ETA & Status Audit History (Who Changed ETA & Why) */}
+                    {containerEtaHistory.length > 0 && (
+                      <div className="mt-4 pt-4 border-t border-slate-200 space-y-2">
+                        <div className="flex items-center justify-between text-xs font-bold text-indigo-900">
+                          <span className="flex items-center space-x-1.5">
+                            <History className="w-3.5 h-3.5 text-indigo-600" />
+                            <span>ETA &amp; Status Audit History (Who &amp; Why)</span>
+                          </span>
+                          <span className="text-[11px] font-normal text-slate-500">
+                            {containerEtaHistory.length} recorded change(s)
+                          </span>
+                        </div>
+                        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                          {containerEtaHistory.map((h, hIdx) => {
+                            const istTs = h.timestamp
+                              ? new Date(h.timestamp).toLocaleString('en-IN', {
+                                  timeZone: 'Asia/Kolkata',
+                                  day: '2-digit',
+                                  month: 'short',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  hour12: true,
+                                })
+                              : '—';
+                            const isUser = h.role !== 'agent' && h.source !== 'Tracking Agent' && !/agent/i.test(h.actor || '');
+                            return (
+                              <div
+                                key={`${h.timestamp}-${hIdx}`}
+                                className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
+                                  isUser
+                                    ? 'bg-indigo-50/70 border-indigo-200 text-indigo-950'
+                                    : 'bg-amber-50/60 border-amber-200 text-slate-800'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                                      {istTs}
+                                    </span>
+                                    <span className={`font-black text-[10px] px-1.5 py-0.5 rounded ${isUser ? 'bg-indigo-600 text-white' : 'bg-amber-200 text-amber-950'}`}>
+                                      {h.actor} ({h.role})
+                                    </span>
+                                    {h.source && (
+                                      <span className="text-[10px] font-semibold text-slate-500">[{h.source}]</span>
+                                    )}
+                                  </div>
+                                  {(h.prevEta || h.newEta) && (
+                                    <span className="font-mono font-bold text-[10px] text-rose-700">
+                                      ETA: {h.prevEta || 'Pending'} ➔ {h.newEta || 'Pending'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] leading-snug break-words">
+                                  {h.summary || h.reason}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Container-wise Remarks History / Timeline Display */}
                     <div className="mt-4 pt-4 border-t border-slate-200 space-y-2">
                       <div className="flex items-center justify-between text-xs font-bold text-slate-700">
@@ -3319,11 +3461,6 @@ export default function AdminDashboardPage() {
                       ) : (
                         <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                           {[...containerRemarks]
-                            .filter((r: any) => {
-                              const text = typeof r === 'string' ? r : (r?.remarks || '');
-                              const createdBy = typeof r === 'object' ? (r?.createdBy || '') : '';
-                              return !/parul|bill\s*number|bl\s*number|eta\s*update\s*by/i.test(text) && !/parul/i.test(createdBy);
-                            })
                             .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
                             .map((rem, idx) => {
                               const now = new Date();

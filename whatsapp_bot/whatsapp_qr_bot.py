@@ -1398,7 +1398,7 @@ def _save_bot_state(st: Dict[str, Any]) -> None:
 
 
 def _dismiss_whatsapp_modals(page: Any) -> bool:
-    """Closes any blocking WhatsApp popup modal (e.g. 'Use here', 'OK', 'The number ... isn't on WhatsApp')."""
+    """Closes any blocking WhatsApp popup modal or WDS dialog overlay."""
     dismissed = False
     try:
         # First handle "WhatsApp is open in another window -> Use here" blocker even outside standard modal roles
@@ -1414,7 +1414,10 @@ def _dismiss_whatsapp_modals(page: Any) -> bool:
                 time.sleep(1.0)
                 return True
 
-        modal = page.locator('div[role="dialog"], div[data-animate-modal-popup="true"], div[data-animate-modal-body="true"]')
+        modal = page.locator(
+            'div[data-wds-dialog-overlay="true"], '
+            'div[role="dialog"], div[data-animate-modal-popup="true"], div[data-animate-modal-body="true"]'
+        )
         if modal.count() > 0 and modal.first.is_visible():
             for bsel in (
                 'button:has-text("Use here")',
@@ -1423,8 +1426,11 @@ def _dismiss_whatsapp_modals(page: Any) -> bool:
                 'button:has-text("Ok")',
                 '[role="button"]:has-text("OK")',
                 'button:has-text("Close")',
+                'button:has-text("Cancel")',
                 'button:has-text("ठीक है")',
                 '[aria-label*="Close" i]',
+                'span[data-icon="x"]',
+                'span[data-icon="x-viewer"]',
             ):
                 btn = modal.first.locator(bsel).first
                 if btn.count() > 0 and btn.is_visible():
@@ -1436,6 +1442,24 @@ def _dismiss_whatsapp_modals(page: Any) -> bool:
                 page.keyboard.press("Escape")
                 time.sleep(0.3)
                 dismissed = True
+            try:
+                wds = page.locator('div[data-wds-dialog-overlay="true"]')
+                if wds.count() > 0 and wds.first.is_visible():
+                    page.keyboard.press("Escape")
+                    time.sleep(0.25)
+                    if wds.count() > 0 and wds.first.is_visible():
+                        page.evaluate(
+                            """() => {
+                              for (const el of document.querySelectorAll('div[data-wds-dialog-overlay="true"]')) {
+                                const btn = el.querySelector('button[aria-label*="Close" i], button:not([aria-hidden="true"])');
+                                if (btn) btn.click();
+                                else el.click();
+                              }
+                            }"""
+                        )
+                        time.sleep(0.25)
+            except Exception:
+                pass
     except Exception:
         pass
     return dismissed
@@ -1697,10 +1721,14 @@ def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes
         except Exception:
             pass
 
-    # If WhatsApp shows an expired QR overlay ("Click to reload QR code"), click it automatically
+    # If WhatsApp shows an expired QR overlay ("Click/Select to reload QR code"), click it automatically
     for reload_sel in (
         'button:has-text("Click to reload QR")',
+        'button:has-text("Select to reload QR")',
         '[role="button"]:has-text("reload QR")',
+        'span:has-text("Select to reload QR")',
+        'span:has-text("Click to reload QR")',
+        'div:has-text("Select to reload QR code")',
         '[data-testid="qrcode"] button',
         'span[data-icon="refresh-large"]',
         '[aria-label*="Reload QR" i]',
@@ -1708,8 +1736,8 @@ def _detect_wa_page_state_and_capture_qr(page: Any) -> tuple[str, Optional[bytes
         try:
             rloc = page.locator(reload_sel).first
             if rloc.count() > 0 and rloc.is_visible():
-                rloc.click()
-                time.sleep(1.5)
+                rloc.click(force=True)
+                time.sleep(2.2)
                 break
         except Exception:
             continue
@@ -1806,11 +1834,18 @@ def _load_vip_full_access_phones_10() -> set[str]:
         reg_path = os.path.join(os.path.dirname(KNOWN_CHATS_PATH), "whatsapp_full_access_numbers.json")
         if os.path.exists(reg_path):
             raw = json.load(open(reg_path, "r", encoding="utf-8"))
-            if isinstance(raw, list):
-                for entry in raw:
-                    d = re.sub(r"\D", "", str(entry.get("phone") if isinstance(entry, dict) else entry))
-                    if len(d) >= 10:
-                        seeds.add(d[-10:])
+            entries = raw if isinstance(raw, list) else (raw.get("numbers") if isinstance(raw, dict) else [])
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        for key in ("phone10", "normalizedPhone", "displayPhone", "phone"):
+                            d = re.sub(r"\D", "", str(entry.get(key) or ""))
+                            if len(d) >= 10:
+                                seeds.add(d[-10:])
+                    else:
+                        d = re.sub(r"\D", "", str(entry or ""))
+                        if len(d) >= 10:
+                            seeds.add(d[-10:])
     except Exception:
         pass
     return seeds
@@ -2508,7 +2543,14 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
               nodes.forEach((el, domIdx) => {
                 const cls = String(el.className || '');
                 const hasTextEl = !!el.querySelector('.selectable-text, [data-testid="selectable-text"], [data-pre-plain-text]');
-                const hasMedia = !!el.querySelector('img[src^="blob:"], [title*=".pdf" i], [title*=".jpg" i], [title*=".jpeg" i], [title*=".png" i], [title*=".webp" i], [title*=".xlsx" i], [title*=".xls" i], [title*=".csv" i], [title*=".docx" i], [title*=".doc" i], [title*=".txt" i], [data-testid="document-thumb"], button[aria-label*="Play voice" i], span[data-icon*="audio" i]');
+                const hasRealImg = Array.from(el.querySelectorAll('[data-testid="image-thumb"] img, [data-testid="media-url-provider"] img, img[src^="blob:"], img[src^="data:image"]')).some((im) => {
+                  if (im.classList && im.classList.contains('emoji')) return false;
+                  const src = String(im.getAttribute('src') || '');
+                  if (src.startsWith('data:image') && src.length < 300) return false;
+                  const rect = im.getBoundingClientRect();
+                  return (rect.width >= 60 && rect.height >= 60) || src.startsWith('blob:');
+                });
+                const hasMedia = !!(hasRealImg || el.querySelector('[data-testid="image-thumb"], [data-testid="media-url-provider"], img[src^="blob:"], [title*=".pdf" i], [title*=".jpg" i], [title*=".jpeg" i], [title*=".png" i], [title*=".webp" i], [title*=".xlsx" i], [title*=".xls" i], [title*=".csv" i], [title*=".docx" i], [title*=".doc" i], [title*=".txt" i], [data-testid="document-thumb"], button[aria-label*="Play voice" i], span[data-icon*="audio" i]'));
                 if (usedDataId && !hasTextEl && !hasMedia) return;
 
                 let dir = 'in';
@@ -2590,7 +2632,7 @@ def _list_chat_bubbles_with_direction(page: Any) -> List[Dict[str, Any]]:
                   prePlain,
                   dir,
                   text: txtParts.join(' ').trim(),
-                  hasImg: !!el.querySelector('img[src^="blob:"], img[src^="data:image"]'),
+                  hasImg: !!(hasRealImg || el.querySelector('[data-testid="image-thumb"], [data-testid="media-url-provider"]')),
                   hasPdf: !!(el.querySelector('[data-testid="document-thumb"], [data-icon*="document" i], [data-icon="audio-download"]') || /\\.(?:pdf|xlsx|xls|csv|ods|docx|doc|txt|rtf|json|xml|html|md|zip|rar|7z|jpg|jpeg|png|webp|mp3|ogg|opus|m4a|wav)$/i.test(docTitleText)),
                   pdfName: docTitleText || 'attachment.bin',
                   hasVoice: !!el.querySelector('button[aria-label*="Play voice" i], button[aria-label*="voice message" i], span[data-icon*="audio" i], span[data-icon="ptt-play"], span[data-icon="ptt-pause"], audio'),
@@ -2733,44 +2775,85 @@ def _extract_bubble_media(page: Any, b: Dict[str, Any]) -> tuple[Optional[str], 
     pdf_name: Optional[str] = None
     audio_b64: Optional[str] = None
     audio_mime: Optional[str] = None
-    dom_sel = "#main [data-id]" if b.get("usedDataId") else "#main div.message-in, #main div.message-out"
-    loc = page.locator(dom_sel).nth(int(b.get("domIdx", 0)))
+
+    loc = None
+    msg_uid = str(b.get("msgUid") or "").strip()
+    if msg_uid and not msg_uid.startswith("idx_") and ("@" in msg_uid or msg_uid.startswith("true_") or msg_uid.startswith("false_")):
+        try:
+            esc_uid = msg_uid.replace("\\", "\\\\").replace('"', '\\"')
+            uid_loc = page.locator(f'#main [data-id="{esc_uid}"]')
+            if uid_loc.count() > 0:
+                loc = uid_loc.first
+        except Exception:
+            loc = None
+    if loc is None:
+        dom_sel = '#main [data-testid="msg-container"], #main [data-id]' if b.get("usedDataId") else "#main div.message-in, #main div.message-out"
+        loc = page.locator(dom_sel).nth(int(b.get("domIdx", 0)))
 
     if b.get("hasImg"):
         try:
-            # If WhatsApp shows a manual download overlay on an older image, trigger download first
+            loc.scroll_into_view_if_needed(timeout=2000)
             dl_img_btn = loc.locator("[data-icon='media-download'], button[aria-label*='Download' i]").first
             if dl_img_btn.count() > 0 and dl_img_btn.is_visible() and loc.locator("img[src^='blob:']").count() == 0:
                 try:
                     dl_img_btn.click(timeout=2000)
-                    page.wait_for_timeout(1200)
+                    page.wait_for_timeout(1500)
                 except Exception:
                     pass
-            img_el = loc.locator("img[src^='blob:'], img[src^='data:image']")
-            if img_el.count() > 0:
-                try:
-                    img_el.first.scroll_into_view_if_needed(timeout=2000)
-                    data_url = img_el.first.evaluate(
-                        """async (img) => {
-                          if (!img || !img.src) return '';
-                          if (img.src.startsWith('data:image')) return img.src;
-                          const r = await fetch(img.src);
-                          const blob = await r.blob();
-                          return await new Promise((res) => {
-                            const fr = new FileReader();
-                            fr.onloadend = () => res(String(fr.result || ''));
-                            fr.readAsDataURL(blob);
-                          });
-                        }"""
-                    )
-                    if isinstance(data_url, str) and "base64," in data_url:
-                        img_b64 = data_url.split("base64,", 1)[1]
-                except Exception:
-                    img_b64 = None
-                if not img_b64:
-                    raw_png = img_el.first.screenshot()
-                    img_b64 = base64.b64encode(raw_png).decode("ascii")
-        except Exception:
+            img_data_url = loc.evaluate(
+                """async (root) => {
+                  const imgs = Array.from(root.querySelectorAll('[data-testid="media-url-provider"] img, [data-testid="image-thumb"] img, img[src^="blob:"], img[src^="data:image"]'));
+                  let best = null;
+                  let bestArea = 0;
+                  for (const im of imgs) {
+                    if (im.classList && im.classList.contains('emoji')) continue;
+                    const src = String(im.src || im.getAttribute('src') || '');
+                    if (!src) continue;
+                    if (src.startsWith('data:image') && src.length < 300) continue;
+                    const r = im.getBoundingClientRect();
+                    const nw = im.naturalWidth || 0;
+                    const nh = im.naturalHeight || 0;
+                    const area = Math.max(nw * nh, r.width * r.height);
+                    if ((nw > 0 && nw < 60 && nh > 0 && nh < 60) && r.width < 60) continue;
+                    if (src.startsWith('blob:') && area >= bestArea) { best = im; bestArea = area + 1; }
+                    else if (area > bestArea) { best = im; bestArea = area; }
+                  }
+                  if (!best) return '';
+                  try { best.scrollIntoView({ block: 'center' }); } catch {}
+                  const src = String(best.src || '');
+                  if (src.startsWith('data:image') && src.length > 400) return src;
+                  if (src.startsWith('blob:')) {
+                    const r = await fetch(src);
+                    const blob = await r.blob();
+                    if (blob.size < 300) return '';
+                    return await new Promise((res) => {
+                      const fr = new FileReader();
+                      fr.onloadend = () => res(String(fr.result || ''));
+                      fr.readAsDataURL(blob);
+                    });
+                  }
+                  return '';
+                }"""
+            )
+            if isinstance(img_data_url, str) and "base64," in img_data_url:
+                cand_b64 = img_data_url.split("base64,", 1)[1].strip()
+                if len(cand_b64) >= 400:
+                    img_b64 = cand_b64
+            if not img_b64:
+                thumb = loc.locator('[data-testid="image-thumb"] img, [data-testid="media-url-provider"] img, img[src^="blob:"]').first
+                if thumb.count() > 0:
+                    try:
+                        bb = thumb.bounding_box()
+                        if bb and bb.get("width", 0) >= 60 and bb.get("height", 0) >= 60:
+                            raw_png = thumb.screenshot()
+                            if raw_png and len(raw_png) >= 400:
+                                img_b64 = base64.b64encode(raw_png).decode("ascii")
+                    except Exception:
+                        pass
+            if not img_b64:
+                print(f"[MEDIA DIAG] hasImg=True but img_b64 empty for uid={msg_uid!r} domIdx={b.get('domIdx')}", flush=True)
+        except Exception as img_exc:
+            print(f"[MEDIA DIAG] image extract error for uid={msg_uid!r}: {img_exc}", flush=True)
             img_b64 = None
 
     if b.get("hasVoice"):
@@ -3253,7 +3336,11 @@ def _handle_open_chat_if_needed(
         if sender_phone and header_title and not is_group_chat:
             state.setdefault("resolved_chat_phones", {})[header_title] = sender_phone
 
-        if not baseline_only and not ignore_human_cooldown and rules_cfg.get("waitWhenHumanConversing", True):
+        vip_phones_now = _load_vip_full_access_phones_10()
+        sender_digits_10 = re.sub(r"\D", "", str(sender_phone or ""))[-10:]
+        is_vip_sender_chat = bool(len(sender_digits_10) == 10 and sender_digits_10 in vip_phones_now)
+
+        if not baseline_only and not ignore_human_cooldown and not is_vip_sender_chat and rules_cfg.get("waitWhenHumanConversing", True):
             cd_sec = int(rules_cfg.get("cooldown1on1Sec") or HUMAN_CONVO_COOLDOWN_1ON1_SEC)
             last_q_txt = str(trailing_items[-1].get("text") or "").strip()
             is_rule_or_vip_cmd = bool(re.match(r"^(?:rules?|instructions?|problem)\s*[:=\-]", last_q_txt, re.I))

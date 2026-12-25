@@ -11,6 +11,7 @@ import { isAnyAuthenticated, getAuthenticatedUser } from '@/lib/auth';
 import { recordEditLog } from '@/lib/auditLog';
 import { generateInvoiceNumberFromReceipt } from '@/lib/invoiceUtils';
 import { extractPincodeFromAddress, autoDetectPincodeFromAddress } from '@/lib/pincodeUtils';
+import { isKs29AirContainerRecord, markKs29ContainerDeliveredOnBilling } from '@/lib/ks29AirWorkflow';
 
 /**
  * Resolve a unique bill / invoice number taking receipt as base, with last 2 or 3 digits randomized.
@@ -173,6 +174,7 @@ export async function POST(req: NextRequest) {
 
     const results: any[] = [];
     const errors: any[] = [];
+    const autoDeliveredContainers: Array<{ container: string; deliveryDate: string }> = [];
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
@@ -272,13 +274,28 @@ export async function POST(req: NextRequest) {
           (containerDoc.deliveryDate && String(containerDoc.deliveryDate).trim())
         );
         if (!isContDelivered) {
-          errors.push({
-            receipt: rawReceipt,
-            container: containerDoc.container || cleanContCheck,
-            marka: mainMarka || subMarka || '',
-            error: `Container "${containerDoc.container || cleanContCheck}" must be marked as Delivered before creating bills for this container and marka.`,
-          });
-          continue;
+          if (isKs29AirContainerRecord(containerDoc)) {
+            const ksDelivRes = await markKs29ContainerDeliveredOnBilling({
+              containerDoc,
+              billerUsername: authUser.username,
+              billerRole: authUser.role,
+              deliveryDateYmd: String(item.deliveryDate || '').trim() || undefined,
+            });
+            if (ksDelivRes.markedDelivered) {
+              autoDeliveredContainers.push({
+                container: ksDelivRes.container,
+                deliveryDate: ksDelivRes.deliveryDate,
+              });
+            }
+          } else {
+            errors.push({
+              receipt: rawReceipt,
+              container: containerDoc.container || cleanContCheck,
+              marka: mainMarka || subMarka || '',
+              error: `Container "${containerDoc.container || cleanContCheck}" must be marked as Delivered before creating bills for this container and marka.`,
+            });
+            continue;
+          }
         }
       }
       const commodity = item.commodity || (parsedItems[0]?.description) || (shipment as any)?.commodity || (shipment as any)?.english || 'Commercial Cargo';
@@ -785,10 +802,11 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      message: `Successfully processed ${results.length} bills${errors.length ? ` (${errors.length} failed)` : ''}`,
+      message: `Successfully processed ${results.length} bills${errors.length ? ` (${errors.length} failed)` : ''}${autoDeliveredContainers.length > 0 ? ` — Marked ${autoDeliveredContainers.map((a) => a.container).join(', ')} Delivered` : ''}`,
       processedCount: results.length,
       errorsCount: errors.length,
       errors: errors.length > 0 ? errors : undefined,
+      autoDeliveredContainers,
       bills: results,
     });
   } catch (error: any) {

@@ -6,11 +6,11 @@ import Image from 'next/image';
 import { useRouter } from 'next/navigation';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { fetchGraphQL } from '@/lib/graphql';
 import { formatGlobalDate } from '@/lib/dateUtils';
 import { translateToEnglish } from '@/lib/translate';
 import { getSavedMobileSession } from '@/lib/mobileBridge';
 import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
+import { decodeSundayKiteContainer, isKs29PublicAirBatchCode } from '@/lib/sundayKiteContainer';
 import {
   Package,
   Truck,
@@ -419,186 +419,58 @@ export default function PublicTrackerPage() {
 
     try {
       if (targetTab === 'receipt') {
-        const gqlQuery = `
-          query TrackReceipt($receipt: String!, $cartons: Int) {
-            trackByReceipt(receipt: $receipt, cartons: $cartons) {
-              success
-              count
-              receipt
-              isSplit
-              requiresCartonVerification
-              message
-              warehouseReceipt {
-                id
-                receipt
-                party
-                warehouse
-                warehouseEntry
-                date
-                quantity
-                loadedQuantity
-                remainingQuantity
-                commodity
-                chinese
-                english
-                packaging
-                mainMarka
-                subMarka
-                weight
-                volume
-                status
-                deliveryDate
-                isDelivered
-              }
-              shipments {
-                id
-                receipt
-                party
-                container
-                english
-                chinese
-                commodity
-                quantity
-                weight
-                volume
-                warehouse
-                stockstatus
-                packaging
-                subMarka
-                mainMarka
-                status
-                portDate
-                eta
-                dateOfDelivery
-                deliveryDate
-                isDelivered
-                daysToDeliver
-                isSplit
-                splitIndex
-                originalTotalQuantity
-              }
-            }
-          }
-        `;
+        const url = `/api/track/receipt?receipt=${encodeURIComponent(queryInput)}${cartons ? `&cartons=${encodeURIComponent(cartons)}` : ''}`;
+        const res = await fetch(url, { cache: 'no-store' });
+        const data = await res.json();
 
-        const response = await fetchGraphQL(gqlQuery, { receipt: queryInput, cartons: cartons || undefined });
+        if (data.requiresCartonVerification) {
+          setPendingCartonReceipt(queryInput);
+          setCartonVerificationError(data.error || null);
+          setIsLoading(false);
+          return;
+        }
 
-        if (response.data?.trackByReceipt) {
-          const trackData = response.data.trackByReceipt;
-          if (trackData.requiresCartonVerification) {
-            setPendingCartonReceipt(queryInput);
-            setCartonVerificationError(null);
-            setIsLoading(false);
-            return;
-          }
-
-          const hasCargo = (trackData.shipments && trackData.shipments.length > 0) || trackData.warehouseReceipt;
-          if (!hasCargo && !cartons) {
-            // Smart Fallback: User might have entered a Container number while on receipt tab (e.g. USSI-300 or MSCU...)
-            const containerRes = await fetch(`/api/track/container?container=${encodeURIComponent(queryInput)}`);
-            const cData = await containerRes.json();
-            if (containerRes.ok && cData.container) {
-              setActiveTab('container');
-              setContainerResult(cData);
-              setPendingCartonReceipt(null);
-              setCartonVerificationError(null);
-              setIsLoading(false);
-              return;
-            }
-          }
-
-          setReceiptResult(trackData);
+        const hasCargo = Boolean(res.ok && ((data.shipments && data.shipments.length > 0) || data.warehouseReceipt));
+        if (hasCargo) {
+          setReceiptResult(data);
           setPendingCartonReceipt(null);
           setCartonVerificationError(null);
-        } else if (response.errors && response.errors.length > 0) {
-          const url = `/api/track/receipt?receipt=${encodeURIComponent(queryInput)}${cartons ? `&cartons=${encodeURIComponent(cartons)}` : ''}`;
-          const res = await fetch(url);
-          const data = await res.json();
-          if (data.requiresCartonVerification) {
-            setPendingCartonReceipt(queryInput);
-            setCartonVerificationError(data.error || null);
-            setIsLoading(false);
-            return;
-          }
-          if (res.ok && ((data.shipments && data.shipments.length > 0) || data.warehouseReceipt)) {
-            setReceiptResult(data);
+        } else if (!cartons) {
+          // Fallback: check if user entered a 6-letter Public Container Code or Carrier ISO Container No.
+          const containerRes = await fetch(`/api/track/container?container=${encodeURIComponent(queryInput)}`, { cache: 'no-store' });
+          const cData = await containerRes.json();
+          if (containerRes.ok && cData.container) {
+            setActiveTab('container');
+            setContainerResult(cData);
             setPendingCartonReceipt(null);
             setCartonVerificationError(null);
           } else {
-            // Smart Fallback: Check if user entered a container alias/number while on receipt tab
-            const containerRes = await fetch(`/api/track/container?container=${encodeURIComponent(queryInput)}`);
-            const cData = await containerRes.json();
-            if (containerRes.ok && cData.container) {
-              setActiveTab('container');
-              setContainerResult(cData);
-              setPendingCartonReceipt(null);
-              setCartonVerificationError(null);
-            } else {
-              if (pendingCartonReceipt || cartons) {
-                setCartonVerificationError(data.error || response.errors[0].message);
-              } else {
-                throw new Error(data.error || response.errors[0].message);
-              }
-            }
+            throw new Error(data.error || cData.error || `No cargo record found for '${queryInput}'.`);
           }
+        } else if (pendingCartonReceipt || cartons) {
+          setCartonVerificationError(data.error || 'Carton verification failed');
+        } else {
+          throw new Error(data.error || `No cargo record found for '${queryInput}'.`);
         }
       } else {
-        const gqlQuery = `
-          query TrackContainer($container: String!) {
-            trackByContainer(container: $container) {
-              success
-              container
-              portDate
-              eta
-              dateOfDelivery
-              deliveryDate
-              isDelivered
-              daysToDeliver
-              status
-              shippedFrom
-              shippedTo
-              currentLocation
-              destinationDate
-              vesselName
-              voyageNumber
-              formattedArrivalMessage
-              daysRemaining
-              shipments {
-                id
-                receipt
-                english
-                commodity
-                quantity
-                weight
-                volume
-                status
-                deliveryDate
-                isDelivered
-              }
-            }
-          }
-        `;
-
-        const response = await fetchGraphQL(gqlQuery, { container: queryInput });
-
-        if (response.errors && response.errors.length > 0) {
-          const res = await fetch(`/api/track/container?container=${encodeURIComponent(queryInput)}`);
-          const data = await res.json();
-          if (res.ok && data.container) {
-            setContainerResult(data);
+        const res = await fetch(`/api/track/container?container=${encodeURIComponent(queryInput)}`, { cache: 'no-store' });
+        const data = await res.json();
+        if (res.ok && data.container) {
+          setContainerResult(data);
+        } else {
+          // Fallback: check if user entered a receipt number while on the container tab
+          const receiptRes = await fetch(`/api/track/receipt?receipt=${encodeURIComponent(queryInput)}`, { cache: 'no-store' });
+          const rData = await receiptRes.json();
+          if (rData.requiresCartonVerification) {
+            setActiveTab('receipt');
+            setPendingCartonReceipt(queryInput);
+            setCartonVerificationError(null);
+          } else if (receiptRes.ok && ((rData.shipments && rData.shipments.length > 0) || rData.warehouseReceipt)) {
+            setActiveTab('receipt');
+            setReceiptResult(rData);
           } else {
-            // Smart Fallback: Check if user entered a receipt number while on container tab
-            const receiptRes = await fetch(`/api/track/receipt?receipt=${encodeURIComponent(queryInput)}`);
-            const rData = await receiptRes.json();
-            if (receiptRes.ok && rData.shipments && rData.shipments.length > 0) {
-              setActiveTab('receipt');
-              setReceiptResult(rData);
-            } else {
-              throw new Error(data.error || response.errors[0].message);
-            }
+            throw new Error(data.error || rData.error || `No container found matching '${queryInput}'.`);
           }
-        } else if (response.data?.trackByContainer) {
-          setContainerResult(response.data.trackByContainer);
         }
       }
     } catch (err: any) {
@@ -616,9 +488,13 @@ export default function PublicTrackerPage() {
     const cleanQ = searchQuery.trim();
     if (!cleanQ) return;
 
-    // Smart Container Detection: If query looks like a container number (e.g. USSI-300, USI-01, MSCU1234567, MEDU...)
-    const isContainerPattern = /^(USI|USSI)[-_\s]?\d+/i.test(cleanQ) || /^[A-Z]{4}\d{7}$/i.test(cleanQ);
-    const targetTab = (activeTab === 'receipt' && isContainerPattern) ? 'container' : activeTab;
+    // Smart Container Detection: 6-letter SUNDAYKITE Public Code (e.g. MONKS), KS-29 Air code (DEC 26 01), Carrier ISO, or Container Alias
+    const isContainerPattern =
+      /^(USI|USSI)[-_\s]?\d+/i.test(cleanQ) ||
+      /^[A-Z]{4}\d{7}$/i.test(cleanQ.replace(/\s+/g, '')) ||
+      isKs29PublicAirBatchCode(cleanQ) ||
+      decodeSundayKiteContainer(cleanQ).valid;
+    const targetTab = activeTab === 'receipt' && isContainerPattern ? 'container' : activeTab;
     if (targetTab !== activeTab) {
       setActiveTab('container');
     }
@@ -645,6 +521,7 @@ export default function PublicTrackerPage() {
     portDate?: string | null;
     eta: string;
     dateOfDelivery: string;
+    status: string;
     items: any[];
     weight: number;
     volume: number;
@@ -678,6 +555,7 @@ export default function PublicTrackerPage() {
         portDate: portDateVal,
         eta: etaDate,
         dateOfDelivery: s.dateOfDelivery || etaDate,
+        status: isItemDeliv ? 'Delivered' : (s.status || 'In Transit'),
         items: [],
         weight: 0,
         volume: 0,
@@ -1051,8 +929,8 @@ export default function PublicTrackerPage() {
                     <div>
                       <label className="block text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
                         {activeTab === 'receipt'
-                          ? 'Enter Receipt / Bill of Lading Number (e.g., REC-1002)'
-                          : 'Enter Container Number (e.g., USI-01 or MSCU1234567)'}
+                          ? 'Enter Receipt Number (e.g., 261220015 or REC-1002)'
+                          : 'Enter 6-Letter Public Code (e.g., MONKS) or Carrier Container No. (e.g., CMAU9267456)'}
                       </label>
                       <div className="relative" ref={suggestionsBoxRef}>
                         <div className="relative flex items-center">
@@ -1070,8 +948,8 @@ export default function PublicTrackerPage() {
                             }}
                             placeholder={
                               activeTab === 'receipt'
-                                ? 'Enter exact Receipt Number (e.g., REC-1002)...'
-                                : 'Enter Container Number (e.g., USI-01 or MSCU1234567)...'
+                                ? 'Enter exact Receipt Number (or 6-letter Public Container Code)...'
+                                : 'Enter Public Code (e.g., MONKS) or Carrier Container No. (e.g., CMAU9267456)...'
                             }
                             className="w-full pl-10 sm:pl-12 pr-28 sm:pr-40 py-3.5 sm:py-4 rounded-xl sm:rounded-2xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-transparent text-base font-semibold text-slate-900 placeholder-slate-400 bg-slate-50"
                             required
@@ -2035,7 +1913,7 @@ export default function PublicTrackerPage() {
                                 <span>Delivered</span>
                               </>
                             ) : (
-                              <span>In Transit</span>
+                              <span>{item.status || 'In Transit'}</span>
                             )}
                           </span>
                         </div>
@@ -2265,7 +2143,7 @@ export default function PublicTrackerPage() {
             </section>
           )}
 
-          {/* 6. Container Search Results (CONTAINER ALIAS, DATE OF DELIVERY) */}
+          {/* 6. Container Search Results (CONTAINER ALIAS, STATUS, DATE OF DELIVERY) */}
           {activeTab === 'container' && containerResult && (() => {
             const isDelivered = Boolean(
               containerResult.isDelivered ||
@@ -2273,6 +2151,7 @@ export default function PublicTrackerPage() {
               (containerResult.status && containerResult.status.toLowerCase().includes('deliver'))
             );
             const deliveryDateVal = containerResult.deliveryDate || (isDelivered ? containerResult.dateOfDelivery : '');
+            const activeStatusText = containerResult.carrierStatusLabel || containerResult.status || 'In Transit';
 
             return (
               <section className="max-w-md mx-auto px-4 sm:px-6 space-y-4">
@@ -2282,12 +2161,30 @@ export default function PublicTrackerPage() {
                     <div className="text-3xl font-black font-mono text-slate-950">
                       <SundayKiteCodeBadge code={containerResult.container} />
                     </div>
-                    {isDelivered && (
+                    {isDelivered ? (
                       <div className="pt-1">
                         <span className="inline-flex items-center space-x-1.5 px-3.5 py-1 rounded-full text-xs font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-300 shadow-xs">
                           <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                           <span>Container Delivered</span>
                         </span>
+                      </div>
+                    ) : (
+                      <div className="pt-1 space-y-1.5">
+                        <span className={`inline-flex items-center space-x-1.5 px-3.5 py-1 rounded-full text-xs font-black uppercase tracking-wider border shadow-xs ${
+                          /clear|arriv/i.test(activeStatusText)
+                            ? 'bg-sky-100 text-sky-900 border-sky-300'
+                            : /tranship|loaded/i.test(activeStatusText)
+                            ? 'bg-indigo-100 text-indigo-900 border-indigo-300'
+                            : 'bg-amber-100 text-amber-900 border-amber-300'
+                        }`}>
+                          <Ship className="w-3.5 h-3.5" />
+                          <span>{activeStatusText}</span>
+                        </span>
+                        {containerResult.currentLocation && (
+                          <div className="text-[11px] font-semibold text-slate-600">
+                            {containerResult.currentLocation}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

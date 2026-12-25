@@ -9,6 +9,7 @@ import { isAnyAuthenticated } from '@/lib/auth';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import {
   decodeSundayKiteContainer,
+  isKs29PublicAirBatchCode,
   maskContainerForPublic,
 } from '@/lib/sundayKiteContainer';
 
@@ -37,24 +38,27 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Container parameter is required' }, { status: 400 });
   }
 
-  // Public tracking page ALWAYS enforces 6-letter SUNDAYKITE code (even if staff cookie is present in same browser)
+  // Public tracking page ALWAYS enforces 6-letter SUNDAYKITE code OR carrier ISO container number (e.g. CMAU9267456, masked in output)
   // unless internal=1 is explicitly passed by an authenticated internal dashboard call.
   const isInternalCall = searchParams.get('internal') === '1' && isAnyAuthenticated(req);
   const skDecoded = decodeSundayKiteContainer(containerQuery);
+  const cleanIsoCandidate = containerQuery.replace(/\s+/g, '').toUpperCase();
+  const isIsoCarrierNumber = /^[A-Z]{4}\d{7}$/.test(cleanIsoCandidate);
+  const isKs29AirLot = isKs29PublicAirBatchCode(containerQuery);
 
-  // STRICT PUBLIC RULE: External / public users can ONLY search by 6-letter SUNDAYKITE salted code.
-  // Raw internal container numbers (USSI-301, USSI-102, 301, etc.) are blocked on public search.
-  if (!isInternalCall && !skDecoded.valid) {
+  // STRICT PUBLIC RULE: External / public users cannot query raw internal USSI-301 / 102 sequences.
+  // They can search via 6-letter SUNDAYKITE code (e.g. MONKS), KS-29 Air code (e.g. DEC 26 01), or 11-char Carrier ISO number.
+  if (!isInternalCall && !skDecoded.valid && !isIsoCarrierNumber && !isKs29AirLot) {
     return NextResponse.json(
       {
         error:
-          'Public container search only accepts the 6-letter Public Container Code. Internal container numbers (e.g. USSI-301) are restricted to internal login.',
+          'Public container search accepts your 6-letter Public Container Code (e.g. MONKS) or 11-character Carrier Container No. (e.g. CMAU9267456). Internal codes like USSI-301 require internal login.',
       },
       { status: 400 }
     );
   }
 
-  const cacheKey = `${isInternalCall ? 'staff' : 'public'}:track:container:sk:v4:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+  const cacheKey = `${isInternalCall ? 'staff' : 'public'}:track:container:sk:v5:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
 
   try {
     const cachedData = await getCache<any>(cacheKey);
@@ -227,9 +231,14 @@ export async function GET(req: NextRequest) {
       remarks: target.remarks || target.containerRemarks,
     }).status;
 
-    // Customer-facing status rule: external customers ONLY ever see 'In Transit' or 'Delivered'.
-    // Multi-stage statuses ('Arrived', 'Processing for Clearance', 'Pending', BOE stages) are strictly internal.
-    const publicSafeStatus = isDelivered ? 'Delivered' : 'In Transit';
+    const carrierVerifiedMeta = !isDelivered ? target.stageTrackingMeta?.carrierVerifiedSchedule : null;
+    const carrierStatusLabel = carrierVerifiedMeta?.statusLabel ? String(carrierVerifiedMeta.statusLabel) : '';
+    const safeLocation = String(
+      carrierVerifiedMeta?.location || target.liveLocation || (computedStatus === 'Loaded in Container' ? 'China Warehouse' : '')
+    ).trim();
+    const displayStatus = isDelivered
+      ? 'Delivered'
+      : carrierStatusLabel || computedStatus || 'In Transit';
 
     const payload = {
       success: true,
@@ -238,12 +247,17 @@ export async function GET(req: NextRequest) {
       containerNumber: isInternalCall ? (target.containerNumber || '') : undefined,
       blNumber: isInternalCall ? (target.blNumber || '') : undefined,
       shippingLine: isInternalCall ? (target.shippingLine || '') : undefined,
+      vesselName: target.vesselName || carrierVerifiedMeta?.vesselName || undefined,
+      shippedFrom: target.shippedFrom || carrierVerifiedMeta?.fromPort || undefined,
+      shippedTo: target.shippedTo || carrierVerifiedMeta?.toRoute || undefined,
+      currentLocation: safeLocation || undefined,
+      carrierStatusLabel: carrierStatusLabel || undefined,
       portDate: isInternalCall ? (portDate || null) : undefined,
       eta: publicEta,
       deliveryDate: formattedDeliveryDate,
       dateOfDelivery: isDelivered ? formattedDeliveryDate : publicEta,
       isDelivered,
-      status: isInternalCall ? computedStatus : publicSafeStatus,
+      status: displayStatus,
       daysToDeliver: target.daysToDeliver ?? null,
       etaUpdatedAt: null,
       remarks: isInternalCall ? (target.remarks || target.containerRemarks || []) : undefined,

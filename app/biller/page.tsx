@@ -3604,8 +3604,14 @@ export default function BillerPortalPage() {
         (foundCont?.status && foundCont.status.toLowerCase().includes('deliver')) ||
         confirmedDeliveredContainers.has(cleanCont)
       );
+      const isKs29AirCont = Boolean(
+        /-AIR$/i.test(foundCont?.container || effectiveContainer) ||
+        /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(String(foundCont?.container || effectiveContainer).trim()) ||
+        /^KS-?29$/i.test(String(foundCont?.warehouse || '')) ||
+        String(foundCont?.shippingLine || '').toUpperCase() === 'AIR'
+      );
 
-      if (!isAlreadyDelivered) {
+      if (!isAlreadyDelivered && !isKs29AirCont) {
         setDeliveryModalContainer(foundCont?.container || effectiveContainer);
         setDeliveryModalReceipt(receiptNo || singleSelectedMarka || effectiveContainer);
         setShowDeliveryModal(true);
@@ -3873,20 +3879,37 @@ export default function BillerPortalPage() {
       const effectiveContainer = singleContainer || containerAlias;
       if (effectiveContainer && effectiveContainer !== 'all') {
         const cleanCont = effectiveContainer.trim();
-        const foundCont = containersList.find(
-          (c: any) =>
-            (c.container && c.container.toLowerCase() === cleanCont.toLowerCase()) ||
-            (c.containerNumber && c.containerNumber.toLowerCase() === cleanCont.toLowerCase())
-        );
-        const isAlreadyDelivered = Boolean(
-          foundCont?.isDelivered ||
-          (foundCont?.status && foundCont.status.toLowerCase().includes('deliver'))
-        );
+        if (Array.isArray(data.autoDeliveredContainers) && data.autoDeliveredContainers.length > 0) {
+          setConfirmedDeliveredContainers((prev) => {
+            const next = new Set(prev);
+            for (const item of data.autoDeliveredContainers) {
+              if (item?.container) next.add(String(item.container).trim().toLowerCase());
+            }
+            return next;
+          });
+          fetchContainers();
+        } else {
+          const foundCont = containersList.find(
+            (c: any) =>
+              (c.container && c.container.toLowerCase() === cleanCont.toLowerCase()) ||
+              (c.containerNumber && c.containerNumber.toLowerCase() === cleanCont.toLowerCase())
+          );
+          const isAlreadyDelivered = Boolean(
+            foundCont?.isDelivered ||
+            (foundCont?.status && foundCont.status.toLowerCase().includes('deliver'))
+          );
+          const isKs29AirCont = Boolean(
+            /-AIR$/i.test(foundCont?.container || cleanCont) ||
+            /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(String(foundCont?.container || cleanCont).trim()) ||
+            /^KS-?29$/i.test(String(foundCont?.warehouse || '')) ||
+            String(foundCont?.shippingLine || '').toUpperCase() === 'AIR'
+          );
 
-        if (!isAlreadyDelivered && !confirmedDeliveredContainers.has(cleanCont.toLowerCase())) {
-          setDeliveryModalContainer(foundCont?.container || cleanCont);
-          setDeliveryModalReceipt(finalReceiptNo || cleanCont);
-          setShowDeliveryModal(true);
+          if (!isAlreadyDelivered && !isKs29AirCont && !confirmedDeliveredContainers.has(cleanCont.toLowerCase())) {
+            setDeliveryModalContainer(foundCont?.container || cleanCont);
+            setDeliveryModalReceipt(finalReceiptNo || cleanCont);
+            setShowDeliveryModal(true);
+          }
         }
       }
 
@@ -5460,10 +5483,36 @@ export default function BillerPortalPage() {
                     (foundCont?.status && foundCont.status.toLowerCase().includes('deliver')) ||
                     confirmedDeliveredContainers.has(activeCont.toLowerCase())
                   );
+                  const isKs29AirCont = Boolean(
+                    /-AIR$/i.test(foundCont?.container || activeCont) ||
+                    /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(String(foundCont?.container || activeCont).trim()) ||
+                    /^KS-?29$/i.test(String(foundCont?.warehouse || '')) ||
+                    String(foundCont?.shippingLine || '').toUpperCase() === 'AIR'
+                  );
                   if (isContDelivered) {
                     return (
                       <div className="px-3.5 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center justify-between gap-2">
                         <span>✓ Container {foundCont?.container || activeCont} is marked Delivered — ready to generate bill for this container &amp; marka.</span>
+                      </div>
+                    );
+                  }
+                  if (isKs29AirCont) {
+                    return (
+                      <div className="px-3.5 py-2.5 rounded-xl bg-cyan-950/60 border border-cyan-500/50 text-cyan-200 text-xs font-bold flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          ✈️ KS-29 Air Container <strong className="font-mono text-white">{foundCont?.container || activeCont}</strong> — will be automatically marked Delivered while generating the bill.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeliveryModalContainer(foundCont?.container || activeCont);
+                            setDeliveryModalReceipt(receiptNo || singleSelectedMarka || activeCont);
+                            setShowDeliveryModal(true);
+                          }}
+                          className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-black transition cursor-pointer"
+                        >
+                          Mark Delivered Now
+                        </button>
                       </div>
                     );
                   }

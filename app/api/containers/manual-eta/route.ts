@@ -20,7 +20,7 @@ import { learnFromUserVerifiedContainerInputs } from '@/lib/etaPredictionModel';
 import { tuneMultiSiteEtaTrackingMlModel } from '@/lib/multiSiteEtaTrackingMl';
 import { notifyWebPushOfContainerUpdate, notifyWebPushOfDelivery } from '@/lib/webPushNotifier';
 import { notifySubscribersOfContainerUpdate, notifyTelegramOfDelivery } from '@/lib/telegramNotifier';
-import { buildEtaAuditRemark, buildHumanEtaLockFields } from '@/lib/etaAuditAndLock';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, buildStatusAuditRemark, checkDeliveredDateChangeLock } from '@/lib/etaAuditAndLock';
 
 export const dynamic = 'force-dynamic';
 
@@ -95,8 +95,15 @@ export async function POST(req: NextRequest) {
       ],
     }).lean();
 
-    const effectiveShippedTo = shippedTo || existingDocs[0]?.shippedTo || '';
-    const existingRemarks = existingDocs[0]?.remarks || existingDocs[0]?.containerRemarks || [];
+    const matchedExistingDoc =
+      (finalContainerNo
+        ? existingDocs.find(
+            (d) => String(d?.containerNumber || '').trim().toUpperCase() === finalContainerNo.toUpperCase()
+          )
+        : null) || existingDocs[0] || null;
+
+    const effectiveShippedTo = shippedTo || matchedExistingDoc?.shippedTo || '';
+    const existingRemarks = matchedExistingDoc?.remarks || matchedExistingDoc?.containerRemarks || [];
     const isRail = isRailOutDestination(effectiveShippedTo, existingRemarks);
     const railInfo = calculateRailTransitInfo(effectiveShippedTo, existingRemarks);
 
@@ -206,13 +213,12 @@ export async function POST(req: NextRequest) {
       updateFields.shippingLine = shippingLine.trim();
     }
 
-    const wasAlreadyDelivered = existingDocs.some((d) =>
-      Boolean(
-        d?.isDelivered ||
-          /^delivered$/i.test(String(d?.status || '')) ||
-          (d?.deliveryDate && String(d.deliveryDate).trim())
-      )
+    const wasAlreadyDelivered = Boolean(
+      matchedExistingDoc?.isDelivered ||
+        /^delivered$/i.test(String(matchedExistingDoc?.status || '')) ||
+        (matchedExistingDoc?.deliveryDate && String(matchedExistingDoc.deliveryDate).trim())
     );
+    const existingDelivDate = String(matchedExistingDoc?.deliveryDate || '').trim();
     const wantsToRevertDelivered =
       wasAlreadyDelivered &&
       (isDelivered === false || Boolean(status && status.trim() && !/deliver/i.test(status.trim())));
@@ -238,18 +244,42 @@ export async function POST(req: NextRequest) {
       (deliveryDate && String(deliveryDate).trim())
     );
 
+    const requestedDelivFormatted =
+      deliveryDate && String(deliveryDate).trim() ? formatReceiptDate(deliveryDate) : '';
+
+    if (preserveExistingDelivered && existingDelivDate && requestedDelivFormatted) {
+      const lockCheck = checkDeliveredDateChangeLock({
+        isAlreadyDelivered: true,
+        existingDeliveryDate: existingDelivDate,
+        requestedDeliveryDate: requestedDelivFormatted,
+        confirmStep1: body?.confirmDeliveryDateChange1 === true,
+        confirmStep2Date: body?.confirmDeliveryDateChange2,
+      });
+      if (!lockCheck.allowed) {
+        return NextResponse.json(
+          {
+            error: lockCheck.reason,
+            requiresDoubleDeliveryDateConfirm: true,
+            existingDeliveryDate: lockCheck.existingDate,
+            requestedDeliveryDate: lockCheck.requestedDate,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     if (isMarkedDelivered) {
       updateFields.isDelivered = true;
       updateFields.status = 'Delivered';
       updateFields.planStatus = 'Delivered';
       updateFields.manualDeliveryConfirmed = true;
-      const cleanDelivDate = deliveryDate
-        ? formatReceiptDate(deliveryDate)
-        : (existingDocs[0]?.deliveryDate || formatReceiptDate(new Date().toISOString().slice(0, 10)));
+      const cleanDelivDate = requestedDelivFormatted
+        ? requestedDelivFormatted
+        : (existingDelivDate || formatReceiptDate(new Date().toISOString().slice(0, 10)));
       updateFields.deliveryDate = cleanDelivDate;
 
       // Calculate days to deliver if loading / start date is available
-      const baseStart = inputLoading || updateFields.startDate || '';
+      const baseStart = inputLoading || updateFields.startDate || matchedExistingDoc?.loadingDate || matchedExistingDoc?.startDate || '';
       if (baseStart && cleanDelivDate) {
         const days = calculateDaysBetween(baseStart, cleanDelivDate);
         if (days !== null && days >= 0) {
@@ -261,6 +291,20 @@ export async function POST(req: NextRequest) {
       updateFields.deliveryDate = '';
       updateFields.daysToDeliver = null;
       updateFields.manualDeliveryConfirmed = false;
+      if (!updateFields.status || /deliver/i.test(updateFields.status)) {
+        updateFields.status = computeContainerStatus({
+          container: effectiveTargetAlias,
+          containerNumber: finalContainerNo || matchedExistingDoc?.containerNumber,
+          isDelivered: false,
+          deliveryDate: '',
+          destinationDate: targetDestDate || matchedExistingDoc?.destinationDate,
+          eta: targetEta || matchedExistingDoc?.eta,
+          rawEta: inputActualEta || matchedExistingDoc?.rawEta,
+          portDate: inputActualEta || matchedExistingDoc?.portDate,
+          shippedTo: effectiveShippedTo,
+          remarks: existingRemarks,
+        }).status;
+      }
     }
 
     let resolvedActual = finalContainerNo;
@@ -386,8 +430,38 @@ export async function POST(req: NextRequest) {
         })
       : null;
 
+    const prevStatusForAudit = matchedExistingDoc?.status || (matchedExistingDoc?.isDelivered ? 'Delivered' : '');
+    const nextStatusForAudit = updateFields.status || prevStatusForAudit;
+    const autoStatusAuditRemark = buildStatusAuditRemark({
+      prevStatus: prevStatusForAudit,
+      newStatus: nextStatusForAudit,
+      changedBy: modifiedBy,
+      changedByRole: modifiedByRole,
+      through: 'Manual ETA Portal',
+      at: now,
+      extraNote:
+        isMarkedDelivered && updateFields.deliveryDate
+          ? `Delivery Date: ${updateFields.deliveryDate}`
+          : remarkToPush?.remarks || '',
+    });
+
+    const deliveryDateAuditRemark =
+      preserveExistingDelivered &&
+      existingDelivDate &&
+      requestedDelivFormatted &&
+      existingDelivDate !== requestedDelivFormatted
+        ? {
+            date: now.toISOString().slice(0, 10),
+            remarks: `[Delivery Date Changed (2x Confirmed)] Was: ${existingDelivDate} ➔ New: ${requestedDelivFormatted} | User: ${modifiedBy} (${modifiedByRole}) | Through: Manual ETA Portal`,
+            createdAt: now,
+            createdBy: `${modifiedBy} via Manual ETA Portal`,
+          }
+        : null;
+
     const remarksToPush: any[] = [];
     if (autoEtaAuditRemark) remarksToPush.push(autoEtaAuditRemark);
+    if (autoStatusAuditRemark) remarksToPush.push(autoStatusAuditRemark);
+    if (deliveryDateAuditRemark) remarksToPush.push(deliveryDateAuditRemark);
     if (remarkToPush) remarksToPush.push(remarkToPush);
 
     const containerUpdateOps: any = {
@@ -404,42 +478,44 @@ export async function POST(req: NextRequest) {
       containerUpdateOps.$push = { remarks: { $each: remarksToPush } };
     }
 
+    const primaryContainerFilter = matchedExistingDoc?._id
+      ? { _id: matchedExistingDoc._id }
+      : {
+          $or: [
+            { container: regex },
+            { container: effectiveTargetAlias },
+            ...(finalContainerNo ? [{ containerNumber: finalContainerNo }] : []),
+          ],
+        };
+
     const savedContainer = await Container.findOneAndUpdate(
-      {
-        $or: [
-          { container: regex },
-          { container: effectiveTargetAlias },
-          ...(finalContainerNo ? [{ containerNumber: finalContainerNo }] : []),
-        ],
-      },
+      primaryContainerFilter,
       containerUpdateOps,
       { upsert: true, new: true }
     );
 
-    // Also link and update all sibling containers sharing the same actual container number or B/L number
-    if (resolvedActual || resolvedBL || targetAliases.size > 1) {
+    // Also link and update active non-archived sibling containers sharing the same Actual Container No. or B/L No.
+    // Never overwrite historical delivered containers belonging to a different carrier containerNumber.
+    const siblingMatchOr: any[] = [];
+    if (resolvedActual) siblingMatchOr.push({ containerNumber: resolvedActual });
+    if (resolvedBL) siblingMatchOr.push({ blNumber: resolvedBL });
+
+    if (siblingMatchOr.length > 0) {
       const siblingUpdateFields: any = { ...updateFields };
       delete siblingUpdateFields.container; // Preserve each sibling's own unique plan alias
 
       await Container.updateMany(
         {
           _id: { $ne: savedContainer?._id },
-          $or: linkedContainerOrQuery,
+          $or: siblingMatchOr,
         },
-        { $set: siblingUpdateFields }
+        remarksToPush.length > 0
+          ? { $set: siblingUpdateFields, $push: { remarks: { $each: remarksToPush } } }
+          : { $set: siblingUpdateFields }
       ).catch(() => {});
     }
 
     if (remarksToPush.length > 0) {
-      // Push day-wise & ETA audit remarks to all linked sibling containers and shipments
-      await Container.updateMany(
-        {
-          _id: { $ne: savedContainer?._id },
-          $or: linkedContainerOrQuery,
-        },
-        { $push: { remarks: { $each: remarksToPush } } }
-      ).catch(() => {});
-
       await Shipment.updateMany(
         { $or: linkedContainerOrQuery },
         { $push: { containerRemarks: { $each: remarksToPush } } }
@@ -563,6 +639,8 @@ export async function POST(req: NextRequest) {
       startDate: inputLoading || savedContainer?.startDate || undefined,
       shippedTo: updateFields.shippedTo || savedContainer?.shippedTo || undefined,
       status: updateFields.status || savedContainer?.status || 'In Transit',
+      isDelivered: Boolean(savedContainer?.isDelivered ?? updateFields.isDelivered),
+      deliveryDate: savedContainer?.deliveryDate ?? updateFields.deliveryDate ?? '',
       etaUpdatedAt: now.toISOString(),
       updatedCount: updateResult.modifiedCount,
       remarks: savedContainer?.remarks || [],

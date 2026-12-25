@@ -3,7 +3,7 @@ import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
 import ClearanceVectorDoc from '@/models/ClearanceVectorDoc';
-import { buildEtaAuditRemark, buildHumanEtaLockFields, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, buildStatusAuditRemark, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import {
   getAdminTokenFromRequest,
   isOperationsHeadAuthenticated,
@@ -245,33 +245,50 @@ export async function POST(req: NextRequest) {
       setUpdates.etaUpdatedAt = now;
     }
 
+    const boeStatusAuditRemark = buildStatusAuditRemark({
+      prevStatus: doc.boeStatus || 'Pending Filing',
+      newStatus: setUpdates.boeStatus,
+      changedBy: auth.username,
+      changedByRole: auth.role,
+      through: 'Clearance Portal (BOE Tracker)',
+      at: now,
+      extraNote: setUpdates.boeNumber || doc.boeNumber ? `BOE #${setUpdates.boeNumber || doc.boeNumber}` : undefined,
+    });
+
+    const clearanceRemarksToPush: any[] = [];
+    if (etaAuditRemark) clearanceRemarksToPush.push(etaAuditRemark);
+    if (boeStatusAuditRemark) clearanceRemarksToPush.push(boeStatusAuditRemark);
+
     const containerOp: Record<string, any> = { $set: setUpdates };
-    if (etaAuditRemark) {
-      containerOp.$push = { remarks: etaAuditRemark };
+    if (clearanceRemarksToPush.length > 0) {
+      containerOp.$push = { remarks: { $each: clearanceRemarksToPush } };
     }
 
     await Container.updateOne({ _id: doc._id }, containerOp);
 
-    if (etaAuditRemark && doc.container) {
-      await Shipment.updateMany(
-        { container: doc.container },
-        {
-          $set: {
-            eta: setUpdates.eta,
-            etaUpdatedAt: now,
-            previousEta: doc.eta || 'Pending',
-            ...(explicitHumanEta
-              ? buildHumanEtaLockFields({
-                  username: auth.username,
-                  role: auth.role,
-                  source: 'Clearance Portal (BOE Tracker)',
-                  now,
-                })
-              : {}),
-          },
-          $push: { containerRemarks: etaAuditRemark },
+    if (clearanceRemarksToPush.length > 0 && doc.container) {
+      const shipmentSet: Record<string, any> = {};
+      if (etaAuditRemark) {
+        shipmentSet.eta = setUpdates.eta;
+        shipmentSet.etaUpdatedAt = now;
+        shipmentSet.previousEta = doc.eta || 'Pending';
+        if (explicitHumanEta) {
+          Object.assign(
+            shipmentSet,
+            buildHumanEtaLockFields({
+              username: auth.username,
+              role: auth.role,
+              source: 'Clearance Portal (BOE Tracker)',
+              now,
+            })
+          );
         }
-      ).catch(() => {});
+      }
+      const shipOp: Record<string, any> = {
+        $push: { containerRemarks: { $each: clearanceRemarksToPush } },
+      };
+      if (Object.keys(shipmentSet).length > 0) shipOp.$set = shipmentSet;
+      await Shipment.updateMany({ container: doc.container }, shipOp).catch(() => {});
     }
     const updatedDoc = await Container.findById(doc._id).lean();
     const record = formatBoeClearanceRecord(updatedDoc);

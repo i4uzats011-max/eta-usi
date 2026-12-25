@@ -743,6 +743,16 @@ export async function resolveMultiSiteEtaWithMl(params: {
   bypassCache?: boolean;
   cachedFindTeuData?: ILiveFindTeuResult | null;
   cachedHmmData?: ILiveHmmScheduleResult | null;
+  carrierVerifiedSchedule?: {
+    podEtaYmd?: string;
+    podKey?: string;
+    podName?: string;
+    hub?: string;
+    location?: string;
+    statusLabel?: string;
+    vesselName?: string;
+    inChinaOrTransshipment?: boolean;
+  } | null;
 }) {
   const state = await getMultiSiteEtaTrackingMlState().catch(() => null);
   const rawNumber = String(params.containerNumber || '').trim().toUpperCase();
@@ -917,13 +927,14 @@ export async function resolveMultiSiteEtaWithMl(params: {
             };
           }
           if (site.sourceKey === 'FINDTEU_GLOBAL' && liveFindTeuData) {
+            const hasLiveFt = Boolean(liveFindTeuData.found && liveFindTeuData.toPortDateYmd);
             return {
               sourceKey: site.sourceKey,
               host: site.host,
               url: site.url,
-              reachable: true,
-              status: 200,
-              weight: 1.30,
+              reachable: hasLiveFt,
+              status: hasLiveFt ? 200 : 404,
+              weight: hasLiveFt ? 1.30 : 0.25,
               extractedDates: liveFindTeuData.toPortDateYmd ? [liveFindTeuData.toPortDateYmd] : [],
               phase: 'EXTERNAL_PRE_LDB' as const,
             };
@@ -1018,6 +1029,13 @@ export async function resolveMultiSiteEtaWithMl(params: {
 
   // Collect candidate dates across 3 External Websites + Carrier API + ML Ocean Ensemble -> THEN LDB Actual Ground Truth
   const portalDateVotes: Array<{ sourceKey: string; dateYmd: string; weight: number }> = [];
+  if (params.carrierVerifiedSchedule?.podEtaYmd && /^\d{4}-\d{2}-\d{2}/.test(params.carrierVerifiedSchedule.podEtaYmd)) {
+    portalDateVotes.push({
+      sourceKey: `${inferredCarrier}_CARRIER_VERIFIED`,
+      dateYmd: params.carrierVerifiedSchedule.podEtaYmd.slice(0, 10),
+      weight: 1.55,
+    });
+  }
   if (params.actualLdbSeaPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.actualLdbSeaPortDate)) {
     portalDateVotes.push({
       sourceKey: 'LDB_RAILWAY',
@@ -1047,14 +1065,19 @@ export async function resolveMultiSiteEtaWithMl(params: {
       weight: 1.20,
     });
   }
-  // Only include stored dbPortDate when no live FindTEU / LDB date contradicted it (prevents stale +22d heuristic from outvoting live schedule!)
+  const hasAuthoritativeLiveDate = Boolean(
+    params.carrierVerifiedSchedule?.podEtaYmd ||
+      liveHmmData?.dischargingPortArrivalYmd ||
+      liveFindTeuData?.toPortDateYmd ||
+      params.actualLdbSeaPortDate
+  );
+  // Only include stored dbPortDate when no live external / carrier-verified / LDB schedule contradicted it
   if (
     params.dbPortDate &&
     /^\d{4}-\d{2}-\d{2}/.test(params.dbPortDate) &&
-    !liveFindTeuData?.toPortDateYmd &&
-    (!params.actualLdbSeaPortDate || params.dbPortDate.slice(0, 10) <= params.actualLdbSeaPortDate.slice(0, 10))
+    !hasAuthoritativeLiveDate
   ) {
-    portalDateVotes.push({ sourceKey: inferredCarrier, dateYmd: params.dbPortDate.slice(0, 10), weight: 0.92 });
+    portalDateVotes.push({ sourceKey: inferredCarrier, dateYmd: params.dbPortDate.slice(0, 10), weight: 0.72 });
   }
   for (const p of reachableExternalSites) {
     if (p.extractedDates.length > 0 && p.sourceKey !== 'FINDTEU_GLOBAL') {
@@ -1064,12 +1087,12 @@ export async function resolveMultiSiteEtaWithMl(params: {
   if (
     params.mlPredictedPortDate &&
     /^\d{4}-\d{2}-\d{2}/.test(params.mlPredictedPortDate) &&
-    !liveFindTeuData?.toPortDateYmd
+    !hasAuthoritativeLiveDate
   ) {
     portalDateVotes.push({
       sourceKey: 'ML_CARRIER_LANE_ENSEMBLE',
       dateYmd: params.mlPredictedPortDate.slice(0, 10),
-      weight: 0.88,
+      weight: 0.68,
     });
   }
 
@@ -1077,6 +1100,9 @@ export async function resolveMultiSiteEtaWithMl(params: {
     liveHmmData?.loadingPortDepartureYmd || liveFindTeuData?.fromDateYmd || params.loadingDate;
 
   const fallbackAnchorYmd =
+    (params.carrierVerifiedSchedule?.podEtaYmd && /^\d{4}-\d{2}-\d{2}/.test(params.carrierVerifiedSchedule.podEtaYmd)
+      ? params.carrierVerifiedSchedule.podEtaYmd.slice(0, 10)
+      : '') ||
     (params.actualLdbSeaPortDate && /^\d{4}-\d{2}-\d{2}/.test(params.actualLdbSeaPortDate)
       ? params.actualLdbSeaPortDate.slice(0, 10)
       : '') ||
@@ -1096,21 +1122,25 @@ export async function resolveMultiSiteEtaWithMl(params: {
     fallbackDateYmd: fallbackAnchorYmd,
   });
 
+  const externalSitesWithDates = reachableExternalSites.filter((p) => p.extractedDates.length > 0).length;
   const consensusStatus:
     | 'TRIPLE_3_OF_3_VERIFIED'
     | 'MAJORITY_2_OF_3_VERIFIED'
     | 'CONFLICT_OUTVOTED_2_TO_1'
-    | 'TRIPLE_WEIGHTED_MEDIAN' = params.ldbStaleFiltered
+    | 'TRIPLE_WEIGHTED_MEDIAN'
+    | 'UNCONFIRMED_HEURISTIC' = params.ldbStaleFiltered
     ? 'CONFLICT_OUTVOTED_2_TO_1'
+    : !hasAuthoritativeLiveDate && externalSitesWithDates === 0
+    ? 'UNCONFIRMED_HEURISTIC'
     : dateConsensus.resolutionRule === 'UNANIMOUS_3_OF_3'
     ? 'TRIPLE_3_OF_3_VERIFIED'
-    : reachableDistinctSites.length >= 3 || dateConsensus.resolutionRule === 'MAJORITY_2_OF_3'
+    : externalSitesWithDates >= 2 || dateConsensus.resolutionRule === 'MAJORITY_2_OF_3'
     ? 'MAJORITY_2_OF_3_VERIFIED'
     : 'TRIPLE_WEIGHTED_MEDIAN';
 
   // 3. Failure-Recovery & Post-LDB Reconciliation
   const needsRecovery = Boolean(params.isLessorBox || !params.ldbFound || !params.dbPortDate);
-  let recoveredPortDate = params.actualLdbSeaPortDate || dateConsensus.consensusDateYmd || fallbackAnchorYmd;
+  let recoveredPortDate = params.carrierVerifiedSchedule?.podEtaYmd || params.actualLdbSeaPortDate || dateConsensus.consensusDateYmd || fallbackAnchorYmd;
   if (!recoveredPortDate && params.loadingDate) {
     const ld = parseReceiptDate(params.loadingDate);
     if (ld && !isNaN(ld.getTime())) {
@@ -1122,13 +1152,17 @@ export async function resolveMultiSiteEtaWithMl(params: {
   const recoveryMethod = `3_EXT_SITES_THEN_LDB_${consensusStatus}(${extSite1Summary} + ${extSite2Summary} + ${extSite3Summary} ➔ ${ldbSite4Summary})`;
 
   const confidencePct =
-    params.ldbFound && reachableExternalSites.length >= 2
+    params.carrierVerifiedSchedule?.podEtaYmd
+      ? 98
+      : params.ldbFound && externalSitesWithDates >= 2
       ? 99
-      : reachableDistinctSites.length >= 3
+      : externalSitesWithDates >= 3
       ? 97
-      : reachableDistinctSites.length === 2
-      ? 94
-      : 90;
+      : externalSitesWithDates >= 1 && params.ldbFound
+      ? 92
+      : externalSitesWithDates >= 1
+      ? 86
+      : 68;
 
   const canAdaptBaseline =
     Number(state?.cumulativeIterations || 0) >= 25 &&

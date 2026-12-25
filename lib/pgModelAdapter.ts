@@ -508,6 +508,8 @@ function applyModelBusinessHooks(collectionName: string, doc: any): any {
     const computed = computeContainerStatus({
       container: d.container,
       containerNumber: d.containerNumber,
+      warehouse: d.warehouse,
+      shippingLine: d.shippingLine,
       isDelivered: d.isDelivered,
       deliveryDate: d.deliveryDate,
       status: d.status,
@@ -521,6 +523,7 @@ function applyModelBusinessHooks(collectionName: string, doc: any): any {
     d.status = computed.status;
     if (d.planStatus && d.planStatus !== 'Delivered') {
       if (computed.status === 'Delivered') d.planStatus = 'Delivered';
+      else if (computed.status === 'Loaded in Container') d.planStatus = 'Loaded in Container';
       else if (hasActualContainerNumber(d.containerNumber, d.container)) d.planStatus = 'In Transit';
       else d.planStatus = 'Planning';
     }
@@ -577,7 +580,8 @@ function applyModelBusinessHooks(collectionName: string, doc: any): any {
           d.status = 'Received in Warehouse';
           d.stockstatus = 'In Stock';
         } else {
-          d.status = 'Fully Loaded';
+          const whNorm = String(d.warehouse || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+          d.status = whNorm === 'KS29' || whNorm === 'GZSEA' ? 'Loaded in Container' : 'Fully Loaded';
           d.stockstatus = 'Dispatched';
         }
       }

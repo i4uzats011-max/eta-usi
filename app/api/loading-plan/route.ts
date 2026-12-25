@@ -11,7 +11,8 @@ import { parseMetricNumber } from '@/lib/metricUtils';
 import { invalidateContainerCache } from '@/lib/redis';
 import { notifyWebPushOfGoodsLoaded } from '@/lib/webPushNotifier';
 import { notifyTelegramOfGoodsLoaded } from '@/lib/telegramNotifier';
-import { buildEtaAuditRemark, buildHumanEtaLockFields, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { buildEtaAuditRemark, buildHumanEtaLockFields, buildStatusAuditRemark, checkDeliveredDateChangeLock, getIstYmdFromDate, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { getWarehouseGroupRegexes, recomputeWarehouseReceiptsFromShipments } from '@/lib/warehouseStockReconciler';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -348,12 +349,13 @@ export async function POST(req: NextRequest) {
       }
 
       // Self-heal and dynamically calculate actual loaded quantity strictly from shipments of THIS warehouse receipt
+      const whGroupRx = getWarehouseGroupRegexes(whReceipt.warehouse);
       const activeShipmentsForReceipt = await Shipment.find({
         $or: [
           { receiptId: whReceipt._id },
           {
             receipt: new RegExp(`^${cleanReceipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-            warehouse: new RegExp(`^${(whReceipt.warehouse || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+            warehouse: whGroupRx.length > 0 ? { $in: whGroupRx } : new RegExp(`^${(whReceipt.warehouse || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
           },
         ],
       }).lean();
@@ -443,9 +445,28 @@ export async function POST(req: NextRequest) {
       });
 
       // Container status: Pending until actual containerNumber is entered, else computed status
-      targetContainer.status = computeContainerStatus(targetContainer).status;
+      const prevAddItemStatus = targetContainer.status || '';
+      const computedAddStatus = computeContainerStatus(targetContainer).status;
+      targetContainer.status = computedAddStatus;
       if (!targetContainer.planStatus || targetContainer.planStatus === 'Planning' || targetContainer.planStatus === 'Pending') {
         targetContainer.planStatus = hasActualContainerNumber(targetContainer.containerNumber, targetContainer.container) ? 'In Transit' : 'Planning';
+      }
+      const addUser = getAuthenticatedUser(req);
+      const addStatusRemark = buildStatusAuditRemark({
+        prevStatus: prevAddItemStatus,
+        newStatus: computedAddStatus,
+        changedBy: addUser?.username || 'admin',
+        changedByRole: addUser?.role || 'admin',
+        through: 'Loading Plan (Add Receipt)',
+        extraNote: `Receipt #${cleanReceipt}`,
+      });
+      if (addStatusRemark) {
+        if (!Array.isArray(targetContainer.remarks)) targetContainer.remarks = [];
+        targetContainer.remarks.push(addStatusRemark);
+        await Shipment.updateMany(
+          { container: targetContainer.container },
+          { $push: { containerRemarks: addStatusRemark } }
+        ).catch(() => {});
       }
 
       // 4. Update Warehouse Receipt loaded & remaining quantities, CBM, and weight for this specific warehouse receipt
@@ -608,19 +629,21 @@ export async function POST(req: NextRequest) {
           receipt: new RegExp(`^${receiptNum.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
         };
         if (shipment.warehouse) {
-          whFilter.warehouse = new RegExp(`^${shipment.warehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+          const whGroupRx = getWarehouseGroupRegexes(shipment.warehouse);
+          whFilter.warehouse = whGroupRx.length > 0 ? { $in: whGroupRx } : new RegExp(`^${shipment.warehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
         }
         whReceipt = await WarehouseReceipt.findOne(whFilter);
       }
 
       if (whReceipt) {
         // Recalculate actual loaded quantity from remaining matching shipments for THIS warehouse receipt
+        const whGroupRx = getWarehouseGroupRegexes(whReceipt.warehouse);
         const remainingShipments = await Shipment.find({
           $or: [
             { receiptId: whReceipt._id },
             {
               receipt: new RegExp(`^${whReceipt.receipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-              warehouse: new RegExp(`^${(whReceipt.warehouse || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+              warehouse: whGroupRx.length > 0 ? { $in: whGroupRx } : new RegExp(`^${(whReceipt.warehouse || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
             },
           ],
         }).lean();
@@ -727,7 +750,8 @@ export async function POST(req: NextRequest) {
             receipt: new RegExp(`^${(s.receipt || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
           };
           if (s.warehouse) {
-            whFilter.warehouse = new RegExp(`^${s.warehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+            const whGroupRx = getWarehouseGroupRegexes(s.warehouse);
+            whFilter.warehouse = whGroupRx.length > 0 ? { $in: whGroupRx } : new RegExp(`^${s.warehouse.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
           }
           whReceipt = await WarehouseReceipt.findOne(whFilter);
         }
@@ -739,36 +763,10 @@ export async function POST(req: NextRequest) {
       }
 
       // Recalculate each affected warehouse receipt strictly from its remaining shipments
-      for (const rId of Array.from(affectedReceiptIds)) {
-        const whReceipt = await WarehouseReceipt.findById(rId);
-        if (whReceipt) {
-          const remainingShipments = await Shipment.find({
-            $or: [
-              { receiptId: whReceipt._id },
-              {
-                receipt: new RegExp(`^${whReceipt.receipt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-                warehouse: new RegExp(`^${(whReceipt.warehouse || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
-              },
-            ],
-          }).lean();
-          const actualLoaded = remainingShipments.reduce(
-            (sum: number, s: any) => sum + (parseInt(String(s.quantity || 0), 10) || 0),
-            0
-          );
-          whReceipt.loadedQuantity = actualLoaded;
-          whReceipt.remainingQuantity = Math.max(0, (whReceipt.quantity || 0) - actualLoaded);
-          if (whReceipt.loadedQuantity <= 0) {
-            whReceipt.status = 'Received in Warehouse';
-            whReceipt.stockstatus = 'In Stock';
-          } else if (whReceipt.loadedQuantity >= (whReceipt.quantity || 0)) {
-            whReceipt.status = 'Fully Loaded';
-            whReceipt.stockstatus = 'Dispatched';
-          } else {
-            whReceipt.status = 'Partially Loaded';
-            whReceipt.stockstatus = 'Partially Dispatched';
-          }
-          await whReceipt.save();
-        }
+      if (affectedReceiptIds.size > 0) {
+        await recomputeWarehouseReceiptsFromShipments({
+          receiptIds: Array.from(affectedReceiptIds),
+        });
       }
 
       await Container.findOneAndUpdate(
@@ -836,6 +834,7 @@ export async function POST(req: NextRequest) {
       }
 
       const oldFinalizeEta = targetContainer.eta || targetContainer.destinationDate || '';
+      const oldFinalizeStatus = targetContainer.status || '';
       let trackingEta = targetContainer.eta || 'Pending';
       let trackingRawEta = targetContainer.rawEta || '';
       const trackingStatus = computeContainerStatus({
@@ -907,9 +906,21 @@ export async function POST(req: NextRequest) {
               at: now,
             })
           : null;
-      if (finalizeEtaAuditRemark) {
+      const finalizeRemarksToPush: any[] = [];
+      if (finalizeEtaAuditRemark) finalizeRemarksToPush.push(finalizeEtaAuditRemark);
+      const finalizeStatusAuditRemark = buildStatusAuditRemark({
+        prevStatus: oldFinalizeStatus,
+        newStatus: trackingStatus,
+        changedBy: modifiedBy,
+        changedByRole: modifiedByRole,
+        through: 'Loading Plan Finalize & Allot',
+        at: now,
+      });
+      if (finalizeStatusAuditRemark) finalizeRemarksToPush.push(finalizeStatusAuditRemark);
+
+      if (finalizeRemarksToPush.length > 0) {
         if (!Array.isArray(targetContainer.remarks)) targetContainer.remarks = [];
-        targetContainer.remarks.push(finalizeEtaAuditRemark);
+        targetContainer.remarks.push(...finalizeRemarksToPush);
       }
       await targetContainer.save();
 
@@ -945,8 +956,8 @@ export async function POST(req: NextRequest) {
 
       const updateResult = await Shipment.updateMany(
         { container: targetContainer.container },
-        finalizeEtaAuditRemark
-          ? { $set: updateShipmentPayload, $push: { containerRemarks: finalizeEtaAuditRemark } }
+        finalizeRemarksToPush.length > 0
+          ? { $set: updateShipmentPayload, $push: { containerRemarks: { $each: finalizeRemarksToPush } } }
           : { $set: updateShipmentPayload }
       );
 
@@ -1026,28 +1037,45 @@ export async function POST(req: NextRequest) {
       }).status;
       const restoredPlanStatus = hasActualContainerNumber(targetContainer.containerNumber, targetContainer.container) ? 'Finalized' : 'Planning';
 
+      const undoAuthUser = getAuthenticatedUser(req);
+      const prevUnmarkStatus = targetContainer.status || (wasDelivered ? 'Delivered' : '');
+      const unmarkStatusRemark = buildStatusAuditRemark({
+        prevStatus: prevUnmarkStatus,
+        newStatus: restoredStatus,
+        changedBy: undoAuthUser?.username || 'admin',
+        changedByRole: undoAuthUser?.role || 'admin',
+        through: 'Loading Plan (Unmark Delivered)',
+        extraNote: targetContainer.deliveryDate ? `Previous Delivery Date: ${targetContainer.deliveryDate}` : '',
+      });
+
       // Revert container document
       targetContainer.deliveryDate = '';
       targetContainer.daysToDeliver = null;
       targetContainer.isDelivered = false;
       targetContainer.status = restoredStatus;
       targetContainer.planStatus = restoredPlanStatus;
+      if (unmarkStatusRemark) {
+        if (!Array.isArray(targetContainer.remarks)) targetContainer.remarks = [];
+        targetContainer.remarks.push(unmarkStatusRemark);
+      }
       await targetContainer.save();
 
       // Revert all shipments under this container
       const containerShipments = await Shipment.find({ container: targetContainer.container });
       const shipIds = containerShipments.map((s) => s._id);
       if (shipIds.length > 0) {
+        const unmarkShipOp: any = {
+          $set: {
+            deliveryDate: '',
+            daysToDeliver: null,
+            isDelivered: false,
+            status: restoredStatus,
+          },
+        };
+        if (unmarkStatusRemark) unmarkShipOp.$push = { containerRemarks: unmarkStatusRemark };
         await Shipment.updateMany(
           { _id: { $in: shipIds } },
-          {
-            $set: {
-              deliveryDate: '',
-              daysToDeliver: null,
-              isDelivered: false,
-              status: restoredStatus,
-            },
-          }
+          unmarkShipOp
         );
       }
 
@@ -1162,12 +1190,21 @@ export async function POST(req: NextRequest) {
           /deliver/i.test(String(targetContainer.status || '')) ||
           (targetContainer.deliveryDate && String(targetContainer.deliveryDate).trim())
       );
-      const undoWord = String(body?.confirmUndeliverText || '').trim();
-      if (wasDelivered && !/^undeliver(?:ed)?$/i.test(undoWord)) {
+      const prevLpDeliveryDate = String(targetContainer.deliveryDate || '').trim();
+      const lpDateLock = checkDeliveredDateChangeLock({
+        isAlreadyDelivered: wasDelivered,
+        existingDeliveryDate: prevLpDeliveryDate,
+        requestedDeliveryDate: cleanDeliveryDate,
+        confirmStep1: body?.confirmDeliveryDateChange1 === true,
+        confirmStep2Date: body?.confirmDeliveryDateChange2,
+      });
+      if (!lpDateLock.allowed) {
         return NextResponse.json(
           {
-            error: `Confirmation word required: type "UNDELIVERED" in the prompt to revert delivered container '${targetContainer.container}' back to Undelivered.`,
-            requiresUndeliverWord: true,
+            error: lpDateLock.reason,
+            requiresDoubleDeliveryDateConfirm: true,
+            existingDeliveryDate: lpDateLock.existingDate,
+            requestedDeliveryDate: lpDateLock.requestedDate,
           },
           { status: 400 }
         );
@@ -1231,27 +1268,55 @@ export async function POST(req: NextRequest) {
       }
 
       const isAllDelivered = toExcludeShipments.length === 0;
+      const delivUser = getAuthenticatedUser(req);
+      const delivNow = new Date();
+      const nextLpStatus = isAllDelivered ? 'Delivered' : 'Partially Delivered';
+      const lpRemarksToPush: any[] = [];
+      const lpStatusRemark = buildStatusAuditRemark({
+        prevStatus: targetContainer.status || '',
+        newStatus: nextLpStatus,
+        changedBy: delivUser?.username || 'admin',
+        changedByRole: delivUser?.role || 'admin',
+        through: 'Loading Plan (Mark Delivered)',
+        at: delivNow,
+        extraNote: `Delivery Date: ${cleanDeliveryDate}`,
+      });
+      if (lpStatusRemark) lpRemarksToPush.push(lpStatusRemark);
+      if (wasDelivered && prevLpDeliveryDate && prevLpDeliveryDate !== cleanDeliveryDate) {
+        lpRemarksToPush.push({
+          date: getIstYmdFromDate(delivNow),
+          remarks: `[Delivery Date Changed (2x Confirmed)] Was: ${prevLpDeliveryDate} ➔ New: ${cleanDeliveryDate} | User: ${delivUser?.username || 'admin'}`,
+          createdAt: delivNow,
+          createdBy: `${delivUser?.username || 'admin'} via Loading Plan`,
+        });
+      }
 
       // Update Container
       targetContainer.deliveryDate = cleanDeliveryDate;
       targetContainer.daysToDeliver = daysToDeliver;
       targetContainer.isDelivered = isAllDelivered;
-      targetContainer.status = isAllDelivered ? 'Delivered' : 'Partially Delivered';
+      targetContainer.status = nextLpStatus;
       targetContainer.planStatus = isAllDelivered ? 'Delivered' : 'Partially Delivered';
+      if (lpRemarksToPush.length > 0) {
+        if (!Array.isArray(targetContainer.remarks)) targetContainer.remarks = [];
+        targetContainer.remarks.push(...lpRemarksToPush);
+      }
       await targetContainer.save();
 
       // Update Delivered Shipments
       const deliverIds = toDeliverShipments.map((s) => s._id);
+      const shipDeliverOp: any = {
+        $set: {
+          deliveryDate: cleanDeliveryDate,
+          daysToDeliver,
+          isDelivered: true,
+          status: 'Delivered',
+        },
+      };
+      if (lpRemarksToPush.length > 0) shipDeliverOp.$push = { containerRemarks: { $each: lpRemarksToPush } };
       await Shipment.updateMany(
         { _id: { $in: deliverIds } },
-        {
-          $set: {
-            deliveryDate: cleanDeliveryDate,
-            daysToDeliver,
-            isDelivered: true,
-            status: 'Delivered',
-          },
-        }
+        shipDeliverOp
       );
 
       // If any shipments were excluded, ensure they remain in transit / pending

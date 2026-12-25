@@ -29,6 +29,7 @@ import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { ensureWarehouseEntryDbPriorsLoaded, evaluateWarehouseEntryAnomaly } from '@/lib/warehouseEntryMlModel';
 import { computeReceiptUniqueKey, formatReceiptUniqueLabel } from '@/lib/receiptUniqueKey';
 import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
+import { canonicalWarehouseGroup } from '@/lib/warehouseStockReconciler';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -181,7 +182,7 @@ export async function GET(req: NextRequest) {
         containerMapById.get(idKey)!.push(entry);
       }
       if (s.receipt && s.warehouse) {
-        const compositeKey = `${s.warehouse.trim().toLowerCase()}___${s.receipt.trim().toUpperCase()}`;
+        const compositeKey = `${canonicalWarehouseGroup(s.warehouse)}___${s.receipt.trim().toUpperCase()}`;
         if (!containerMapByWarehouseAndNum.has(compositeKey)) containerMapByWarehouseAndNum.set(compositeKey, []);
         containerMapByWarehouseAndNum.get(compositeKey)!.push(entry);
       }
@@ -189,13 +190,13 @@ export async function GET(req: NextRequest) {
 
     const enhancedReceipts = receipts.map((r: any) => {
       const idKey = String(r._id);
-      const rWh = (r.warehouse || '').trim().toLowerCase();
-      const compositeKey = `${rWh}___${(r.receipt || '').trim().toUpperCase()}`;
+      const rWhGroup = canonicalWarehouseGroup(r.warehouse);
+      const compositeKey = `${rWhGroup}___${(r.receipt || '').trim().toUpperCase()}`;
 
       let rawContainers = containerMapById.get(idKey);
-      // Filter out any cross-warehouse contamination if rawContainers has mismatching warehouse
-      if (rawContainers && rWh) {
-        rawContainers = rawContainers.filter((c) => !c.warehouse || c.warehouse.trim().toLowerCase() === rWh);
+      // Filter out any cross-warehouse contamination while matching canonical warehouse aliases (RS-21=GZ=Guangzhou, AS-14=YW=Yiwu)
+      if (rawContainers && rWhGroup) {
+        rawContainers = rawContainers.filter((c) => !c.warehouse || canonicalWarehouseGroup(c.warehouse) === rWhGroup);
       }
       const containers = (rawContainers && rawContainers.length > 0)
         ? rawContainers

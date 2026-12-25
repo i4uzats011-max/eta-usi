@@ -9,6 +9,7 @@ import {
   hasActualContainerNumber,
   ContainerStatusLabel,
 } from '@/lib/containerStatus';
+import { isKs29AirContainerRecord } from '@/lib/ks29AirWorkflow';
 
 export interface ContainerStatusAuditItem {
   container: string;
@@ -113,15 +114,31 @@ export async function reconcileContainerStatusesAndFutureEtas(options?: {
 
     // Case B: Non-delivered active container -> sync workflow status cleanly (never setting Delivered!)
     if (!isCurrentlyMarkedDelivered) {
+      // KS-29 Air Cargo workflow keeps un-billed air containers in Stage 2 ('Loaded in Container') until Biller marks Delivered
+      if (isKs29AirContainerRecord(c)) {
+        continue;
+      }
       const wf = evaluateNonDeliveredWorkflowStatus(c, todayIst);
       if (String(c.status || '').trim() !== wf.lawfulStatus) {
+        const { buildStatusAuditRemark } = await import('@/lib/etaAuditAndLock');
+        const autoRemark = buildStatusAuditRemark({
+          prevStatus: c.status || '',
+          newStatus: wf.lawfulStatus,
+          changedBy: options?.triggeredBy || 'nightly_meta_sync',
+          changedByRole: 'agent',
+          through: 'Status Guard Sync',
+        });
         await Container.updateOne(
           { _id: c._id },
-          { $set: { status: wf.lawfulStatus, planStatus: wf.lawfulStatus } }
+          autoRemark
+            ? { $set: { status: wf.lawfulStatus, planStatus: wf.lawfulStatus }, $push: { remarks: autoRemark } }
+            : { $set: { status: wf.lawfulStatus, planStatus: wf.lawfulStatus } }
         );
         await Shipment.updateMany(
           { container: c.container, isDelivered: { $ne: true } },
-          { $set: { status: wf.lawfulStatus } }
+          autoRemark
+            ? { $set: { status: wf.lawfulStatus }, $push: { containerRemarks: autoRemark } }
+            : { $set: { status: wf.lawfulStatus } }
         );
         statusSyncedCount++;
       }
