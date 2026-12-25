@@ -3606,6 +3606,7 @@ export default function BillerPortalPage() {
       );
       const isKs29AirCont = Boolean(
         /-AIR$/i.test(foundCont?.container || effectiveContainer) ||
+        /^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d{2,}$/i.test(String(foundCont?.container || effectiveContainer).trim()) ||
         /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(String(foundCont?.container || effectiveContainer).trim()) ||
         /^KS-?29$/i.test(String(foundCont?.warehouse || '')) ||
         String(foundCont?.shippingLine || '').toUpperCase() === 'AIR'
@@ -3900,6 +3901,7 @@ export default function BillerPortalPage() {
           );
           const isKs29AirCont = Boolean(
             /-AIR$/i.test(foundCont?.container || cleanCont) ||
+            /^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d{2,}$/i.test(String(foundCont?.container || cleanCont).trim()) ||
             /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(String(foundCont?.container || cleanCont).trim()) ||
             /^KS-?29$/i.test(String(foundCont?.warehouse || '')) ||
             String(foundCont?.shippingLine || '').toUpperCase() === 'AIR'
@@ -5485,6 +5487,7 @@ export default function BillerPortalPage() {
                   );
                   const isKs29AirCont = Boolean(
                     /-AIR$/i.test(foundCont?.container || activeCont) ||
+                    /^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d{2,}$/i.test(String(foundCont?.container || activeCont).trim()) ||
                     /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(String(foundCont?.container || activeCont).trim()) ||
                     /^KS-?29$/i.test(String(foundCont?.warehouse || '')) ||
                     String(foundCont?.shippingLine || '').toUpperCase() === 'AIR'

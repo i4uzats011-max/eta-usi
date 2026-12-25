@@ -232,6 +232,7 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
       : Boolean(chinaClearanceDate && chinaClearanceDate <= todayIstYmd);
 
   const rawStoredPortDate =
+    normalizeYmd(storedMetaPre?.carrierVerifiedSchedule?.podEtaYmd) ||
     normalizeYmd(c.portDate || c.rawEta) ||
     normalizeYmd(hmmSnap?.dischargingPortArrivalYmd) ||
     normalizeYmd(ftSnap?.toPortDateYmd) ||
@@ -254,7 +255,8 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
   const currentLocation = String(c.currentLocation || jc?.last_location || '').trim();
 
   const isFutureSeaPortArrival = Boolean(
-    (rawStoredPortDate && rawStoredPortDate > todayIstYmd) ||
+    storedMetaPre?.carrierVerifiedSchedule?.inChinaOrTransshipment ||
+      (rawStoredPortDate && rawStoredPortDate > todayIstYmd) ||
       (hmmSnap?.dischargingPortArrivalYmd && String(hmmSnap.dischargingPortArrivalYmd).slice(0, 10) > todayIstYmd) ||
       (ftSnap?.toPortDateYmd && String(ftSnap.toPortDateYmd).slice(0, 10) > todayIstYmd)
   );
@@ -983,35 +985,50 @@ export async function runBoeClearanceTrackingAgent(options?: {
 
     const now = new Date();
     const humanEtaLock = getHumanEtaLockStatus(c, now);
+    const carrierSched = c.stageTrackingMeta?.carrierVerifiedSchedule;
+    const carrierPodYmd = normalizeYmd(carrierSched?.podEtaYmd);
+    const storedPortYmd = carrierPodYmd || normalizeYmd(c.portDate || c.rawEta);
+    const isFutureOrTransship = Boolean(
+      carrierSched?.inChinaOrTransshipment ||
+        (carrierPodYmd && carrierPodYmd > todayIstYmd) ||
+        (storedPortYmd && storedPortYmd > todayIstYmd)
+    );
 
-    // 3. Recompute Sea Port, Rail-Out, Dry Port Arrival & ETA using reconstructed LDB voyage milestones (unless locked by 7-day human ETA edit)
+    // 3. Recompute Sea Port, Rail-Out, Dry Port Arrival & ETA using reconstructed LDB voyage milestones (unless locked by 7-day human ETA edit or in active ocean/transshipment transit)
     const recVoyage = reconstructActualVoyageMilestones({
       loadingDate: updates.loadingDate || c.loadingDate || c.startDate,
       shippedTo: c.shippedTo || '',
-      remarks,
-      existingPortDate: normalizeYmd(c.portDate || c.rawEta),
-      existingRailOutDate: updates.railOutDate ?? c.railOutDate,
-      existingDestDate: c.destinationDate,
+      remarks: isFutureOrTransship ? [] : remarks,
+      existingPortDate: storedPortYmd,
+      existingRailOutDate: isFutureOrTransship ? '' : (updates.railOutDate ?? c.railOutDate),
+      existingDestDate: isFutureOrTransship ? '' : c.destinationDate,
     });
     if (!humanEtaLock.isLocked) {
-      if (recVoyage.actualSeaPortDate && recVoyage.actualSeaPortDate !== normalizeYmd(c.portDate)) {
+      if (carrierPodYmd) {
+        if (normalizeYmd(c.portDate) !== carrierPodYmd) {
+          updates.portDate = carrierPodYmd;
+          updates.rawEta = carrierPodYmd;
+        }
+      } else if (!isFutureOrTransship && recVoyage.actualSeaPortDate && recVoyage.actualSeaPortDate !== normalizeYmd(c.portDate)) {
         updates.portDate = recVoyage.actualSeaPortDate;
         updates.rawEta = recVoyage.actualSeaPortDate;
       }
-      if (recVoyage.actualRailOutDate && recVoyage.actualRailOutDate !== normalizeYmd(c.railOutDate)) {
+      if (!isFutureOrTransship && recVoyage.actualRailOutDate && recVoyage.actualRailOutDate !== normalizeYmd(c.railOutDate)) {
         updates.railOutDate = recVoyage.actualRailOutDate;
       }
     }
 
-    const finalRailOut = updates.railOutDate ?? c.railOutDate;
-    const effPortYmd = updates.portDate || normalizeYmd(c.portDate || c.rawEta);
+    const finalRailOut = isFutureOrTransship ? '' : (updates.railOutDate ?? c.railOutDate);
+    const effPortYmd = updates.portDate || storedPortYmd;
     const confirmedDryYmd =
-      recVoyage.actualDryPortDate ||
-      (normalizeYmd(c.destinationDate) &&
-      normalizeYmd(c.destinationDate) <= todayIstYmd &&
-      (!effPortYmd || normalizeYmd(c.destinationDate) >= effPortYmd)
-        ? normalizeYmd(c.destinationDate)
-        : '');
+      isFutureOrTransship
+        ? ''
+        : recVoyage.actualDryPortDate ||
+          (normalizeYmd(c.destinationDate) &&
+          normalizeYmd(c.destinationDate) <= todayIstYmd &&
+          (!effPortYmd || normalizeYmd(c.destinationDate) >= effPortYmd)
+            ? normalizeYmd(c.destinationDate)
+            : '');
     let etaChangeRemarkObj: { date: string; remarks: string; createdAt: Date; createdBy: string } | null = null;
     if (!humanEtaLock.isLocked && (finalRailOut || effPortYmd) && !c.isDelivered && isRailOutDestination(c.shippedTo || '', remarks)) {
       const calc = calculateContainerEtaDates(

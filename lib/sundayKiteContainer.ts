@@ -212,6 +212,7 @@ export function isKs29PublicAirBatchCode(code?: string | null): boolean {
   const s = String(code || '').trim();
   if (!s) return false;
   return (
+    /^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d{1,}$/i.test(s) ||
     /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(s) ||
     /-AIR$/i.test(s)
   );
@@ -233,12 +234,16 @@ export function isRawInternalContainerQuery(query: string): boolean {
 
 /**
  * Masks any internal container number for public/external responses.
- * Preserves empty / "Pending" / "N/A" / "In Warehouse" / KS-29 monthly Air lot codes (`DEC 26 01`).
+ * Preserves empty / "Pending" / "N/A" / "In Warehouse" / KS-29 Air loading plan codes (`25DEC26-01`, `DEC 26 01`).
  */
 export function maskContainerForPublic(internalContainerNo: string | null | undefined): string {
   const raw = String(internalContainerNo || '').trim();
   if (!raw) return '';
   if (/^(pending|n\/a|none|unassigned|in\s*warehouse|tbd|-|—)$/i.test(raw)) return raw;
+  const ks29DailyMatch = raw.match(/^(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})-(\d{1,})$/i);
+  if (ks29DailyMatch) {
+    return `${ks29DailyMatch[1]}${ks29DailyMatch[2].toUpperCase()}${ks29DailyMatch[3]}-${ks29DailyMatch[4].padStart(2, '0')}`;
+  }
   const ks29Match = raw.match(/^(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*(\d{2})[\s\-_]*(\d{2,})$/i);
   if (ks29Match) {
     return `${ks29Match[1].toUpperCase()} ${ks29Match[2]} ${ks29Match[3].padStart(2, '0')}`;

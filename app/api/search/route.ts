@@ -41,6 +41,7 @@ export async function GET(req: NextRequest) {
     const isIsoContainer = /^[A-Z]{4}\d{4,7}$/i.test(q.replace(/\s+/g, ''));
     const isKs29AirSearch =
       isKs29PublicAirBatchCode(q) ||
+      /^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}(?:-\d*)?$/i.test(q) ||
       /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]+\d{2}(?:[\s\-_]+\d*)?$/i.test(q);
     const isAllowedPublicQuery = skDecoded.valid || isIsoContainer || isKs29AirSearch;
 

@@ -10,22 +10,24 @@ import { invalidateContainerCache } from '@/lib/redis';
 export const KS29_DEC_DELIVERY_CUTOFF_YMD = '2026-12-01';
 
 export const KS29_MONTH_ABBR = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'] as const;
+const KS29_DAILY_SEQ_REGEX = /^(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})-(\d{2,})$/i;
 const KS29_MONTHLY_CONTAINER_REGEX = /^(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*(\d{2})[\s\-_]*(\d{2,})$/i;
 
 /**
- * Normalizes spacing/casing for KS-29 monthly Air container codes (`dec 26 1` -> `DEC 26 01`).
+ * Normalizes spacing/casing for KS-29 Air loading plan codes (`25dec26-1` -> `25DEC26-01`).
  */
 export function normalizeKs29MonthlyContainerName(name?: string | null): string | null {
-  const m = String(name || '').trim().match(KS29_MONTHLY_CONTAINER_REGEX);
-  if (!m) return null;
-  const mon = m[1].toUpperCase();
-  const yy = m[2];
-  const seq = m[3].padStart(2, '0');
-  return `${mon} ${yy} ${seq}`;
+  const s = String(name || '').trim();
+  const daily = s.match(KS29_DAILY_SEQ_REGEX);
+  if (daily) {
+    return `${daily[1]}${daily[2].toUpperCase()}${daily[3]}-${daily[4].padStart(2, '0')}`;
+  }
+  return null;
 }
 
 export function isKs29MonthlyContainerName(name?: string | null): boolean {
-  return KS29_MONTHLY_CONTAINER_REGEX.test(String(name || '').trim());
+  const s = String(name || '').trim();
+  return KS29_DAILY_SEQ_REGEX.test(s) || KS29_MONTHLY_CONTAINER_REGEX.test(s);
 }
 
 /**
@@ -38,7 +40,7 @@ export function isKs29Warehouse(warehouse?: string | null): boolean {
 }
 
 /**
- * Identifies KS-29 / Air containers (`DEC 26 01`, `JAN 27 01`, legacy `<date>-AIR`, `warehouse: 'KS-29'`, or carrier `'AIR'`).
+ * Identifies KS-29 / Air containers (`25DEC26-01`, legacy `DEC 26 01`, `<date>-AIR`, `warehouse: 'KS-29'`, or carrier `'AIR'`).
  */
 export function isKs29AirContainerRecord(docOrName: any): boolean {
   if (!docOrName) return false;
@@ -72,7 +74,7 @@ export function normalizeKs29DateYmd(raw?: any, fallback?: string): string {
 }
 
 /**
- * Returns monthly prefix `MMM YY` (e.g. `2026-12-23` -> `DEC 26`, `2027-01-05` -> `JAN 27`).
+ * Returns KS-29 date prefix `DDMMMYY` (e.g. `2026-12-25` -> `25DEC26`, `2027-01-05` -> `05JAN27`).
  */
 export function formatKs29MonthlyPrefix(rawDate?: any): string {
   const ymd = normalizeKs29DateYmd(rawDate);
@@ -80,27 +82,27 @@ export function formatKs29MonthlyPrefix(rawDate?: any): string {
   if (!m) {
     const fallback = getTodayIstYmd();
     const fm = fallback.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (!fm) return 'DEC 26';
+    if (!fm) return '25DEC26';
     const mon = KS29_MONTH_ABBR[Math.max(0, Math.min(11, parseInt(fm[2], 10) - 1))];
-    return `${mon} ${fm[1].slice(-2)}`;
+    return `${fm[3]}${mon}${fm[1].slice(-2)}`;
   }
   const monIdx = Math.max(0, Math.min(11, parseInt(m[2], 10) - 1));
-  return `${KS29_MONTH_ABBR[monIdx]} ${m[1].slice(-2)}`;
+  return `${m[3]}${KS29_MONTH_ABBR[monIdx]}${m[1].slice(-2)}`;
 }
 
 /**
- * Formats a loading/dispatch date into KS-29 monthly container naming: `DEC 26 01`, `JAN 27 01`, etc.
+ * Formats a loading/dispatch date into KS-29 Air loading plan code: `25DEC26-01`, `01DEC26-01`, `05JAN27-01`.
  */
 export function formatKs29AirContainerName(rawDate?: any, sequence = 1): string {
   const prefix = formatKs29MonthlyPrefix(rawDate);
   const seqStr = String(Math.max(1, Math.floor(sequence))).padStart(2, '0');
-  return `${prefix} ${seqStr}`;
+  return `${prefix}-${seqStr}`;
 }
 
 let ks29AllocLock: Promise<any> = Promise.resolve();
 
 /**
- * Resolves the existing KS-29 monthly container for `loadingDateYmd`, or allocates the next `MMM YY NN` sequence.
+ * Resolves the existing KS-29 `DDMMMYY-NN` loading plan for `loadingDateYmd`, or allocates the next sequence `-01`, `-02`.
  */
 export async function resolveOrAllocateKs29ContainerName(
   loadingDateYmd: string,
@@ -115,11 +117,17 @@ export async function resolveOrAllocateKs29ContainerName(
     if (preferredMap?.has(ymd)) {
       return preferredMap.get(ymd)!;
     }
+    const prefix = formatKs29MonthlyPrefix(ymd);
+    const prefixEsc = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
     const existingForDate: any = await Container.findOne({
       loadingDate: ymd,
+      container: { $regex: new RegExp(`^${prefixEsc}-\\d+$`, 'i') },
+      isDelivered: { $ne: true },
       $or: [{ warehouse: /KS-?29|GZ-?SEA/i }, { shippingLine: 'AIR' }],
     })
       .select('container')
+      .sort({ container: -1 })
       .lean();
 
     const normExisting = normalizeKs29MonthlyContainerName(existingForDate?.container);
@@ -128,17 +136,15 @@ export async function resolveOrAllocateKs29ContainerName(
       return normExisting;
     }
 
-    const prefix = formatKs29MonthlyPrefix(ymd);
-    const prefixEsc = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const monRows: any[] = await Container.find({
-      container: { $regex: new RegExp(`^${prefixEsc}[\\s\\-_]*\\d+$`, 'i') },
+    const dayRows: any[] = await Container.find({
+      container: { $regex: new RegExp(`^${prefixEsc}-\\d+$`, 'i') },
     })
       .select('container')
       .lean();
 
     let maxSeq = 0;
-    for (const row of monRows) {
-      const m = String(row?.container || '').trim().match(/(\d+)\s*$/);
+    for (const row of dayRows) {
+      const m = String(row?.container || '').trim().match(/-(\d+)\s*$/);
       if (m) {
         const n = parseInt(m[1], 10);
         if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
@@ -146,8 +152,8 @@ export async function resolveOrAllocateKs29ContainerName(
     }
     if (preferredMap) {
       for (const assigned of preferredMap.values()) {
-        if (assigned.toUpperCase().startsWith(prefix)) {
-          const m = assigned.match(/(\d+)\s*$/);
+        if (assigned.toUpperCase().startsWith(`${prefix}-`)) {
+          const m = assigned.match(/-(\d+)\s*$/);
           if (m) {
             const n = parseInt(m[1], 10);
             if (Number.isFinite(n) && n > maxSeq) maxSeq = n;

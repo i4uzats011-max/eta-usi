@@ -138,7 +138,9 @@ export function computeContainerStatus(
   const rawStatusLower = String(c.status || '').trim().toLowerCase();
   const contStr = String(c.container || '').trim();
   const isKs29Wh = /^KS-?29$/i.test(String(c.warehouse || '').trim()) || String(c.shippingLine || '').trim().toUpperCase() === 'AIR';
-  const isMonthlyKs29 = /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(contStr);
+  const isMonthlyKs29 =
+    /^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}-\d{2,}$/i.test(contStr) ||
+    /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]*\d{2}[\s\-_]*\d{2,}$/i.test(contStr);
   const isAirLoaded = Boolean(
     rawStatusLower === 'loaded in container' ||
     /-air$/i.test(contStr) ||

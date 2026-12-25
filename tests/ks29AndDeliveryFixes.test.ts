@@ -96,7 +96,7 @@ test('Status audit remark builder records meaningful transitions cleanly', () =>
   assert.match(rem!.remarks, /Delivery Date: 2026-12-23/);
 });
 
-test('KS-29 warehouse scoping, monthly Air container naming, and status preservation', () => {
+test('KS-29 warehouse scoping, DDMMMYY-01 Air container naming, and status preservation', () => {
   assert.equal(isKs29Warehouse('KS-29'), true);
   assert.equal(isKs29Warehouse('ks29'), true);
   assert.equal(isKs29Warehouse('GZ-SEA'), true);
@@ -106,30 +106,31 @@ test('KS-29 warehouse scoping, monthly Air container naming, and status preserva
 
   assert.equal(normalizeKs29DateYmd('23-12-2026'), '2026-12-23');
   assert.equal(normalizeKs29DateYmd('23-12-26'), '2026-12-23');
-  assert.equal(formatKs29MonthlyPrefix('2026-12-23'), 'DEC 26');
-  assert.equal(formatKs29MonthlyPrefix('2027-01-05'), 'JAN 27');
-  assert.equal(formatKs29AirContainerName('2026-12-23', 1), 'DEC 26 01');
-  assert.equal(formatKs29AirContainerName('2026-12-24', 2), 'DEC 26 02');
-  assert.equal(formatKs29AirContainerName('2026-12-25', 3), 'DEC 26 03');
-  assert.equal(formatKs29AirContainerName('2027-01-04', 1), 'JAN 27 01');
+  assert.equal(formatKs29MonthlyPrefix('2026-12-25'), '25DEC26');
+  assert.equal(formatKs29MonthlyPrefix('2027-01-05'), '05JAN27');
+  assert.equal(formatKs29AirContainerName('2026-12-25', 1), '25DEC26-01');
+  assert.equal(formatKs29AirContainerName('2026-12-25', 2), '25DEC26-02');
+  assert.equal(formatKs29AirContainerName('2026-12-01', 1), '01DEC26-01');
+  assert.equal(formatKs29AirContainerName('2027-01-04', 1), '04JAN27-01');
 
-  assert.equal(isKs29MonthlyContainerName('DEC 26 01'), true);
-  assert.equal(isKs29MonthlyContainerName('JAN 27 01'), true);
+  assert.equal(isKs29MonthlyContainerName('25DEC26-01'), true);
+  assert.equal(isKs29MonthlyContainerName('25dec26-01'), true);
+  assert.equal(isKs29MonthlyContainerName('04JAN27-01'), true);
   assert.equal(isKs29MonthlyContainerName('USSI-371'), false);
 
-  assert.equal(isKs29AirContainerRecord('DEC 26 01'), true);
-  assert.equal(isKs29AirContainerRecord('JAN 27 01'), true);
+  assert.equal(isKs29AirContainerRecord('25DEC26-01'), true);
+  assert.equal(isKs29AirContainerRecord('04JAN27-01'), true);
   assert.equal(isKs29AirContainerRecord('23-12-26-AIR'), true);
   assert.equal(isKs29AirContainerRecord({ container: 'USSI-354', warehouse: 'AS-14' }), false);
-  assert.equal(isKs29AirContainerRecord({ container: 'DEC 26 01', warehouse: 'KS-29' }), true);
+  assert.equal(isKs29AirContainerRecord({ container: '25DEC26-01', warehouse: 'KS-29' }), true);
 
-  assert.equal(isRawInternalContainerQuery('DEC 26 01'), false);
-  assert.equal(maskContainerForPublic('DEC 26 01'), 'DEC 26 01');
-  assert.equal(maskContainerForPublic('JAN 27 01'), 'JAN 27 01');
-  assert.notEqual(maskContainerForPublic('DEC 26 01'), maskContainerForPublic('JAN 27 01'));
+  assert.equal(isRawInternalContainerQuery('25DEC26-01'), false);
+  assert.equal(maskContainerForPublic('25dec26-1'), '25DEC26-01');
+  assert.equal(maskContainerForPublic('04JAN27-01'), '04JAN27-01');
+  assert.notEqual(maskContainerForPublic('25DEC26-01'), maskContainerForPublic('26DEC26-01'));
 
   const stage2 = computeContainerStatus({
-    container: 'DEC 26 01',
+    container: '25DEC26-01',
     containerNumber: '',
     warehouse: 'KS-29',
     shippingLine: 'AIR',
@@ -140,13 +141,13 @@ test('KS-29 warehouse scoping, monthly Air container naming, and status preserva
   assert.equal(stage2.status, 'Loaded in Container');
 
   const stage3 = computeContainerStatus({
-    container: 'DEC 26 01',
+    container: '25DEC26-01',
     containerNumber: '',
     warehouse: 'KS-29',
     shippingLine: 'AIR',
     status: 'Delivered',
     isDelivered: true,
-    deliveryDate: '2026-12-23',
+    deliveryDate: '2026-12-25',
   });
   assert.equal(stage3.status, 'Delivered');
 });

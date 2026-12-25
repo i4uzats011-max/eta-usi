@@ -150,7 +150,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(singleRes);
     }
 
-    // Backfill KS-29 Air workflow (DEC 26 01 / JAN 27 01 loading lists, <Dec1 Delivered, >=Dec1 Pending Biller Delivery)
+    // Backfill KS-29 Air workflow (25DEC26-01 daily loading lists, <Dec1 Delivered, >=Dec1 Pending Biller Delivery)
     if (body.action === 'ks29_backfill') {
       const { backfillKs29AirWorkflowAndContainers } = await import('@/lib/ks29AirWorkflow');
       const bfRes = await backfillKs29AirWorkflowAndContainers({
@@ -160,7 +160,7 @@ export async function POST(req: NextRequest) {
       await bumpAppCacheVersion('warehouse', 'sales', 'containers', 'loading_plan', 'graphql');
       return NextResponse.json({
         success: true,
-        message: `KS-29 Air workflow backfill completed across ${bfRes.totalKs29Receipts} receipts (${bfRes.containersAffected} monthly Air containers).`,
+        message: `KS-29 Air workflow backfill completed across ${bfRes.totalKs29Receipts} receipts (${bfRes.containersAffected} KS-29 Air containers).`,
         result: bfRes,
       });
     }
