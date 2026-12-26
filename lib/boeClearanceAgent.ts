@@ -997,9 +997,6 @@ export async function runBoeClearanceTrackingAgent(options?: {
     // Clear any future predicted railOutDate; only keep actual past/today rail-out dates
     if (c.railOutDate && normalizeYmd(c.railOutDate) > todayIstYmd && !updates.railOutDate) {
       updates.railOutDate = '';
-    } else if (!c.railOutDate && !updates.railOutDate) {
-      const rOut = detectActualRailOutDate(remarks, undefined, '');
-      if (rOut) updates.railOutDate = rOut;
     }
 
     if (!c.portCode && !updates.portCode) {
@@ -1010,8 +1007,7 @@ export async function runBoeClearanceTrackingAgent(options?: {
     const now = new Date();
     const humanEtaLock = getHumanEtaLockStatus(c, now);
     const carrierSched = c.stageTrackingMeta?.carrierVerifiedSchedule;
-    const carrierPodYmd = normalizeYmd(carrierSched?.podEtaYmd);
-    const storedPortRaw = carrierPodYmd || normalizeYmd(c.portDate || c.rawEta);
+    const rawCarrierPodYmd = normalizeYmd(carrierSched?.podEtaYmd);
     const loadYmdClean = normalizeYmd(updates.loadingDate || c.loadingDate || c.startDate);
     const ftSnap = c.stageTrackingMeta?.findTeuSnapshot || null;
     const ftToLoc = String(ftSnap?.toLocation || '');
@@ -1027,6 +1023,13 @@ export async function runBoeClearanceTrackingAgent(options?: {
         /china|shekou|nansha|ningbo|shanghai|qingdao|yantian|xiamen|los angeles/i.test(ftLastLoc) &&
         !/india|mundra|nhava|pipavav|chennai/i.test(ftLastLoc)
     );
+    const carrierPodYmd =
+      rawCarrierPodYmd &&
+      (!loadYmdClean || rawCarrierPodYmd >= addFilingBufferDays(loadYmdClean, 6)) &&
+      (!ftIsChinaLoad || !ftLastYmd || rawCarrierPodYmd > ftLastYmd)
+        ? rawCarrierPodYmd
+        : '';
+    const storedPortRaw = carrierPodYmd || normalizeYmd(c.portDate || c.rawEta);
     const minOceanIndiaYmd = [
       loadYmdClean ? addFilingBufferDays(loadYmdClean, 10) : '',
       ftIsChinaLoad && ftLastYmd ? addFilingBufferDays(ftLastYmd, 6) : '',
@@ -1044,6 +1047,12 @@ export async function runBoeClearanceTrackingAgent(options?: {
         (carrierPodYmd && carrierPodYmd > todayIstYmd) ||
         (storedPortYmd && storedPortYmd > todayIstYmd)
     );
+    if (!c.railOutDate && !updates.railOutDate && !isFutureOrTransship) {
+      const rOut = detectActualRailOutDate(remarks, undefined, '');
+      if (rOut && (!minOceanIndiaYmd || rOut >= minOceanIndiaYmd) && (!storedPortYmd || rOut >= storedPortYmd)) {
+        updates.railOutDate = rOut;
+      }
+    }
 
     // 3. Recompute Sea Port, Rail-Out, Dry Port Arrival & ETA using reconstructed LDB voyage milestones (unless locked by 7-day human ETA edit or in active ocean/transshipment transit)
     const recVoyage = reconstructActualVoyageMilestones({
@@ -1071,9 +1080,17 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (!isFutureOrTransship && recVoyage.actualRailOutDate && recVoyage.actualRailOutDate !== normalizeYmd(c.railOutDate)) {
         updates.railOutDate = recVoyage.actualRailOutDate;
       }
-      if (c.railOutDate && ((ftPortClean && normalizeYmd(c.railOutDate) < ftPortClean && ldbStatusType !== 'RAIL_OUT') || (minOceanIndiaYmd && normalizeYmd(c.railOutDate) < minOceanIndiaYmd))) {
-        updates.railOutDate = '';
-      }
+    }
+    const candidateRailNow = normalizeYmd(updates.railOutDate !== undefined ? updates.railOutDate : c.railOutDate);
+    if (
+      candidateRailNow &&
+      ((isFutureOrTransship && ldbStatusType !== 'RAIL_OUT') ||
+        (ftPortClean && candidateRailNow < ftPortClean && ldbStatusType !== 'RAIL_OUT') ||
+        (minOceanIndiaYmd && candidateRailNow < minOceanIndiaYmd) ||
+        (storedPortYmd && candidateRailNow < storedPortYmd && ldbStatusType !== 'RAIL_OUT'))
+    ) {
+      if (c.railOutDate) updates.railOutDate = '';
+      else delete updates.railOutDate;
     }
 
     const finalRailOut = isFutureOrTransship ? '' : (updates.railOutDate !== undefined ? updates.railOutDate : c.railOutDate);
