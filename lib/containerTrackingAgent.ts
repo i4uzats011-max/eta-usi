@@ -44,6 +44,7 @@ import {
 import {
   buildEtaAuditRemark,
   buildHumanEtaLockFields,
+  computeDueOrOverdueExtendedEta,
   formatIstDateTime,
   getHumanEtaLockStatus,
   hasActualEtaChange,
@@ -1084,27 +1085,50 @@ async function persistAgentUpdateToDb(params: {
   const prevDest = storedDestDate || 'Pending';
   const prevEta = storedEta || prevDest || 'Pending';
 
+  const dueExtensionOverride =
+    !c.isDelivered &&
+    !normalizeDateToYmd(c.deliveryDate) &&
+    !normalizeDateToYmd(c.oocDate) &&
+    !normalizeDateToYmd(c.gateOutDate) &&
+    (!prevEta || prevEta === 'Pending' || prevEta <= todayIst) &&
+    Boolean(normalizeDateToYmd(suggestedEta) && normalizeDateToYmd(suggestedEta) > todayIst);
+
+  const allowOverwriteDatesForHeal = Boolean(
+    humanEtaLock.isLocked &&
+      ((storedPortDate && storedLoadDate && storedPortDate < storedLoadDate) ||
+        (storedDestDate && storedPortDate && storedDestDate < storedPortDate))
+  );
+
   const newLoad = normalizeDateToYmd(agentLoadDate) || (storedLoadDate && storedLoadDate <= todayIst ? storedLoadDate : '');
   const newChinaClear = normalizeDateToYmd(agentChinaClearanceDate) || storedChinaClearance || newLoad || '';
-  const newPort = humanEtaLock.isLocked
-    ? prevPort
-    : normalizeDateToYmd(resolvedPortDate) || (prevPort !== 'Pending' ? prevPort : 'Pending');
-  const newRail = humanEtaLock.isLocked ? storedRailOut : normalizeDateToYmd(resolvedRailOutDate) || '';
-  const newDest = humanEtaLock.isLocked
-    ? prevDest
-    : normalizeDateToYmd(suggestedDestDate) || (prevDest !== 'Pending' ? prevDest : 'Pending');
-  const newEta = humanEtaLock.isLocked
-    ? prevEta
-    : normalizeDateToYmd(suggestedEta) || (prevEta !== 'Pending' ? prevEta : 'Pending');
+  const newPort =
+    humanEtaLock.isLocked && !allowOverwriteDatesForHeal
+      ? prevPort
+      : normalizeDateToYmd(resolvedPortDate) || (prevPort !== 'Pending' ? prevPort : 'Pending');
+  const newRail =
+    humanEtaLock.isLocked && !allowOverwriteDatesForHeal
+      ? storedRailOut
+      : normalizeDateToYmd(resolvedRailOutDate) || '';
+  const newDest =
+    humanEtaLock.isLocked && !allowOverwriteDatesForHeal
+      ? prevDest
+      : normalizeDateToYmd(suggestedDestDate) || (prevDest !== 'Pending' ? prevDest : 'Pending');
+  const newEta =
+    humanEtaLock.isLocked && !dueExtensionOverride
+      ? prevEta
+      : normalizeDateToYmd(suggestedEta) || (prevEta !== 'Pending' ? prevEta : 'Pending');
 
   const loadChanged = Boolean(newLoad && newLoad !== storedLoadDate);
   const chinaClearChanged = Boolean(newChinaClear && newChinaClear !== storedChinaClearance);
-  const portChanged = !humanEtaLock.isLocked && newPort !== 'Pending' && (newPort !== storedPortDate || newPort !== storedRawEta);
+  const portChanged = (!humanEtaLock.isLocked || allowOverwriteDatesForHeal) && newPort !== 'Pending' && (newPort !== storedPortDate || newPort !== storedRawEta);
   // IMPORTANT: Also detect when an invalid/stale storedRailOut must be cleared (`newRail === '' && storedRailOut !== ''`)!
-  const railChanged = !humanEtaLock.isLocked && newRail !== storedRailOut;
-  const destChanged = !humanEtaLock.isLocked && newDest !== 'Pending' && newDest !== storedDestDate;
-  const etaChanged = !humanEtaLock.isLocked && newEta !== 'Pending' && hasActualEtaChange(storedEta, newEta);
-  const anyDateChanged = loadChanged || chinaClearChanged || portChanged || railChanged || destChanged || etaChanged;
+  const railChanged = (!humanEtaLock.isLocked || allowOverwriteDatesForHeal) && newRail !== storedRailOut;
+  const destChanged = (!humanEtaLock.isLocked || allowOverwriteDatesForHeal) && newDest !== 'Pending' && newDest !== storedDestDate;
+  const etaChanged = (!humanEtaLock.isLocked || dueExtensionOverride) && newEta !== 'Pending' && hasActualEtaChange(storedEta, newEta);
+  const internalEtaDirty = Boolean(
+    internalEta && internalEta !== 'Pending' && normalizeDateToYmd(c.internalEta) !== normalizeDateToYmd(internalEta)
+  );
+  const anyDateChanged = loadChanged || chinaClearChanged || portChanged || railChanged || destChanged || etaChanged || internalEtaDirty;
 
   const computedStatus = computeContainerStatus({
     container: c.container,
@@ -1193,14 +1217,21 @@ async function persistAgentUpdateToDb(params: {
           }
           containerDoc.eta = newEta;
         }
-        if (!humanEtaLock.isLocked && internalEta && internalEta !== 'Pending' && containerDoc.internalEta !== internalEta) {
+        if (
+          (!humanEtaLock.isLocked || dueExtensionOverride || allowOverwriteDatesForHeal || (containerDoc.internalEta && containerDoc.internalEta <= todayIst)) &&
+          internalEta &&
+          internalEta !== 'Pending' &&
+          containerDoc.internalEta !== internalEta
+        ) {
           containerDoc.internalEta = internalEta;
           modifiedDoc = true;
         }
-        containerDoc.etaUpdatedAt = now;
+        if (!humanEtaLock.isLocked || dueExtensionOverride) {
+          containerDoc.etaUpdatedAt = now;
+          containerDoc.lastModifiedBy = 'Tracking Agent (Auto)';
+          containerDoc.lastModifiedByRole = 'agent';
+        }
         containerDoc.etaChangeMessage = reconciliationNote || `Agent auto-updated Port: ${prevPort} -> ${newPort}, ETA: ${prevEta} -> ${newEta}`;
-        containerDoc.lastModifiedBy = 'Tracking Agent (Auto)';
-        containerDoc.lastModifiedByRole = 'agent';
 
         // Clear expired legacy anchor lock once 7-day human ETA protection has elapsed
         if (!humanEtaLock.isLocked && (containerDoc.stageTrackingMeta as any)?.userAnchorLocked) {
@@ -1616,8 +1647,8 @@ async function processSingleContainerTracking(params: {
       isLessorBox: isLessor,
       probeWebsites: true,
       bypassCache: Boolean(bypassLdbCache),
-      cachedFindTeuData: !bypassLdbCache ? c.stageTrackingMeta?.findTeuSnapshot || null : null,
-      cachedHmmData: !bypassLdbCache ? c.stageTrackingMeta?.hmmSnapshot || null : null,
+      cachedFindTeuData: c.stageTrackingMeta?.findTeuSnapshot || null,
+      cachedHmmData: c.stageTrackingMeta?.hmmSnapshot || null,
       carrierVerifiedSchedule: carrierVerifiedSched,
     }).catch(() => null);
 
@@ -1632,7 +1663,20 @@ async function processSingleContainerTracking(params: {
       normalizeDateToYmd(c.stageTrackingMeta?.userAnchorEtaDate) ||
       normalizeDateToYmd(c.eta);
     const hasOperatorLockPre = humanEtaLock.isLocked;
-    if (hasUserAnchorMeta && userAnchorPortYmd) {
+    const liveOceanLastYmdPre =
+      normalizeDateToYmd(liveHmm?.originDepartureYmd) ||
+      normalizeDateToYmd(liveFt?.lastStatusDateYmd) ||
+      '';
+    const liveOceanLastLocPre = String(liveHmm?.lastMoveLocation || liveFt?.lastStatusLocation || '');
+    const liveInChinaPre = Boolean(
+      liveOceanLastYmdPre &&
+        /china|shekou|nansha|ningbo|shanghai|qingdao|yantian|xiamen|los angeles/i.test(liveOceanLastLocPre) &&
+        !/india|mundra|nhava|pipavav|chennai/i.test(liveOceanLastLocPre)
+    );
+    if (resolvedPortDate && ((liveInChinaPre && resolvedPortDate <= liveOceanLastYmdPre) || (agentLoadDate && resolvedPortDate < addFilingBufferDays(agentLoadDate, 6)))) {
+      resolvedPortDate = '';
+    }
+    if (hasUserAnchorMeta && userAnchorPortYmd && (!agentLoadDate || userAnchorPortYmd >= addFilingBufferDays(agentLoadDate, 6)) && (!liveInChinaPre || userAnchorPortYmd > liveOceanLastYmdPre)) {
       resolvedPortDate = userAnchorPortYmd;
     } else if (carrierVerifiedSched?.podEtaYmd && /^\d{4}-\d{2}-\d{2}/.test(carrierVerifiedSched.podEtaYmd)) {
       resolvedPortDate = carrierVerifiedSched.podEtaYmd.slice(0, 10);
@@ -1765,14 +1809,28 @@ async function processSingleContainerTracking(params: {
       { seaLocation: liveSeaLocationHint, dryLocation: liveDryLocationHint }
     );
 
+    const minOceanIndiaYmd = [
+      agentLoadDate ? addFilingBufferDays(agentLoadDate, 10) : '',
+      liveInChinaPre && liveOceanLastYmdPre ? addFilingBufferDays(liveOceanLastYmdPre, 6) : '',
+      liveOceanToPortYmd ? addFilingBufferDays(liveOceanToPortYmd, -3) : '',
+    ]
+      .filter(Boolean)
+      .sort()
+      .slice(-1)[0] || '';
+    const hasStalePrePortRailOut = Boolean(
+      (c.railOutDate && minOceanIndiaYmd && normalizeDateToYmd(c.railOutDate) < minOceanIndiaYmd && ldbData?.statusType !== 'RAIL_OUT') ||
+        (liveOceanToPortYmd && c.railOutDate && normalizeDateToYmd(c.railOutDate) < liveOceanToPortYmd && ldbData?.statusType !== 'RAIL_OUT')
+    );
+
     const rawReconstructed = reconstructActualVoyageMilestones({
       loadingDate: agentLoadDate || dbLoadDate,
       shippedTo: fullRoute,
       remarks: isStillAtSeaByLiveOcean ? [] : c.remarks,
       ldbData,
       existingPortDate: resolvedPortDate,
-      existingRailOutDate: isStillAtSeaByLiveOcean ? '' : c.railOutDate,
-      existingDestDate: isStillAtSeaByLiveOcean ? '' : c.destinationDate,
+      existingRailOutDate: (isStillAtSeaByLiveOcean || hasStalePrePortRailOut) ? '' : c.railOutDate,
+      existingDestDate: (isStillAtSeaByLiveOcean || hasStalePrePortRailOut) ? '' : c.destinationDate,
+      minIndiaDateYmd: minOceanIndiaYmd || undefined,
     });
     const reconstructed = isStillAtSeaByLiveOcean
       ? {
@@ -1783,8 +1841,10 @@ async function processSingleContainerTracking(params: {
         }
       : rawReconstructed;
 
-    if (reconstructed.actualSeaPortDate) {
+    if (reconstructed.actualSeaPortDate && (!liveOceanToPortYmd || reconstructed.actualSeaPortDate >= addFilingBufferDays(liveOceanToPortYmd, -3) || ldbData?.statusType === 'RAIL_OUT')) {
       resolvedPortDate = reconstructed.actualSeaPortDate;
+    } else if (liveOceanToPortYmd && (!resolvedPortDate || (minOceanIndiaYmd && resolvedPortDate < minOceanIndiaYmd))) {
+      resolvedPortDate = liveOceanToPortYmd;
     }
     const dbPortStr = c.shippedTo || c.destination || seaPort;
 
@@ -1872,10 +1932,10 @@ async function processSingleContainerTracking(params: {
     const milestoneCalc = computeReconciledMilestoneDates({
       resolvedPortDate,
       destinationStr: fullRoute,
-      remarks: isStillAtSeaByLiveOcean ? [] : c.remarks,
+      remarks: (isStillAtSeaByLiveOcean || hasStalePrePortRailOut) ? [] : c.remarks,
       ldbData,
       seaPortName: seaPort,
-      existingDestDate: isStillAtSeaByLiveOcean ? '' : c.destinationDate,
+      existingDestDate: (isStillAtSeaByLiveOcean || hasStalePrePortRailOut) ? '' : c.destinationDate,
       loadTime,
       now,
     });
@@ -1929,7 +1989,7 @@ async function processSingleContainerTracking(params: {
 
     // Recompute ML buffer prediction using the resolved anchor dates (Sea Port / Dry Port)
     // Sanitize railOutDate before passing to ML & selectPrecisionMlEta so an old pre-port railOutDate NEVER triggers post-rail bumps!
-    const preValidatedCandidateRail = !isStillAtSeaByLiveOcean
+    const preValidatedCandidateRail = (!isStillAtSeaByLiveOcean && !hasStalePrePortRailOut)
       ? reconstructed.actualRailOutDate ||
         detectActualRailOutDate(c.remarks, ldbData, c.railOutDate) ||
         ''
@@ -1939,7 +1999,8 @@ async function processSingleContainerTracking(params: {
       resolvedPortDate &&
       resolvedPortDate.slice(0, 10) <= getTodayIstYmd() &&
       preValidatedCandidateRail <= getTodayIstYmd() &&
-      preValidatedCandidateRail >= resolvedPortDate.slice(0, 10)
+      preValidatedCandidateRail >= resolvedPortDate.slice(0, 10) &&
+      (!minOceanIndiaYmd || preValidatedCandidateRail >= minOceanIndiaYmd)
         ? preValidatedCandidateRail
         : '';
 
@@ -1976,7 +2037,7 @@ async function processSingleContainerTracking(params: {
       existingCustomerEta: c.eta,
       customerStableEtaFromModel: anchoredMlPred.customerStableEta,
     });
-    const internalEtaValue =
+    let internalEtaValue =
       anchoredMlPred.internalEta && anchoredMlPred.internalEta !== 'Pending'
         ? anchoredMlPred.internalEta
         : etaDecision.internalEta;
@@ -2009,7 +2070,7 @@ async function processSingleContainerTracking(params: {
         suggestedEta = userAnchorEtaYmd;
       }
       const lockedDestYmd = normalizeDateToYmd(c.destinationDate);
-      if (lockedDestYmd) {
+      if (lockedDestYmd && (!resolvedPortDate || lockedDestYmd >= resolvedPortDate)) {
         suggestedDestDate = lockedDestYmd;
       }
       etaMethodUsed = 'HUMAN_7D_ETA_LOCK_ACTIVE';
@@ -2052,6 +2113,35 @@ async function processSingleContainerTracking(params: {
           suggestedEta = seaPlus15;
         }
       }
+    }
+
+    // Non-negotiable Auto-Extend Rule:
+    // Whenever a non-delivered container's due date ETA is today or already passed (<= today), automatically extend due date by +2 days!
+    const hasConfirmedFinalDelivery = Boolean(
+      c.isDelivered ||
+        normalizeDateToYmd(c.deliveryDate) ||
+        normalizeDateToYmd(c.oocDate) ||
+        normalizeDateToYmd(c.gateOutDate)
+    );
+    const dueExtRes = computeDueOrOverdueExtendedEta({
+      candidateEta: suggestedEta,
+      todayIst: todayIstNow,
+      isDelivered: hasConfirmedFinalDelivery,
+      extendDays: 2,
+    });
+    if (dueExtRes.extended && dueExtRes.eta) {
+      suggestedEta = dueExtRes.eta;
+      etaMethodUsed = 'AUTO_DUE_OR_OVERDUE_2D_EXTENSION';
+      reconciliationNote = `${reconciliationNote} | ${dueExtRes.reason}`.trim();
+    }
+    const internalDueExt = computeDueOrOverdueExtendedEta({
+      candidateEta: internalEtaValue,
+      todayIst: todayIstNow,
+      isDelivered: hasConfirmedFinalDelivery,
+      extendDays: 2,
+    });
+    if (internalDueExt.extended && internalDueExt.eta) {
+      internalEtaValue = internalDueExt.eta;
     }
 
     // Date-wise Milestone Remarks
@@ -2124,15 +2214,18 @@ async function processSingleContainerTracking(params: {
     }
 
     const rawCandidateRailOut =
-      reconstructed.actualRailOutDate ||
-      detectActualRailOutDate(c.remarks, ldbData, c.railOutDate) ||
-      '';
+      hasStalePrePortRailOut
+        ? ''
+        : reconstructed.actualRailOutDate ||
+          detectActualRailOutDate(c.remarks, ldbData, c.railOutDate) ||
+          '';
     // Strictly reject any stale railOutDate that is earlier than Sea Port arrival or when Sea Port arrival is still in the future!
     const resolvedRailOutYmd =
       rawCandidateRailOut &&
       resolvedPortDate &&
       resolvedPortDate.slice(0, 10) <= getTodayIstYmd() &&
-      rawCandidateRailOut >= resolvedPortDate.slice(0, 10)
+      rawCandidateRailOut >= resolvedPortDate.slice(0, 10) &&
+      (!minOceanIndiaYmd || rawCandidateRailOut >= minOceanIndiaYmd)
         ? rawCandidateRailOut
         : '';
     const railMetaForMeta = calculateRailTransitInfo(fullRoute, c.remarks, ldbData);
@@ -2543,7 +2636,7 @@ export async function runContainerTrackingAgent(
   const results: IAgentTrackResult[] = [];
   const failures: Array<{ containerNumber: string; internalContainer: string; reason: string; timestamp: Date }> = [];
 
-  const BATCH_SIZE = 6;
+  const BATCH_SIZE = 3;
   for (let i = 0; i < activeContainers.length; i += BATCH_SIZE) {
     const batch = activeContainers.slice(i, i + BATCH_SIZE);
     const batchResults = await Promise.all(
@@ -2563,7 +2656,7 @@ export async function runContainerTrackingAgent(
       if (r) results.push(r);
     }
     if (i + BATCH_SIZE < activeContainers.length) {
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 650));
     }
   }
 

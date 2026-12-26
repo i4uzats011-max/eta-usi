@@ -959,6 +959,7 @@ export function reconstructActualVoyageMilestones(params: {
   existingPortDate?: string;
   existingRailOutDate?: string;
   existingDestDate?: string;
+  minIndiaDateYmd?: string;
 }): {
   hasOperatorVerifiedPortLock: boolean;
   operatorVerifiedPortDate: string;
@@ -975,7 +976,9 @@ export function reconstructActualVoyageMilestones(params: {
   const todayIstYmd = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
   const loadDt = params.loadingDate ? parseReceiptDate(params.loadingDate) : null;
   const loadYmd = loadDt && !isNaN(loadDt.getTime()) ? loadDt.toISOString().slice(0, 10) : '';
-  const minValidIndiaYmd = loadYmd ? addFilingBufferDays(loadYmd, 10) : '2020-01-01';
+  const baseMinIndiaYmd = loadYmd ? addFilingBufferDays(loadYmd, 10) : '2020-01-01';
+  const paramMinIndia = params.minIndiaDateYmd && /^\d{4}-\d{2}-\d{2}$/.test(params.minIndiaDateYmd) ? params.minIndiaDateYmd : '';
+  const minValidIndiaYmd = paramMinIndia && paramMinIndia > baseMinIndiaYmd ? paramMinIndia : baseMinIndiaYmd;
 
   const bookedText = String(params.shippedTo || '');
   const bookedSea = detectSeaPortKey(bookedText);

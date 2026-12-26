@@ -612,7 +612,14 @@ export async function fetchLiveFindTeuContainerData(
     const fromLocation = fromMatch ? cleanTags(fromMatch[1]) : '';
     const fromDateYmd = fromMatch ? extractIso(fromMatch[2]) : '';
     const toLocation = toMatch ? cleanTags(toMatch[1]) : '';
-    const toPortDateYmd = (toMatch ? extractIso(toMatch[2]) : '') || (etaHeaderMatch ? etaHeaderMatch[1] : '');
+    const isNonIndiaLeg = Boolean(
+      toLocation &&
+        /china|shekou|nansha|ningbo|shanghai|qingdao|yantian|xiamen|los angeles|long beach|singapore|klang|colombo|busan/i.test(toLocation) &&
+        !/india|mundra|nhava|jnpt|pipavav|hazira|chennai|kattupalli|ennore|tuticorin|cochin|kolkata/i.test(toLocation)
+    );
+    const toPortDateYmd = isNonIndiaLeg
+      ? ''
+      : ((toMatch ? extractIso(toMatch[2]) : '') || (etaHeaderMatch ? etaHeaderMatch[1] : ''));
 
     let lastStatusLocation = '';
     let lastStatusEvent = '';
@@ -874,8 +881,16 @@ export async function resolveMultiSiteEtaWithMl(params: {
       }
     }
 
-    // Reuse fresh (<20m) DB FindTEU snapshot unless bypassCache is true; fallback to saved snapshot if rate-limited!
-    const snap = !params.bypassCache ? params.cachedFindTeuData : null;
+    // Reuse fresh (<20m) DB FindTEU snapshot unless bypassCache is true; fallback to valid saved snapshot if rate-limited!
+    const rawCachedFt = params.cachedFindTeuData?.found ? params.cachedFindTeuData : null;
+    const sanitizedCachedFt =
+      rawCachedFt &&
+      rawCachedFt.toLocation &&
+      /china|shekou|nansha|ningbo|shanghai|qingdao|yantian|xiamen|los angeles|long beach|singapore|klang|colombo|busan/i.test(rawCachedFt.toLocation) &&
+      !/india|mundra|nhava|jnpt|pipavav|hazira|chennai|kattupalli|ennore|tuticorin|cochin|kolkata/i.test(rawCachedFt.toLocation)
+        ? { ...rawCachedFt, toPortDateYmd: undefined }
+        : rawCachedFt;
+    const snap = !params.bypassCache ? sanitizedCachedFt : null;
     const snapAgeMs =
       snap?.fetchedAtIso && !isNaN(new Date(snap.fetchedAtIso).getTime())
         ? Date.now() - new Date(snap.fetchedAtIso).getTime()
@@ -885,7 +900,7 @@ export async function resolveMultiSiteEtaWithMl(params: {
     } else {
       liveFindTeuData =
         (await fetchLiveFindTeuContainerData(rawNumber, 10000, Boolean(params.bypassCache)).catch(() => null)) ||
-        (params.cachedFindTeuData?.found ? params.cachedFindTeuData : null);
+        sanitizedCachedFt;
     }
 
     const cached = tripleWebsiteProbeCache.get(rawNumber);

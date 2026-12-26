@@ -2148,9 +2148,12 @@ export function predictProperEta(
         (clearanceAnchor && mlBufferRangeMaxDays - daysInClearance >= 2) ||
         mlEstimatedBufferDays - daysInClearance >= 2
     );
-    const mlAddDays = mlSuggestsTwoDays ? 2 : 1;
+    const mlAddDays = daysUntilStoredEta <= 0 ? 2 : (mlSuggestsTwoDays ? 2 : 1);
     const baseAnchorForExtend = storedEta >= todayStr ? storedEta : todayStr;
-    const extendedEta = skipHolidayOrSunday(addFilingBufferDays(baseAnchorForExtend, mlAddDays));
+    const extendedEta =
+      daysUntilStoredEta <= 0
+        ? addFilingBufferDays(todayStr, 2)
+        : skipHolidayOrSunday(addFilingBufferDays(baseAnchorForExtend, mlAddDays));
     const delayCauses = [
       isItemSlow ? `item:${itemCategory}` : '',
       isPortSlow ? `port:${portRiskName}` : '',

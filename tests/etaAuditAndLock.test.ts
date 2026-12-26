@@ -5,6 +5,7 @@ import {
   HUMAN_ETA_LOCK_MS,
   buildEtaAuditRemark,
   buildHumanEtaLockFields,
+  computeDueOrOverdueExtendedEta,
   getHumanEtaLockStatus,
   hasActualEtaChange,
   isHumanEtaLocked,
@@ -136,4 +137,42 @@ test('Auto ETA audit remark logs old ETA, new ETA, user, through path, and IST t
   assert.match(agentRemark.remarks, /Was: Pending ➔ New: 2027-01-04/);
   assert.match(agentRemark.remarks, /User: Tracking Agent \(Auto\)/);
   assert.match(agentRemark.remarks, /Through: Auto-Agent on Loading List Update \(loading_list_upload_update\)/);
+});
+
+test('Due-today and overdue non-delivered container ETAs auto-extend by +2 days', () => {
+  const dueToday = computeDueOrOverdueExtendedEta({
+    candidateEta: '2026-12-26',
+    todayIst: '2026-12-26',
+    isDelivered: false,
+    extendDays: 2,
+  });
+  assert.equal(dueToday.extended, true);
+  assert.equal(dueToday.eta, '2026-12-28');
+
+  const overdue = computeDueOrOverdueExtendedEta({
+    candidateEta: '2026-12-20',
+    todayIst: '2026-12-26',
+    isDelivered: false,
+    extendDays: 2,
+  });
+  assert.equal(overdue.extended, true);
+  assert.equal(overdue.eta, '2026-12-28');
+
+  const future = computeDueOrOverdueExtendedEta({
+    candidateEta: '2027-01-10',
+    todayIst: '2026-12-26',
+    isDelivered: false,
+    extendDays: 2,
+  });
+  assert.equal(future.extended, false);
+  assert.equal(future.eta, '2027-01-10');
+
+  const delivered = computeDueOrOverdueExtendedEta({
+    candidateEta: '2026-12-26',
+    todayIst: '2026-12-26',
+    isDelivered: true,
+    extendDays: 2,
+  });
+  assert.equal(delivered.extended, false);
+  assert.equal(delivered.eta, '2026-12-26');
 });

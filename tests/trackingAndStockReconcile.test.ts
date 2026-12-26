@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  canonicalWarehouseGroup,
-  computeCanonicalReceiptInventory,
-} from '../lib/warehouseStockReconciler';
+import { canonicalWarehouseGroup, computeCanonicalReceiptInventory } from '../lib/warehouseStockReconciler';
 import { decodeSundayKiteContainer, maskContainerForPublic } from '../lib/sundayKiteContainer';
 import { validateLdbForContainerVoyage } from '../lib/containerTrackingAgent';
+import { reconstructActualVoyageMilestones } from '../lib/dateUtils';
 
 test('Warehouse Stock Reconciler enforces Received - Loaded in Container = Available to Load', () => {
   const whDoc = {
@@ -85,4 +83,28 @@ test('LDB voyage validator blocks stale Nhava Sheva LDB hit for Mundra/Transhipm
   );
   assert.equal(filtered.found, false);
   assert.equal(filtered.staleVoyageFiltered, true);
+});
+
+test('reconstructActualVoyageMilestones rejects pre-ocean-arrival stale LDB traces when minIndiaDateYmd is provided (USSI-360 case)', () => {
+  const rec = reconstructActualVoyageMilestones({
+    loadingDate: '2026-11-25',
+    shippedTo: 'Mundra -> ICD Kathuwas',
+    minIndiaDateYmd: '2026-12-23',
+    remarks: [
+      {
+        date: '2026-12-05',
+        createdAt: '2026-12-17T07:35:00.000Z',
+        remarks: '[⚓ Indian Railway LDB Track] Container stationed at Gateway Sea Port terminal: Adani CMA Mundra Terminal (ACMTPL).',
+      },
+      {
+        date: '2026-12-12',
+        createdAt: '2026-12-12T10:00:00.000Z',
+        remarks: '[🚆 Indian Railway LDB Track] Container RAILED OUT & located at: NEW KISHANGARH.',
+      },
+    ],
+    existingPortDate: '2026-12-26',
+  });
+  assert.equal(rec.actualSeaPortDate, '');
+  assert.equal(rec.actualRailOutDate, '');
+  assert.equal(rec.actualDryPortDate, '');
 });

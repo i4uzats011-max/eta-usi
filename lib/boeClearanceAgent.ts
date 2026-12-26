@@ -1,7 +1,7 @@
 import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
-import { buildEtaAuditRemark, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
+import { buildEtaAuditRemark, computeDueOrOverdueExtendedEta, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import { fetchLdbTracking, validateLdbForContainerVoyage } from '@/lib/containerTrackingAgent';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
@@ -231,13 +231,33 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
       ? Boolean(storedMetaPre.chinaClearanceActual && chinaClearanceDate && chinaClearanceDate <= todayIstYmd)
       : Boolean(chinaClearanceDate && chinaClearanceDate <= todayIstYmd);
 
-  const rawStoredPortDate =
+  const rawDbPort =
     normalizeYmd(storedMetaPre?.carrierVerifiedSchedule?.podEtaYmd) ||
     normalizeYmd(c.portDate || c.rawEta) ||
     normalizeYmd(hmmSnap?.dischargingPortArrivalYmd) ||
     normalizeYmd(ftSnap?.toPortDateYmd) ||
     normalizeYmd(jc?.raw_carrier_eta) ||
     '';
+  const ftSnapPort = normalizeYmd(ftSnap?.toPortDateYmd);
+  const ftSnapLastLoc = String(ftSnap?.lastStatusLocation || '');
+  const ftSnapLastDt = normalizeYmd(ftSnap?.lastStatusDateYmd);
+  const ftSnapInChina = Boolean(
+    ftSnapLastDt &&
+      /china|shekou|nansha|ningbo|shanghai|qingdao|yantian|xiamen|los angeles/i.test(ftSnapLastLoc) &&
+      !/india|mundra|nhava|pipavav|chennai/i.test(ftSnapLastLoc)
+  );
+  const boeMinIndiaYmd = [
+    loadingDate ? addFilingBufferDays(loadingDate, 10) : '',
+    ftSnapInChina && ftSnapLastDt ? addFilingBufferDays(ftSnapLastDt, 6) : '',
+    ftSnapPort ? addFilingBufferDays(ftSnapPort, -3) : '',
+  ]
+    .filter(Boolean)
+    .sort()
+    .slice(-1)[0] || '';
+  const rawStoredPortDate =
+    rawDbPort && (!loadingDate || rawDbPort >= addFilingBufferDays(loadingDate, 6)) && (!ftSnapInChina || !ftSnapLastDt || rawDbPort > ftSnapLastDt)
+      ? rawDbPort
+      : (ftSnapPort || '');
   const vesselName = String(c.vesselName || hmmSnap?.vesselName || ftSnap?.vesselName || jc?.current_vessel_name || '').trim();
   const voyageNumber = String(c.voyageNumber || jc?.current_voyage_number || '').trim();
   const shippingLine = String(c.shippingLine || jc?.shipping_line_name || '').trim();
@@ -269,6 +289,7 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
     existingPortDate: rawStoredPortDate,
     existingRailOutDate: isFutureSeaPortArrival ? '' : normalizeYmd(c.railOutDate),
     existingDestDate: isFutureSeaPortArrival ? '' : normalizeYmd(c.destinationDate),
+    minIndiaDateYmd: boeMinIndiaYmd || undefined,
   });
   const reconstructed = isFutureSeaPortArrival
     ? {
@@ -943,10 +964,12 @@ export async function runBoeClearanceTrackingAgent(options?: {
 
     // 2. Live Free Indian Government LDB Gatishakti online check (filtered against stale previous voyages & non-corridor ports!)
     const isoNo = String(c.containerNumber || '').trim().toUpperCase();
+    let ldbStatusType = '';
     if (idx < limitLiveLdb && /^[A-Z]{4}\d{7}$/.test(isoNo) && !c.isDelivered) {
       const rawLdb = await fetchLdbTracking(isoNo);
       const ldb = validateLdbForContainerVoyage(rawLdb, c);
       if (ldb.found) {
+        ldbStatusType = String(ldb.statusType || '');
         sourceTag = 'LDB Gatishakti Online';
         if (ldb.orgName) {
           await discoverAndPersistPortIfUnknown({
@@ -987,7 +1010,34 @@ export async function runBoeClearanceTrackingAgent(options?: {
     const humanEtaLock = getHumanEtaLockStatus(c, now);
     const carrierSched = c.stageTrackingMeta?.carrierVerifiedSchedule;
     const carrierPodYmd = normalizeYmd(carrierSched?.podEtaYmd);
-    const storedPortYmd = carrierPodYmd || normalizeYmd(c.portDate || c.rawEta);
+    const storedPortRaw = carrierPodYmd || normalizeYmd(c.portDate || c.rawEta);
+    const loadYmdClean = normalizeYmd(updates.loadingDate || c.loadingDate || c.startDate);
+    const ftSnap = c.stageTrackingMeta?.findTeuSnapshot || null;
+    const ftToLoc = String(ftSnap?.toLocation || '');
+    const ftToIsNonIndia = Boolean(
+      ftToLoc &&
+        !/india|mundra|nhava|pipavav|chennai|kattupalli|hazira|cochin|vizag|tuticorin|kolkata|haldia|ennore|krishnapatnam|innsa|inmun|inmaa|inpav|icd/i.test(ftToLoc)
+    );
+    const ftPortClean = ftToIsNonIndia ? '' : normalizeYmd(ftSnap?.toPortDateYmd);
+    const ftLastLoc = String(ftSnap?.lastStatusLocation || '');
+    const ftLastYmd = normalizeYmd(ftSnap?.lastStatusDateYmd);
+    const ftIsChinaLoad = Boolean(
+      ftLastYmd &&
+        /china|shekou|nansha|ningbo|shanghai|qingdao|yantian|xiamen|los angeles/i.test(ftLastLoc) &&
+        !/india|mundra|nhava|pipavav|chennai/i.test(ftLastLoc)
+    );
+    const minOceanIndiaYmd = [
+      loadYmdClean ? addFilingBufferDays(loadYmdClean, 10) : '',
+      ftIsChinaLoad && ftLastYmd ? addFilingBufferDays(ftLastYmd, 6) : '',
+      ftPortClean ? addFilingBufferDays(ftPortClean, -3) : '',
+    ]
+      .filter(Boolean)
+      .sort()
+      .slice(-1)[0] || '';
+    const storedPortYmd =
+      storedPortRaw && (!loadYmdClean || storedPortRaw >= addFilingBufferDays(loadYmdClean, 6)) && (!ftIsChinaLoad || !ftLastYmd || storedPortRaw > ftLastYmd)
+        ? storedPortRaw
+        : (ftPortClean || '');
     const isFutureOrTransship = Boolean(
       carrierSched?.inChinaOrTransshipment ||
         (carrierPodYmd && carrierPodYmd > todayIstYmd) ||
@@ -996,12 +1046,13 @@ export async function runBoeClearanceTrackingAgent(options?: {
 
     // 3. Recompute Sea Port, Rail-Out, Dry Port Arrival & ETA using reconstructed LDB voyage milestones (unless locked by 7-day human ETA edit or in active ocean/transshipment transit)
     const recVoyage = reconstructActualVoyageMilestones({
-      loadingDate: updates.loadingDate || c.loadingDate || c.startDate,
+      loadingDate: loadYmdClean,
       shippedTo: c.shippedTo || '',
       remarks: isFutureOrTransship ? [] : remarks,
       existingPortDate: storedPortYmd,
       existingRailOutDate: isFutureOrTransship ? '' : (updates.railOutDate ?? c.railOutDate),
       existingDestDate: isFutureOrTransship ? '' : c.destinationDate,
+      minIndiaDateYmd: minOceanIndiaYmd || undefined,
     });
     if (!humanEtaLock.isLocked) {
       if (carrierPodYmd) {
@@ -1012,13 +1063,19 @@ export async function runBoeClearanceTrackingAgent(options?: {
       } else if (!isFutureOrTransship && recVoyage.actualSeaPortDate && recVoyage.actualSeaPortDate !== normalizeYmd(c.portDate)) {
         updates.portDate = recVoyage.actualSeaPortDate;
         updates.rawEta = recVoyage.actualSeaPortDate;
+      } else if (storedPortRaw && !storedPortYmd && ftPortClean) {
+        updates.portDate = ftPortClean;
+        updates.rawEta = ftPortClean;
       }
       if (!isFutureOrTransship && recVoyage.actualRailOutDate && recVoyage.actualRailOutDate !== normalizeYmd(c.railOutDate)) {
         updates.railOutDate = recVoyage.actualRailOutDate;
       }
+      if (c.railOutDate && ((ftPortClean && normalizeYmd(c.railOutDate) < ftPortClean && ldbStatusType !== 'RAIL_OUT') || (minOceanIndiaYmd && normalizeYmd(c.railOutDate) < minOceanIndiaYmd))) {
+        updates.railOutDate = '';
+      }
     }
 
-    const finalRailOut = isFutureOrTransship ? '' : (updates.railOutDate ?? c.railOutDate);
+    const finalRailOut = isFutureOrTransship ? '' : (updates.railOutDate !== undefined ? updates.railOutDate : c.railOutDate);
     const effPortYmd = updates.portDate || storedPortYmd;
     const confirmedDryYmd =
       isFutureOrTransship
@@ -1026,7 +1083,8 @@ export async function runBoeClearanceTrackingAgent(options?: {
         : recVoyage.actualDryPortDate ||
           (normalizeYmd(c.destinationDate) &&
           normalizeYmd(c.destinationDate) <= todayIstYmd &&
-          (!effPortYmd || normalizeYmd(c.destinationDate) >= effPortYmd)
+          (!effPortYmd || normalizeYmd(c.destinationDate) >= effPortYmd) &&
+          (!minOceanIndiaYmd || normalizeYmd(c.destinationDate) >= minOceanIndiaYmd)
             ? normalizeYmd(c.destinationDate)
             : '');
     let etaChangeRemarkObj: { date: string; remarks: string; createdAt: Date; createdBy: string } | null = null;
@@ -1043,16 +1101,31 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (calc.destinationDate !== 'Pending' && c.destinationDate !== calc.destinationDate) {
         updates.destinationDate = calc.destinationDate;
       }
+      // Enforce uniform +2d extension when calculated base ETA is today or already past and not delivered (never revert extended ETA backwards!)
+      const extCalc = computeDueOrOverdueExtendedEta({
+        candidateEta: calc.eta,
+        todayIst: todayIstYmd,
+        isDelivered: Boolean(c.isDelivered || c.deliveryDate || c.oocDate || c.gateOutDate),
+        extendDays: 2,
+      });
+      const effectiveCalcEta = extCalc.eta;
       // Preserve ML +1..+2d working-day/holiday/BIS calibration above formula base so BOE agent never fights ML agent!
       const curEta = normalizeYmd(c.eta);
+      const curInternalEta = normalizeYmd(c.internalEta);
       const diffFromCalc =
-        curEta && calc.eta && calc.eta !== 'Pending'
-          ? Math.round((new Date(curEta).getTime() - new Date(calc.eta).getTime()) / 86400000)
+        curEta && effectiveCalcEta && effectiveCalcEta !== 'Pending'
+          ? Math.round((new Date(curEta).getTime() - new Date(effectiveCalcEta).getTime()) / 86400000)
           : 999;
-      if (calc.eta && calc.eta !== 'Pending' && hasActualEtaChange(c.eta, calc.eta) && (diffFromCalc < 0 || diffFromCalc > 2)) {
+      const shouldUpdateDueOrRolled = Boolean(
+        effectiveCalcEta &&
+          effectiveCalcEta !== 'Pending' &&
+          hasActualEtaChange(c.eta, effectiveCalcEta) &&
+          (diffFromCalc < 0 || (diffFromCalc > 2 && !extCalc.extended))
+      );
+      if (shouldUpdateDueOrRolled) {
         const prevEta = String(c.eta || 'Pending');
-        updates.eta = calc.eta;
-        updates.internalEta = calc.eta;
+        updates.eta = effectiveCalcEta;
+        updates.internalEta = effectiveCalcEta;
         updates.previousEta = prevEta;
         updates.etaUpdatedAt = now;
         updates.etaBufferDays = DRY_PORT_CLEARANCE_FORMULA_DAYS;
@@ -1064,13 +1137,17 @@ export async function runBoeClearanceTrackingAgent(options?: {
         }
         etaChangeRemarkObj = buildEtaAuditRemark({
           prevEta,
-          newEta: calc.eta,
+          newEta: effectiveCalcEta,
           changedBy: 'BOE Clearance Agent',
           changedByRole: 'agent',
           through: options?.updatedBy || 'BOE Clearance Auto-Agent',
           at: now,
-          extraNote: calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d',
+          extraNote: extCalc.extended
+            ? `${extCalc.reason} | Base: ${calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d'}`
+            : calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d',
         });
+      } else if (curInternalEta && curInternalEta <= todayIstYmd && effectiveCalcEta > todayIstYmd) {
+        updates.internalEta = effectiveCalcEta;
       }
     }
 

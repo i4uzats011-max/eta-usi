@@ -179,6 +179,40 @@ export function getHumanEtaLockStatus(doc: any, now: Date = new Date()): HumanEt
   };
 }
 
+export function computeDueOrOverdueExtendedEta(params: {
+  candidateEta?: any;
+  todayIst?: string;
+  isDelivered?: boolean;
+  extendDays?: number;
+}): { eta: string; extended: boolean; reason: string } {
+  const cleanEta = normalizeEtaCompareValue(params.candidateEta);
+  if (params.isDelivered || !cleanEta || !/^\d{4}-\d{2}-\d{2}$/.test(cleanEta)) {
+    return {
+      eta: cleanEta || String(params.candidateEta || '').trim(),
+      extended: false,
+      reason: '',
+    };
+  }
+  const today = (params.todayIst && /^\d{4}-\d{2}-\d{2}$/.test(params.todayIst))
+    ? params.todayIst
+    : getIstYmdFromDate();
+  if (cleanEta > today) {
+    return { eta: cleanEta, extended: false, reason: '' };
+  }
+  const extendDays = Math.max(1, Math.round(params.extendDays ?? 2));
+  const [y, m, d] = today.split('-').map(Number);
+  const nextDt = new Date(Date.UTC(y, m - 1, d + extendDays));
+  const nextYmd = nextDt.toISOString().slice(0, 10);
+  return {
+    eta: nextYmd,
+    extended: true,
+    reason:
+      cleanEta === today
+        ? `Container ETA due today (${cleanEta}) and not delivered -> extended +${extendDays}d to ${nextYmd}`
+        : `Container ETA overdue (${cleanEta} < ${today}) and not delivered -> extended +${extendDays}d from today to ${nextYmd}`,
+  };
+}
+
 /**
  * Convenience boolean wrapper around getHumanEtaLockStatus.
  */
