@@ -180,12 +180,12 @@ async function runRecursiveAutonomousCycle(depth = 1, trace = [], forceRun = fal
     const cronSecret = process.env.CRON_SECRET || 'cron_secret_bearer_token_998877';
     const istNow = getCurrentIstHour();
     const calls = [
-      ['trackingAgent', 'http://127.0.0.1:3000/api/cron/tracking-agent', 90000],
+      ['trackingAgent', 'http://127.0.0.1:3000/api/cron/tracking-agent', 150000],
       ['chinaSync', 'http://127.0.0.1:3000/api/cron/china-sync', 90000],
       ['mlRetrain', 'http://127.0.0.1:3000/api/cron/ml-retrain', 90000],
     ];
     if (istNow.hour === 0 && istNow.minute < 35) {
-      calls.push(['boeMidnightSync', 'http://127.0.0.1:3000/api/cron/boe-midnight-sync', 90000]);
+      calls.push(['boeMidnightSync', 'http://127.0.0.1:3000/api/cron/boe-midnight-sync', 150000]);
       calls.push([
         'chinaVerify',
         `http://127.0.0.1:3000/api/cron/china-verify?type=${istNow.dayOfWeek === 0 ? 'sunday' : 'daily'}`,

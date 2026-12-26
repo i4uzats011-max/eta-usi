@@ -3,6 +3,7 @@ import Container from '@/models/Container';
 import Shipment from '@/models/Shipment';
 import { buildEtaAuditRemark, computeDueOrOverdueExtendedEta, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import { fetchLdbTracking, validateLdbForContainerVoyage } from '@/lib/containerTrackingAgent';
+import { invalidateContainerCache } from '@/lib/redis';
 import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
 import {
@@ -1101,17 +1102,43 @@ export async function runBoeClearanceTrackingAgent(options?: {
       if (calc.destinationDate !== 'Pending' && c.destinationDate !== calc.destinationDate) {
         updates.destinationDate = calc.destinationDate;
       }
-      // Enforce uniform +2d extension when calculated base ETA is today or already past and not delivered (never revert extended ETA backwards!)
+      // Enforce uniform +2d extension when calculated base ETA or current ETA triggers rule 1 (<=today) or rule 2 (conf <= 95% and ETA - 2d <= today)
+      const isDelivBoe = Boolean(c.isDelivered || c.deliveryDate || c.oocDate || c.gateOutDate);
+      const boeConfPct = Number(
+        c.stageTrackingMeta?.etaConfidencePct ??
+          (c.oocDate || c.gateOutDate ? 98 : ldbStatusType === 'RAIL_OUT' && updates.railOutDate ? 92 : 80)
+      );
+      const prevBoeExtendIst = String(c.stageTrackingMeta?.lastDueExtendIstDate || '').trim();
+      const curEta = normalizeYmd(c.eta);
+      const curInternalEta = normalizeYmd(c.internalEta);
       const extCalc = computeDueOrOverdueExtendedEta({
         candidateEta: calc.eta,
         todayIst: todayIstYmd,
-        isDelivered: Boolean(c.isDelivered || c.deliveryDate || c.oocDate || c.gateOutDate),
+        isDelivered: isDelivBoe,
         extendDays: 2,
+        confidencePct: boeConfPct,
+        lastExtendedIstDate: prevBoeExtendIst,
       });
-      const effectiveCalcEta = extCalc.eta;
+      const extStored = curEta
+        ? computeDueOrOverdueExtendedEta({
+            candidateEta: curEta,
+            todayIst: todayIstYmd,
+            isDelivered: isDelivBoe,
+            extendDays: 2,
+            confidencePct: boeConfPct,
+            lastExtendedIstDate: prevBoeExtendIst,
+          })
+        : null;
+      const effectiveCalcEta =
+        extStored?.extended && extStored.eta > (extCalc.eta || '')
+          ? extStored.eta
+          : extCalc.eta;
+      const anyExtended = Boolean(extCalc.extended || extStored?.extended);
+      const extReason = extStored?.extended && extStored.eta >= (extCalc.eta || '') ? extStored.reason : extCalc.reason;
+      if (anyExtended) {
+        updates['stageTrackingMeta.lastDueExtendIstDate'] = todayIstYmd;
+      }
       // Preserve ML +1..+2d working-day/holiday/BIS calibration above formula base so BOE agent never fights ML agent!
-      const curEta = normalizeYmd(c.eta);
-      const curInternalEta = normalizeYmd(c.internalEta);
       const diffFromCalc =
         curEta && effectiveCalcEta && effectiveCalcEta !== 'Pending'
           ? Math.round((new Date(curEta).getTime() - new Date(effectiveCalcEta).getTime()) / 86400000)
@@ -1120,7 +1147,7 @@ export async function runBoeClearanceTrackingAgent(options?: {
         effectiveCalcEta &&
           effectiveCalcEta !== 'Pending' &&
           hasActualEtaChange(c.eta, effectiveCalcEta) &&
-          (diffFromCalc < 0 || (diffFromCalc > 2 && !extCalc.extended))
+          (diffFromCalc < 0 || (diffFromCalc > 2 && !anyExtended))
       );
       if (shouldUpdateDueOrRolled) {
         const prevEta = String(c.eta || 'Pending');
@@ -1142,8 +1169,8 @@ export async function runBoeClearanceTrackingAgent(options?: {
           changedByRole: 'agent',
           through: options?.updatedBy || 'BOE Clearance Auto-Agent',
           at: now,
-          extraNote: extCalc.extended
-            ? `${extCalc.reason} | Base: ${calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d'}`
+          extraNote: anyExtended
+            ? `${extReason} | Base: ${calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d'}`
             : calc.postRailReason || 'Sea Port + 15d / Dry Port + 7d',
         });
       } else if (curInternalEta && curInternalEta <= todayIstYmd && effectiveCalcEta > todayIstYmd) {
@@ -1161,6 +1188,10 @@ export async function runBoeClearanceTrackingAgent(options?: {
         updateOp.$push = { remarks: etaChangeRemarkObj };
       }
       await Container.updateOne({ _id: c._id }, updateOp);
+      if (changedKeys.length > 0) {
+        if (c.container) await invalidateContainerCache(c.container).catch(() => {});
+        if (c.containerNumber) await invalidateContainerCache(c.containerNumber).catch(() => {});
+      }
       if (etaChangeRemarkObj && c.container) {
         await Shipment.updateMany(
           { container: c.container },

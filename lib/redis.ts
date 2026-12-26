@@ -2,6 +2,7 @@ import { Redis } from '@upstash/redis';
 import { parseReceiptDate } from '@/lib/dateUtils';
 import { encryptJson, decryptValue, isEncryptionEnabled } from '@/lib/cryptoEngine';
 import { isLocalRedisConfigured, localRedisCommand } from '@/lib/localRedisTcp';
+import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 
 // ==========================================
 // UPSTASH FREE PLAN OPTIMIZED CACHING ENGINE
@@ -334,10 +335,23 @@ export async function deleteCache(key: string): Promise<boolean> {
  */
 export async function invalidateContainerCache(container: string): Promise<boolean> {
   if (!container) return false;
-  const clean = String(container).toLowerCase().replace(/[^a-z0-9]/g, '');
-  const r1 = await deleteCache(`public:track:container:${clean}`);
-  const r2 = await deleteCache(`public:track:container:v2:${clean}`);
-  return r1 && r2;
+  const raw = String(container).trim();
+  const clean = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const keysToClean = new Set<string>();
+  if (clean) keysToClean.add(clean);
+  if (/^\d+$/.test(raw) || /-\d+/.test(raw)) {
+    const sk = encodeSundayKiteContainer(raw).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (sk) keysToClean.add(sk);
+  }
+  const results = await Promise.all(
+    Array.from(keysToClean).flatMap((id) => [
+      deleteCache(`public:track:container:${id}`),
+      deleteCache(`public:track:container:v2:${id}`),
+      deleteCache(`public:track:container:sk:v5:${id}`),
+      deleteCache(`staff:track:container:sk:v5:${id}`),
+    ])
+  );
+  return results.every(Boolean);
 }
 
 /**

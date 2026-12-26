@@ -1673,19 +1673,25 @@ async function processSingleContainerTracking(params: {
         /china|shekou|nansha|ningbo|shanghai|qingdao|yantian|xiamen|los angeles/i.test(liveOceanLastLocPre) &&
         !/india|mundra|nhava|pipavav|chennai/i.test(liveOceanLastLocPre)
     );
+    const carrierPodCandidate = normalizeDateToYmd(carrierVerifiedSched?.podEtaYmd);
+    const isCarrierPodValid = Boolean(
+      carrierPodCandidate &&
+        (!agentLoadDate || carrierPodCandidate >= addFilingBufferDays(agentLoadDate, 6)) &&
+        (!liveInChinaPre || !liveOceanLastYmdPre || carrierPodCandidate > liveOceanLastYmdPre)
+    );
     if (resolvedPortDate && ((liveInChinaPre && resolvedPortDate <= liveOceanLastYmdPre) || (agentLoadDate && resolvedPortDate < addFilingBufferDays(agentLoadDate, 6)))) {
       resolvedPortDate = '';
     }
     if (hasUserAnchorMeta && userAnchorPortYmd && (!agentLoadDate || userAnchorPortYmd >= addFilingBufferDays(agentLoadDate, 6)) && (!liveInChinaPre || userAnchorPortYmd > liveOceanLastYmdPre)) {
       resolvedPortDate = userAnchorPortYmd;
-    } else if (carrierVerifiedSched?.podEtaYmd && /^\d{4}-\d{2}-\d{2}/.test(carrierVerifiedSched.podEtaYmd)) {
-      resolvedPortDate = carrierVerifiedSched.podEtaYmd.slice(0, 10);
+    } else if (isCarrierPodValid) {
+      resolvedPortDate = carrierPodCandidate;
     }
 
     const liveOceanToPortYmd =
       liveHmm?.dischargingPortArrivalYmd ||
       liveFt?.toPortDateYmd ||
-      normalizeDateToYmd(carrierVerifiedSched?.podEtaYmd) ||
+      (isCarrierPodValid ? carrierPodCandidate : '') ||
       '';
     const liveOceanLastLoc =
       liveHmm?.lastMoveLocation ||
@@ -1748,8 +1754,8 @@ async function processSingleContainerTracking(params: {
         resolvedPortDate = liveHmm.dischargingPortArrivalYmd;
       } else if (liveFt?.found && liveFt.toPortDateYmd) {
         resolvedPortDate = liveFt.toPortDateYmd;
-      } else if (carrierVerifiedSched?.podEtaYmd && /^\d{4}-\d{2}-\d{2}/.test(carrierVerifiedSched.podEtaYmd)) {
-        resolvedPortDate = carrierVerifiedSched.podEtaYmd.slice(0, 10);
+      } else if (isCarrierPodValid) {
+        resolvedPortDate = carrierPodCandidate;
       }
     }
 
@@ -1846,6 +1852,14 @@ async function processSingleContainerTracking(params: {
     } else if (liveOceanToPortYmd && (!resolvedPortDate || (minOceanIndiaYmd && resolvedPortDate < minOceanIndiaYmd))) {
       resolvedPortDate = liveOceanToPortYmd;
     }
+    if (
+      resolvedPortDate &&
+      minOceanIndiaYmd &&
+      resolvedPortDate.slice(0, 10) < minOceanIndiaYmd &&
+      ldbData?.statusType !== 'RAIL_OUT'
+    ) {
+      resolvedPortDate = liveOceanToPortYmd && liveOceanToPortYmd >= minOceanIndiaYmd ? liveOceanToPortYmd : '';
+    }
     const dbPortStr = c.shippedTo || c.destination || seaPort;
 
     // Finalize 4-Portal Fusion (3 External Websites + Stage-4 LDB Gatishakti)
@@ -1927,6 +1941,14 @@ async function processSingleContainerTracking(params: {
         const baseDate = loadTime ? new Date(loadTime) : new Date(Date.now() - 10 * 86400000);
         resolvedPortDate = new Date(baseDate.getTime() + 22 * 86400000).toISOString().slice(0, 10);
       }
+    }
+    if (
+      resolvedPortDate &&
+      minOceanIndiaYmd &&
+      resolvedPortDate.slice(0, 10) < minOceanIndiaYmd &&
+      ldbData?.statusType !== 'RAIL_OUT'
+    ) {
+      resolvedPortDate = addFilingBufferDays(minOceanIndiaYmd, 6);
     }
 
     const milestoneCalc = computeReconciledMilestoneDates({
@@ -2115,23 +2137,58 @@ async function processSingleContainerTracking(params: {
       }
     }
 
-    // Non-negotiable Auto-Extend Rule:
-    // Whenever a non-delivered container's due date ETA is today or already passed (<= today), automatically extend due date by +2 days!
+    // Non-negotiable Auto-Extend Rules:
+    // 1) If ETA <= today (due today or overdue) and not delivered -> always extend +2d from today.
+    // 2) If ETA confidence <= 95% (not >95%) and (ETA - 2d) <= today -> pre-extend +2d once per IST day.
     const hasConfirmedFinalDelivery = Boolean(
       c.isDelivered ||
         normalizeDateToYmd(c.deliveryDate) ||
         normalizeDateToYmd(c.oocDate) ||
         normalizeDateToYmd(c.gateOutDate)
     );
+    const rawSiteConfPct = Number(
+      multiSiteMl?.confidencePct ?? Math.round((anchoredMlPred.modelConfidence || 0.7) * 100)
+    );
+    const effectiveEtaConfidencePct = hasConfirmedFinalDelivery
+      ? 99
+      : Math.min(
+          100,
+          Math.max(45, preMlPred.mlErrorDetected && rawSiteConfPct > 95 ? 92 : rawSiteConfPct)
+        );
+    const prevDueExtendIstDate = String(c.stageTrackingMeta?.lastDueExtendIstDate || '').trim();
+    const curStoredEta = normalizeDateToYmd(c.eta);
     const dueExtRes = computeDueOrOverdueExtendedEta({
       candidateEta: suggestedEta,
       todayIst: todayIstNow,
       isDelivered: hasConfirmedFinalDelivery,
       extendDays: 2,
+      confidencePct: effectiveEtaConfidencePct,
+      lastExtendedIstDate: prevDueExtendIstDate,
     });
-    if (dueExtRes.extended && dueExtRes.eta) {
+    const storedDueExt =
+      !humanEtaLock.isLocked && curStoredEta
+        ? computeDueOrOverdueExtendedEta({
+            candidateEta: curStoredEta,
+            todayIst: todayIstNow,
+            isDelivered: hasConfirmedFinalDelivery,
+            extendDays: 2,
+            confidencePct: effectiveEtaConfidencePct,
+            lastExtendedIstDate: prevDueExtendIstDate,
+          })
+        : null;
+    if (storedDueExt?.extended && (!dueExtRes.extended || storedDueExt.eta > dueExtRes.eta)) {
+      suggestedEta = storedDueExt.eta;
+      etaMethodUsed =
+        storedDueExt.trigger === 'LOW_CONFIDENCE_T_MINUS_2'
+          ? 'LOW_CONF_T2_AUTO_2D_EXTENSION'
+          : 'AUTO_DUE_OR_OVERDUE_2D_EXTENSION';
+      reconciliationNote = `${reconciliationNote} | ${storedDueExt.reason}`.trim();
+    } else if (dueExtRes.extended && dueExtRes.eta) {
       suggestedEta = dueExtRes.eta;
-      etaMethodUsed = 'AUTO_DUE_OR_OVERDUE_2D_EXTENSION';
+      etaMethodUsed =
+        dueExtRes.trigger === 'LOW_CONFIDENCE_T_MINUS_2'
+          ? 'LOW_CONF_T2_AUTO_2D_EXTENSION'
+          : 'AUTO_DUE_OR_OVERDUE_2D_EXTENSION';
       reconciliationNote = `${reconciliationNote} | ${dueExtRes.reason}`.trim();
     }
     const internalDueExt = computeDueOrOverdueExtendedEta({
@@ -2139,10 +2196,13 @@ async function processSingleContainerTracking(params: {
       todayIst: todayIstNow,
       isDelivered: hasConfirmedFinalDelivery,
       extendDays: 2,
+      confidencePct: effectiveEtaConfidencePct,
+      lastExtendedIstDate: prevDueExtendIstDate,
     });
     if (internalDueExt.extended && internalDueExt.eta) {
       internalEtaValue = internalDueExt.eta;
     }
+    const anyDueExtendedToday = Boolean(dueExtRes.extended || storedDueExt?.extended || internalDueExt.extended);
 
     // Date-wise Milestone Remarks
     const timelineRemarks: Array<{ date: string; remark: string }> = [];
@@ -2244,6 +2304,8 @@ async function processSingleContainerTracking(params: {
     const stageTrackingMeta = {
       pipelineOrder: '3_EXTERNAL_WEBSITES_THEN_LDB_THEN_ML_UPDATE',
       lastCheckedAt: nowIso,
+      etaConfidencePct: effectiveEtaConfidencePct,
+      lastDueExtendIstDate: anyDueExtendedToday ? todayIstNow : prevDueExtendIstDate || undefined,
       threeExternalPlusLdb: extPipeline,
       hmmSnapshot: liveHmm || undefined,
       findTeuSnapshot: liveFt || undefined,

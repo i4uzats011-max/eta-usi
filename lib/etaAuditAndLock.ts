@@ -184,7 +184,14 @@ export function computeDueOrOverdueExtendedEta(params: {
   todayIst?: string;
   isDelivered?: boolean;
   extendDays?: number;
-}): { eta: string; extended: boolean; reason: string } {
+  confidencePct?: number;
+  lastExtendedIstDate?: string;
+}): {
+  eta: string;
+  extended: boolean;
+  reason: string;
+  trigger?: 'DUE_OR_OVERDUE' | 'LOW_CONFIDENCE_T_MINUS_2';
+} {
   const cleanEta = normalizeEtaCompareValue(params.candidateEta);
   if (params.isDelivered || !cleanEta || !/^\d{4}-\d{2}-\d{2}$/.test(cleanEta)) {
     return {
@@ -196,21 +203,45 @@ export function computeDueOrOverdueExtendedEta(params: {
   const today = (params.todayIst && /^\d{4}-\d{2}-\d{2}$/.test(params.todayIst))
     ? params.todayIst
     : getIstYmdFromDate();
-  if (cleanEta > today) {
-    return { eta: cleanEta, extended: false, reason: '' };
-  }
   const extendDays = Math.max(1, Math.round(params.extendDays ?? 2));
-  const [y, m, d] = today.split('-').map(Number);
-  const nextDt = new Date(Date.UTC(y, m - 1, d + extendDays));
-  const nextYmd = nextDt.toISOString().slice(0, 10);
-  return {
-    eta: nextYmd,
-    extended: true,
-    reason:
-      cleanEta === today
-        ? `Container ETA due today (${cleanEta}) and not delivered -> extended +${extendDays}d to ${nextYmd}`
-        : `Container ETA overdue (${cleanEta} < ${today}) and not delivered -> extended +${extendDays}d from today to ${nextYmd}`,
-  };
+  const [cy, cm, cd] = cleanEta.split('-').map(Number);
+  const [ty, tm, td] = today.split('-').map(Number);
+  const daysUntilEta = Math.round(
+    (Date.UTC(cy, cm - 1, cd) - Date.UTC(ty, tm - 1, td)) / 86400000
+  );
+
+  // Rule 1: If ETA <= today (due today or overdue) and not delivered, always extend +2d from today.
+  if (daysUntilEta <= 0) {
+    const nextYmd = new Date(Date.UTC(ty, tm - 1, td + extendDays)).toISOString().slice(0, 10);
+    return {
+      eta: nextYmd,
+      extended: true,
+      trigger: 'DUE_OR_OVERDUE',
+      reason:
+        cleanEta === today
+          ? `Container ETA due today (${cleanEta}) and not delivered -> extended +${extendDays}d to ${nextYmd}`
+          : `Container ETA overdue (${cleanEta} < ${today}) and not delivered -> extended +${extendDays}d from today to ${nextYmd}`,
+    };
+  }
+
+  // Rule 2: If system ETA confidence is <= 95% (not >95%) and (ETA - 2d) <= today, pre-extend ETA by +2d once per IST day.
+  const hasConf = typeof params.confidencePct === 'number' && !isNaN(params.confidencePct);
+  if (
+    hasConf &&
+    (params.confidencePct as number) <= 95 &&
+    daysUntilEta <= extendDays &&
+    params.lastExtendedIstDate !== today
+  ) {
+    const nextYmd = new Date(Date.UTC(cy, cm - 1, cd + extendDays)).toISOString().slice(0, 10);
+    return {
+      eta: nextYmd,
+      extended: true,
+      trigger: 'LOW_CONFIDENCE_T_MINUS_2',
+      reason: `System ETA confidence ${Math.round(params.confidencePct as number)}% <= 95% and ETA - ${extendDays}d <= today (${cleanEta} -> ${today}) -> pre-extended +${extendDays}d to ${nextYmd}`,
+    };
+  }
+
+  return { eta: cleanEta, extended: false, reason: '' };
 }
 
 /**

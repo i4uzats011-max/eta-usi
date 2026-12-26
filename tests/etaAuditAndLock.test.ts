@@ -175,4 +175,38 @@ test('Due-today and overdue non-delivered container ETAs auto-extend by +2 days'
   });
   assert.equal(delivered.extended, false);
   assert.equal(delivered.eta, '2026-12-26');
+
+  // High confidence (> 95%): holds T-2 ETA until eta === today
+  const highConfT2 = computeDueOrOverdueExtendedEta({
+    candidateEta: '2026-12-28',
+    todayIst: '2026-12-26',
+    isDelivered: false,
+    extendDays: 2,
+    confidencePct: 98,
+  });
+  assert.equal(highConfT2.extended, false);
+  assert.equal(highConfT2.eta, '2026-12-28');
+
+  // Lower confidence (<= 95%): pre-extends by +2d when ETA - 2d === today, once per IST day
+  const lowConfT2 = computeDueOrOverdueExtendedEta({
+    candidateEta: '2026-12-28',
+    todayIst: '2026-12-26',
+    isDelivered: false,
+    extendDays: 2,
+    confidencePct: 85,
+  });
+  assert.equal(lowConfT2.extended, true);
+  assert.equal(lowConfT2.trigger, 'LOW_CONFIDENCE_T_MINUS_2');
+  assert.equal(lowConfT2.eta, '2026-12-30');
+
+  const lowConfSameNightIdempotent = computeDueOrOverdueExtendedEta({
+    candidateEta: '2026-12-28',
+    todayIst: '2026-12-26',
+    isDelivered: false,
+    extendDays: 2,
+    confidencePct: 85,
+    lastExtendedIstDate: '2026-12-26',
+  });
+  assert.equal(lowConfSameNightIdempotent.extended, false);
+  assert.equal(lowConfSameNightIdempotent.eta, '2026-12-28');
 });

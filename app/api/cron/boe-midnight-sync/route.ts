@@ -8,7 +8,7 @@ import { runNightlyCustomsMlTaggingAgent } from '@/lib/salesClearanceRemarkEngin
 import ApiUsageLog from '@/models/ApiUsageLog';
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
+export const maxDuration = 180;
 
 export async function GET(req: NextRequest) {
   return handleMidnightSync(req);
@@ -32,8 +32,9 @@ async function handleMidnightSync(req: NextRequest) {
   const startedAt = Date.now();
   try {
     await connectToDatabase();
-    const [carrierSummary, boeSummary, mlTagSummary] = await Promise.all([
-      runContainerTrackingAgent({ forceRun: true, source: 'midnight_12am_ist_cron' }),
+    // Run carrier/ML tracking sequentially before BOE clearance so BOE never races or overwrites fresh ETA updates
+    const carrierSummary = await runContainerTrackingAgent({ forceRun: true, source: 'midnight_12am_ist_cron' });
+    const [boeSummary, mlTagSummary] = await Promise.all([
       runBoeClearanceTrackingAgent({ updatedBy: 'Midnight-12AM-Agent' }),
       runNightlyCustomsMlTaggingAgent(),
     ]);
