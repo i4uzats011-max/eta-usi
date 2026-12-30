@@ -1409,7 +1409,7 @@ export async function POST(req: NextRequest) {
     let publicCacheKey: string | null = null;
     const isInternalReq = isAnyAuthenticated(req) && new URL(req.url).searchParams.get('internal') === '1';
     if (isPublicContainerSearch && variables?.container) {
-      publicCacheKey = `${isInternalReq ? 'staff' : 'public'}:track:container:v6:${String(variables.container).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+      publicCacheKey = `${isInternalReq ? 'staff' : 'public'}:track:container:v7:${String(variables.container).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
     }
 
     if (publicCacheKey) {

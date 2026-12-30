@@ -1,9 +1,10 @@
 /**
  * Public container privacy helpers (zero SUNDAYKITE encoding).
- * - Internal container aliases (e.g. USSI-301, USSI-102) and carrier ISO serials
- *   are hidden on all public endpoints and public views.
- * - KS-29 Air batch codes (e.g. 25DEC26-01, DEC 26 01, ...-AIR) and status
- *   placeholders (Pending, N/A, In Warehouse, etc.) are preserved.
+ * - Plain container numbers/aliases (e.g. USSI-371, USSI-333) and KS-29 Air batch
+ *   codes (e.g. 25DEC26-01, DEC 26 01, ...-AIR) are preserved on public tracking links
+ *   and responses, along with status placeholders (Pending, N/A, In Warehouse, etc.).
+ * - Actual 11-character carrier ISO serials (e.g. CMAU9267456) and shipping line names
+ *   stay hidden from public output.
  */
 
 export function isKs29PublicAirBatchCode(code?: string | null): boolean {
@@ -31,9 +32,11 @@ export function isRawInternalContainerQuery(query: string): boolean {
 }
 
 /**
- * Hides internal container numbers on public/external responses.
- * Preserves empty / "Pending" / "N/A" / "In Warehouse" placeholders and KS-29 Air batch codes.
- * Returns "" for any internal container alias (e.g. USSI-301) or carrier ISO number.
+ * Sanitizes a container number for public display (zero SUNDAYKITE encoding).
+ * - Preserves empty / "Pending" / "N/A" / "In Warehouse" placeholders.
+ * - Preserves and normalizes KS-29 Air batch codes (e.g. 25DEC26-01).
+ * - Hides 11-character carrier ISO serials (e.g. CMAU9267456) -> returns "".
+ * - Strips shipping line names and returns plain container aliases (e.g. USSI-371).
  */
 export function maskContainerForPublic(internalContainerNo: string | null | undefined): string {
   const raw = String(internalContainerNo || '').trim();
@@ -48,5 +51,14 @@ export function maskContainerForPublic(internalContainerNo: string | null | unde
     return `${ks29Match[1].toUpperCase()} ${ks29Match[2]} ${ks29Match[3].padStart(2, '0')}`;
   }
   if (/-AIR$/i.test(raw)) return raw.toUpperCase();
-  return '';
+  if (/^[A-Z]{4}\d{7}$/i.test(raw.replace(/[\s\-_]+/g, ''))) return '';
+  const cleaned = raw
+    .replace(/\s*\(\s*(?:COSCO|MSC|MAERSK|CMA\s*CGM|EVERGREEN|ONE|HAPAG(?:-LLOYD)?|ZIM|HMM|YANG\s*MING|WAN\s*HAI|PIL|K\s*LINE|APL|OOCL|HYUNDAI|SEALAND)[^)]*\)/gi, '')
+    .replace(/\s*\(\s*(?:shipping\s*line|line|carrier)[^)]*\)/gi, '')
+    .replace(/\b(?:COSCO|MSC|MAERSK|CMA\s*CGM|EVERGREEN|ONE|HAPAG(?:-LLOYD)?|ZIM|HMM|YANG\s*MING|WAN\s*HAI|PIL|K\s*LINE|APL|OOCL|HYUNDAI|SEALAND)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (/^[A-Z]{4}\d{7}$/i.test(cleaned.replace(/[\s\-_]+/g, ''))) return '';
+  return cleaned;
 }

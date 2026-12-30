@@ -346,6 +346,8 @@ export async function invalidateContainerCache(container: string): Promise<boole
       deleteCache(`staff:track:container:sk:v5:${id}`),
       deleteCache(`public:track:container:v6:${id}`),
       deleteCache(`staff:track:container:v6:${id}`),
+      deleteCache(`public:track:container:v7:${id}`),
+      deleteCache(`staff:track:container:v7:${id}`),
     ])
   );
   return results.every(Boolean);

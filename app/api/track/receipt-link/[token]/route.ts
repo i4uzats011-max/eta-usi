@@ -93,7 +93,8 @@ export async function GET(
       includeAdminFields: false
     });
 
-    // Hide all internal container numbers on external public tracking links (preserve KS-29 Air batch codes)
+    // Preserve plain container numbers (e.g. USSI-371) and KS-29 Air batch codes on public tracking links
+    // (SUNDAYKITE coding is removed; carrier ISO serials stay hidden via maskContainerForPublic)
     const publicReceipts = (rawPublicReceipts || []).map((r: any) => {
       const rawCont = String(r.containerNo || r.container || '').trim();
       const hasLoadedContainer = Boolean(

@@ -63,7 +63,7 @@ interface IPublicReceipt {
   receiptNo: string;
   warehouse?: string; // Origin warehouse e.g. "GZ", "YW"
   itemName: string;
-  containerNo: string; // Hidden for ocean containers on public links; KS-29 Air code preserved
+  containerNo: string; // Container alias (e.g. USSI-371) or KS-29 Air code; ISO carrier serials hidden
   hasLoadedContainer?: boolean;
   cbm: string;
   weight: string;
@@ -336,6 +336,39 @@ function renderRemainDaysBadge(remainDays: number | null) {
       </span>
     );
   }
+}
+
+function isRealContainerValue(val?: string): boolean {
+  const v = String(val || '').trim();
+  if (!v) return false;
+  if (v === '-' || v === '—') return false;
+  if (/^(n\/a|none|unassigned|tbd)$/i.test(v)) return false;
+  const low = v.toLowerCase();
+  return !low.includes('pending') && !low.includes('warehouse') && !low.includes('not loaded');
+}
+
+function formatWarehouseLabel(wh?: string): string {
+  const clean = String(wh || '').trim();
+  if (!clean || clean === '-' || clean === '—' || /^(n\/a|none|unknown)$/i.test(clean)) return '';
+  if (/warehouse|\bwh$/i.test(clean)) return clean;
+  return `${clean} WH`;
+}
+
+function getContainerOrWarehouseDisplay(r: IPublicReceipt): {
+  text: string;
+  kind: 'container' | 'warehouse' | 'loaded' | 'empty';
+} {
+  if (isRealContainerValue(r.containerNo)) {
+    return { text: r.containerNo.trim(), kind: 'container' };
+  }
+  if (r.hasLoadedContainer) {
+    return { text: 'In Transit', kind: 'loaded' };
+  }
+  const whLabel = formatWarehouseLabel(r.warehouse);
+  if (whLabel) {
+    return { text: whLabel, kind: 'warehouse' };
+  }
+  return { text: '-', kind: 'empty' };
 }
 
 type SortField = 'eta' | 'receiptNo' | 'marka' | 'itemName' | 'containerNo' | 'cbm' | 'weight' | 'ctn' | 'status';
@@ -917,7 +950,7 @@ export default function PublicReceiptTrackingPage() {
     const isDelivered = s.includes('deliver') || s.includes('arrived');
     if (isDelivered) return 'delivered';
 
-    const hasContainer = Boolean(r.hasLoadedContainer) || Boolean(r.containerNo && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending'));
+    const hasContainer = r.hasLoadedContainer !== undefined ? Boolean(r.hasLoadedContainer) : isRealContainerValue(r.containerNo);
     if (hasContainer || s.includes('transit') || s.includes('loaded') || s.includes('sailing')) {
       return 'transit';
     }
@@ -956,8 +989,8 @@ export default function PublicReceiptTrackingPage() {
     }
 
     // 3. String columns: Marka, Receipt No, Item Name, Container No, Status
-    const strA = String(a[sortField] || '').trim();
-    const strB = String(b[sortField] || '').trim();
+    const strA = sortField === 'containerNo' ? getContainerOrWarehouseDisplay(a).text : String(a[sortField] || '').trim();
+    const strB = sortField === 'containerNo' ? getContainerOrWarehouseDisplay(b).text : String(b[sortField] || '').trim();
     const diff = strA.localeCompare(strB, undefined, { numeric: true, sensitivity: 'base' });
     if (diff !== 0) {
       return sortDirection === 'asc' ? diff : -diff;
@@ -1052,7 +1085,7 @@ export default function PublicReceiptTrackingPage() {
 
     receipts.forEach((r) => {
       const s = (r.status || '').toLowerCase();
-      const hasContainer = Boolean(r.hasLoadedContainer) || Boolean(r.containerNo && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending'));
+      const hasContainer = r.hasLoadedContainer !== undefined ? Boolean(r.hasLoadedContainer) : isRealContainerValue(r.containerNo);
       const isDelivered = s.includes('deliver') || s.includes('arrived');
 
       if (isDelivered) {
@@ -1342,7 +1375,7 @@ export default function PublicReceiptTrackingPage() {
         return [
           (r.receiptNo ? (r.warehouse ? `${r.receiptNo} (${r.warehouse} WH)` : r.receiptNo) : '-'),
           r.marka || linkName || '-',
-          (r.containerNo && r.containerNo.trim() && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending') && !r.containerNo.toLowerCase().includes('warehouse') && !r.containerNo.toLowerCase().includes('not loaded') ? r.containerNo : '-'),
+          getContainerOrWarehouseDisplay(r).text,
           r.itemName || '-',
           isDelivered ? 'Delivered' : cleanStat,
           isDelivered ? `Delivered: ${dateText}` : `${dateText} (${daysText})`,
@@ -1516,7 +1549,7 @@ export default function PublicReceiptTrackingPage() {
           const row = worksheet.addRow([
             (r.receiptNo ? (r.warehouse ? `${r.receiptNo} (${r.warehouse} WH)` : r.receiptNo) : '-'),
             r.marka || linkName || '-',
-            (r.containerNo && r.containerNo.trim() && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending') && !r.containerNo.toLowerCase().includes('warehouse') && !r.containerNo.toLowerCase().includes('not loaded') ? r.containerNo : '-'),
+            getContainerOrWarehouseDisplay(r).text,
             r.itemName || '-',
             isDelivered ? 'Delivered' : cleanStat,
             etaWithDays,
@@ -1639,7 +1672,7 @@ export default function PublicReceiptTrackingPage() {
           return [
             r.receiptNo ? (r.warehouse ? `${r.receiptNo} (${r.warehouse} WH)` : r.receiptNo) : '-',
             r.marka || linkName || '-',
-            (r.containerNo && r.containerNo.trim() && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending') && !r.containerNo.toLowerCase().includes('warehouse') && !r.containerNo.toLowerCase().includes('not loaded') ? r.containerNo : '-'),
+            getContainerOrWarehouseDisplay(r).text,
             r.itemName || '-',
             isDelivered ? 'Delivered' : cleanStat,
             etaWithDays,
@@ -2692,16 +2725,39 @@ export default function PublicReceiptTrackingPage() {
                         {r.itemName || 'Cargo Item'}
                       </div>
 
-                      {/* Container & ETA Box - if container no not avail in db, only show ETA */}
+                      {/* Container / Warehouse & ETA Box - show container no. when loaded, warehouse name when not loaded */}
                       <div className="bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 mb-2.5 space-y-1.5 text-[11px]">
-                        {r.containerNo && r.containerNo.trim() && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending') && !r.containerNo.toLowerCase().includes('warehouse') && !r.containerNo.toLowerCase().includes('not loaded') ? (
-                          <div className="flex items-center justify-between">
-                            <span className="text-slate-500 font-semibold">Container:</span>
-                            <span className="font-mono font-bold text-slate-800">
-                              {r.containerNo}
-                            </span>
-                          </div>
-                        ) : null}
+                        {(() => {
+                          const disp = getContainerOrWarehouseDisplay(r);
+                          if (disp.kind === 'container') {
+                            return (
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-500 font-semibold">Container:</span>
+                                <span className="font-mono font-bold text-slate-800">{disp.text}</span>
+                              </div>
+                            );
+                          }
+                          if (disp.kind === 'warehouse') {
+                            return (
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-500 font-semibold">Warehouse:</span>
+                                <span className="inline-flex items-center gap-1 font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                                  <Warehouse className="w-3 h-3 shrink-0" />
+                                  {disp.text}
+                                </span>
+                              </div>
+                            );
+                          }
+                          if (disp.kind === 'loaded') {
+                            return (
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-500 font-semibold">Container:</span>
+                                <span className="font-semibold text-blue-700">{disp.text}</span>
+                              </div>
+                            );
+                          }
+                          return null;
+                        })()}
 
                         <div className="flex items-center justify-between">
                           <span className="text-slate-500 font-semibold">
@@ -3141,15 +3197,30 @@ export default function PublicReceiptTrackingPage() {
                         </span>
                       </td>
 
-                      {/* 3. Container No. - if not available in DB, only show - */}
+                      {/* 3. Container No. - show container number when loaded, warehouse name when not loaded */}
                       <td className="py-3.5 px-4 whitespace-nowrap font-mono font-bold text-slate-700">
-                        {r.containerNo && r.containerNo.trim() && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending') && !r.containerNo.toLowerCase().includes('warehouse') && !r.containerNo.toLowerCase().includes('not loaded') ? (
-                          <span className="bg-slate-50 px-2 py-0.5 rounded border border-slate-200 inline-flex items-center">
-                            {r.containerNo}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 font-normal">-</span>
-                        )}
+                        {(() => {
+                          const disp = getContainerOrWarehouseDisplay(r);
+                          if (disp.kind === 'container') {
+                            return (
+                              <span className="bg-slate-50 px-2 py-0.5 rounded border border-slate-200 inline-flex items-center">
+                                {disp.text}
+                              </span>
+                            );
+                          }
+                          if (disp.kind === 'warehouse') {
+                            return (
+                              <span className="bg-amber-50 text-amber-800 px-2 py-0.5 rounded border border-amber-200 inline-flex items-center gap-1 font-sans text-[11px] font-bold">
+                                <Warehouse className="w-3 h-3 shrink-0" />
+                                {disp.text}
+                              </span>
+                            );
+                          }
+                          if (disp.kind === 'loaded') {
+                            return <span className="text-blue-700 font-sans text-[11px] font-semibold">{disp.text}</span>;
+                          }
+                          return <span className="text-slate-400 font-normal">-</span>;
+                        })()}
                       </td>
 
                       {/* 4. Item Name */}

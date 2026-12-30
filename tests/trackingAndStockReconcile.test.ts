@@ -50,9 +50,11 @@ test('Warehouse Stock Reconciler enforces Received - Loaded in Container = Avail
   assert.equal(canonicalWarehouseGroup('Yiwu'), 'AS-14');
 });
 
-test('Public container privacy hides internal container numbers without SUNDAYKITE encoding', () => {
-  assert.equal(maskContainerForPublic('USSI-371'), '');
+test('Public container privacy shows plain container numbers while hiding ISO serials and removing SUNDAYKITE encoding', () => {
+  assert.equal(maskContainerForPublic('USSI-371'), 'USSI-371');
+  assert.equal(maskContainerForPublic('USSI-371 (COSCO)'), 'USSI-371');
   assert.equal(maskContainerForPublic('CMAU9267456'), '');
+  assert.equal(maskContainerForPublic('cmau 9267456'), '');
   assert.equal(maskContainerForPublic('25dec26-1'), '25DEC26-01');
   assert.equal(maskContainerForPublic('Pending'), 'Pending');
   assert.equal(isRawInternalContainerQuery('USSI-371'), true);

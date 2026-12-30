@@ -37,7 +37,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Container parameter is required' }, { status: 400 });
   }
 
-  // Public tracking page ALWAYS enforces carrier ISO container number (e.g. CMAU9267456, hidden in output)
+  // Public tracking page accepts carrier ISO container number (e.g. CMAU9267456, ISO serial hidden in output)
   // or KS-29 Air code (e.g. 25DEC26-01), unless internal=1 is explicitly passed by an authenticated internal dashboard call.
   const isInternalCall = searchParams.get('internal') === '1' && isAnyAuthenticated(req);
   const cleanIsoCandidate = containerQuery.replace(/\s+/g, '').toUpperCase();
@@ -56,7 +56,7 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const cacheKey = `${isInternalCall ? 'staff' : 'public'}:track:container:v6:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+  const cacheKey = `${isInternalCall ? 'staff' : 'public'}:track:container:v7:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
 
   try {
     const cachedData = await getCache<any>(cacheKey);

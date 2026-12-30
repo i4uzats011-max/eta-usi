@@ -514,6 +514,7 @@ export default function PublicTrackerPage() {
   // User rule: "if container no. not avail in any receipt no. in db then not show container no. only show eta in public link"
   const containerMap = new Map<string, {
     container: string;
+    warehouse: string;
     hasContainer: boolean;
     quantity: number;
     portDate?: string | null;
@@ -548,6 +549,7 @@ export default function PublicTrackerPage() {
     if (!containerMap.has(cKey)) {
       containerMap.set(cKey, {
         container: hasRealCont ? rawC : '',
+        warehouse: String(s.warehouse || whReceipt?.warehouse || '').trim(),
         hasContainer: hasRealCont,
         quantity: 0,
         portDate: portDateVal,
@@ -1890,10 +1892,18 @@ export default function PublicTrackerPage() {
                             </span>
                             <div>
                               <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                                {item.hasContainer ? 'Batch Code' : 'Schedule Status'}
+                                {item.hasContainer
+                                  ? (isKs29PublicAirBatchCode(item.container) ? 'Batch Code' : 'Container No.')
+                                  : (!item.isDelivered && item.warehouse && !/transit|sailing|loaded/i.test(item.status || ''))
+                                  ? 'Warehouse (Not Loaded)'
+                                  : 'Schedule Status'}
                               </span>
                               <span className="font-mono font-black text-base text-white tracking-wide">
-                                {item.hasContainer ? item.container : 'In Transit (ETA Confirmed)'}
+                                {item.hasContainer
+                                  ? item.container
+                                  : (!item.isDelivered && item.warehouse && !/transit|sailing|loaded/i.test(item.status || ''))
+                                  ? item.warehouse
+                                  : 'In Transit (ETA Confirmed)'}
                               </span>
                             </div>
                           </div>
@@ -2037,11 +2047,15 @@ export default function PublicTrackerPage() {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
-                          {hasItemContainer && (
+                          {hasItemContainer ? (
                             <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-slate-800 text-amber-400 border border-slate-700">
-                              Batch: {item.container}
+                              {isKs29PublicAirBatchCode(item.container) ? 'Batch' : 'Container'}: {item.container}
                             </span>
-                          )}
+                          ) : (!isItemDelivered && !/transit|sailing|loaded/i.test(item.status || '') && (item.warehouse || whReceipt?.warehouse)) ? (
+                            <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-950 text-amber-300 border border-amber-500/40">
+                              Warehouse: {item.warehouse || whReceipt?.warehouse}
+                            </span>
+                          ) : null}
 
                           {isItemDelivered ? (
                             <div className="flex items-center space-x-2 text-white px-3.5 py-1.5 rounded-xl border shadow-sm bg-emerald-950 border-emerald-500/50">

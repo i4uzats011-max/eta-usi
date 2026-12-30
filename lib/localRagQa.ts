@@ -13,6 +13,7 @@ import {
 } from '@/lib/mlAccessControlFirewall';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import {
+  isKs29PublicAirBatchCode,
   isRawInternalContainerQuery,
   maskContainerForPublic,
 } from '@/lib/containerPrivacy';
@@ -234,16 +235,20 @@ async function runPublicScopedRagQa(
     return mentionedReceipts.length === 0;
   });
 
-  const scopedRows = (narrowed.length > 0 ? narrowed : authorizedReceipts).slice(0, 25).map((r) => ({
-    receiptNo: r.receiptNo,
-    marka: r.marka,
-    itemName: r.itemName,
-    ctn: r.ctn,
-    cbm: r.cbm,
-    status: r.status,
-    eta: r.eta || 'Scheduled',
-    publicBatchCode: maskContainerForPublic(r.containerNo || ''),
-  }));
+  const scopedRows = (narrowed.length > 0 ? narrowed : authorizedReceipts).slice(0, 25).map((r) => {
+    const maskedCont = maskContainerForPublic(r.containerNo || '');
+    return {
+      receiptNo: r.receiptNo,
+      marka: r.marka,
+      itemName: r.itemName,
+      ctn: r.ctn,
+      cbm: r.cbm,
+      status: r.status,
+      eta: r.eta || 'Scheduled',
+      // Keep public RAG LLM prompt aligned with sanitizePublicChatbotOutput (Air batch codes only)
+      publicBatchCode: isKs29PublicAirBatchCode(maskedCont) ? maskedCont : '',
+    };
+  });
 
   const contextText =
     scopedRows.length > 0

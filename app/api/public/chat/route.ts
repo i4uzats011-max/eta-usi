@@ -15,7 +15,7 @@ import {
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
-import { maskContainerForPublic } from '@/lib/containerPrivacy';
+import { isKs29PublicAirBatchCode, maskContainerForPublic } from '@/lib/containerPrivacy';
 
 export const dynamic = 'force-dynamic';
 
@@ -189,7 +189,9 @@ function formatPublicReceiptsContext(receipts: any[], linkName?: string, userQue
   receipts.forEach((r, idx) => {
     const isDelivered = /deliver|arrived/i.test(r.status || '');
     const humanDeliveryEstimate = formatHumanRelativeDate(r.eta);
-    const containerClean = maskContainerForPublic(r.containerNo || '');
+    const maskedCont = maskContainerForPublic(r.containerNo || '');
+    // Keep public AI chat aligned with sanitizePublicChatbotOutput (only KS-29 Air codes enter the LLM prompt)
+    const containerClean = isKs29PublicAirBatchCode(maskedCont) ? maskedCont : '';
 
     context += `[Customer Shipment #${idx + 1}]\n`;
     if (containerClean) {
