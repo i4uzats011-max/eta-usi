@@ -1521,27 +1521,19 @@ export default function MobileEwayPortalPage() {
                 <option value={5}>5 - Accident</option>
                 <option value={99}>99 - Others</option>
               </select>
-              <input value={extRemark} onChange={(e) => setExtRemark(e.target.value)} placeholder="Extension Remarks" className="px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700" />
-              <input type="datetime-local" value={extScheduleAt} onChange={(e) => setExtScheduleAt(e.target.value)} className="px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 sm:col-span-2" />
+              <input value={extRemark} onChange={(e) => setExtRemark(e.target.value)} placeholder="Extension Remarks" className="px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 sm:col-span-2" />
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={busyExt || !rights.canExtend}
-                onClick={() => handleExtend(false)}
-                className="py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs disabled:opacity-50 cursor-pointer"
-              >
-                {busyExt ? 'Extending...' : testMode ? 'Extend Now (TEST MODE)' : 'Extend Validity Now'}
-              </button>
-              <button
-                type="button"
-                disabled={busyExt || !extScheduleAt || !rights.canExtend}
-                onClick={() => handleExtend(true)}
-                className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 font-bold text-xs disabled:opacity-50 cursor-pointer"
-              >
-                Schedule Auto-Extend
-              </button>
+            <div className="text-[11px] text-amber-200/80">
+              Human-only action: validity extension is pre-checked against GST Rule 138(10) (8 hours before or after expiry).
             </div>
+            <button
+              type="button"
+              disabled={busyExt || !rights.canExtend}
+              onClick={() => handleExtend(false)}
+              className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs disabled:opacity-50 cursor-pointer"
+            >
+              {busyExt ? 'Extending...' : testMode ? 'Extend Now (TEST MODE)' : 'Extend Validity Now'}
+            </button>
             {extMsg && <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs">{extMsg}</div>}
           </div>
         )}
@@ -1575,26 +1567,18 @@ export default function MobileEwayPortalPage() {
                 <option value={4}>4 - Others</option>
               </select>
               <input value={canRemark} onChange={(e) => setCanRemark(e.target.value)} placeholder="Cancellation Remarks *" className="px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 sm:col-span-2" />
-              <input type="datetime-local" value={canScheduleAt} onChange={(e) => setCanScheduleAt(e.target.value)} className="px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 sm:col-span-2" />
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={busyCan || !rights.canCancel}
-                onClick={() => handleCancel(false)}
-                className="py-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xs disabled:opacity-50 cursor-pointer"
-              >
-                {busyCan ? 'Cancelling...' : testMode ? 'Cancel Now (TEST MODE)' : 'Cancel E-Way Bill Now'}
-              </button>
-              <button
-                type="button"
-                disabled={busyCan || !canScheduleAt || !rights.canCancel}
-                onClick={() => handleCancel(true)}
-                className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-rose-500/40 text-rose-300 font-bold text-xs disabled:opacity-50 cursor-pointer"
-              >
-                Schedule Auto-Cancel
-              </button>
+            <div className="text-[11px] text-rose-200/80">
+              Human-only action: cancellation is pre-checked against GST Rule 138(9) (within 24 hours of generation). Expired requests are blocked before calling the API.
             </div>
+            <button
+              type="button"
+              disabled={busyCan || !rights.canCancel}
+              onClick={() => handleCancel(false)}
+              className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xs disabled:opacity-50 cursor-pointer"
+            >
+              {busyCan ? 'Cancelling...' : testMode ? 'Cancel Now (TEST MODE)' : 'Cancel E-Way Bill Now'}
+            </button>
             {canMsg && <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs">{canMsg}</div>}
           </div>
         )}

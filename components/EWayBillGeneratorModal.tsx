@@ -2270,7 +2270,7 @@ export default function EWayBillGeneratorModal({
                       }`}
                     >
                       <Ban className="w-3.5 h-3.5" />
-                      <span>1. 🤖 Schedule Auto-Cancel</span>
+                      <span>1. Manual Cancel (24h GST Rule)</span>
                     </button>
                     <button
                       type="button"
@@ -2282,7 +2282,7 @@ export default function EWayBillGeneratorModal({
                       }`}
                     >
                       <Hourglass className="w-3.5 h-3.5" />
-                      <span>2. 🤖 Schedule Auto-Extend</span>
+                      <span>2. Manual Extend (±8h GST Rule)</span>
                     </button>
                   </div>
 
@@ -2297,16 +2297,16 @@ export default function EWayBillGeneratorModal({
                   {/* SUB-PANEL A: AUTO-CANCEL SCHEDULE                         */}
                   {/* ========================================================= */}
                   {autoScheduleSubTab === 'cancel' && (
-                    <form onSubmit={handleScheduleAutoCancel} className="space-y-3">
+                    <form onSubmit={handleExecuteCancelEwb} className="space-y-3">
                       {/* Active Timer Banner if scheduled */}
                       {scheduledCancelAt && (
                         <div className="p-3.5 bg-amber-950/70 border border-amber-500/50 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
                           <div className="flex items-center space-x-2.5">
                             <Timer className="w-5 h-5 text-amber-400 animate-pulse shrink-0" />
                             <div>
-                              <span className="text-xs font-black text-white block">🤖 Active Auto-Cancel Timer Scheduled:</span>
+                              <span className="text-xs font-black text-white block">Legacy Cancel Timer Found (Inactive):</span>
                               <span className="text-[11px] text-amber-300">
-                                Scheduled for {new Date(scheduledCancelAt).toLocaleString('en-IN')}. AI Agent will auto-cancel this bill via API at this exact time!
+                                Previous time: {new Date(scheduledCancelAt).toLocaleString('en-IN')}. Automation is removed — cancel manually within 24h if needed.
                               </span>
                             </div>
                           </div>
@@ -2325,9 +2325,9 @@ export default function EWayBillGeneratorModal({
                         <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                           <div className="flex items-center space-x-2">
                             <Clock className="w-4 h-4 text-amber-400" />
-                            <h5 className="font-bold text-white text-xs">Set Auto-Cancellation Date &amp; Time (कैंसल समय चुनें)</h5>
+                            <h5 className="font-bold text-white text-xs">Manual Cancellation Details (GST Rule 138(9))</h5>
                           </div>
-                          <span className="text-[10px] text-slate-400 font-mono">Agent checks every 20 seconds</span>
+                          <span className="text-[10px] text-slate-400 font-mono">Human-only · 24h from generation</span>
                         </div>
 
                         {/* Quick Presets */}
@@ -2482,23 +2482,10 @@ export default function EWayBillGeneratorModal({
                           type="button"
                           disabled={isExecutingManage}
                           onClick={handleExecuteCancelEwb}
-                          className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-red-950/80 hover:bg-red-900 border border-red-500/50 text-red-200 text-xs font-bold transition flex items-center justify-center space-x-1.5 shadow"
+                          className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-red-950/80 hover:bg-red-900 border border-red-500/50 text-red-200 text-xs font-bold transition flex items-center justify-center space-x-1.5 shadow"
                         >
                           <Ban className="w-3.5 h-3.5 text-red-400" />
                           <span>Officially Cancel on Portal Now (अभी रद्द करें)</span>
-                        </button>
-
-                        <button
-                          type="submit"
-                          disabled={isSettingSchedule || cancelValidation.isInvalid}
-                          className={`w-full sm:w-auto px-6 py-2.5 rounded-xl text-xs font-black transition flex items-center justify-center space-x-1.5 shadow-lg ${
-                            cancelValidation.isInvalid
-                              ? 'bg-slate-800 text-slate-500 cursor-not-allowed opacity-60'
-                              : 'bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 shadow-amber-500/20'
-                          }`}
-                        >
-                          <Timer className="w-4 h-4 text-slate-950" />
-                          <span>{isSettingSchedule ? 'Saving Schedule...' : '🤖 Set Auto-Cancel Schedule (AI Agent ऑटो-कैंसल लगाएं)'}</span>
                         </button>
                       </div>
                     </form>
@@ -2508,16 +2495,16 @@ export default function EWayBillGeneratorModal({
                   {/* SUB-PANEL B: AUTO-EXTEND VALIDITY SCHEDULE                */}
                   {/* ========================================================= */}
                   {autoScheduleSubTab === 'extend' && (
-                    <form onSubmit={handleScheduleAutoExtend} className="space-y-3">
+                    <form onSubmit={handleExecuteExtendValidity} className="space-y-3">
                       {/* Active Extend Timer Banner if scheduled */}
                       {scheduledExtendAt && (
                         <div className="p-3.5 bg-emerald-950/70 border border-emerald-500/50 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
                           <div className="flex items-center space-x-2.5">
                             <Hourglass className="w-5 h-5 text-emerald-400 animate-pulse shrink-0" />
                             <div>
-                              <span className="text-xs font-black text-white block">🤖 Active Auto-Extend Timer Scheduled:</span>
+                              <span className="text-xs font-black text-white block">Legacy Extend Timer Found (Inactive):</span>
                               <span className="text-[11px] text-emerald-300">
-                                Scheduled for {new Date(scheduledExtendAt).toLocaleString('en-IN')}. AI Agent will auto-extend validity via API at this exact time!
+                                Previous time: {new Date(scheduledExtendAt).toLocaleString('en-IN')}. Automation is removed — extend manually within 8h of expiry if needed.
                               </span>
                             </div>
                           </div>
@@ -2536,9 +2523,9 @@ export default function EWayBillGeneratorModal({
                         <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                           <div className="flex items-center space-x-2">
                             <Hourglass className="w-4 h-4 text-emerald-400" />
-                            <h5 className="font-bold text-white text-xs">Set Auto-Extend Date &amp; Time (वैधता विस्तार समय चुनें)</h5>
+                            <h5 className="font-bold text-white text-xs">Manual Validity Extension (GST Rule 138(10))</h5>
                           </div>
-                          <span className="text-[10px] text-slate-400 font-mono">Agent checks every 20 seconds</span>
+                          <span className="text-[10px] text-slate-400 font-mono">Human-only · ±8h of expiry</span>
                         </div>
 
                         {/* Quick Presets for Extend */}
@@ -2702,19 +2689,10 @@ export default function EWayBillGeneratorModal({
                           type="button"
                           disabled={isExecutingManage}
                           onClick={handleExecuteExtendValidity}
-                          className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/50 text-emerald-200 text-xs font-bold transition flex items-center justify-center space-x-1.5 shadow"
+                          className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/50 text-emerald-200 text-xs font-bold transition flex items-center justify-center space-x-1.5 shadow"
                         >
                           <Hourglass className="w-3.5 h-3.5 text-emerald-400" />
                           <span>Officially Extend on Portal Now (अभी वैधता बढ़ाएं)</span>
-                        </button>
-
-                        <button
-                          type="submit"
-                          disabled={isSettingSchedule}
-                          className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 via-teal-400 to-green-500 hover:from-emerald-400 hover:to-teal-300 text-slate-950 text-xs font-black transition flex items-center justify-center space-x-1.5 shadow-lg shadow-emerald-500/20"
-                        >
-                          <Hourglass className="w-4 h-4 text-slate-950" />
-                          <span>{isSettingSchedule ? 'Saving Schedule...' : '🤖 Set Auto-Extend Schedule (AI Agent वैधता विस्तार लगाएं)'}</span>
                         </button>
                       </div>
                     </form>
@@ -2885,10 +2863,10 @@ export default function EWayBillGeneratorModal({
                       setAutoScheduleSubTab('cancel');
                     }}
                     className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold rounded-xl text-xs transition border border-amber-500/30 flex items-center space-x-1"
-                    title="Schedule AI Agent to Auto-Cancel at a specific date and time"
+                    title="Cancel E-Way Bill manually (within 24h GST Rule 138(9))"
                   >
                     <Clock className="w-3.5 h-3.5 text-amber-400" />
-                    <span>🤖 Auto-Cancel</span>
+                    <span>Cancel (Manual)</span>
                   </button>
 
                   <button
@@ -2902,10 +2880,10 @@ export default function EWayBillGeneratorModal({
                       setAutoScheduleSubTab('extend');
                     }}
                     className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold rounded-xl text-xs transition border border-emerald-500/30 flex items-center space-x-1"
-                    title="Schedule AI Agent to Auto-Extend validity at a specific date and time"
+                    title="Extend validity manually (within 8h before/after expiry, GST Rule 138(10))"
                   >
                     <Hourglass className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>🤖 Auto-Extend</span>
+                    <span>Extend (Manual)</span>
                   </button>
 
                   <button

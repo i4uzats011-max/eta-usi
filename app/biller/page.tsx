@@ -4469,7 +4469,7 @@ export default function BillerPortalPage() {
               <span>⚡ E-Way Bill (NIC API)</span>
             </button>
 
-            {/* PROMINENT HEADER BUTTON: E-WAY AI AGENT (AUTO-CANCEL & EXTEND SCHEDULER) */}
+            {/* HEADER BUTTON: E-WAY BILL MANUAL MANAGER (NO AUTO-CANCEL / NO AUTO-EXTEND) */}
             <button
               type="button"
               onClick={() => {
@@ -4477,10 +4477,10 @@ export default function BillerPortalPage() {
                 setShowCancelTimerModal(true);
               }}
               className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-red-600 via-rose-500 to-amber-500 hover:from-red-500 hover:to-amber-400 text-white text-xs font-black transition shadow-lg shadow-red-500/25 ring-2 ring-red-400/50 cursor-pointer"
-              title="🤖 AI Agent E-Way Bill Manager: Select Bill, View Basic Details, Auto-Cancel & Auto-Extend"
+              title="Manual E-Way Bill Manager: View Details, Cancel (within 24h GST Rule 138(9)) & Extend (within 8h of expiry)"
             >
-              <Clock className="w-4 h-4 animate-pulse text-white" />
-              <span>🤖 E-Way AI Agent</span>
+              <Clock className="w-4 h-4 text-white" />
+              <span>E-Way Manage (Manual)</span>
             </button>
 
             <Link
@@ -7420,7 +7420,7 @@ export default function BillerPortalPage() {
                     setShowCancelTimerModal(true);
                   }}
                   className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/20 via-orange-500/20 to-emerald-500/20 hover:from-amber-500/30 hover:to-emerald-500/30 border border-amber-500/50 text-amber-300 text-xs font-black transition flex items-center space-x-1.5 shadow"
-                  title="Manage E-Way Bills: Select any bill to view details, auto-cancel or auto-extend"
+                  title="Manage E-Way Bills manually (GST Rule 138 cancel/extend limits enforced)"
                 >
                   <Clock className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
                   <span>🤖 E-Way AI Agent</span>

@@ -1,28 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import Bill from '@/models/Bill';
-import {
-  runPendingEwayAutomations,
-  scheduleAutoCancel,
-  scheduleAutoExtend,
-  ensureAutomationTimerRunning,
-} from '@/lib/ewayBillAutomationAgent';
+import { ensureAutomationTimerRunning } from '@/lib/ewayBillAutomationAgent';
+import { evaluateEwayCancelPolicy, evaluateEwayExtendPolicy } from '@/lib/ewayBillPolicy';
 import { resolveUserEwayRights } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-export async function GET(req: NextRequest) {
-  // Trigger automation timer
+const AUTOMATION_REMOVED_MESSAGE =
+  'Automated E-Way Bill cancellation and extension have been permanently removed. Only an authorized person can cancel (within 24 hours of generation, GST Rule 138(9)) or extend validity (within 8 hours before or after expiry, GST Rule 138(10)) manually.';
+
+export async function GET(_req: NextRequest) {
+  // Clears any legacy background timer from an older boot and never starts a new one
   ensureAutomationTimerRunning();
 
   try {
     await connectToDatabase();
-    // Run any currently due tasks
-    const runResult = await runPendingEwayAutomations();
+    const now = new Date();
 
-    // Fetch bills with pending schedules or active E-Way bills
-    const scheduledBills = await Bill.find({
+    const rawBills = await Bill.find({
       $or: [
         { autoCancelScheduledAt: { $ne: null } },
         { autoExtendScheduledAt: { $ne: null } },
@@ -30,20 +27,29 @@ export async function GET(req: NextRequest) {
       ],
     })
       .select(
-        'billNumber receipt sellerName sellerGstin consigneeName buyerName eWayBillNo eWayBillDate eWayBillValidUpto eWayBillStatus autoCancelScheduledAt autoCancelReasonCode autoCancelRemarks autoCancelExecuted autoExtendScheduledAt autoExtendExecuted totalAmount vehicleNumber destination'
+        'billNumber receipt sellerName sellerGstin consigneeName buyerName eWayBillNo eWayBillDate eWayBillValidUpto eWayBillStatus isCancelled createdAt autoCancelScheduledAt autoCancelReasonCode autoCancelRemarks autoCancelExecuted autoExtendScheduledAt autoExtendExecuted totalAmount vehicleNumber destination'
       )
       .sort({ updatedAt: -1 })
       .limit(100)
       .lean();
 
+    const scheduledBills = (rawBills || []).map((b: any) => ({
+      ...b,
+      cancelPolicy: evaluateEwayCancelPolicy(b, now),
+      extendPolicy: evaluateEwayExtendPolicy(b, now),
+    }));
+
     return NextResponse.json({
       success: true,
-      execution: runResult,
+      automationRemoved: true,
+      autoCancelEnabled: false,
+      autoExtendEnabled: false,
+      execution: { cancelledCount: 0, extendedCount: 0, results: [] },
       scheduledBills,
-      serverTime: new Date().toISOString(),
+      serverTime: now.toISOString(),
     });
   } catch (err: any) {
-    return NextResponse.json({ success: false, error: err?.message || 'Failed to fetch automation status' }, { status: 500 });
+    return NextResponse.json({ success: false, error: err?.message || 'Failed to fetch E-Way Bill status' }, { status: 500 });
   }
 }
 
@@ -61,81 +67,32 @@ export async function POST(req: NextRequest) {
   try {
     await connectToDatabase();
     const body = await req.json();
-    const { action, billId, ewaybill_no, cancelAt, extendAt, reasonCode, remarks, remainingDistance, vehicleNo } = body;
+    const { action, billId, ewaybill_no } = body;
 
-    // Resolve bill
-    let targetBill: any = null;
-    if (billId) {
-      targetBill = await Bill.findById(billId);
-    } else if (ewaybill_no) {
-      targetBill = await Bill.findOne({ eWayBillNo: String(ewaybill_no).trim() });
+    if (action === 'schedule_cancel' || action === 'schedule_extend' || action === 'run_now') {
+      return NextResponse.json(
+        {
+          success: false,
+          automationRemoved: true,
+          error: AUTOMATION_REMOVED_MESSAGE,
+        },
+        { status: 403 }
+      );
     }
 
-    if (!targetBill) {
-      return NextResponse.json({ error: 'Bill record not found for the given ID or E-Way Bill Number.' }, { status: 404 });
-    }
-
-    // -------------------------------------------------------------
-    // Action 1: Schedule Cancellation
-    // -------------------------------------------------------------
-    if (action === 'schedule_cancel') {
-      if (!rights.canCancel) {
-        return NextResponse.json({ error: 'Permission denied: Cancel E-Way right required.' }, { status: 403 });
-      }
-      if (!cancelAt) {
-        return NextResponse.json({ error: 'Cancellation date and time (cancelAt) is required.' }, { status: 400 });
-      }
-
-      const res = await scheduleAutoCancel({
-        billId: targetBill._id.toString(),
-        cancelAt,
-        reasonCode: reasonCode || '2',
-        remarks: remarks || 'Automated cancellation scheduled by user',
-      });
-
-      return NextResponse.json({
-        success: true,
-        message: res.message,
-        scheduledAt: res.scheduledAt,
-        billId: targetBill._id,
-        ewaybill_no: targetBill.eWayBillNo,
-      });
-    }
-
-    // -------------------------------------------------------------
-    // Action 2: Schedule Validity Extension
-    // -------------------------------------------------------------
-    if (action === 'schedule_extend') {
-      if (!rights.canExtend) {
-        return NextResponse.json({ error: 'Permission denied: Extend E-Way right required.' }, { status: 403 });
-      }
-      if (!extendAt) {
-        return NextResponse.json({ error: 'Validity extension date and time (extendAt) is required.' }, { status: 400 });
-      }
-
-      const res = await scheduleAutoExtend({
-        billId: targetBill._id.toString(),
-        extendAt,
-        remainingDistance: Number(remainingDistance) || 100,
-        reasonCode: Number(reasonCode) || 4,
-        remarks: remarks || 'Validity extension scheduled by user',
-        vehicleNo: vehicleNo || targetBill.vehicleNumber,
-      });
-
-      return NextResponse.json({
-        success: true,
-        message: res.message,
-        scheduledAt: res.scheduledAt,
-        billId: targetBill._id,
-        ewaybill_no: targetBill.eWayBillNo,
-      });
-    }
-
-    // -------------------------------------------------------------
-    // Action 3: Cancel Scheduled Timer
-    // -------------------------------------------------------------
+    // Allow clearing legacy scheduled timer fields from older bills
     if (action === 'cancel_schedule') {
-      const type = body.scheduleType || 'all'; // 'cancel', 'extend', or 'all'
+      let targetBill: any = null;
+      if (billId) {
+        targetBill = await Bill.findById(billId);
+      } else if (ewaybill_no) {
+        targetBill = await Bill.findOne({ eWayBillNo: String(ewaybill_no).trim() });
+      }
+      if (!targetBill) {
+        return NextResponse.json({ error: 'Bill record not found for the given ID or E-Way Bill Number.' }, { status: 404 });
+      }
+
+      const type = body.scheduleType || 'all';
       if (type === 'cancel' || type === 'all') {
         targetBill.autoCancelScheduledAt = null;
         targetBill.autoCancelExecuted = false;
@@ -148,24 +105,12 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        message: `Scheduled automation timer removed for E-Way Bill ${targetBill.eWayBillNo || targetBill.billNumber}.`,
-      });
-    }
-
-    // -------------------------------------------------------------
-    // Action 4: Run Due Automations Now
-    // -------------------------------------------------------------
-    if (action === 'run_now') {
-      const runResult = await runPendingEwayAutomations();
-      return NextResponse.json({
-        success: true,
-        message: `AI Agent executed due automations: ${runResult.cancelledCount} cancelled, ${runResult.extendedCount} extended.`,
-        execution: runResult,
+        message: `Legacy timer removed for E-Way Bill ${targetBill.eWayBillNo || targetBill.billNumber}.`,
       });
     }
 
     return NextResponse.json({ error: 'Invalid action provided.' }, { status: 400 });
   } catch (err: any) {
-    return NextResponse.json({ error: err?.message || 'Internal server error in automation agent' }, { status: 500 });
+    return NextResponse.json({ error: err?.message || 'Internal server error' }, { status: 500 });
   }
 }

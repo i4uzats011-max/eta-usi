@@ -18,6 +18,11 @@ import {
   fetchEwayBillPdf,
 } from '@/lib/ewayBillService';
 import { ensureAutomationTimerRunning } from '@/lib/ewayBillAutomationAgent';
+import {
+  evaluateEwayCancelPolicy,
+  evaluateEwayExtendPolicy,
+  isHumanEwayOperator,
+} from '@/lib/ewayBillPolicy';
 import { recordEditLog } from '@/lib/auditLog';
 import { getStateCode } from '@/lib/states';
 import { normalizeNicUqcUnit, normalizeSingleEwayJsonEntry } from '@/lib/ewayBillJson';
@@ -636,19 +641,11 @@ export async function POST(req: NextRequest) {
           targetBill.eWayBillPdfBase64 = savedPdfBase64;
         }
 
-        // DEFAULT POLICY: Auto-cancel every generated E-Way Bill within 20 hours (before 24h expiry)
-        // UNLESS explicitly instructed to retain (`disableAutoCancel: true` or `keepActive: true`)
-        const retainActive = Boolean(body?.disableAutoCancel || body?.keepActive || body?.skipDefaultAutoCancel);
-        if (retainActive) {
-          targetBill.autoCancelScheduledAt = undefined;
-          targetBill.autoCancelExecuted = false;
-          targetBill.autoCancelRemarks = 'Explicitly retained active by operator (auto-cancel disabled)';
-        } else if (!targetBill.autoCancelScheduledAt) {
-          targetBill.autoCancelScheduledAt = new Date(Date.now() + 20 * 60 * 60 * 1000);
-          targetBill.autoCancelReasonCode = String(body?.autoCancelReasonCode || '2');
-          targetBill.autoCancelRemarks = 'Default 20-hour pre-expiry auto-cancel policy';
-          targetBill.autoCancelExecuted = false;
-        }
+        // Auto-cancellation agent is permanently removed. Never auto-schedule cancellation.
+        // Only an authorized human may cancel manually within 24 hours of generation (GST Rule 138(9)).
+        targetBill.autoCancelScheduledAt = undefined;
+        targetBill.autoCancelExecuted = false;
+        targetBill.autoCancelRemarks = 'Manual human cancellation only (GST Rule 138(9): within 24 hours of generation)';
 
         await targetBill.save();
 
@@ -770,10 +767,21 @@ export async function POST(req: NextRequest) {
     }
 
     // ----------------------------------------------------
-    // Action 6: Cancel E-Way Bill (Within 24 Hours)
+    // Action 6: Cancel E-Way Bill (Human-Only, Pre-Validated GST Rule 138(9))
     // ----------------------------------------------------
     if (action === 'cancel') {
+      if (!isHumanEwayOperator(authUser)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Agent cancellation is disabled. Only an authenticated human operator can cancel an E-Way Bill.',
+          },
+          { status: 403 }
+        );
+      }
+
       const {
+        billId,
         sellerId,
         credentialId,
         gstin: rawGstin,
@@ -784,6 +792,35 @@ export async function POST(req: NextRequest) {
         cancel_remarks,
         test_mode,
       } = body;
+
+      const cleanEwbNo = String(ewaybill_no || '').trim();
+      if (!cleanEwbNo) {
+        return NextResponse.json({ success: false, error: 'E-Way Bill Number is required for cancellation.' }, { status: 400 });
+      }
+
+      // Check stored generation timestamp & GST Rule 138(9) BEFORE calling external API!
+      let targetBillForPolicy: any = null;
+      if (billId) {
+        targetBillForPolicy = await Bill.findById(billId).lean();
+      }
+      if (!targetBillForPolicy && cleanEwbNo) {
+        targetBillForPolicy = await Bill.findOne({ eWayBillNo: cleanEwbNo }).lean();
+      }
+
+      const cancelPolicy = evaluateEwayCancelPolicy(targetBillForPolicy, new Date());
+      const shouldBlockByPolicy =
+        !cancelPolicy.allowed && !(Boolean(test_mode) && cancelPolicy.status === 'NOT_FOUND');
+      if (shouldBlockByPolicy) {
+        return NextResponse.json(
+          {
+            success: false,
+            blockedByPolicy: true,
+            error: cancelPolicy.reason,
+            policy: cancelPolicy,
+          },
+          { status: 400 }
+        );
+      }
 
       const creds = await resolveEwayCredentials({
         sellerId,
@@ -797,32 +834,51 @@ export async function POST(req: NextRequest) {
         gstin: creds.gstin,
         gstin_username: creds.gstin_username,
         password: creds.password,
-        ewaybill_no,
+        ewaybill_no: cleanEwbNo,
         cancel_reason_code: cancel_reason_code || 2,
         cancel_remarks: cancel_remarks || 'Order cancelled by customer',
         test_mode: Boolean(test_mode),
       });
 
       if (!cancelResult.success) {
-        return NextResponse.json({ success: false, error: cancelResult.error }, { status: 400 });
+        return NextResponse.json({ success: false, error: cancelResult.error, policy: cancelPolicy }, { status: 400 });
       }
 
-      // Remove or flag cancelled eWayBill in bills collection (skip mutating live bill during test_mode)
-      if (ewaybill_no && !test_mode) {
-        await Bill.updateMany(
-          { eWayBillNo: ewaybill_no },
-          {
-            $set: {
-              eWayBillStatus: 'CANCELLED',
-              eWayBillCancelDate: cancelResult.cancel_date || new Date().toISOString(),
-              isCancelled: true,
-              cancelReason: cancel_remarks || 'Cancelled by user via government portal',
-            },
-          }
-        );
+      // Flag cancelled E-Way Bill in bills collection (skip mutating live bill during test_mode)
+      if (!test_mode) {
+        const cancelFilter = targetBillForPolicy?._id
+          ? { $or: [{ _id: targetBillForPolicy._id }, { eWayBillNo: cleanEwbNo }] }
+          : { eWayBillNo: cleanEwbNo };
+        await Bill.updateMany(cancelFilter, {
+          $unset: { autoCancelScheduledAt: '', autoExtendScheduledAt: '' },
+          $set: {
+            eWayBillStatus: 'CANCELLED',
+            eWayBillCancelDate: cancelResult.cancel_date || new Date().toISOString(),
+            isCancelled: true,
+            cancelledAt: new Date(),
+            cancelReason: cancel_remarks || 'Cancelled manually by human operator',
+            autoCancelExecuted: false,
+            autoExtendExecuted: false,
+            lastModifiedBy: authUser.username,
+            lastModifiedByRole: authUser.role,
+          },
+        });
+        await recordEditLog(req, {
+          action: 'UPDATE',
+          entityType: 'Bill',
+          entityId: String(targetBillForPolicy?._id || cleanEwbNo),
+          description: `Manually cancelled E-Way Bill ${cleanEwbNo} (within 24h GST Rule 138(9) window)`,
+          details: {
+            ewaybill_no: cleanEwbNo,
+            cancel_reason_code: cancel_reason_code || 2,
+            cancel_remarks: cancel_remarks || '',
+            generatedAt: cancelPolicy.generatedAt,
+            deadlineAt: cancelPolicy.deadlineAt,
+          },
+        });
       }
 
-      return NextResponse.json(cancelResult);
+      return NextResponse.json({ ...cancelResult, policy: cancelPolicy });
     }
 
     // ----------------------------------------------------
@@ -865,10 +921,21 @@ export async function POST(req: NextRequest) {
     }
 
     // ----------------------------------------------------
-    // Action 8: Extend Validity Period
+    // Action 8: Extend Validity Period (Human-Only, Pre-Validated GST Rule 138(10))
     // ----------------------------------------------------
     if (action === 'extend_validity') {
+      if (!isHumanEwayOperator(authUser)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Only an authenticated human operator can manually extend an E-Way Bill.',
+          },
+          { status: 403 }
+        );
+      }
+
       const {
+        billId,
         sellerId,
         credentialId,
         gstin: rawGstin,
@@ -887,6 +954,35 @@ export async function POST(req: NextRequest) {
         test_mode,
       } = body;
 
+      const cleanEwbNo = String(ewaybill_no || '').trim();
+      if (!cleanEwbNo) {
+        return NextResponse.json({ success: false, error: 'E-Way Bill Number is required to extend validity.' }, { status: 400 });
+      }
+
+      // Check stored expiry timestamp & GST Rule 138(10) BEFORE calling external API!
+      let targetBillForPolicy: any = null;
+      if (billId) {
+        targetBillForPolicy = await Bill.findById(billId).lean();
+      }
+      if (!targetBillForPolicy && cleanEwbNo) {
+        targetBillForPolicy = await Bill.findOne({ eWayBillNo: cleanEwbNo }).lean();
+      }
+
+      const extendPolicy = evaluateEwayExtendPolicy(targetBillForPolicy, new Date());
+      const shouldBlockByPolicy =
+        !extendPolicy.allowed && !(Boolean(test_mode) && extendPolicy.status === 'NOT_FOUND');
+      if (shouldBlockByPolicy) {
+        return NextResponse.json(
+          {
+            success: false,
+            blockedByPolicy: true,
+            error: extendPolicy.reason,
+            policy: extendPolicy,
+          },
+          { status: 400 }
+        );
+      }
+
       const creds = await resolveEwayCredentials({
         sellerId,
         credentialId,
@@ -899,7 +995,7 @@ export async function POST(req: NextRequest) {
         gstin: creds.gstin,
         gstin_username: creds.gstin_username,
         password: creds.password,
-        ewaybill_no,
+        ewaybill_no: cleanEwbNo,
         from_place: from_place || creds.fromPlace || 'Delhi',
         from_state: from_state || Number(creds.fromStateCode) || 7,
         from_pincode: from_pincode || creds.fromPincode || '110006',
@@ -913,17 +1009,36 @@ export async function POST(req: NextRequest) {
       });
 
       if (!extendResult.success) {
-        return NextResponse.json({ success: false, error: extendResult.error }, { status: 400 });
+        return NextResponse.json({ success: false, error: extendResult.error, policy: extendPolicy }, { status: 400 });
       }
 
-      if (ewaybill_no && extendResult.valid_upto && !test_mode) {
+      if (!test_mode && extendResult.valid_upto) {
         await Bill.updateMany(
-          { eWayBillNo: ewaybill_no },
-          { $set: { eWayBillValidUpto: extendResult.valid_upto } }
+          { eWayBillNo: cleanEwbNo },
+          {
+            $unset: { autoExtendScheduledAt: '' },
+            $set: {
+              eWayBillValidUpto: extendResult.valid_upto,
+              autoExtendExecuted: false,
+              lastModifiedBy: authUser.username,
+              lastModifiedByRole: authUser.role,
+            },
+          }
         );
+        await recordEditLog(req, {
+          action: 'UPDATE',
+          entityType: 'Bill',
+          entityId: String(targetBillForPolicy?._id || cleanEwbNo),
+          description: `Manually extended E-Way Bill ${cleanEwbNo} validity to ${extendResult.valid_upto}`,
+          details: {
+            ewaybill_no: cleanEwbNo,
+            valid_upto: extendResult.valid_upto,
+            remaining_distance: Number(remaining_distance) || 100,
+          },
+        });
       }
 
-      return NextResponse.json(extendResult);
+      return NextResponse.json({ ...extendResult, policy: extendPolicy });
     }
 
     // ----------------------------------------------------
