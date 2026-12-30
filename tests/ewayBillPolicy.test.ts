@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  OFFICIAL_EWAY_GST_POLICY_RULES,
   evaluateEwayCancelPolicy,
   evaluateEwayExtendPolicy,
+  evaluateEwayGeneratePolicy,
   isHumanEwayOperator,
   parseEwayIstDateTime,
 } from '../lib/ewayBillPolicy';
@@ -111,4 +113,34 @@ test('Both agent auto-cancel and agent auto-extend are permanently removed', asy
     () => scheduleAutoExtend({ billId: 'abc', extendAt: new Date(Date.now() + 3600_000) }),
     /permanently removed/i
   );
+});
+
+test('NIC Jan 1, 2025 180-day generation rule and 360-day extension cap are enforced deterministically', () => {
+  assert.equal(OFFICIAL_EWAY_GST_POLICY_RULES.cancelWindowHours, 24);
+  assert.equal(OFFICIAL_EWAY_GST_POLICY_RULES.maxBaseDocumentAgeDays, 180);
+  assert.equal(OFFICIAL_EWAY_GST_POLICY_RULES.maxTotalExtensionDaysFromGeneration, 360);
+  assert.equal(OFFICIAL_EWAY_GST_POLICY_RULES.regularCargoKmPerDay, 200);
+
+  const now = new Date('2026-12-30T10:00:00Z');
+  assert.equal(evaluateEwayGeneratePolicy('30/12/2026', now).allowed, true);
+  assert.equal(evaluateEwayGeneratePolicy('03/07/2026', now).allowed, true); // 180 days old
+  const tooOld = evaluateEwayGeneratePolicy('01/07/2026', now); // 182 days old
+  assert.equal(tooOld.allowed, false);
+  assert.equal(tooOld.status, 'DOC_OLDER_THAN_180_DAYS');
+  assert.match(tooOld.reason, /180 days/);
+  assert.equal(evaluateEwayGeneratePolicy('', now).status, 'MISSING_DOC_DATE');
+
+  // 360-day cap from original EWB generation blocks extension even inside expiry ±8h
+  const capped = evaluateEwayExtendPolicy(
+    {
+      eWayBillNo: '123456789012',
+      eWayBillDate: '01/01/2026 10:00:00 AM', // 363 days before Dec 30, 2026
+      eWayBillValidUpto: '30/12/2026 06:00:00 PM',
+      eWayBillStatus: 'ACTIVE',
+    },
+    now
+  );
+  assert.equal(capped.allowed, false);
+  assert.equal(capped.status, 'EXCEEDED_360D_CAP');
+  assert.match(capped.reason, /360 days/);
 });

@@ -21,6 +21,7 @@ import { ensureAutomationTimerRunning } from '@/lib/ewayBillAutomationAgent';
 import {
   evaluateEwayCancelPolicy,
   evaluateEwayExtendPolicy,
+  evaluateEwayGeneratePolicy,
   isHumanEwayOperator,
 } from '@/lib/ewayBillPolicy';
 import { recordEditLog } from '@/lib/auditLog';
@@ -525,6 +526,20 @@ export async function POST(req: NextRequest) {
 
       if (!payload) {
         return NextResponse.json({ error: 'E-Way Bill payload is missing.' }, { status: 400 });
+      }
+
+      // 3b. Pre-validate NIC Jan 1, 2025 180-day base document rule BEFORE calling external API!
+      const generatePolicy = evaluateEwayGeneratePolicy(payload.docDate || billDoc?.billDate || billDoc?.date, new Date());
+      if (!test_mode && !generatePolicy.allowed) {
+        return NextResponse.json(
+          {
+            success: false,
+            blockedByPolicy: true,
+            error: generatePolicy.reason,
+            policy: generatePolicy,
+          },
+          { status: 400 }
+        );
       }
 
       // 4. Generate on NIC Network via gstinapi.in

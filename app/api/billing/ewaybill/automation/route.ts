@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import Bill from '@/models/Bill';
 import { ensureAutomationTimerRunning } from '@/lib/ewayBillAutomationAgent';
-import { evaluateEwayCancelPolicy, evaluateEwayExtendPolicy } from '@/lib/ewayBillPolicy';
+import {
+  OFFICIAL_EWAY_GST_POLICY_RULES,
+  evaluateEwayCancelPolicy,
+  evaluateEwayExtendPolicy,
+} from '@/lib/ewayBillPolicy';
 import { resolveUserEwayRights } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
@@ -44,6 +48,7 @@ export async function GET(_req: NextRequest) {
       automationRemoved: true,
       autoCancelEnabled: false,
       autoExtendEnabled: false,
+      policyRules: OFFICIAL_EWAY_GST_POLICY_RULES,
       execution: { cancelledCount: 0, extendedCount: 0, results: [] },
       scheduledBills,
       serverTime: now.toISOString(),
