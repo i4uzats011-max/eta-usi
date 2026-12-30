@@ -8,10 +8,9 @@ import { getCache, setCache, deleteCache, evaluateContainerEtaTTL } from '@/lib/
 import { isAnyAuthenticated } from '@/lib/auth';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import {
-  decodeSundayKiteContainer,
   isKs29PublicAirBatchCode,
   maskContainerForPublic,
-} from '@/lib/sundayKiteContainer';
+} from '@/lib/containerPrivacy';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,27 +37,26 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Container parameter is required' }, { status: 400 });
   }
 
-  // Public tracking page ALWAYS enforces 6-letter SUNDAYKITE code OR carrier ISO container number (e.g. CMAU9267456, masked in output)
-  // unless internal=1 is explicitly passed by an authenticated internal dashboard call.
+  // Public tracking page ALWAYS enforces carrier ISO container number (e.g. CMAU9267456, hidden in output)
+  // or KS-29 Air code (e.g. 25DEC26-01), unless internal=1 is explicitly passed by an authenticated internal dashboard call.
   const isInternalCall = searchParams.get('internal') === '1' && isAnyAuthenticated(req);
-  const skDecoded = decodeSundayKiteContainer(containerQuery);
   const cleanIsoCandidate = containerQuery.replace(/\s+/g, '').toUpperCase();
   const isIsoCarrierNumber = /^[A-Z]{4}\d{7}$/.test(cleanIsoCandidate);
   const isKs29AirLot = isKs29PublicAirBatchCode(containerQuery);
 
   // STRICT PUBLIC RULE: External / public users cannot query raw internal USSI-301 / 102 sequences.
-  // They can search via 6-letter SUNDAYKITE code (e.g. MONKS), KS-29 Air code (e.g. DEC 26 01), or 11-char Carrier ISO number.
-  if (!isInternalCall && !skDecoded.valid && !isIsoCarrierNumber && !isKs29AirLot) {
+  // They can search via 11-char Carrier ISO number or KS-29 Air code (e.g. 25DEC26-01).
+  if (!isInternalCall && !isIsoCarrierNumber && !isKs29AirLot) {
     return NextResponse.json(
       {
         error:
-          'Public container search accepts your 6-letter Public Container Code (e.g. MONKS) or 11-character Carrier Container No. (e.g. CMAU9267456). Internal codes like USSI-301 require internal login.',
+          'Public container search accepts your 11-character Carrier Container No. (e.g. CMAU9267456) or KS-29 Air code (e.g. 25DEC26-01). Internal codes like USSI-301 require internal login.',
       },
       { status: 400 }
     );
   }
 
-  const cacheKey = `${isInternalCall ? 'staff' : 'public'}:track:container:sk:v5:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+  const cacheKey = `${isInternalCall ? 'staff' : 'public'}:track:container:v6:${containerQuery.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
 
   try {
     const cachedData = await getCache<any>(cacheKey);
@@ -74,9 +72,7 @@ export async function GET(req: NextRequest) {
     }
 
     const orConditions: any[] = [];
-    if (skDecoded.valid && skDecoded.matchRegex) {
-      orConditions.push({ container: { $regex: skDecoded.matchRegex } });
-    } else {
+    {
       const { normalized, zeroPaddedRegex, clean, cleanEscaped } = buildContainerRegexes(containerQuery);
       orConditions.push({ container: clean }, { container: { $regex: normalized } });
       if (zeroPaddedRegex) {
@@ -93,13 +89,7 @@ export async function GET(req: NextRequest) {
     let foundShipment: any = null;
 
     if (usePg) {
-      if (skDecoded.valid && skDecoded.matchRegex) {
-        const { rows } = await pgQuery<{ raw_doc: any }>(
-          `SELECT raw_doc FROM containers WHERE container ~* $1 LIMIT 1`,
-          [skDecoded.matchRegex.source]
-        );
-        foundContainer = rows[0]?.raw_doc || null;
-      } else {
+      {
         const cleanNorm = containerQuery.trim().toUpperCase().replace(/[-\s_]/g, '');
         const alphaMatch = containerQuery.trim().match(/^([a-zA-Z]+)[-_\s]*0*(\d+)$/i);
         const zeroPat = alphaMatch ? `^${alphaMatch[1]}[-_\\s]*0*${alphaMatch[2]}$` : null;
@@ -118,13 +108,7 @@ export async function GET(req: NextRequest) {
         containerAlias = foundContainer.container;
         etaStr = foundContainer.eta || foundContainer.destinationDate || 'Pending';
       } else {
-        if (skDecoded.valid && skDecoded.matchRegex) {
-          const { rows } = await pgQuery<{ raw_doc: any }>(
-            `SELECT raw_doc FROM shipments WHERE container ~* $1 ORDER BY created_at DESC LIMIT 1`,
-            [skDecoded.matchRegex.source]
-          );
-          foundShipment = rows[0]?.raw_doc || null;
-        } else {
+        {
           const cleanNorm = containerQuery.trim().toUpperCase().replace(/[-\s_]/g, '');
           const { rows } = await pgQuery<{ raw_doc: any }>(
             `SELECT raw_doc FROM shipments

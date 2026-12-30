@@ -11,7 +11,6 @@ import { resolveRowCostTag } from '@/lib/costTagLookup';
 import { formatBoeClearanceRecord, runBoeClearanceTrackingAgent } from '@/lib/boeClearanceAgent';
 import { hydrateDynamicPortRegistry } from '@/lib/dynamicPortRegistry';
 import { runContainerTrackingAgent } from '@/lib/containerTrackingAgent';
-import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
 
 export const dynamic = 'force-dynamic';
@@ -503,7 +502,6 @@ export async function GET(req: NextRequest) {
 
       return {
         container: c.container,
-        codingContainer: encodeSundayKiteContainer(c.container),
         containerNumber: c.containerNumber || '—',
         boeDetails,
         blNumber: c.blNumber || boeDetails.blNumber || '—',

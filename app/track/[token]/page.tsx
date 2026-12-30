@@ -2,7 +2,6 @@
 
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams } from 'next/navigation';
-import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
 import {
   Package,
   Clock,
@@ -64,7 +63,8 @@ interface IPublicReceipt {
   receiptNo: string;
   warehouse?: string; // Origin warehouse e.g. "GZ", "YW"
   itemName: string;
-  containerNo: string; // Container No. (not actual)
+  containerNo: string; // Hidden for ocean containers on public links; KS-29 Air code preserved
+  hasLoadedContainer?: boolean;
   cbm: string;
   weight: string;
   ctn: string;
@@ -917,7 +917,7 @@ export default function PublicReceiptTrackingPage() {
     const isDelivered = s.includes('deliver') || s.includes('arrived');
     if (isDelivered) return 'delivered';
 
-    const hasContainer = r.containerNo && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending');
+    const hasContainer = Boolean(r.hasLoadedContainer) || Boolean(r.containerNo && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending'));
     if (hasContainer || s.includes('transit') || s.includes('loaded') || s.includes('sailing')) {
       return 'transit';
     }
@@ -1052,7 +1052,7 @@ export default function PublicReceiptTrackingPage() {
 
     receipts.forEach((r) => {
       const s = (r.status || '').toLowerCase();
-      const hasContainer = r.containerNo && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending');
+      const hasContainer = Boolean(r.hasLoadedContainer) || Boolean(r.containerNo && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending'));
       const isDelivered = s.includes('deliver') || s.includes('arrived');
 
       if (isDelivered) {
@@ -2698,7 +2698,7 @@ export default function PublicReceiptTrackingPage() {
                           <div className="flex items-center justify-between">
                             <span className="text-slate-500 font-semibold">Container:</span>
                             <span className="font-mono font-bold text-slate-800">
-                              <SundayKiteCodeBadge code={r.containerNo} />
+                              {r.containerNo}
                             </span>
                           </div>
                         ) : null}
@@ -3145,7 +3145,7 @@ export default function PublicReceiptTrackingPage() {
                       <td className="py-3.5 px-4 whitespace-nowrap font-mono font-bold text-slate-700">
                         {r.containerNo && r.containerNo.trim() && r.containerNo !== '-' && !r.containerNo.toLowerCase().includes('pending') && !r.containerNo.toLowerCase().includes('warehouse') && !r.containerNo.toLowerCase().includes('not loaded') ? (
                           <span className="bg-slate-50 px-2 py-0.5 rounded border border-slate-200 inline-flex items-center">
-                            <SundayKiteCodeBadge code={r.containerNo} />
+                            {r.containerNo}
                           </span>
                         ) : (
                           <span className="text-slate-400 font-normal">-</span>

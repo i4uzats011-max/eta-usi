@@ -4,7 +4,6 @@ import Shipment from '@/models/Shipment';
 import { buildEtaAuditRemark, computeDueOrOverdueExtendedEta, getHumanEtaLockStatus, hasActualEtaChange } from '@/lib/etaAuditAndLock';
 import { fetchLdbTracking, validateLdbForContainerVoyage } from '@/lib/containerTrackingAgent';
 import { invalidateContainerCache } from '@/lib/redis';
-import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
 import {
   discoverAndPersistPortIfUnknown,
@@ -53,7 +52,6 @@ export interface IStageSourceAuditInfo {
 
 export interface IBoeClearanceRecord {
   container: string; // Internal container number (e.g. USSI-301)
-  codingContainer: string; // SUNDAYKITE 6-letter coding container number
   containerNumber: string; // Actual ISO carrier container number (e.g. CMAU7817342)
   blNumber: string;
   shippingLine: string;
@@ -175,7 +173,6 @@ export function extractBoeDetailsFromText(rawText: string): Partial<IBoeClearanc
  */
 export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
   const internalNo = String(c.container || '').trim();
-  const codingContainer = encodeSundayKiteContainer(internalNo);
   const actualNo = String(c.containerNumber || '').trim();
   const remarks = Array.isArray(c.remarks) ? c.remarks : [];
   const todayIstYmd = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
@@ -842,7 +839,6 @@ export function formatBoeClearanceRecord(c: any): IBoeClearanceRecord {
 
   return {
     container: internalNo,
-    codingContainer,
     containerNumber: actualNo || '',
     blNumber: String(c.blNumber || jcBl || '').trim(),
     shippingLine,

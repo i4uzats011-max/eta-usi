@@ -19,8 +19,6 @@ import {
   addFilingBufferDays,
 } from '@/lib/dateUtils';
 import { translateToEnglish } from '@/lib/translate';
-import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
-import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
 import CargoMasterTable from '@/components/CargoMasterTable';
 import LoaderHub from '@/components/LoaderHub';
 import ChinaWarehouseSyncManager from '@/components/ChinaWarehouseSyncManager';
@@ -1416,14 +1414,11 @@ export default function AdminDashboardPage() {
   const filteredSearchContainers = useMemo(() => {
     const q = containerSearchInput.trim().toLowerCase();
     if (!q) return allSearchableContainers;
-    const skDecoded = decodeSundayKiteContainer(containerSearchInput);
     return allSearchableContainers.filter((item) => {
-      const pubCode = encodeSundayKiteContainer(item.alias).toLowerCase();
       const matchAlias = item.alias.toLowerCase().includes(q);
-      const matchPublicCode = pubCode.includes(q) || Boolean(skDecoded.valid && skDecoded.matchRegex?.test(item.alias));
       const matchNumber = item.containerNumber ? item.containerNumber.toLowerCase().includes(q) : false;
       const matchLine = item.shippingLine ? item.shippingLine.toLowerCase().includes(q) : false;
-      return matchAlias || matchPublicCode || matchNumber || matchLine;
+      return matchAlias || matchNumber || matchLine;
     });
   }, [allSearchableContainers, containerSearchInput]);
 
@@ -2218,13 +2213,10 @@ export default function AdminDashboardPage() {
                             const val = e.target.value;
                             setContainerSearchInput(val);
                             setIsContainerDropdownOpen(true);
-                            // Auto-match if exact alias, carrier number, or 6-letter SUNDAYKITE public code typed
-                            const skExact = decodeSundayKiteContainer(val);
+                            // Auto-match if exact alias or carrier number typed
                             const exact = allSearchableContainers.find(
                               (c) =>
                                 c.alias.toLowerCase() === val.trim().toLowerCase() ||
-                                encodeSundayKiteContainer(c.alias).toLowerCase() === val.trim().toLowerCase() ||
-                                Boolean(skExact.valid && skExact.matchRegex?.test(c.alias)) ||
                                 (c.containerNumber && c.containerNumber.toLowerCase() === val.trim().toLowerCase())
                             );
                             if (exact) {
@@ -2244,7 +2236,7 @@ export default function AdminDashboardPage() {
                               setIsContainerDropdownOpen(false);
                             }
                           }}
-                          placeholder="Type container alias, carrier no., or 6-letter public code (e.g. USSI-333, ENNJNW...)"
+                          placeholder="Type container alias or carrier no. (e.g. USSI-333, CMAU9267456...)"
                           className={`w-full pl-10 pr-20 py-3 rounded-xl border text-sm font-bold bg-white focus:outline-none focus:ring-2 shadow-xs transition ${
                             manualEtaContainer
                               ? 'border-amber-400 focus:ring-amber-500 text-slate-900 bg-amber-50/20'
@@ -2326,14 +2318,6 @@ export default function AdminDashboardPage() {
                                       <span className="font-mono text-sm font-black text-slate-900">
                                         {item.alias}
                                       </span>
-                                      {encodeSundayKiteContainer(item.alias) !== item.alias && (
-                                        <SundayKiteCodeBadge
-                                          code={encodeSundayKiteContainer(item.alias)}
-                                          prefix="Public:"
-                                          showPill
-                                          className="text-[10px]"
-                                        />
-                                      )}
                                       {item.containerNumber && (
                                         <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 truncate">
                                           {item.containerNumber}

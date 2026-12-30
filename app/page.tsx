@@ -9,8 +9,7 @@ import autoTable from 'jspdf-autotable';
 import { formatGlobalDate } from '@/lib/dateUtils';
 import { translateToEnglish } from '@/lib/translate';
 import { getSavedMobileSession } from '@/lib/mobileBridge';
-import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
-import { decodeSundayKiteContainer, isKs29PublicAirBatchCode } from '@/lib/sundayKiteContainer';
+import { isKs29PublicAirBatchCode } from '@/lib/containerPrivacy';
 import {
   Package,
   Truck,
@@ -436,7 +435,7 @@ export default function PublicTrackerPage() {
           setPendingCartonReceipt(null);
           setCartonVerificationError(null);
         } else if (!cartons) {
-          // Fallback: check if user entered a 6-letter Public Container Code or Carrier ISO Container No.
+          // Fallback: check if user entered a Carrier ISO Container No. or KS-29 Air Code
           const containerRes = await fetch(`/api/track/container?container=${encodeURIComponent(queryInput)}`, { cache: 'no-store' });
           const cData = await containerRes.json();
           if (containerRes.ok && cData.container) {
@@ -488,12 +487,11 @@ export default function PublicTrackerPage() {
     const cleanQ = searchQuery.trim();
     if (!cleanQ) return;
 
-    // Smart Container Detection: 6-letter SUNDAYKITE Public Code (e.g. MONKS), KS-29 Air code (DEC 26 01), Carrier ISO, or Container Alias
+    // Smart Container Detection: KS-29 Air code (25DEC26-01), Carrier ISO, or Container Alias
     const isContainerPattern =
       /^(USI|USSI)[-_\s]?\d+/i.test(cleanQ) ||
       /^[A-Z]{4}\d{7}$/i.test(cleanQ.replace(/\s+/g, '')) ||
-      isKs29PublicAirBatchCode(cleanQ) ||
-      decodeSundayKiteContainer(cleanQ).valid;
+      isKs29PublicAirBatchCode(cleanQ);
     const targetTab = activeTab === 'receipt' && isContainerPattern ? 'container' : activeTab;
     if (targetTab !== activeTab) {
       setActiveTab('container');
@@ -541,11 +539,11 @@ export default function PublicTrackerPage() {
       !rawC.toLowerCase().includes('not loaded')
     );
 
-    const cKey = hasRealCont ? rawC : '__UNALLOCATED__';
     const isItemDeliv = Boolean(s.isDelivered || (s.status && s.status.toLowerCase().includes('deliver')) || s.deliveryDate);
     const delivDate = s.deliveryDate || (isItemDeliv ? s.dateOfDelivery : '');
     const etaDate = formatGlobalDate(s.eta) || s.dateOfDelivery || 'Pending';
     const portDateVal = s.portDate ? (formatGlobalDate(s.portDate) || s.portDate) : (s.rawEta ? (formatGlobalDate(s.rawEta) || s.rawEta) : null);
+    const cKey = hasRealCont ? rawC : `__UNALLOCATED__:${etaDate}:${isItemDeliv ? delivDate : ''}`;
 
     if (!containerMap.has(cKey)) {
       containerMap.set(cKey, {
@@ -930,7 +928,7 @@ export default function PublicTrackerPage() {
                       <label className="block text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
                         {activeTab === 'receipt'
                           ? 'Enter Receipt Number (e.g., 261220015 or REC-1002)'
-                          : 'Enter 6-Letter Public Code (e.g., MONKS) or Carrier Container No. (e.g., CMAU9267456)'}
+                          : 'Enter Carrier Container No. (e.g., CMAU9267456) or KS-29 Air Code (e.g., 25DEC26-01)'}
                       </label>
                       <div className="relative" ref={suggestionsBoxRef}>
                         <div className="relative flex items-center">
@@ -948,8 +946,8 @@ export default function PublicTrackerPage() {
                             }}
                             placeholder={
                               activeTab === 'receipt'
-                                ? 'Enter exact Receipt Number (or 6-letter Public Container Code)...'
-                                : 'Enter Public Code (e.g., MONKS) or Carrier Container No. (e.g., CMAU9267456)...'
+                                ? 'Enter exact Receipt Number...'
+                                : 'Enter Carrier Container No. (e.g., CMAU9267456) or Air Code...'
                             }
                             className="w-full pl-10 sm:pl-12 pr-28 sm:pr-40 py-3.5 sm:py-4 rounded-xl sm:rounded-2xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-transparent text-base font-semibold text-slate-900 placeholder-slate-400 bg-slate-50"
                             required
@@ -1892,10 +1890,10 @@ export default function PublicTrackerPage() {
                             </span>
                             <div>
                               <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                                {item.hasContainer ? 'Internal Container' : 'Schedule Status'}
+                                {item.hasContainer ? 'Batch Code' : 'Schedule Status'}
                               </span>
                               <span className="font-mono font-black text-base text-white tracking-wide">
-                                {item.hasContainer ? <SundayKiteCodeBadge code={item.container} /> : 'In Transit (ETA Confirmed)'}
+                                {item.hasContainer ? item.container : 'In Transit (ETA Confirmed)'}
                               </span>
                             </div>
                           </div>
@@ -2041,7 +2039,7 @@ export default function PublicTrackerPage() {
                         <div className="flex flex-wrap items-center gap-2">
                           {hasItemContainer && (
                             <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-slate-800 text-amber-400 border border-slate-700">
-                              Container: <SundayKiteCodeBadge code={item.container} />
+                              Batch: {item.container}
                             </span>
                           )}
 
@@ -2157,10 +2155,19 @@ export default function PublicTrackerPage() {
               <section className="max-w-md mx-auto px-4 sm:px-6 space-y-4">
                 <div className="bg-white rounded-3xl shadow-xl border border-slate-200 overflow-hidden p-6 sm:p-8 space-y-6 text-center animate-fadeIn">
                   <div className="space-y-2">
-                    <span className="text-xs uppercase font-bold text-slate-500 tracking-wider">Container No.</span>
-                    <div className="text-3xl font-black font-mono text-slate-950">
-                      <SundayKiteCodeBadge code={containerResult.container} />
-                    </div>
+                    {containerResult.container ? (
+                      <>
+                        <span className="text-xs uppercase font-bold text-slate-500 tracking-wider">Container / Batch No.</span>
+                        <div className="text-3xl font-black font-mono text-slate-950">
+                          {containerResult.container}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-xs uppercase font-bold text-slate-500 tracking-wider">Shipment Status</span>
+                        <div className="text-xl font-black text-slate-900">Container Tracked</div>
+                      </>
+                    )}
                     {isDelivered ? (
                       <div className="pt-1">
                         <span className="inline-flex items-center space-x-1.5 px-3.5 py-1 rounded-full text-xs font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-300 shadow-xs">
@@ -2209,7 +2216,9 @@ export default function PublicTrackerPage() {
                       </div>
 
                       <p className="text-[11px] text-emerald-300/80">
-                        Container {containerResult.container} has been safely delivered.
+                        {containerResult.container
+                          ? `Container ${containerResult.container} has been safely delivered.`
+                          : 'Your container has been safely delivered.'}
                       </p>
                     </div>
                   ) : (
@@ -2225,7 +2234,9 @@ export default function PublicTrackerPage() {
                       </div>
 
                       <p className="text-[11px] text-slate-400">
-                        Estimated arrival date for container {containerResult.container}.
+                        {containerResult.container
+                          ? `Estimated arrival date for container ${containerResult.container}.`
+                          : 'Estimated arrival date for your container.'}
                       </p>
 
                       <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-center gap-2">

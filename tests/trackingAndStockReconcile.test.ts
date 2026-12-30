@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalWarehouseGroup, computeCanonicalReceiptInventory } from '../lib/warehouseStockReconciler';
-import { decodeSundayKiteContainer, maskContainerForPublic } from '../lib/sundayKiteContainer';
+import { isRawInternalContainerQuery, maskContainerForPublic } from '../lib/containerPrivacy';
 import { validateLdbForContainerVoyage } from '../lib/containerTrackingAgent';
 import { reconstructActualVoyageMilestones } from '../lib/dateUtils';
 
@@ -50,14 +50,14 @@ test('Warehouse Stock Reconciler enforces Received - Loaded in Container = Avail
   assert.equal(canonicalWarehouseGroup('Yiwu'), 'AS-14');
 });
 
-test('Public container code masking and decoding handles SUNDAYKITE consistently', () => {
-  const pub = maskContainerForPublic('USSI-371');
-  assert.equal(pub, 'MONKS');
-  const dec = decodeSundayKiteContainer('MONKS');
-  assert.equal(dec.valid, true);
-  assert.equal(dec.numberStr, '371');
-  assert.ok(dec.matchRegex?.test('USSI-371'));
-  assert.equal(dec.matchRegex?.test('USSI-3710'), false);
+test('Public container privacy hides internal container numbers without SUNDAYKITE encoding', () => {
+  assert.equal(maskContainerForPublic('USSI-371'), '');
+  assert.equal(maskContainerForPublic('CMAU9267456'), '');
+  assert.equal(maskContainerForPublic('25dec26-1'), '25DEC26-01');
+  assert.equal(maskContainerForPublic('Pending'), 'Pending');
+  assert.equal(isRawInternalContainerQuery('USSI-371'), true);
+  assert.equal(isRawInternalContainerQuery('371'), true);
+  assert.equal(isRawInternalContainerQuery('25DEC26-01'), false);
 });
 
 test('LDB voyage validator blocks stale Nhava Sheva LDB hit for Mundra/Transhipment CMAU9267456', () => {

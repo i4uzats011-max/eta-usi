@@ -30,8 +30,6 @@ import zlib from 'zlib';
 import * as XLSX from 'xlsx';
 import { extractPdfTextWithFallback } from '@/lib/pdfExtractor';
 import { analyzeWhatsappImageWithMlModel } from '@/lib/whatsappImageMlModel';
-import { decodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
-import { SUNDAYKITE_MEANINGFUL_WORDS } from '@/lib/sundayKiteWords';
 import { bumpAppCacheVersion, cachedAppFetch } from '@/lib/redis';
 import { isLocalRedisConfigured, localRedisCommand } from '@/lib/localRedisTcp';
 import { isWhatsappFullAccessPhone, normalizeWhatsappAccessPhone } from '@/lib/whatsappAccessRegistry';
@@ -5250,42 +5248,15 @@ export async function analyzeAndRespondWhatsappQuery(params: {
   // 1b. Container / Shipment ETA + Date of Delivery lookup (NO profile check required; public ETA only, NO actual ISO container leak)
   const rawTypedContMatch = /\b((?:USSI|USI|MM)[-_ ]?\d{1,5})\b/i.exec(combinedQuery);
   const bareContNumM = /\b(?:container|shipment)\b[^\d]{0,12}(\d{1,5})\b/i.exec(combinedQuery);
-  const isBareMorningGreet = /^(?:good\s+)?morning[!.\s]*$/i.test(rawText || combinedQuery);
-  let matchedSundayKiteCode = '';
-  let matchedSundayKiteRegex: RegExp | null = null;
-  if (!rawTypedContMatch && !bareContNumM && !isBareMorningGreet) {
-    const skSet = new Set(Object.values(SUNDAYKITE_MEANINGFUL_WORDS));
-    const hasContainerCtx = /\b(?:container|code|shipment|eta|status|deliver|delivery|track|kab|kahan|कब|कहां)\b/i.test(combinedQuery);
-    for (const m of combinedQuery.matchAll(/\b([A-Za-z]{6,7})\b/g)) {
-      const tokUp = String(m[1] || '').toUpperCase();
-      if (/^(?:DELIVER|SHIPPING|CONTAINER|RECEIPT|TRACKING|LOADING|CONFIRM|UNKNOWN|NOTHING|MESSAGE|CARGO|WAREHOUSE|PLEASE)$/.test(tokUp)) {
-        continue;
-      }
-      if (tokUp === 'MORNING' && (/\bgood\s+morning\b/i.test(combinedQuery) || !hasContainerCtx)) {
-        if (!(m[1] === 'MORNING' && hasContainerCtx)) continue;
-      }
-      const isExplicitUpper = m[1] === tokUp && tokUp.length >= 6;
-      if (!skSet.has(tokUp) && !isExplicitUpper && !(hasContainerCtx && tokUp.length >= 6)) continue;
-      const dec = decodeSundayKiteContainer(tokUp);
-      if (dec.valid && dec.matchRegex) {
-        matchedSundayKiteCode = tokUp;
-        matchedSundayKiteRegex = dec.matchRegex;
-        break;
-      }
-    }
-  }
   const containerMatchToken =
     entities.containers[0] ||
     (bareContNumM ? bareContNumM[1] : '') ||
-    matchedSundayKiteCode ||
     (isFollowUpTrackingQuestion ? contextEntities.containers[0] || '' : '');
 
   if (candidateConf < effectiveThreshold && containerMatchToken) {
     const cleanCont = containerMatchToken.trim().toUpperCase();
-    // Preserve user's exact input style: SUNDAYKITE word ("MORNING"), space style ("USSI 125"), or hyphen style ("USSI-125")
-    const userDisplayCont = matchedSundayKiteCode
-      ? matchedSundayKiteCode
-      : rawTypedContMatch?.[1]
+    // Preserve user's exact input style: space style ("USSI 125") or hyphen style ("USSI-125")
+    const userDisplayCont = rawTypedContMatch?.[1]
       ? rawTypedContMatch[1].trim().toUpperCase()
       : cleanCont;
     queriedContainerTokenAllowed = cleanCont;
@@ -5295,9 +5266,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
     const rxCont = usiNumM
       ? new RegExp(`^USS?I[-_ ]?0*${usiNumM[1]}$`, 'i')
       : new RegExp(`^${esc}$`, 'i');
-    const looseRx = matchedSundayKiteRegex
-      ? matchedSundayKiteRegex
-      : /^\d{1,5}$/.test(cleanCont)
+    const looseRx = /^\d{1,5}$/.test(cleanCont)
       ? new RegExp(`(?:^|[-_ ])0*${esc}$`, 'i')
       : rxCont;
 
@@ -5311,7 +5280,7 @@ export async function analyzeAndRespondWhatsappQuery(params: {
       const deliveryDateStr = String(contDoc.deliveryDate || '').trim();
       const effectiveDelDate = deliveryDateStr;
       if (liveTrack.eta || liveTrack.isDelivered || liveTrack.status || effectiveDelDate) {
-        // Return ONLY user-supplied token (code like MORNING or typed USSI 125) & NEVER expose actual ISO carrier containerNumber
+        // Return ONLY user-supplied token (e.g. typed USSI 125) & NEVER expose actual ISO carrier containerNumber
         const publicReplyToken = userDisplayCont;
         queriedContainerTokenAllowed = publicReplyToken;
         allowedContainerCodes.push(publicReplyToken);

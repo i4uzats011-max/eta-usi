@@ -11,7 +11,7 @@ import { translateToEnglish } from '@/lib/translate';
 import { formatGlobalDate } from '@/lib/dateUtils';
 import { calculateCommittedEta, getContainerForReceiptDate } from '@/lib/committedEtaHelper';
 import { computeContainerStatus } from '@/lib/containerStatus';
-import { decodeSundayKiteContainer, isKs29PublicAirBatchCode, maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { isKs29PublicAirBatchCode, maskContainerForPublic } from '@/lib/containerPrivacy';
 import { canonicalWarehouseGroup, getWarehouseGroupRegexes } from '@/lib/warehouseStockReconciler';
 import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
 import crypto from 'crypto';
@@ -212,7 +212,6 @@ function createRootResolver(req: NextRequest) {
       }).sort({ createdAt: -1 }).lean();
 
       const looksLikeContainerQuery =
-        decodeSundayKiteContainer(cleanQuery).valid ||
         isKs29PublicAirBatchCode(cleanQuery) ||
         /^[A-Z]{4}\d{7}$/i.test(cleanQuery) ||
         /^(USI|USSI)[-_\s]?\d+/i.test(cleanQuery);
@@ -535,7 +534,7 @@ function createRootResolver(req: NextRequest) {
       };
     },
 
-    // 2. Container Search Query (Supports 6-letter SUNDAYKITE code + Carrier ISO container + B/L + real status)
+    // 2. Container Search Query (Supports Carrier ISO container + KS-29 Air code + B/L + real status)
     trackByContainer: async ({ container }: { container: string }) => {
       const cleanQuery = container.trim();
       if (!cleanQuery) {
@@ -543,19 +542,16 @@ function createRootResolver(req: NextRequest) {
       }
 
       const isInternalCall = isAnyAuthenticated(req) && new URL(req.url).searchParams.get('internal') === '1';
-      const skDecoded = decodeSundayKiteContainer(cleanQuery);
       const isIsoCarrierNumber = /^[A-Z]{4}\d{7}$/i.test(cleanQuery.replace(/\s+/g, ''));
       const isKs29AirLot = isKs29PublicAirBatchCode(cleanQuery);
-      if (!isInternalCall && !skDecoded.valid && !isIsoCarrierNumber && !isKs29AirLot) {
-        throw new Error('Public container search accepts your 6-letter Public Container Code, KS-29 Air code, or 11-character Carrier Container No.');
+      if (!isInternalCall && !isIsoCarrierNumber && !isKs29AirLot) {
+        throw new Error('Public container search accepts your 11-character Carrier Container No. or KS-29 Air code.');
       }
 
       await connectToDatabase();
 
       const orConditions: any[] = [];
-      if (skDecoded.valid && skDecoded.matchRegex) {
-        orConditions.push({ container: { $regex: skDecoded.matchRegex } });
-      } else {
+      {
         const cleanEscaped = cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const normalizedRegex = new RegExp(`^${cleanEscaped.replace(/[-\s]/g, '[-_\\s]?')}$`, 'i');
         const alphaNumericMatch = cleanQuery.match(/^([a-zA-Z]+)[-_\s]*0*(\d+)$/i);
@@ -1413,7 +1409,7 @@ export async function POST(req: NextRequest) {
     let publicCacheKey: string | null = null;
     const isInternalReq = isAnyAuthenticated(req) && new URL(req.url).searchParams.get('internal') === '1';
     if (isPublicContainerSearch && variables?.container) {
-      publicCacheKey = `${isInternalReq ? 'staff' : 'public'}:track:container:sk:v5:${String(variables.container).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+      publicCacheKey = `${isInternalReq ? 'staff' : 'public'}:track:container:v6:${String(variables.container).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
     }
 
     if (publicCacheKey) {

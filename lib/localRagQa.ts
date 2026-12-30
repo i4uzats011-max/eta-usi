@@ -13,10 +13,9 @@ import {
 } from '@/lib/mlAccessControlFirewall';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
 import {
-  decodeSundayKiteContainer,
   isRawInternalContainerQuery,
   maskContainerForPublic,
-} from '@/lib/sundayKiteContainer';
+} from '@/lib/containerPrivacy';
 
 export interface RagQaRequest {
   question: string;
@@ -143,10 +142,10 @@ async function runPublicScopedRagQa(
   if (asksForRestrictedPublicContainer(question)) {
     const blockedMsg =
       userLang === 'hindi'
-        ? 'सुरक्षा नीति के अनुसार वास्तविक कंटेनर नंबर, ISO सीरियल, B/L या डिस्चार्ज पोर्ट पब्लिक लिंक में साझा नहीं किए जाते हैं। आप अपने लिंक पर दिख रहे पब्लिक कंटेनर कोड (SUNDAYKITE) व डिलीवरी स्टेटस की जानकारी देख सकते हैं।'
+        ? 'सुरक्षा नीति के अनुसार कंटेनर नंबर, ISO सीरियल, B/L या डिस्चार्ज पोर्ट पब्लिक लिंक में साझा नहीं किए जाते हैं। आप अपने लिंक पर डिलीवरी स्टेटस व ETA की जानकारी देख सकते हैं।'
         : userLang === 'hinglish'
-        ? 'Security policy ke mutabik actual container number, ISO serial, B/L ya port details public link par share nahi ki ja sakti. Aap apne link par dikh rahe public container code aur status ki jankari dekh sakte hain.'
-        : 'Under confidentiality rules, actual internal container numbers, ISO serials, B/L numbers, and ports are strictly restricted and never shared on public links. Only your masked public container reference and delivery ETA are shown.';
+        ? 'Security policy ke mutabik container number, ISO serial, B/L ya port details public link par share nahi ki ja sakti. Aap apne link par status aur ETA ki jankari dekh sakte hain.'
+        : 'Under confidentiality rules, container numbers, ISO serials, B/L numbers, and ports are strictly restricted and never shared on public links. Only your delivery status and ETA are shown.';
 
     return {
       success: true,
@@ -226,18 +225,13 @@ async function runPublicScopedRagQa(
     }
   }
 
-  // Filter authorized receipts further if a specific listed receipt or SUNDAYKITE code is mentioned
-  const skCodes = new Set(
-    (question.toUpperCase().match(/\b[A-Z]{4,9}\b/g) || []).filter((c) => decodeSundayKiteContainer(c).valid),
-  );
+  // Filter authorized receipts further if a specific listed receipt is mentioned
   const narrowed = authorizedReceipts.filter((r) => {
     const normR = String(r.receiptNo || '').replace(/[-_ ]/g, '').toLowerCase();
-    const maskCode = maskContainerForPublic(r.containerNo || '').toUpperCase();
     if (mentionedReceipts.length > 0 && mentionedReceipts.some((m) => m.replace(/[-_ ]/g, '').toLowerCase() === normR)) {
       return true;
     }
-    if (skCodes.size > 0 && maskCode && skCodes.has(maskCode)) return true;
-    return mentionedReceipts.length === 0 && skCodes.size === 0;
+    return mentionedReceipts.length === 0;
   });
 
   const scopedRows = (narrowed.length > 0 ? narrowed : authorizedReceipts).slice(0, 25).map((r) => ({
@@ -248,7 +242,7 @@ async function runPublicScopedRagQa(
     cbm: r.cbm,
     status: r.status,
     eta: r.eta || 'Scheduled',
-    publicContainerCode: maskContainerForPublic(r.containerNo || '') || 'In Planning',
+    publicBatchCode: maskContainerForPublic(r.containerNo || ''),
   }));
 
   const contextText =
@@ -256,7 +250,7 @@ async function runPublicScopedRagQa(
       ? scopedRows
           .map(
             (r, idx) =>
-              `${idx + 1}. Receipt ${r.receiptNo} | Marka: ${r.marka} | Item: ${r.itemName} | ${r.ctn} CTN | ${r.cbm} CBM | Code: ${r.publicContainerCode} | Status: ${r.status} | ETA: ${r.eta}`,
+              `${idx + 1}. Receipt ${r.receiptNo} | Marka: ${r.marka} | Item: ${r.itemName} | ${r.ctn} CTN | ${r.cbm} CBM${r.publicBatchCode ? ` | Batch: ${r.publicBatchCode}` : ''} | Status: ${r.status} | ETA: ${r.eta}`,
           )
           .join('\n')
       : 'No receipts currently listed in this tracking link.';
@@ -271,8 +265,8 @@ async function runPublicScopedRagQa(
   const systemPrompt = `You are customer cargo support answering ONLY from the authorized listed receipts for this tracking link.
 ${langRule}
 CONFIDENTIALITY RULES (MANDATORY):
-- Mention ONLY Receipt No, Item Name, Cartons (CTN), CBM, Status, ETA, and the masked Code shown below.
-- NEVER invent numbers, NEVER disclose any USSI-... container number, ISO container serial, warehouse address, discharge port, B/L number, or price/margin.
+- Mention ONLY Receipt No, Item Name, Cartons (CTN), CBM, Status, and ETA${scopedRows.some((r) => r.publicBatchCode) ? ' (and Air Batch Code if listed)' : ''}.
+- NEVER invent numbers, NEVER disclose any container number, USSI-... code, ISO container serial, warehouse address, discharge port, B/L number, or price/margin.
 - Keep reply concise (2-3 short sentences).`;
 
   const aiRes = await executeBalancedAiCompletion({
@@ -288,7 +282,7 @@ CONFIDENTIALITY RULES (MANDATORY):
   const safeText = sanitizePublicChatbotOutput(
     aiRes.text ||
       (scopedRows[0]
-        ? `Receipt ${scopedRows[0].receiptNo} (${scopedRows[0].ctn} CTN, ${scopedRows[0].itemName}): Status ${scopedRows[0].status}, Code ${scopedRows[0].publicContainerCode}, ETA ${scopedRows[0].eta}.`
+        ? `Receipt ${scopedRows[0].receiptNo} (${scopedRows[0].ctn} CTN, ${scopedRows[0].itemName}): Status ${scopedRows[0].status}, ETA ${scopedRows[0].eta}.`
         : 'No matching receipt found in this link.'),
   );
   const leakCheck = containsSensitiveInternalLeak(safeText);

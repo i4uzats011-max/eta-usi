@@ -27,9 +27,6 @@ import CargoMasterChart from './CargoMasterChart';
 import MarkDeliveredModal from './MarkDeliveredModal';
 import ContainerRateDownloadModal from './ContainerRateDownloadModal';
 import BulkContainerUpdateModal from './BulkContainerUpdateModal';
-import ContainerCodeConverterBar, { ContainerDisplayMode } from './ContainerCodeConverterBar';
-import SundayKiteCodeBadge from './SundayKiteCodeBadge';
-import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { getCarrierTrackingUrl, getLdbRailwayTrackingUrl } from '@/lib/trackingUrls';
 import { downloadContainerWiseRateExcel, downloadReceiptWiseRateExcel } from '@/lib/containerRateExport';
 import * as XLSX from 'xlsx';
@@ -110,7 +107,6 @@ export default function CargoMasterTable({
     useAppSelector((state) => state.cargoMaster);
 
   const [sorting, setSorting] = useState<SortingState>([]);
-  const [containerDisplayMode, setContainerDisplayMode] = useState<ContainerDisplayMode>('both');
   const [showCharts, setShowCharts] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [userRole, setUserRole] = useState<'admin' | 'staff' | null>(null);
@@ -392,9 +388,6 @@ export default function CargoMasterTable({
           </button>
         ),
         cell: ({ row }) => {
-          const rawC = String(row.original.container || '').trim();
-          const coded = rawC ? encodeSundayKiteContainer(rawC) : '';
-          const hasCode = Boolean(coded && coded !== rawC);
           return (
             <div className="flex items-center space-x-2">
               <div
@@ -402,14 +395,9 @@ export default function CargoMasterTable({
                   row.original.isDelivered ? 'bg-emerald-500' : 'bg-blue-600'
                 }`}
               ></div>
-              {(containerDisplayMode === 'actual' || containerDisplayMode === 'both' || !hasCode) && (
-                <strong className="font-mono font-bold text-sm text-slate-900">
-                  {row.original.container}
-                </strong>
-              )}
-              {hasCode && (containerDisplayMode === 'coding' || containerDisplayMode === 'both') && (
-                <SundayKiteCodeBadge code={coded} showPill className="text-[11px]" />
-              )}
+              <strong className="font-mono font-bold text-sm text-slate-900">
+                {row.original.container}
+              </strong>
             </div>
           );
         },
@@ -1031,7 +1019,7 @@ export default function CargoMasterTable({
         },
       },
     ];
-  }, [copiedId, dispatch, onEditDates, isStaffOnly, isSuperAdmin, containerDisplayMode]);
+  }, [copiedId, dispatch, onEditDates, isStaffOnly, isSuperAdmin]);
 
   // Master Logistics Columns Reveal State
   const isLogisticsRevealed = Boolean(
@@ -1418,12 +1406,6 @@ export default function CargoMasterTable({
                   Reset Defaults
                 </button>
               </div>
-
-              <ContainerCodeConverterBar
-                mode={containerDisplayMode}
-                onModeChange={setContainerDisplayMode}
-                compact
-              />
             </div>
 
             {/* Checkbox pills for EVERY column */}

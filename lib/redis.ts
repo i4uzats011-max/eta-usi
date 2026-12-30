@@ -2,7 +2,6 @@ import { Redis } from '@upstash/redis';
 import { parseReceiptDate } from '@/lib/dateUtils';
 import { encryptJson, decryptValue, isEncryptionEnabled } from '@/lib/cryptoEngine';
 import { isLocalRedisConfigured, localRedisCommand } from '@/lib/localRedisTcp';
-import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 
 // ==========================================
 // UPSTASH FREE PLAN OPTIMIZED CACHING ENGINE
@@ -339,16 +338,14 @@ export async function invalidateContainerCache(container: string): Promise<boole
   const clean = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
   const keysToClean = new Set<string>();
   if (clean) keysToClean.add(clean);
-  if (/^\d+$/.test(raw) || /-\d+/.test(raw)) {
-    const sk = encodeSundayKiteContainer(raw).toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (sk) keysToClean.add(sk);
-  }
   const results = await Promise.all(
     Array.from(keysToClean).flatMap((id) => [
       deleteCache(`public:track:container:${id}`),
       deleteCache(`public:track:container:v2:${id}`),
       deleteCache(`public:track:container:sk:v5:${id}`),
       deleteCache(`staff:track:container:sk:v5:${id}`),
+      deleteCache(`public:track:container:v6:${id}`),
+      deleteCache(`staff:track:container:v6:${id}`),
     ])
   );
   return results.every(Boolean);

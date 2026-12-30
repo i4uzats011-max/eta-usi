@@ -10,7 +10,7 @@ import { calculateCommittedEta, getContainerForReceiptDate } from '@/lib/committ
 import { fetchSingleReceiptFromChina } from '@/lib/chinaSyncEngine';
 import { isAnyAuthenticated } from '@/lib/auth';
 import { isMarkaMatch, normalizeWhGroupCode } from '@/lib/liveTrackingResolver';
-import { decodeSundayKiteContainer, isKs29PublicAirBatchCode, maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { isKs29PublicAirBatchCode, maskContainerForPublic } from '@/lib/containerPrivacy';
 import { getWarehouseGroupRegexes } from '@/lib/warehouseStockReconciler';
 import { computeContainerStatus } from '@/lib/containerStatus';
 
@@ -65,7 +65,6 @@ export async function GET(req: NextRequest) {
 
     // User Rule: If receipt not found in DB, search in China warehouse, update DB, then show results to public user!
     const looksLikeContainerCode =
-      decodeSundayKiteContainer(receiptQuery).valid ||
       isKs29PublicAirBatchCode(receiptQuery) ||
       /^[A-Z]{4}\d{7}$/i.test(receiptQuery) ||
       /^(USI|USSI)[-_\s]?\d+/i.test(receiptQuery);

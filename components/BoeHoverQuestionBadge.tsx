@@ -2,8 +2,6 @@
 
 import React, { useState } from 'react';
 import { RefreshCw, X, ShieldCheck, CheckCircle2, AlertCircle } from 'lucide-react';
-import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
-import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import type { IBoeClearanceRecord } from '@/lib/boeClearanceAgent';
 
 interface BoeHoverQuestionBadgeProps {
@@ -27,7 +25,6 @@ export default function BoeHoverQuestionBadge({
   );
 
   const rec = liveDetails || initialBoeDetails || {};
-  const coding = rec.codingContainer || encodeSundayKiteContainer(container);
   const actualIso = rec.containerNumber || containerNumber || '';
   const todayYmd = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
 
@@ -86,10 +83,7 @@ export default function BoeHoverQuestionBadge({
         className="inline-flex items-center rounded-md hover:ring-2 hover:ring-indigo-400/50 transition cursor-pointer"
       >
         {children || (
-          <span className="inline-flex items-center gap-1">
-            <span className="font-mono font-black text-slate-900 text-xs">{container}</span>
-            <SundayKiteCodeBadge code={coding} showPill className="text-xs" />
-          </span>
+          <span className="font-mono font-black text-slate-900 text-xs">{container}</span>
         )}
       </button>
 
@@ -105,7 +99,7 @@ export default function BoeHoverQuestionBadge({
             className="bg-white rounded-2xl shadow-2xl border border-slate-300 max-w-2xl w-full overflow-hidden text-xs font-sans text-slate-900"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Header with ALL 3 Container Numbers: USSI-123 + CODING + ACTUAL CARRIER */}
+            {/* Header with Container Numbers: USSI-123 + ACTUAL CARRIER */}
             <div className="bg-slate-900 text-white p-4 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
@@ -115,10 +109,9 @@ export default function BoeHoverQuestionBadge({
                     <span className="px-2 py-0.5 rounded bg-indigo-600 text-white font-mono font-black text-xs">
                       {container}
                     </span>
-                    <SundayKiteCodeBadge code={coding} showPill className="text-[11px]" />
                   </div>
                   <div className="text-[11px] text-slate-300 font-mono mt-1">
-                    Internal: <strong className="text-white">{container}</strong> • Coding: <strong className="text-amber-300">{coding}</strong> • Actual Carrier: <strong className="text-cyan-300">{actualIso && actualIso !== '—' ? actualIso : 'Pending'}</strong>
+                    Internal: <strong className="text-white">{container}</strong> • Actual Carrier: <strong className="text-cyan-300">{actualIso && actualIso !== '—' ? actualIso : 'Pending'}</strong>
                   </div>
                 </div>
               </div>

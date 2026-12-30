@@ -10,11 +10,10 @@ import { connectToDatabase } from '@/lib/mongodb';
 import Container from '@/models/Container';
 import { computeContainerStatus } from '@/lib/containerStatus';
 import {
-  decodeSundayKiteContainer,
   isKs29PublicAirBatchCode,
   isRawInternalContainerQuery,
   maskContainerForPublic,
-} from '@/lib/sundayKiteContainer';
+} from '@/lib/containerPrivacy';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,13 +36,12 @@ export async function GET(req: NextRequest) {
   try {
     const isStaff = searchParams.get('internal') === '1' && isAnyAuthenticated(req);
     const typesenseActive = await isTypesenseAvailable();
-    const skDecoded = decodeSundayKiteContainer(q);
     const isIsoContainer = /^[A-Z]{4}\d{4,7}$/i.test(q.replace(/\s+/g, ''));
     const isKs29AirSearch =
       isKs29PublicAirBatchCode(q) ||
       /^\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}(?:-\d*)?$/i.test(q) ||
       /^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[\s\-_]+\d{2}(?:[\s\-_]+\d*)?$/i.test(q);
-    const isAllowedPublicQuery = skDecoded.valid || isIsoContainer || isKs29AirSearch;
+    const isAllowedPublicQuery = isIsoContainer || isKs29AirSearch;
 
     // STRICT PUBLIC RULE: External users cannot search raw internal USSI-301 / 102 container numbers
     if (!isStaff && isRawInternalContainerQuery(q) && !isAllowedPublicQuery) {
@@ -57,30 +55,26 @@ export async function GET(req: NextRequest) {
         containers: [],
         receipts: [],
         total: 0,
-        message: 'Public search requires your 6-letter Public Container Code.',
+        message: 'Public search accepts your 11-character Carrier Container No. (e.g. CMAU9267456) or KS-29 Air code (e.g. 25DEC26-01).',
       });
     }
 
-    const effectiveQuery = !isStaff && skDecoded.valid && skDecoded.numberStr ? skDecoded.numberStr : q;
+    const effectiveQuery = q;
     const dbFallbackContainerSearch = async () => {
       await connectToDatabase();
       const orConds: any[] = [];
-      if (skDecoded.valid && skDecoded.matchRegex) {
-        orConds.push({ container: skDecoded.matchRegex });
-      } else {
-        const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (isIsoContainer) {
-          orConds.push({ containerNumber: new RegExp(`^${escaped}`, 'i') });
-        }
-        if (isKs29AirSearch) {
-          orConds.push({ container: new RegExp(`^${escaped.replace(/[\s\-_]+/g, '[\\s\\-_]*')}`, 'i') });
-        }
-        if (isStaff) {
-          orConds.push(
-            { container: new RegExp(escaped, 'i') },
-            { containerNumber: new RegExp(escaped, 'i') }
-          );
-        }
+      const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (isIsoContainer) {
+        orConds.push({ containerNumber: new RegExp(`^${escaped}`, 'i') });
+      }
+      if (isKs29AirSearch) {
+        orConds.push({ container: new RegExp(`^${escaped.replace(/[\s\-_]+/g, '[\\s\\-_]*')}`, 'i') });
+      }
+      if (isStaff) {
+        orConds.push(
+          { container: new RegExp(escaped, 'i') },
+          { containerNumber: new RegExp(escaped, 'i') }
+        );
       }
       if (orConds.length === 0) return [];
       const docs: any[] = await Container.find({ $or: orConds })
@@ -96,12 +90,12 @@ export async function GET(req: NextRequest) {
     };
     const maskContainerHit = (c: any) =>
       isStaff
-        ? { ...c, publicContainerCode: maskContainerForPublic(c?.container || c?.label || '') }
+        ? c
         : {
             ...c,
-            ...(c?.container ? { container: maskContainerForPublic(c.container) } : {}),
-            ...(c?.label ? { label: maskContainerForPublic(c.label) } : {}),
-            ...(c?.id ? { id: maskContainerForPublic(c.container || c.id) } : {}),
+            ...(c?.container !== undefined ? { container: maskContainerForPublic(c.container) } : {}),
+            ...(c?.label !== undefined ? { label: maskContainerForPublic(c.label) } : {}),
+            ...(c?.id !== undefined ? { id: maskContainerForPublic(c.container || c.id) } : {}),
           };
 
     if (type === 'suggestions') {

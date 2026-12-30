@@ -15,7 +15,7 @@ import {
   isKs29Warehouse,
   normalizeKs29DateYmd,
 } from '../lib/ks29AirWorkflow';
-import { isRawInternalContainerQuery, maskContainerForPublic } from '../lib/sundayKiteContainer';
+import { isRawInternalContainerQuery, maskContainerForPublic } from '../lib/containerPrivacy';
 
 test('Delivered container deliveryDate lock requires 2-step confirmation to modify', () => {
   assert.equal(normalizeDeliveryDateCompareValue('23-12-2026'), '2026-12-23');

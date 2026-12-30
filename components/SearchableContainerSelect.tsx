@@ -2,8 +2,6 @@
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Search, X, Check, Boxes, ChevronDown, Plus } from 'lucide-react';
-import { decodeSundayKiteContainer, encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
-import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
 
 export interface SearchableContainerSelectProps {
   containers: Array<{
@@ -16,15 +14,12 @@ export interface SearchableContainerSelectProps {
   }>;
   selectedContainers: string[]; // List of selected container strings
   onChangeContainers: (containers: string[]) => void;
-  /** When true (Operation Head & Sales Head), shows Coding Container Number instead of raw Internal alias */
-  preferCodingOnly?: boolean;
 }
 
 export default function SearchableContainerSelect({
   containers,
   selectedContainers,
   onChangeContainers,
-  preferCodingOnly = false,
 }: SearchableContainerSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
@@ -44,17 +39,13 @@ export default function SearchableContainerSelect({
 
   const selectedSet = useMemo(() => new Set(selectedContainers), [selectedContainers]);
 
-  // Filtered containers by search term (supports internal alias, carrier no., and 6-letter SUNDAYKITE public code)
+  // Filtered containers by search term (supports internal alias, carrier no., warehouse, loading date)
   const filtered = useMemo(() => {
     if (!searchTerm.trim()) return containers;
     const q = searchTerm.toLowerCase().trim();
-    const skDecoded = decodeSundayKiteContainer(searchTerm);
     return containers.filter((c) => {
-      const pubCode = encodeSundayKiteContainer(c.container || '').toLowerCase();
       return (
         (c.container || '').toLowerCase().includes(q) ||
-        pubCode.includes(q) ||
-        Boolean(skDecoded.valid && skDecoded.matchRegex?.test(c.container || '')) ||
         (c.containerNumber || '').toLowerCase().includes(q) ||
         (c.warehouse || '').toLowerCase().includes(q) ||
         (c.loadingDate || '').toLowerCase().includes(q) ||
@@ -114,31 +105,21 @@ export default function SearchableContainerSelect({
         <Boxes className="w-3.5 h-3.5 text-emerald-600 shrink-0 mr-1" />
 
         {/* Selected Tags */}
-        {selectedContainers.map((cName) => {
-          const coded = encodeSundayKiteContainer(cName);
-          return (
-            <span
-              key={cName}
-              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-mono text-[11px] font-bold shadow-2xs"
+        {selectedContainers.map((cName) => (
+          <span
+            key={cName}
+            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-mono text-[11px] font-bold shadow-2xs"
+          >
+            <span>{cName}</span>
+            <button
+              type="button"
+              onClick={(e) => removeContainer(cName, e)}
+              className="hover:text-rose-600 text-emerald-700"
             >
-              {preferCodingOnly ? (
-                <SundayKiteCodeBadge code={coded} className="text-[11px]" />
-              ) : (
-                <>
-                  <span>{cName}</span>
-                  {coded !== cName && <SundayKiteCodeBadge code={coded} showPill className="text-[10px]" />}
-                </>
-              )}
-              <button
-                type="button"
-                onClick={(e) => removeContainer(cName, e)}
-                className="hover:text-rose-600 text-emerald-700"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </span>
-          );
-        })}
+              <X className="w-3 h-3" />
+            </button>
+          </span>
+        ))}
 
         {/* Search input inside container box */}
         <input
@@ -206,26 +187,9 @@ export default function SearchableContainerSelect({
                           onChange={() => {}} // handled by parent onClick
                           className="rounded text-emerald-600 focus:ring-emerald-500 h-3.5 w-3.5 pointer-events-none"
                         />
-                        {preferCodingOnly ? (
-                          <SundayKiteCodeBadge
-                            code={encodeSundayKiteContainer(c.container)}
-                            showPill
-                            className="text-xs"
-                          />
-                        ) : (
-                          <>
-                            <span className="font-mono font-bold text-slate-900">
-                              {c.container}
-                            </span>
-                            {encodeSundayKiteContainer(c.container) !== c.container && (
-                              <SundayKiteCodeBadge
-                                code={encodeSundayKiteContainer(c.container)}
-                                showPill
-                                className="text-[10px]"
-                              />
-                            )}
-                          </>
-                        )}
+                        <span className="font-mono font-bold text-slate-900">
+                          {c.container}
+                        </span>
                         {c.containerNumber && (
                           <span className="text-[11px] font-mono text-slate-500">
                             ({c.containerNumber})

@@ -15,7 +15,7 @@ import {
   sanitizePublicChatbotOutput,
 } from '@/lib/mlAccessControlFirewall';
 import { computePublicItemRateEstimate } from '@/lib/publicRateEstimator';
-import { decodeSundayKiteContainer, maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { maskContainerForPublic } from '@/lib/containerPrivacy';
 
 export const dynamic = 'force-dynamic';
 
@@ -186,24 +186,15 @@ function formatPublicReceiptsContext(receipts: any[], linkName?: string, userQue
   context += `Total Active Records in this Customer Profile: ${receipts.length}\n`;
   context += `Today's Date: ${todayStr}\n\n`;
 
-  // Detect if user asked about a specific 6-letter SUNDAYKITE Public Container Code (raw USSI-301 is disabled for public chat)
-  const skTokens = String(userQuery || '').toUpperCase().match(/\b[A-Z]{6}\b/g) || [];
-  let targetPublicCode = '';
-  for (const tok of skTokens) {
-    if (decodeSundayKiteContainer(tok).valid) {
-      targetPublicCode = tok;
-      break;
-    }
-  }
-
   receipts.forEach((r, idx) => {
     const isDelivered = /deliver|arrived/i.test(r.status || '');
     const humanDeliveryEstimate = formatHumanRelativeDate(r.eta);
     const containerClean = maskContainerForPublic(r.containerNo || '');
-    const isTarget = Boolean(targetPublicCode && containerClean.toUpperCase() === targetPublicCode);
 
-    context += `[Customer Shipment #${idx + 1}${isTarget ? ' ★★★ MATCHES USER QUERY FOR CONTAINER ' + containerClean + ' ★★★' : ''}]\n`;
-    context += `- Container Code (Public): ${containerClean || 'In Planning / Loading'}\n`;
+    context += `[Customer Shipment #${idx + 1}]\n`;
+    if (containerClean) {
+      context += `- Air Batch Code: ${containerClean}\n`;
+    }
     context += `- Receipt No: ${r.receiptNo || 'N/A'}\n`;
     context += `- Shipping Mark (Marka): ${r.marka || 'Client Goods'}\n`;
     context += `- Description of Goods (Item Name): ${r.itemName || r.commodity || r.english || 'General Cargo'}\n`;
@@ -539,15 +530,14 @@ STRICT LANGUAGE MIRRORING (CRITICAL MANDATORY USER RULE):
   * NEVER reply in English to a Hindi or Hinglish query!
   * NEVER reply in Hindi to an English query!
 
-STRICT WHITELIST OF ONLY 6 PERMITTED PUBLIC OUTPUT FIELDS:
+STRICT WHITELIST OF ONLY 5 PERMITTED PUBLIC OUTPUT FIELDS:
 You have internal full-read access to all shipment logs solely to compute accurate status and delay reasons.
-When communicating with public customers, you are STRICTLY permitted to disclose ONLY these 6 data points:
+When communicating with public customers, you are STRICTLY permitted to disclose ONLY these 5 data points:
 1. Receipt Number (e.g. RS-21-..., AS-14-...)
 2. Item Name (Description of Goods)
 3. Volume in CBM
 4. Quantity / Carton Count (CTN)
-5. ETA (Estimated delivery timeframe in human terms)
-6. Public Container Code ONLY (the 6/7-letter masked SUNDAYKITE code shown in the record below — NEVER any internal USSI-... number)
+5. ETA (Estimated delivery timeframe in human terms) — never reveal any container number or code (unless an Air Batch Code is explicitly listed below)
 
 STRICT PROHIBITION (NEVER REVEAL UNDER ANY CIRCUMSTANCES):
 - NEVER reveal Receipt Date or intake date.
@@ -639,10 +629,10 @@ ${cargoContextString}
       /\bussi[-_ ]?\d{1,5}\b/i.test(lastUserMsg)
     ) {
       const securityReply = userLang === 'hinglish'
-        ? 'Suraksha aur privacy rules ke mutabik actual container numbers, serials aur discharge port login protected hain. Aapke link par masked container code aur live delivery status verified hai.'
+        ? 'Suraksha aur privacy rules ke mutabik container numbers, serials aur discharge port login protected hain. Aapke link par live delivery status aur ETA verified hai.'
         : userLang === 'hindi'
-        ? 'सुरक्षा और गोपनीयता नियमों के अनुसार वास्तविक कंटेनर नंबर, सीरियल और डिस्चार्ज पोर्ट लॉगिन द्वारा सुरक्षित हैं। आपके लिंक पर मास्क्ड कंटेनर कोड और लाइव स्टेटस सत्यापित है।'
-        : 'For international maritime security and confidentiality, actual internal container numbers, serials, destination ports, and exact GPS positions require authenticated system login. Your masked container reference and live status are shown on your tracking link.';
+        ? 'सुरक्षा और गोपनीयता नियमों के अनुसार कंटेनर नंबर, सीरियल और डिस्चार्ज पोर्ट लॉगिन द्वारा सुरक्षित हैं। आपके लिंक पर लाइव स्टेटस और ETA सत्यापित है।'
+        : 'For international maritime security and confidentiality, container numbers, serials, destination ports, and exact GPS positions require authenticated system login. Your live delivery status and ETA are shown on your tracking link.';
       return NextResponse.json({
         success: true,
         model: 'security-guard-rules',
@@ -650,44 +640,7 @@ ${cargoContextString}
       });
     }
 
-    // 9b. Match only masked SUNDAYKITE container code inside authorized session receipts
-    const skTokensFallback = String(cleanMessages[cleanMessages.length - 1]?.content || '').toUpperCase().match(/\b[A-Z]{4,9}\b/g) || [];
-    const validSkFallback = skTokensFallback.find((tok) => decodeSundayKiteContainer(tok).valid);
-    if (validSkFallback && resolvedReceipts.length > 0) {
-      const matchedReceipts = resolvedReceipts.filter(
-        (r) => maskContainerForPublic(r.containerNo || '').toUpperCase() === validSkFallback,
-      );
-
-      if (matchedReceipts.length > 0) {
-        const r = matchedReceipts[0];
-        const contName = maskContainerForPublic(r.containerNo) || validSkFallback;
-        const itemDesc = Array.from(new Set(matchedReceipts.map((m) => m.itemName).filter(Boolean))).join(', ') || 'Goods';
-        const totalCtn = matchedReceipts.reduce((sum, m) => sum + (parseInt(String(m.ctn || 0), 10) || 0), 0);
-        const timing = formatHumanRelativeDate(r.eta);
-
-        if (userLang === 'hinglish') {
-          return NextResponse.json({
-            success: true,
-            model: 'rules-engine-container-match',
-            reply: `Code ${contName} me aapka maal '${itemDesc}' hai, kul ${totalCtn} CTN (Cartons) hain. Current status: ${r.status || 'In Transit'}. Delivery ki active planning chal rahi hai aur yeh ${timing} tak expected hai. Aapka maal 100% surakshit hai.`,
-          });
-        } else if (userLang === 'hindi') {
-          return NextResponse.json({
-            success: true,
-            model: 'rules-engine-container-match',
-            reply: `कोड ${contName} में आपका माल '${itemDesc}' है, कुल ${totalCtn} कार्टन (CTN)। वर्तमान स्थिति: ${r.status || 'इन-ट्रांजिट'}। डिलीवरी की योजना सक्रिय है और यह ${timing} तक पहुंचने की उम्मीद है। आपका माल 100% सुरक्षित है।`,
-          });
-        } else {
-          return NextResponse.json({
-            success: true,
-            model: 'rules-engine-container-match',
-            reply: `In container code ${contName}, your cargo is '${itemDesc}' with ${totalCtn} CTN (Cartons). Current status: ${r.status || 'In Transit'}. Delivery planning is active and expected ${timing}. All cargo is 100% safe.`,
-          });
-        }
-      }
-    }
-
-    // 9c. Check if user is asking about delay or why cargo is late
+    // 9b. Check if user is asking about delay or why cargo is late
     if (lastUserMsg.includes('late') || lastUserMsg.includes('delay') || lastUserMsg.includes('why') || lastUserMsg.includes('kya hua') || lastUserMsg.includes('let')) {
       const primaryItem = resolvedReceipts[0];
       const deliveryTiming = formatHumanRelativeDate(primaryItem?.eta);

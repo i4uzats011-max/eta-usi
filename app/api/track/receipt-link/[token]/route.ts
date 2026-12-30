@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { connectToDatabase } from '@/lib/mongodb';
 import ReceiptTracking from '@/models/ReceiptTracking';
 import { resolveLiveReceiptsForTrackingDoc } from '@/lib/liveTrackingResolver';
-import { maskContainerForPublic } from '@/lib/sundayKiteContainer';
+import { maskContainerForPublic } from '@/lib/containerPrivacy';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -93,18 +93,28 @@ export async function GET(
       includeAdminFields: false
     });
 
-    // Mask all container numbers with 6-letter SUNDAYKITE salted code for external public tracking links
+    // Hide all internal container numbers on external public tracking links (preserve KS-29 Air batch codes)
     const publicReceipts = (rawPublicReceipts || []).map((r: any) => {
-      const masked = maskContainerForPublic(r.containerNo || r.container);
+      const rawCont = String(r.containerNo || r.container || '').trim();
+      const hasLoadedContainer = Boolean(
+        rawCont &&
+        rawCont !== '-' &&
+        rawCont.toLowerCase() !== 'unassigned' &&
+        !rawCont.toLowerCase().includes('pending') &&
+        !rawCont.toLowerCase().includes('warehouse') &&
+        !rawCont.toLowerCase().includes('not loaded')
+      );
+      const masked = maskContainerForPublic(rawCont);
       return {
         ...r,
-        ...(r.container ? { container: masked } : {}),
-        ...(r.containerNo ? { containerNo: masked } : {}),
+        hasLoadedContainer,
+        ...(r.container !== undefined ? { container: masked } : {}),
+        ...(r.containerNo !== undefined ? { containerNo: masked } : {}),
         ...(Array.isArray(r.loadedItems)
           ? {
               loadedItems: r.loadedItems.map((li: any) => ({
                 ...li,
-                ...(li.container ? { container: maskContainerForPublic(li.container) } : {}),
+                ...(li.container !== undefined ? { container: maskContainerForPublic(li.container) } : {}),
               })),
             }
           : {}),

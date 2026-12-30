@@ -13,8 +13,6 @@ import {
   Train,
   MapPin,
 } from 'lucide-react';
-import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
-import { decodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import type { IBoeClearanceRecord } from '@/lib/boeClearanceAgent';
 
 interface ClearanceBoeTrackerTableProps {
@@ -108,7 +106,6 @@ export default function ClearanceBoeTrackerTable({
 
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const skDecoded = q ? decodeSundayKiteContainer(searchQuery.trim()) : { valid: false };
 
     return records.filter((r) => {
       if (warehouseFilter !== 'ALL' && r.warehouse !== warehouseFilter) return false;
@@ -122,10 +119,8 @@ export default function ClearanceBoeTrackerTable({
       if (filterMode === 'CLEARED_DELIVERED' && !isCleared) return false;
 
       if (!q) return true;
-      const matchDecoded = Boolean(skDecoded.valid && skDecoded.matchRegex?.test(r.container));
       const blob = [
         r.container,
-        r.codingContainer,
         r.containerNumber,
         r.blNumber,
         r.shippingLine,
@@ -140,7 +135,7 @@ export default function ClearanceBoeTrackerTable({
       ]
         .join(' ')
         .toLowerCase();
-      return matchDecoded || blob.includes(q);
+      return blob.includes(q);
     });
   }, [records, searchQuery, filterMode, warehouseFilter, todayYmd]);
 
@@ -179,7 +174,7 @@ export default function ClearanceBoeTrackerTable({
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Displays all 3 Container Numbers (<strong>USSI Internal</strong>, <strong>Coding</strong> &amp; <strong>Actual ISO</strong>) with live online Vessel, Sea Port Arrival, LDB Railway/ICD Status, ML 4–7d Holiday ETA &amp; Gate-Out Clearance Date.
+              Displays Container Numbers (<strong>USSI Internal</strong> &amp; <strong>Actual ISO</strong>) with live online Vessel, Sea Port Arrival, LDB Railway/ICD Status, ML 4–7d Holiday ETA &amp; Gate-Out Clearance Date.
             </p>
           </div>
 
@@ -298,7 +293,7 @@ export default function ClearanceBoeTrackerTable({
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-900 text-white text-[10px] uppercase tracking-wider">
-                <th className="py-2.5 px-3 font-bold">3 Container Nos (Internal USSI / Coding / Actual ISO)</th>
+                <th className="py-2.5 px-3 font-bold">Container Nos (Internal USSI / Actual ISO)</th>
                 <th className="py-2.5 px-2.5 font-bold">Carrier, Vessel &amp; Online B/L</th>
                 <th className="py-2.5 px-2.5 font-bold">1. China Departure (Online)</th>
                 <th className="py-2.5 px-2.5 font-bold">2. Sea Port &amp; Port ID (Online)</th>
@@ -343,7 +338,7 @@ export default function ClearanceBoeTrackerTable({
                         isSelected ? 'bg-indigo-50/60' : 'hover:bg-slate-50/80'
                       }`}
                     >
-                      {/* 1. ALL 3 CONTAINER NUMBERS: USSI-123 + CODING + ACTUAL ISO */}
+                      {/* 1. CONTAINER NUMBERS: USSI-123 + ACTUAL ISO */}
                       <td className="py-2.5 px-3 align-top">
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
@@ -355,11 +350,6 @@ export default function ClearanceBoeTrackerTable({
                             >
                               {rec.container}
                             </button>
-                            <SundayKiteCodeBadge
-                              code={rec.codingContainer}
-                              showPill
-                              className="text-[11px]"
-                            />
                           </div>
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[10.5px] font-bold w-fit ${statusCellClass(

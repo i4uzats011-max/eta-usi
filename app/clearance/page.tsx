@@ -8,8 +8,6 @@ import { useRouter } from 'next/navigation';
 import MlLoadingPlanPredictor from '@/components/MlLoadingPlanPredictor';
 import ClearanceExcelSpreadsheet, { SpreadsheetCustomCol } from '@/components/ClearanceExcelSpreadsheet';
 import ClearanceBoeTrackerTable from '@/components/ClearanceBoeTrackerTable';
-import SundayKiteCodeBadge from '@/components/SundayKiteCodeBadge';
-import { encodeSundayKiteContainer } from '@/lib/sundayKiteContainer';
 import { adjustItemsToTargetUsd, clubPackingListItems } from '@/lib/clearanceDocGenerator';
 import { clearancePdfFilename, ClearancePdfKind, generateClearancePdf } from '@/lib/clearancePdfGenerator';
 import ItemImageModal, { downloadItemImageDataUrl } from '@/components/ItemImageModal';
@@ -1095,19 +1093,14 @@ export default function ClearanceDashboardPage() {
                       .filter((c) => !savedVectorDocs.some((vd: any) => String(vd.containerNo || '').toUpperCase() === String(c.container || '').toUpperCase()))
                       .map((c) => (
                         <option key={c.container} value={c.container}>
-                          [{encodeSundayKiteContainer(c.container)}] {c.container}{c.containerNumber ? ` · ${c.containerNumber}` : ''} ({c.shipmentCount || 0} items · {c.blNumber || 'No BL'}){c.isDelivered || /deliver/i.test(String(c.status || '')) ? ' 🔒 DELIVERED' : ''}
+                          {c.container}{c.containerNumber ? ` · ${c.containerNumber}` : ''} ({c.shipmentCount || 0} items · {c.blNumber || 'No BL'}){c.isDelivered || /deliver/i.test(String(c.status || '')) ? ' 🔒 DELIVERED' : ''}
                         </option>
                       ))}
                   </select>
                 </div>
                 {(selectedContainer || containerNo) && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-slate-400 font-semibold">3 Container Nos:</span>
-                    <SundayKiteCodeBadge
-                      code={encodeSundayKiteContainer(selectedContainer || containerNo)}
-                      showPill
-                      className="text-[10px]"
-                    />
+                    <span className="text-slate-400 font-semibold">Container Nos:</span>
                     <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono font-bold text-cyan-200">
                       Internal: {selectedContainer || containerNo}
                     </span>

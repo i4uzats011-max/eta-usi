@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
  * POST: Role-aware Database RAG + PDF Reading + Web Search Q&A Endpoint.
  * - Supports application/json OR multipart/form-data (for PDF uploads by authenticated staff).
  * - Public callers: strictly scoped ONLY to the authorized receipts in their tracking token,
- *   masked via SUNDAYKITE codes, with zero access to global DB, PDF upload, or web updates.
+ *   with container numbers hidden and zero access to global DB, PDF upload, or web updates.
  */
 export async function POST(req: NextRequest) {
   try {
